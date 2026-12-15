@@ -4,7 +4,7 @@
 
 RuGATK owns command-line parsing, traversal, record selection, filter labels and output formatting. RuHTSJDK compiles a named predicate once and evaluates it against a typed site and an optional sample. A match is a boolean fact. The caller decides whether it selects a record or adds a filter.
 
-This document describes the first Rust candidate. The API is pending its first source batch on `main`. Keep the current RuGATK path active until the corresponding tool passes end-to-end comparison. Unsupported expressions must produce an explicit diagnostic before processing records. There is no Java fallback inside RuHTSJDK.
+This document describes the first Rust candidate. This API has not yet been published on `main`. Keep the current RuGATK path active until the corresponding tool passes end-to-end comparison. Unsupported expressions must produce an explicit diagnostic before processing records. There is no Java fallback inside RuHTSJDK.
 
 | Reference | Pinned source |
 | --- | --- |
@@ -67,6 +67,8 @@ The caller supplies typed values from the exact record being filtered. Reject un
 
 All five fields belong to `VariantJEXLContext`. Only `dp` and `gq` belong to `GenotypeJEXLContext`. Pass `None` for site scope. A present sample with two absent fields still requires `Some(&sample)`. Normalize a missing FORMAT/DP sentinel to `None` before lookup. Preserve zero as `Some(0)`. Exclude records where an extended attribute or filter name would collide with a projected built-in and change resolution.
 
+Check the original genotype filter string before falling back to site fields. The upstream FT check uses substring matching. For example, `LowDP` can shadow INFO/DP when FORMAT/DP is absent. Reject projections with a collision.
+
 See the pinned [site lookup](https://github.com/samtools/htsjdk/blob/fb578787cd8aa2f5b3900b0f3150993d5841e013/src/main/java/htsjdk/variant/variantcontext/VariantJEXLContext.java) and [sample lookup](https://github.com/samtools/htsjdk/blob/fb578787cd8aa2f5b3900b0f3150993d5841e013/src/main/java/htsjdk/variant/variantcontext/GenotypeJEXLContext.java).
 
 ## 3. Accepted expressions and errors
@@ -84,7 +86,7 @@ Evaluate from left to right with short-circuiting. A missing value in a skipped 
 
 | Condition | Outcome | Caller action |
 | --- | --- | --- |
-| Different list lengths | `LengthMismatch { names, expressions }` | Fail argument validation |
+| Different list lengths | `LengthMismatch { names, expressions }` | Fail argument validation and retain both argument lists for the upstream diagnostic |
 | Unknown field, malformed expression or unsupported syntax | `UnsupportedExpression { name, offset }` | Show the original argument and zero-based UTF-8 byte offset at the parser stop |
 | Missing under `TREAT_AS_MISMATCH` (default) | `Ok(false)` | Apply the caller's inversion |
 | Missing under `TREAT_AS_MATCH` | `Ok(true)` | Apply the caller's inversion |
@@ -111,7 +113,7 @@ Follow [initialization and splitting](https://github.com/broadinstitute/gatk/blo
 
 - Compile both lists before traversal. Map `--missing-values-evaluate-as-failing` to `TREAT_AS_MATCH`. A match adds the filter label.
 - Use separate inversion flags for site and genotype rules. Collect every matching name. Evaluate genotype filters on called genotypes as in the [caller utility](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/utils/variant/GATKVariantContextUtils.java#L1813-L1846).
-- Build the site projection from the same input view as the Java call. Exclude pending builder changes. In allele-specific mode project each trimmed, biallelic view before combining filters.
+- Build the site projection from the same input view as the Java call. Exclude pending builder changes. In allele-specific mode project each trimmed, biallelic view before combining filters. The split builder creates a fresh record with absent INFO fields, missing QUAL (−10) and no genotypes. Do not copy those fields from the original record.
 - RuGATK owns previous filters, PASS versus unfiltered status, genotype conversion and header rendering. Preserve these distinctions when writing the output.
 
 ### Additional callers

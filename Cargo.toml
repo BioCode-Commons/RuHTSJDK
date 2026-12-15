@@ -1,0 +1,10 @@
+[package]
+name = "ruhtsjdk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+repository = "https://github.com/BioCode-Commons/RuHTSJDK"
+description = "Incremental native Rust port of HTSJDK for RuGATK and RuPicard"
+
+[lib]
+path = "src/main/rust/lib.rs"
