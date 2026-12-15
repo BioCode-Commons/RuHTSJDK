@@ -2,6 +2,54 @@
 #![forbid(unsafe_code)]
 
 pub mod htsjdk {
+    pub mod beta {
+        pub mod plugin {
+            #[path = "HtsContentType.rs"]
+            mod hts_content_type;
+            #[path = "HtsDecoderOptions.rs"]
+            mod hts_decoder_options;
+            #[path = "HtsEncoderOptions.rs"]
+            mod hts_encoder_options;
+            #[path = "HtsHeader.rs"]
+            mod hts_header;
+            #[path = "HtsRecord.rs"]
+            mod hts_record;
+            #[path = "HtsVersion.rs"]
+            mod hts_version;
+            #[path = "Upgradeable.rs"]
+            mod upgradeable;
+
+            pub use hts_content_type::HtsContentType;
+            pub use hts_decoder_options::HtsDecoderOptions;
+            pub use hts_encoder_options::HtsEncoderOptions;
+            pub use hts_header::HtsHeader;
+            pub use hts_record::HtsRecord;
+            pub use hts_version::HtsVersion;
+            pub use upgradeable::Upgradeable;
+
+            pub mod hapref {
+                #[path = "HaploidReferenceFormats.rs"]
+                mod haploid_reference_formats;
+
+                pub use haploid_reference_formats::HaploidReferenceFormats;
+            }
+
+            pub mod reads {
+                #[path = "ReadsFormats.rs"]
+                mod reads_formats;
+
+                pub use reads_formats::ReadsFormats;
+            }
+
+            pub mod variants {
+                #[path = "VariantsFormats.rs"]
+                mod variants_formats;
+
+                pub use variants_formats::VariantsFormats;
+            }
+        }
+    }
+
     pub mod samtools {
         #[path = "AlignmentBlock.rs"]
         mod alignment_block;
@@ -11,8 +59,14 @@ pub mod htsjdk {
         mod bam_file_span;
         #[path = "Bin.rs"]
         mod bin;
+        #[path = "BinList.rs"]
+        mod bin_list;
         #[path = "BinWithOffset.rs"]
         mod bin_with_offset;
+        #[path = "BinningIndexBuilder.rs"]
+        mod binning_index_builder;
+        #[path = "BinningIndexContent.rs"]
+        mod binning_index_content;
         #[path = "Chunk.rs"]
         mod chunk;
         #[path = "GenomicIndexUtil.rs"]
@@ -38,7 +92,10 @@ pub mod htsjdk {
         pub use bam_file_constants::BAMFileConstants;
         pub use bam_file_span::BAMFileSpan;
         pub use bin::Bin;
+        pub use bin_list::BinList;
         pub use bin_with_offset::BinWithOffset;
+        pub use binning_index_builder::{BinningIndexBuilder, FeatureToBeIndexed};
+        pub use binning_index_content::{BinningIndexContent, BinningIndexContentBinList};
         pub use chunk::Chunk;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
         pub use linear_index::LinearIndex;
@@ -50,17 +107,104 @@ pub mod htsjdk {
         pub use sam_tag_util::SAMTagUtil;
         pub use validation_stringency::ValidationStringency;
 
+        pub mod cram {
+            pub mod common {
+                #[path = "CRAMVersion.rs"]
+                mod cram_version;
+                #[path = "CramVersions.rs"]
+                mod cram_versions;
+                #[path = "MutableInt.rs"]
+                mod mutable_int;
+
+                pub use cram_version::{CRAMVersion, CRAMVersionError};
+                pub use cram_versions::CramVersions;
+                pub use mutable_int::MutableInt;
+            }
+
+            pub mod io {
+                #[path = "CountingInputStream.rs"]
+                mod counting_input_stream;
+                #[path = "CRAMByteReader.rs"]
+                mod cram_byte_reader;
+                #[path = "CRAMByteWriter.rs"]
+                mod cram_byte_writer;
+                #[path = "CramInt.rs"]
+                mod cram_int;
+                #[path = "CramIntArray.rs"]
+                mod cram_int_array;
+                #[path = "InputStreamUtils.rs"]
+                mod input_stream_utils;
+                #[path = "ITF8.rs"]
+                mod itf8;
+                #[path = "LTF8.rs"]
+                mod ltf8;
+
+                pub use counting_input_stream::CountingInputStream;
+                pub use cram_byte_reader::CRAMByteReader;
+                pub use cram_byte_writer::CRAMByteWriter;
+                pub use cram_int::CramInt;
+                pub use cram_int_array::CramIntArray;
+                pub use input_stream_utils::{CramInput, InputStreamUtils};
+                pub use itf8::ITF8;
+                pub use ltf8::LTF8;
+            }
+        }
+
+        pub mod reference {
+            #[path = "FastaSequenceIndex.rs"]
+            mod fasta_sequence_index;
+            #[path = "FastaSequenceIndexEntry.rs"]
+            mod fasta_sequence_index_entry;
+            #[path = "ReferenceSequence.rs"]
+            mod reference_sequence;
+
+            pub use fasta_sequence_index::FastaSequenceIndex;
+            pub use fasta_sequence_index_entry::FastaSequenceIndexEntry;
+            pub use reference_sequence::ReferenceSequence;
+        }
+
+        pub mod seekablestream {
+            #[path = "ByteArraySeekableStream.rs"]
+            mod byte_array_seekable_stream;
+            #[path = "ReadableSeekableStreamByteChannel.rs"]
+            mod readable_seekable_stream_byte_channel;
+            #[path = "SeekableBufferedStream.rs"]
+            mod seekable_buffered_stream;
+            #[path = "SeekableFileStream.rs"]
+            mod seekable_file_stream;
+            #[path = "SeekableMemoryStream.rs"]
+            mod seekable_memory_stream;
+            #[path = "SeekablePathStream.rs"]
+            mod seekable_path_stream;
+            #[path = "SeekableStream.rs"]
+            mod seekable_stream;
+
+            pub use byte_array_seekable_stream::ByteArraySeekableStream;
+            pub use readable_seekable_stream_byte_channel::ReadableSeekableStreamByteChannel;
+            pub use seekable_buffered_stream::SeekableBufferedStream;
+            pub use seekable_file_stream::SeekableFileStream;
+            pub use seekable_memory_stream::SeekableMemoryStream;
+            pub use seekable_path_stream::SeekablePathStream;
+            pub use seekable_stream::SeekableStream;
+        }
+
         pub mod util {
             #[path = "AbstractIterator.rs"]
             mod abstract_iterator;
             #[path = "AsciiWriter.rs"]
             mod ascii_writer;
+            #[path = "BinaryCodec.rs"]
+            mod binary_codec;
             #[path = "BlockCompressedFilePointerUtil.rs"]
             mod block_compressed_file_pointer_util;
             #[path = "BufferedLineReader.rs"]
             mod buffered_line_reader;
             #[path = "CloseableIterator.rs"]
             mod closeable_iterator;
+            #[path = "CodeUtil.rs"]
+            mod code_util;
+            #[path = "ComparableTuple.rs"]
+            mod comparable_tuple;
             #[path = "CoordMath.rs"]
             mod coord_math;
             #[path = "DelegatingIterator.rs"]
@@ -73,6 +217,10 @@ pub mod htsjdk {
             mod file_extensions;
             #[path = "Interval.rs"]
             mod interval;
+            #[path = "IntervalTree.rs"]
+            mod interval_tree;
+            #[path = "IntervalTreeMap.rs"]
+            mod interval_tree_map;
             #[path = "IterableAdapter.rs"]
             mod iterable_adapter;
             #[path = "IterableOnceIterator.rs"]
@@ -95,30 +243,53 @@ pub mod htsjdk {
             mod locus_impl;
             #[path = "Murmur3.rs"]
             mod murmur3;
+            #[path = "OverlapDetector.rs"]
+            mod overlap_detector;
             #[path = "PeekIterator.rs"]
             mod peek_iterator;
             #[path = "PeekableIterator.rs"]
             mod peekable_iterator;
             #[path = "PositionalOutputStream.rs"]
             mod positional_output_stream;
+            #[path = "ResourceLimitedMap.rs"]
+            mod resource_limited_map;
+            #[path = "ResourceLimitedMapFunctor.rs"]
+            mod resource_limited_map_functor;
+            #[path = "RuntimeEOFException.rs"]
+            mod runtime_eof_exception;
+            #[path = "RuntimeIOException.rs"]
+            mod runtime_io_exception;
             #[path = "SamConstants.rs"]
             mod sam_constants;
             #[path = "SolexaQualityConverter.rs"]
             mod solexa_quality_converter;
             #[path = "StringLineReader.rs"]
             mod string_line_reader;
+            #[path = "StringUtil.rs"]
+            mod string_util;
+            #[path = "Tuple.rs"]
+            mod tuple;
 
             pub use abstract_iterator::AbstractIterator;
             pub use ascii_writer::AsciiWriter;
+            pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;
             pub use buffered_line_reader::BufferedLineReader;
             pub use closeable_iterator::{CloseableIterator, IteratorError, IteratorStream};
+            pub use code_util::CodeUtil;
+            pub use comparable_tuple::{ComparableTuple, JavaComparable};
             pub use coord_math::CoordMath;
             pub use delegating_iterator::DelegatingIterator;
             pub use fast_line_reader::FastLineReader;
             pub use fastq_quality_format::FastqQualityFormat;
             pub use file_extensions::FileExtensions;
             pub use interval::Interval;
+            pub use interval_tree::{
+                IntervalTree, IntervalTreeIterator, IntervalTreeNode, IntervalTreeValuesIterator,
+            };
+            pub use interval_tree_map::{
+                IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
+            };
             pub use iterable_adapter::IterableAdapter;
             pub use iterable_once_iterator::IterableOnceIterator;
             pub use iterables::Iterables;
@@ -130,12 +301,19 @@ pub mod htsjdk {
             pub use locus_comparator::LocusComparator;
             pub use locus_impl::LocusImpl;
             pub use murmur3::Murmur3;
+            pub use overlap_detector::OverlapDetector;
             pub use peek_iterator::PeekIterator;
             pub use peekable_iterator::PeekableIterator;
             pub use positional_output_stream::PositionalOutputStream;
+            pub use resource_limited_map::ResourceLimitedMap;
+            pub use resource_limited_map_functor::ResourceLimitedMapFunctor;
+            pub use runtime_eof_exception::RuntimeEOFException;
+            pub use runtime_io_exception::RuntimeIOException;
             pub use sam_constants::SamConstants;
             pub use solexa_quality_converter::SolexaQualityConverter;
             pub use string_line_reader::StringLineReader;
+            pub use string_util::StringUtil;
+            pub use tuple::{Tuple, TupleElement};
         }
     }
 
@@ -165,6 +343,30 @@ pub mod htsjdk {
             mod strand;
 
             pub use strand::Strand;
+        }
+
+        pub mod index {
+            #[path = "Block.rs"]
+            mod block;
+
+            pub use block::Block;
+
+            pub mod interval {
+                #[path = "Interval.rs"]
+                mod interval_impl;
+
+                pub use interval_impl::Interval;
+            }
+        }
+
+        pub mod util {
+            #[path = "LittleEndianInputStream.rs"]
+            mod little_endian_input_stream;
+            #[path = "LittleEndianOutputStream.rs"]
+            mod little_endian_output_stream;
+
+            pub use little_endian_input_stream::LittleEndianInputStream;
+            pub use little_endian_output_stream::LittleEndianOutputStream;
         }
     }
 }

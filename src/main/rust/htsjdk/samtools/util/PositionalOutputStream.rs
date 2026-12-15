@@ -24,7 +24,8 @@
  */
 
 //! Output stream with signed Java long byte positions. The inherent methods
-//! count attempted writes. Rust's `Write` adapter counts accepted bytes.
+//! and `Write::write_all` count attempted writes. A partial `Write::write`
+//! counts the accepted prefix so a retry can continue at the correct offset.
 #![allow(non_snake_case)]
 
 use super::LocationAware;
@@ -105,6 +106,10 @@ impl<W: Write> Write for PositionalOutputStream<W> {
         let n = self.output()?.write(bytes)?;
         self.position = self.position.wrapping_add(n as i64);
         Ok(n)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writeRange(bytes, 0, bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

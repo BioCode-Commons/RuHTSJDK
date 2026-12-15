@@ -126,7 +126,17 @@ impl<R: Read> BufferedLineReader<R> {
         let mut line = Vec::new();
         loop {
             let bytes = &self.buffer[self.start..self.end];
-            if let Some(n) = bytes.iter().position(|&b| matches!(b, b'\n' | b'\r')) {
+            if let Some(n) = line_end(bytes) {
+                if line.is_empty() {
+                    let text = match std::str::from_utf8(&bytes[..n]) {
+                        Ok(text) => text.to_owned(),
+                        Err(_) => decode_utf8(bytes[..n].to_vec()),
+                    };
+                    self.skip_lf = bytes[n] == b'\r';
+                    self.start += n + 1;
+                    self.line_number = self.line_number.wrapping_add(1);
+                    return Ok(Some(text));
+                }
                 line.extend_from_slice(&bytes[..n]);
                 self.skip_lf = bytes[n] == b'\r';
                 self.start += n + 1;
@@ -179,9 +189,31 @@ impl<R: Read> BufferedLineReader<R> {
     }
 }
 
+// Scan eight bytes at a time. A zero byte in either XOR result signals
+// a possible line break. Inspect that word in source order on all platforms.
+#[inline]
+fn line_end(bytes: &[u8]) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = LOW << 7;
+    let mut offset = 0;
+    for word in bytes.as_chunks::<8>().0 {
+        let value = u64::from_ne_bytes(*word);
+        let lf = value ^ (LOW * 10);
+        let cr = value ^ (LOW * 13);
+        if ((lf.wrapping_sub(LOW) & !lf) | (cr.wrapping_sub(LOW) & !cr)) & HIGH != 0 {
+            break;
+        }
+        offset += 8;
+    }
+    bytes[offset..]
+        .iter()
+        .position(|&b| matches!(b, b'\n' | b'\r'))
+        .map(|n| offset + n)
+}
+
 // Java's UTF-8 decoder replaces an encoded surrogate with one U+FFFD,
 // while Rust's loss replacement splits its component bytes.
-fn decode_utf8(bytes: Vec<u8>) -> String {
+pub(super) fn decode_utf8(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|error| {
         let mut bytes = error.as_bytes();
         let mut decoded = String::with_capacity(bytes.len());

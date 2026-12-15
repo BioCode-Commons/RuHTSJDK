@@ -41,6 +41,18 @@ impl Murmur3 {
     }
     pub fn hashUnencodedChars(&self, input: &str) -> i32 {
         let mut state = self.seed;
+        // ASCII code units can be paired directly without UTF-8 decoding.
+        if input.is_ascii() {
+            let (pairs, tail) = input.as_bytes().as_chunks::<2>();
+            for pair in pairs {
+                let word = u32::from(pair[0]) | (u32::from(pair[1]) << 16);
+                state = Self::mixH1(state, Self::mixK1(word));
+            }
+            if let [last] = tail {
+                state ^= Self::mixK1(u32::from(*last));
+            }
+            return Self::fmix(state, (input.len() as u32).wrapping_mul(2)) as i32;
+        }
         let mut bytes = 0u32;
         let mut units = input.encode_utf16();
         while let Some(low) = units.next() {

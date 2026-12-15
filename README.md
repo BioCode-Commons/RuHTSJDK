@@ -4,7 +4,13 @@ RuHTSJDK is an incremental Rust port of [HTSJDK 5.0.0](https://github.com/samtoo
 
 ## Available components
 
-The first source batch includes coordinate arithmetic and interval queries, SAM flags and tags, BGZF virtual pointers, in-memory index ranges, Tribble feature types, line I/O, quality conversions, hashing and iterators. Whole-file BAM, CRAM and VCF support is still in development. The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes a separate candidate API.
+The first two source batches include coordinate arithmetic and interval queries, SAM flags and tags, BGZF virtual pointers, in-memory index ranges, Tribble feature types, line I/O, quality conversions, hashing and iterators. Additional components include local seekable streams, binary and little-endian I/O, CRAM integer encodings, interval trees, reference index parsing, and format version types. Whole-file BAM, CRAM and VCF support is still in development.
+
+The local seekable streams implement read-only access. The reference index reader handles uncompressed five-column FAI files. Rust borrows keep caller-owned streams open. Use owned stream values to transfer responsibility for closing them. Interval trees traverse keys by start and end position. Overlap detectors return sets. Code that needs a particular order for unordered values should sort them explicitly.
+
+Text helpers count Java string offsets in UTF-16 units. Use `wordWrapUtf16` or `wordWrapSingleLineUtf16` to preserve individual UTF-16 units when a line break splits a surrogate pair. The Rust string overloads report an error in that case. A zero width on a nonempty line also returns an error because Java can fail to make progress at that width.
+
+The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes a separate candidate API.
 
 The library uses Rust 2021 and the standard library. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
 

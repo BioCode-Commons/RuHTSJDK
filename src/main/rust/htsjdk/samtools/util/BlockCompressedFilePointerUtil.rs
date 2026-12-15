@@ -39,19 +39,22 @@ impl BlockCompressedFilePointerUtil {
     pub const MAX_OFFSET: i32 = 0xFFFF;
 
     /// Return -1, 0 or 1 in unsigned file order.
+    #[inline]
     pub fn compare(vfp1: i64, vfp2: i64) -> i32 {
         (vfp1 as u64).cmp(&(vfp2 as u64)) as i32
     }
 
     /// HTSJDK tests whether the second address equals the first or is one
     /// byte higher. This directional comparison ignores both in-block offsets.
+    #[inline]
     pub fn areInSameOrAdjacentBlocks(vfp1: i64, vfp2: i64) -> bool {
         let first = Self::getBlockAddress(vfp1);
         let second = Self::getBlockAddress(vfp2);
-        first == second || first + 1 == second
+        (second - first) as u64 <= 1
     }
 
     /// Java `makeFilePointer(long)`. Point at the first byte of the block.
+    #[inline]
     pub fn makeFilePointerAtStart(block_address: i64) -> Result<i64, String> {
         Self::makeFilePointer(block_address, 0)
     }
@@ -59,31 +62,37 @@ impl BlockCompressedFilePointerUtil {
     /// Java `makeFilePointer(long, int)`. Pack the address and offset.
     ///
     /// Invalid arguments return the upstream `IllegalArgumentException` message.
+    #[inline]
     pub fn makeFilePointer(block_address: i64, block_offset: i32) -> Result<i64, String> {
-        // The order matters when both arguments are invalid.
-        if block_offset < 0 {
-            return Err(format!("Negative blockOffset {block_offset} not allowed."));
-        }
-        if block_address < 0 {
-            return Err(format!(
-                "Negative blockAddress {block_address} not allowed."
-            ));
-        }
-        if block_offset > Self::MAX_OFFSET {
-            return Err(format!("blockOffset {block_offset} too large."));
-        }
-        if block_address > Self::MAX_BLOCK_ADDRESS {
-            return Err(format!("blockAddress {block_address} too large."));
+        // A single unsigned range check rejects negative and oversized fields.
+        if ((block_address as u64) >> 48) | u64::from((block_offset as u32) >> 16) != 0 {
+            return Err(Self::invalid_pointer(block_address, block_offset));
         }
         Ok((block_address << Self::SHIFT_AMOUNT) | i64::from(block_offset))
     }
 
+    #[cold]
+    fn invalid_pointer(block_address: i64, block_offset: i32) -> String {
+        // The order matters when both arguments are invalid.
+        if block_offset < 0 {
+            format!("Negative blockOffset {block_offset} not allowed.")
+        } else if block_address < 0 {
+            format!("Negative blockAddress {block_address} not allowed.")
+        } else if block_offset > Self::MAX_OFFSET {
+            format!("blockOffset {block_offset} too large.")
+        } else {
+            format!("blockAddress {block_address} too large.")
+        }
+    }
+
     /// Extract the byte address of the compressed block.
+    #[inline]
     pub const fn getBlockAddress(vfp: i64) -> i64 {
         (vfp >> Self::SHIFT_AMOUNT) & Self::MAX_BLOCK_ADDRESS
     }
 
     /// Extract the byte offset within the uncompressed block.
+    #[inline]
     pub const fn getBlockOffset(vfp: i64) -> i32 {
         (vfp as i32) & Self::MAX_OFFSET
     }
@@ -91,6 +100,7 @@ impl BlockCompressedFilePointerUtil {
     /// Shift the block address by a signed byte count, preserving the offset.
     /// HTSJDK leaves every negative packed value unchanged. For other pointers,
     /// Java long addition wraps before the address bounds check.
+    #[inline]
     pub fn shift(vfp: i64, offset: i64) -> Result<i64, String> {
         if vfp < 0 {
             return Ok(vfp);
@@ -100,6 +110,7 @@ impl BlockCompressedFilePointerUtil {
     }
 
     /// Render the signed decimal pointer, its bits in hex and its two fields.
+    #[inline]
     pub fn asString(vfp: i64) -> String {
         format!(
             "{vfp}(0x{vfp:x}): (block address: {}, offset: {})",
@@ -109,6 +120,7 @@ impl BlockCompressedFilePointerUtil {
     }
 
     /// Render the two fields as decimal `address:offset`.
+    #[inline]
     pub fn asAddressOffsetString(vfp: i64) -> String {
         format!(
             "{}:{}",
