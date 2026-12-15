@@ -802,6 +802,59 @@ pub mod htsjdk {
             pub use fastq_writer_factory::FastqWriterFactory;
         }
 
+        pub mod filter {
+            #[path = "AggregateFilter.rs"]
+            mod aggregate_filter;
+            #[path = "AlignedFilter.rs"]
+            mod aligned_filter;
+            #[path = "DuplicateReadFilter.rs"]
+            mod duplicate_read_filter;
+            #[path = "FailsVendorReadQualityFilter.rs"]
+            mod fails_vendor_read_quality_filter;
+            #[path = "InsertSizeFilter.rs"]
+            mod insert_size_filter;
+            #[path = "InvertFilter.rs"]
+            mod invert_filter;
+            #[path = "MappingQualityFilter.rs"]
+            mod mapping_quality_filter;
+            #[path = "NotPrimaryAlignmentFilter.rs"]
+            mod not_primary_alignment_filter;
+            #[path = "OverclippedReadFilter.rs"]
+            mod overclipped_read_filter;
+            #[path = "ReadNameFilter.rs"]
+            mod read_name_filter;
+            #[path = "SamRecordFilter.rs"]
+            mod sam_record_filter;
+            #[path = "SecondaryAlignmentFilter.rs"]
+            mod secondary_alignment_filter;
+            #[path = "SecondaryOrSupplementaryFilter.rs"]
+            mod secondary_or_supplementary_filter;
+            #[path = "SolexaNoiseFilter.rs"]
+            mod solexa_noise_filter;
+            #[path = "TagFilter.rs"]
+            mod tag_filter;
+            #[path = "WholeReadClippedFilter.rs"]
+            mod whole_read_clipped_filter;
+
+            pub use aggregate_filter::AggregateFilter;
+            pub use aligned_filter::AlignedFilter;
+            pub use duplicate_read_filter::DuplicateReadFilter;
+            pub use fails_vendor_read_quality_filter::FailsVendorReadQualityFilter;
+            pub use insert_size_filter::InsertSizeFilter;
+            pub use invert_filter::InvertFilter;
+            pub use mapping_quality_filter::MappingQualityFilter;
+            #[allow(deprecated)]
+            pub use not_primary_alignment_filter::NotPrimaryAlignmentFilter;
+            pub use overclipped_read_filter::OverclippedReadFilter;
+            pub use read_name_filter::ReadNameFilter;
+            pub use sam_record_filter::SamRecordFilter;
+            pub use secondary_alignment_filter::SecondaryAlignmentFilter;
+            pub use secondary_or_supplementary_filter::SecondaryOrSupplementaryFilter;
+            pub use solexa_noise_filter::SolexaNoiseFilter;
+            pub use tag_filter::TagFilter;
+            pub use whole_read_clipped_filter::WholeReadClippedFilter;
+        }
+
         pub mod metrics {
             #[path = "Header.rs"]
             mod header;
@@ -918,6 +971,8 @@ pub mod htsjdk {
             mod gzip_codec;
             #[path = "Interval.rs"]
             mod interval;
+            #[path = "IntervalCodec.rs"]
+            mod interval_codec;
             #[path = "IntervalCoordinateComparator.rs"]
             mod interval_coordinate_comparator;
             #[path = "IntervalTree.rs"]
@@ -1053,6 +1108,7 @@ pub mod htsjdk {
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use gzip_codec::{GzipCodec, GzipFormat};
             pub use interval::Interval;
+            pub use interval_codec::IntervalCodec;
             pub use interval_coordinate_comparator::IntervalCoordinateComparator;
             pub use interval_tree::{
                 IntervalTree, IntervalTreeIterator, IntervalTreeNode, IntervalTreeValuesIterator,
@@ -1131,8 +1187,16 @@ pub mod htsjdk {
     }
 
     pub mod tribble {
+        #[path = "AbstractFeatureCodec.rs"]
+        mod abstract_feature_codec;
+        #[path = "AsciiFeatureCodec.rs"]
+        mod ascii_feature_codec;
+        #[path = "BinaryFeatureCodec.rs"]
+        mod binary_feature_codec;
         #[path = "Feature.rs"]
         mod feature;
+        #[path = "FeatureCodec.rs"]
+        mod feature_codec;
         #[path = "FeatureCodecHeader.rs"]
         mod feature_codec_header;
         #[path = "MutableFeature.rs"]
@@ -1145,14 +1209,21 @@ pub mod htsjdk {
         mod simple_feature;
         #[path = "TribbleException.rs"]
         mod tribble_exception;
+        #[path = "Tribble.rs"]
+        mod tribble_impl;
 
+        pub use abstract_feature_codec::AbstractFeatureCodec;
+        pub use ascii_feature_codec::AsciiFeatureCodec;
+        pub use binary_feature_codec::BinaryFeatureCodec;
         pub use feature::Feature;
+        pub use feature_codec::{CodecSource, FeatureCodec};
         pub use feature_codec_header::FeatureCodecHeader;
         pub use mutable_feature::MutableFeature;
         pub use name_aware_codec::NameAwareCodec;
         pub use named_feature::NamedFeature;
         pub use simple_feature::SimpleFeature;
         pub use tribble_exception::{TribbleException, TribbleExceptionKind};
+        pub use tribble_impl::Tribble;
 
         pub mod annotation {
             #[path = "Strand.rs"]
@@ -1161,17 +1232,94 @@ pub mod htsjdk {
             pub use strand::Strand;
         }
 
+        pub mod bed {
+            #[path = "BEDCodec.rs"]
+            mod bed_codec;
+            #[path = "BEDFeature.rs"]
+            mod bed_feature;
+            #[path = "FullBEDFeature.rs"]
+            mod full_bed_feature;
+            #[path = "SimpleBEDFeature.rs"]
+            mod simple_bed_feature;
+
+            pub use bed_codec::{BEDCodec, StartOffset};
+            pub use bed_feature::BEDFeature;
+            pub use full_bed_feature::{Exon, Exon2, FullBEDFeature};
+            pub use simple_bed_feature::SimpleBEDFeature;
+        }
+
         pub mod index {
+            #[path = "AbstractIndex.rs"]
+            mod abstract_index;
             #[path = "Block.rs"]
             mod block;
+            #[path = "ChrIndex.rs"]
+            mod chr_index;
+            #[path = "IndexCreator.rs"]
+            mod index_creator;
+            #[path = "Index.rs"]
+            mod index_impl;
+            #[path = "MutableIndex.rs"]
+            mod mutable_index;
+            #[path = "TribbleIndexCreator.rs"]
+            mod tribble_index_creator;
 
+            pub use abstract_index::{AbstractIndex, IndexType};
             pub use block::Block;
+            pub use chr_index::ChrIndex;
+            pub use index_creator::IndexCreator;
+            pub use index_impl::Index;
+            pub use mutable_index::MutableIndex;
+            pub use tribble_index_creator::TribbleIndexCreator;
 
             pub mod interval {
                 #[path = "Interval.rs"]
                 mod interval_impl;
+                #[path = "IntervalIndexCreator.rs"]
+                mod interval_index_creator;
+                #[path = "IntervalTree.rs"]
+                mod interval_tree;
+                #[path = "IntervalTreeIndex.rs"]
+                mod interval_tree_index;
 
                 pub use interval_impl::Interval;
+                pub use interval_index_creator::IntervalIndexCreator;
+                pub use interval_tree::IntervalTree;
+                pub use interval_tree_index::{IntervalChrIndex, IntervalTreeIndex};
+            }
+
+            pub mod linear {
+                #[path = "LinearIndex.rs"]
+                mod linear_index;
+                #[path = "LinearIndexCreator.rs"]
+                mod linear_index_creator;
+
+                pub use linear_index::{LinearChrIndex, LinearIndex};
+                pub use linear_index_creator::LinearIndexCreator;
+            }
+
+            pub mod tabix {
+                #[path = "AllRefsTabixIndexCreator.rs"]
+                mod all_refs_tabix_index_creator;
+                #[path = "StreamBasedTabixIndexCreator.rs"]
+                mod stream_based_tabix_index_creator;
+                #[path = "TabixFormat.rs"]
+                mod tabix_format;
+                #[path = "TabixIndex.rs"]
+                mod tabix_index;
+                #[path = "TabixIndexCreator.rs"]
+                mod tabix_index_creator;
+                #[path = "TabixIndexMerger.rs"]
+                mod tabix_index_merger;
+
+                pub use all_refs_tabix_index_creator::AllRefsTabixIndexCreator;
+                pub use stream_based_tabix_index_creator::{
+                    StreamBasedTabixIndex, StreamBasedTabixIndexCreator,
+                };
+                pub use tabix_format::TabixFormat;
+                pub use tabix_index::TabixIndex;
+                pub use tabix_index_creator::TabixIndexCreator;
+                pub use tabix_index_merger::TabixIndexMerger;
             }
         }
 
@@ -1188,12 +1336,18 @@ pub mod htsjdk {
             mod line_iterator_impl;
             #[path = "LineReader.rs"]
             mod line_reader;
+            #[path = "LongLineBufferedReader.rs"]
+            mod long_line_buffered_reader;
             #[path = "Positional.rs"]
             mod positional;
             #[path = "PositionalBufferedStream.rs"]
             mod positional_buffered_stream;
             #[path = "SynchronousLineReader.rs"]
             mod synchronous_line_reader;
+            #[path = "TabixIteratorLineReader.rs"]
+            mod tabix_iterator_line_reader;
+            #[path = "TabixReader.rs"]
+            mod tabix_reader;
 
             pub use ascii_line_reader::AsciiLineReader;
             pub use ascii_line_reader_iterator::AsciiLineReaderIterator;
@@ -1201,9 +1355,12 @@ pub mod htsjdk {
             pub use line_iterator::LineIterator;
             pub use line_iterator_impl::LineIteratorImpl;
             pub use line_reader::LineReader;
+            pub use long_line_buffered_reader::LongLineBufferedReader;
             pub use positional::Positional;
             pub use positional_buffered_stream::PositionalBufferedStream;
             pub use synchronous_line_reader::SynchronousLineReader;
+            pub use tabix_iterator_line_reader::TabixIteratorLineReader;
+            pub use tabix_reader::{TabixIterator, TabixReader};
         }
 
         pub mod util {
@@ -1211,9 +1368,28 @@ pub mod htsjdk {
             mod little_endian_input_stream;
             #[path = "LittleEndianOutputStream.rs"]
             mod little_endian_output_stream;
+            #[path = "MathUtils.rs"]
+            mod math_utils;
+            #[path = "ParsingUtils.rs"]
+            mod parsing_utils;
+            #[path = "TabixUtils.rs"]
+            mod tabix_utils;
 
             pub use little_endian_input_stream::LittleEndianInputStream;
             pub use little_endian_output_stream::LittleEndianOutputStream;
+            pub use math_utils::{MathUtils, RunningStat};
+            pub(crate) use parsing_utils::local_path;
+            pub use parsing_utils::{Color, ParsingUtils};
+            pub use tabix_utils::{TIndex, TIntv, TPair64, TabixUtils};
+
+            pub mod popgen {
+                #[path = "HardyWeinbergCalculation.rs"]
+                mod hardy_weinberg_calculation;
+
+                pub use hardy_weinberg_calculation::{
+                    HardyWeinbergCalculation, HardyWeinbergError,
+                };
+            }
         }
     }
 }

@@ -13,6 +13,8 @@ The sixth batch adds SAM headers and sequence dictionaries, text and binary tag 
 
 The seventh batch adds BAM record codecs, BAI readers and writers, SAM and BAM output, FASTQ conversion, downsampling, locus and clipping utilities, sequence comparisons and CRAM CRC32 accumulation. For incremental BAI construction, attach the original virtual file span to each aligned record. Use the record iterator overload of `BAMIndexer::createIndex` with its matching header.
 
+The eighth batch adds BED feature codecs, linear and interval indexes, Tabix indexes, SAM record predicates and interval spill records. The linear index defaults to a density threshold of 100 features and an occupied bin width limit of 1,024,000 bases. Use `LinearIndexCreator::withOptimizationLimits` or `LinearIndex::optimizeWithLimits` to override both limits. Set the occupied width limit to zero to disable that check.
+
 Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to `SAMLineParser`. Date and numeric conversion default to English number symbols and UTC. Set a fixed time zone offset when rendering dates for a different locale. Header parsing accepts ISO-8601 and common legacy English date formats.
 
 A shallow `SAMRecord` clone shares its read and quality arrays, array-valued tags and any existing transient cache. Assigning a replacement array detaches that field. Drop the guard returned by `getReadBasesMut` or `getBaseQualitiesMut` to publish edits to shallow copies. A borrowed slice keeps its old view until you read the field again. Use `deepCopy` for independent buffers. Its header is shared and the copy has no file source.

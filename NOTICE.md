@@ -17,3 +17,5 @@ The CRAM header and descriptor types, stream codecs, Huffman, Golomb and externa
 The Rust adaptations of the CRAM read feature classes and `ReadTag` retain their [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) notices. They use Rust byte buffers, typed tags and explicit error values.
 
 The BAM, FASTQ, downsampling, sequence and CRAM digest adaptations retain the upstream source notices. The default DEFLATE backend uses the Rust `libdeflater` bindings and the C `libdeflate` library. Their source distributions include their respective licenses.
+
+The Tribble indexing, BED, Tabix, interval codec and SAM filter ports retain the applicable upstream source notices.
