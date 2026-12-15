@@ -11,3 +11,5 @@ The [seekable file stream](src/main/rust/htsjdk/samtools/seekablestream/Seekable
 The Rust adaptations of the CRAM bit interfaces, default bit streams, data series, encoding IDs and block enums retain their [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) notices. These ports use Rust traits, enums and checked stream operations.
 
 The [ASCII line reader](src/main/rust/htsjdk/tribble/readers/AsciiLineReader.rs) and [positional buffered stream](src/main/rust/htsjdk/tribble/readers/PositionalBufferedStream.rs) retain their upstream [GNU Lesser General Public License, version 2.1](LICENSES/LGPL-2.1.txt) notices. RuHTSJDK adapted both files on 15 December 2026 to support Rust streams and explicit byte positions.
+
+The CRAM header and descriptor types, stream codecs, Huffman, Golomb and external encoding ports retain the source notices supplied with HTSJDK. Where indicated in each file, the [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) applies. The Rust adaptations use explicit stream lifetimes, content-ID lookups and typed errors.

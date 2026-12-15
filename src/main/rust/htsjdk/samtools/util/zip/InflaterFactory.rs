@@ -28,6 +28,8 @@ use flate2::Decompress;
 #[derive(Clone, Copy, Debug)]
 pub struct InflaterFactory {
     create: fn(bool) -> Decompress,
+    #[cfg(feature = "bgzf-libdeflate")]
+    pub(crate) whole_block: bool,
 }
 impl Default for InflaterFactory {
     fn default() -> Self {
@@ -36,10 +38,18 @@ impl Default for InflaterFactory {
 }
 impl InflaterFactory {
     pub const fn new() -> Self {
-        Self::withFactory(|raw| Decompress::new(!raw))
+        Self {
+            create: |raw| Decompress::new(!raw),
+            #[cfg(feature = "bgzf-libdeflate")]
+            whole_block: true,
+        }
     }
     pub const fn withFactory(create: fn(bool) -> Decompress) -> Self {
-        Self { create }
+        Self {
+            create,
+            #[cfg(feature = "bgzf-libdeflate")]
+            whole_block: false,
+        }
     }
     pub fn makeInflater(&self, gzipCompatible: bool) -> Decompress {
         (self.create)(gzipCompatible)

@@ -43,8 +43,8 @@ impl DeflaterFactory {
         };
         Ok(Compress::new(level, !gzipCompatible))
     }
-    /// This build uses zlib-rs and does not load the optional libdeflate JNI library.
+    /// True for builds with the optional native BGZF backend. The streaming API uses flate2.
     pub const fn isLibdeflateAvailable() -> bool {
-        false
+        cfg!(feature = "bgzf-libdeflate")
     }
 }

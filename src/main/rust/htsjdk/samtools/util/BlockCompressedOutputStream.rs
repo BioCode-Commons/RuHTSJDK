@@ -70,6 +70,8 @@ pub struct BlockCompressedOutputStream<'a> {
     file: Option<PathBuf>,
     indexer: Option<GZIIndexer<Box<dyn Write + 'a>>>,
     compressor: Compress,
+    #[cfg(feature = "bgzf-libdeflate")]
+    native: libdeflater::Compressor,
     raw: Vec<u8>,
     block: Vec<u8>,
     address: i64,
@@ -159,6 +161,13 @@ impl<'a> BlockCompressedOutputStream<'a> {
             file: file.map(Path::to_path_buf),
             indexer: None,
             compressor,
+            #[cfg(feature = "bgzf-libdeflate")]
+            native: libdeflater::Compressor::new(if level == -1 {
+                libdeflater::CompressionLvl::default()
+            } else {
+                libdeflater::CompressionLvl::new(level)
+                    .map_err(|_| invalid("invalid compression level"))?
+            }),
             raw: Vec::with_capacity(C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE),
             block,
             address: 0,
@@ -273,9 +282,15 @@ impl<'a> BlockCompressedOutputStream<'a> {
     }
 
     fn encode(&mut self) -> io::Result<()> {
-        self.compressor.reset();
         let payload = &mut self.block
             [C::BLOCK_HEADER_LENGTH..C::MAX_COMPRESSED_BLOCK_SIZE - C::BLOCK_FOOTER_LENGTH];
+        // libdeflate may need more output space than the member permits.
+        // Preserve the block boundary using the same fallback as the default build.
+        #[cfg(feature = "bgzf-libdeflate")]
+        if let Ok(size) = self.native.deflate_compress(&self.raw, payload) {
+            return self.finish_member(size);
+        }
+        self.compressor.reset();
         let status = self
             .compressor
             .compress(&self.raw, payload, FlushCompress::Finish)
@@ -293,6 +308,10 @@ impl<'a> BlockCompressedOutputStream<'a> {
                 payload[5..5 + self.raw.len()].copy_from_slice(&self.raw);
                 5 + self.raw.len()
             };
+        self.finish_member(size)
+    }
+
+    fn finish_member(&mut self, size: usize) -> io::Result<()> {
         let footer = C::BLOCK_HEADER_LENGTH + size;
         let total = footer + C::BLOCK_FOOTER_LENGTH;
         Pointer::makeFilePointerAtStart(self.address + total as i64).map_err(invalid)?;

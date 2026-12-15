@@ -51,6 +51,8 @@ pub mod htsjdk {
     }
 
     pub mod samtools {
+        #[path = "AbstractSAMHeaderRecord.rs"]
+        mod abstract_sam_header_record;
         #[path = "AlignmentBlock.rs"]
         mod alignment_block;
         #[path = "BAMFileConstants.rs"]
@@ -65,6 +67,8 @@ pub mod htsjdk {
         mod bin_with_offset;
         #[path = "BinaryCigarCodec.rs"]
         mod binary_cigar_codec;
+        #[path = "BinaryTagCodec.rs"]
+        mod binary_tag_codec;
         #[path = "BinningIndexBuilder.rs"]
         mod binning_index_builder;
         #[path = "BinningIndexContent.rs"]
@@ -101,6 +105,10 @@ pub mod htsjdk {
         mod random_access_file_buffer;
         #[path = "ReservedTagConstants.rs"]
         mod reserved_tag_constants;
+        #[path = "SAMBinaryTagAndUnsignedArrayValue.rs"]
+        mod sam_binary_tag_and_unsigned_array_value;
+        #[path = "SAMBinaryTagAndValue.rs"]
+        mod sam_binary_tag_and_value;
         #[path = "SAMException.rs"]
         mod sam_exception;
         #[path = "SAMFileSpan.rs"]
@@ -111,6 +119,12 @@ pub mod htsjdk {
         mod sam_flag;
         #[path = "SAMFormatException.rs"]
         mod sam_format_exception;
+        #[path = "SAMHeaderRecordComparator.rs"]
+        mod sam_header_record_comparator;
+        #[path = "SAMProgramRecord.rs"]
+        mod sam_program_record;
+        #[path = "SAMSequenceRecord.rs"]
+        mod sam_sequence_record;
         #[path = "SamStreams.rs"]
         mod sam_streams;
         #[path = "SAMTag.rs"]
@@ -125,11 +139,16 @@ pub mod htsjdk {
         mod sbi_index_merger;
         #[path = "SBIIndexWriter.rs"]
         mod sbi_index_writer;
+        #[path = "SQTagUtil.rs"]
+        mod sq_tag_util;
+        #[path = "TagValueAndUnsignedArrayFlag.rs"]
+        mod tag_value_and_unsigned_array_flag;
         #[path = "TextCigarCodec.rs"]
         mod text_cigar_codec;
         #[path = "ValidationStringency.rs"]
         mod validation_stringency;
 
+        pub use abstract_sam_header_record::AbstractSAMHeaderRecord;
         pub use alignment_block::AlignmentBlock;
         pub use bam_file_constants::BAMFileConstants;
         pub use bam_file_span::BAMFileSpan;
@@ -137,6 +156,7 @@ pub mod htsjdk {
         pub use bin_list::BinList;
         pub use bin_with_offset::BinWithOffset;
         pub use binary_cigar_codec::{BinaryCigarCodec, ByteOrder};
+        pub use binary_tag_codec::{BinaryTagCodec, SAMTagCodecError};
         pub use binning_index_builder::{BinningIndexBuilder, FeatureToBeIndexed};
         pub use binning_index_content::{BinningIndexContent, BinningIndexContentBinList};
         pub use chunk::Chunk;
@@ -155,11 +175,16 @@ pub mod htsjdk {
         pub use query_interval::QueryInterval;
         pub use random_access_file_buffer::RandomAccessFileBuffer;
         pub use reserved_tag_constants::ReservedTagConstants;
+        pub use sam_binary_tag_and_unsigned_array_value::SAMBinaryTagAndUnsignedArrayValue;
+        pub use sam_binary_tag_and_value::{SAMBinaryTagAndValue, SAMTagArray, SAMTagValue};
         pub use sam_exception::SAMException;
         pub use sam_file_span::SAMFileSpan;
         pub use sam_files::SamFiles;
         pub use sam_flag::SAMFlag;
         pub use sam_format_exception::SAMFormatException;
+        pub use sam_header_record_comparator::SAMHeaderRecordComparator;
+        pub use sam_program_record::SAMProgramRecord;
+        pub use sam_sequence_record::SAMSequenceRecord;
         pub use sam_streams::SamStreams;
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
@@ -170,6 +195,8 @@ pub mod htsjdk {
         pub use sbi_index::{SBIIndex, SBIIndexHeader};
         pub use sbi_index_merger::SBIIndexMerger;
         pub use sbi_index_writer::SBIIndexWriter;
+        pub use sq_tag_util::{SQBase, SQTagUtil};
+        pub use tag_value_and_unsigned_array_flag::TagValueAndUnsignedArrayFlag;
         pub use text_cigar_codec::TextCigarCodec;
         pub use validation_stringency::ValidationStringency;
 
@@ -290,6 +317,150 @@ pub mod htsjdk {
                     pub use rans_nx16_params::RANSNx16Params;
                     pub use rans_params::{RANSOrder, RANSParams};
                     pub use utils::Utils;
+                }
+            }
+
+            pub mod encoding {
+                #[path = "ByteArrayLenCodec.rs"]
+                mod byte_array_len_codec;
+                #[path = "CRAMCodec.rs"]
+                mod cram_codec;
+                #[path = "CRAMEncoding.rs"]
+                mod cram_encoding;
+
+                pub use byte_array_len_codec::ByteArrayLenCodec;
+                pub use cram_codec::CRAMCodec;
+                pub use cram_encoding::{CRAMEncoding, EncodingStream};
+
+                pub mod core {
+                    #[path = "BetaIntegerCodec.rs"]
+                    mod beta_integer_codec;
+                    #[path = "BetaIntegerEncoding.rs"]
+                    mod beta_integer_encoding;
+                    #[path = "CanonicalHuffmanByteCodec.rs"]
+                    mod canonical_huffman_byte_codec;
+                    #[path = "CanonicalHuffmanByteEncoding.rs"]
+                    mod canonical_huffman_byte_encoding;
+                    #[path = "CanonicalHuffmanIntegerCodec.rs"]
+                    mod canonical_huffman_integer_codec;
+                    #[path = "CanonicalHuffmanIntegerEncoding.rs"]
+                    mod canonical_huffman_integer_encoding;
+                    #[path = "CoreCodec.rs"]
+                    mod core_codec;
+                    #[path = "GammaIntegerCodec.rs"]
+                    mod gamma_integer_codec;
+                    #[path = "GammaIntegerEncoding.rs"]
+                    mod gamma_integer_encoding;
+                    #[path = "SubexponentialIntegerCodec.rs"]
+                    mod subexponential_integer_codec;
+                    #[path = "SubexponentialIntegerEncoding.rs"]
+                    mod subexponential_integer_encoding;
+
+                    pub use beta_integer_codec::BetaIntegerCodec;
+                    pub use beta_integer_encoding::BetaIntegerEncoding;
+                    pub use canonical_huffman_byte_codec::CanonicalHuffmanByteCodec;
+                    pub use canonical_huffman_byte_encoding::CanonicalHuffmanByteEncoding;
+                    pub use canonical_huffman_integer_codec::CanonicalHuffmanIntegerCodec;
+                    pub use canonical_huffman_integer_encoding::CanonicalHuffmanIntegerEncoding;
+                    pub use core_codec::CoreCodec;
+                    pub use gamma_integer_codec::GammaIntegerCodec;
+                    pub use gamma_integer_encoding::GammaIntegerEncoding;
+                    pub use subexponential_integer_codec::SubexponentialIntegerCodec;
+                    pub use subexponential_integer_encoding::SubexponentialIntegerEncoding;
+
+                    pub mod experimental {
+                        #[path = "ExperimentalCodec.rs"]
+                        mod experimental_codec;
+                        #[path = "ExperimentalEncoding.rs"]
+                        mod experimental_encoding;
+                        #[path = "GolombIntegerCodec.rs"]
+                        mod golomb_integer_codec;
+                        #[path = "GolombIntegerEncoding.rs"]
+                        mod golomb_integer_encoding;
+                        #[path = "GolombLongCodec.rs"]
+                        mod golomb_long_codec;
+                        #[path = "GolombLongEncoding.rs"]
+                        mod golomb_long_encoding;
+                        #[path = "GolombRiceIntegerCodec.rs"]
+                        mod golomb_rice_integer_codec;
+                        #[path = "GolombRiceIntegerEncoding.rs"]
+                        mod golomb_rice_integer_encoding;
+
+                        pub use experimental_codec::ExperimentalCodec;
+                        pub use experimental_encoding::ExperimentalEncoding;
+                        pub use golomb_integer_codec::GolombIntegerCodec;
+                        pub use golomb_integer_encoding::GolombIntegerEncoding;
+                        pub use golomb_long_codec::GolombLongCodec;
+                        pub use golomb_long_encoding::GolombLongEncoding;
+                        pub use golomb_rice_integer_codec::GolombRiceIntegerCodec;
+                        pub use golomb_rice_integer_encoding::GolombRiceIntegerEncoding;
+                    }
+
+                    #[allow(non_snake_case)]
+                    pub mod huffmanUtils {
+                        #[path = "HuffmanBitCode.rs"]
+                        mod huffman_bit_code;
+                        #[path = "HuffmanCanoncialCodeGenerator.rs"]
+                        mod huffman_canoncial_code_generator;
+                        #[path = "HuffmanLeaf.rs"]
+                        mod huffman_leaf;
+                        #[path = "HuffmanNode.rs"]
+                        mod huffman_node;
+                        #[path = "HuffmanParams.rs"]
+                        mod huffman_params;
+                        #[path = "HuffmanParamsCalculator.rs"]
+                        mod huffman_params_calculator;
+                        #[path = "HuffmanTree.rs"]
+                        mod huffman_tree;
+
+                        pub use huffman_bit_code::HuffmanBitCode;
+                        pub use huffman_canoncial_code_generator::HuffmanCanoncialCodeGenerator;
+                        pub use huffman_leaf::HuffmanLeaf;
+                        pub use huffman_node::HuffmanNode;
+                        pub use huffman_params::HuffmanParams;
+                        pub use huffman_params_calculator::HuffmanParamsCalculator;
+                        pub use huffman_tree::HuffmanTree;
+                    }
+                }
+
+                pub mod external {
+                    #[path = "ByteArrayStopCodec.rs"]
+                    mod byte_array_stop_codec;
+                    #[path = "ByteArrayStopEncoding.rs"]
+                    mod byte_array_stop_encoding;
+                    #[path = "ExternalByteArrayCodec.rs"]
+                    mod external_byte_array_codec;
+                    #[path = "ExternalByteArrayEncoding.rs"]
+                    mod external_byte_array_encoding;
+                    #[path = "ExternalByteCodec.rs"]
+                    mod external_byte_codec;
+                    #[path = "ExternalByteEncoding.rs"]
+                    mod external_byte_encoding;
+                    #[path = "ExternalCodec.rs"]
+                    mod external_codec;
+                    #[path = "ExternalEncoding.rs"]
+                    mod external_encoding;
+                    #[path = "ExternalIntegerCodec.rs"]
+                    mod external_integer_codec;
+                    #[path = "ExternalIntegerEncoding.rs"]
+                    mod external_integer_encoding;
+                    #[path = "ExternalLongCodec.rs"]
+                    mod external_long_codec;
+                    #[path = "ExternalLongEncoding.rs"]
+                    mod external_long_encoding;
+
+                    pub use byte_array_stop_codec::ByteArrayStopCodec;
+                    pub use byte_array_stop_encoding::ByteArrayStopEncoding;
+                    pub use external_byte_array_codec::ExternalByteArrayCodec;
+                    pub use external_byte_array_encoding::ExternalByteArrayEncoding;
+                    pub use external_byte_codec::ExternalByteCodec;
+                    pub use external_byte_encoding::ExternalByteEncoding;
+                    pub use external_codec::ExternalCodec;
+                    pub use external_encoding::ExternalEncoding;
+                    pub use external_integer_codec::ExternalIntegerCodec;
+                    pub use external_integer_encoding::ExternalIntegerEncoding;
+                    pub use external_long_codec::ExternalLongCodec;
+                    pub use external_long_encoding::ExternalLongEncoding;
                 }
             }
 

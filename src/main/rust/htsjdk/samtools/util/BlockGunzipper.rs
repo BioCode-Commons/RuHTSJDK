@@ -36,6 +36,8 @@ use std::{
 static FACTORY: RwLock<InflaterFactory> = RwLock::new(InflaterFactory::new());
 pub struct BlockGunzipper {
     inflater: Decompress,
+    #[cfg(feature = "bgzf-libdeflate")]
+    native: Option<libdeflater::Decompressor>,
     scratch: Vec<u8>,
     check_crcs: bool,
 }
@@ -60,6 +62,8 @@ impl BlockGunzipper {
     pub fn withInflaterFactory(factory: InflaterFactory) -> Self {
         Self {
             inflater: factory.makeInflater(true),
+            #[cfg(feature = "bgzf-libdeflate")]
+            native: factory.whole_block.then(libdeflater::Decompressor::new),
             scratch: Vec::new(),
             check_crcs: false,
         }
@@ -128,6 +132,24 @@ impl BlockGunzipper {
         // the bytes the decoder reports and preserve the tail of a supplied
         // buffer even for an overstated member length.
         self.scratch.resize(expected, 0);
+        let written = self.inflate_member(compressed, expected)?;
+        output[..written].copy_from_slice(&self.scratch[..written]);
+        if self.check_crcs && crc32fast::hash(output) != crc {
+            return Err(invalid("CRC mismatch"));
+        }
+        Ok(expected)
+    }
+
+    fn inflate_member(&mut self, compressed: &[u8], expected: usize) -> io::Result<usize> {
+        // Try the optional one-shot codec only on complete members. A caller's
+        // custom inflater always wins. Route rejected streams through the
+        // streaming decoder to keep error handling identical in both builds.
+        #[cfg(feature = "bgzf-libdeflate")]
+        if let Some(decoder) = self.native.as_mut() {
+            if let Ok(written) = decoder.deflate_decompress(compressed, &mut self.scratch) {
+                return Ok(written);
+            }
+        }
         self.inflater.reset(false);
         let status = self
             .inflater
@@ -140,11 +162,6 @@ impl BlockGunzipper {
         if self.inflater.total_out() != expected as u64 && status != flate2::Status::StreamEnd {
             return Err(invalid("Did not inflate expected amount"));
         }
-        let written = self.inflater.total_out() as usize;
-        output[..written].copy_from_slice(&self.scratch[..written]);
-        if self.check_crcs && crc32fast::hash(output) != crc {
-            return Err(invalid("CRC mismatch"));
-        }
-        Ok(expected)
+        Ok(self.inflater.total_out() as usize)
     }
 }
