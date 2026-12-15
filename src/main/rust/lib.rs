@@ -63,28 +63,66 @@ pub mod htsjdk {
         mod bin_list;
         #[path = "BinWithOffset.rs"]
         mod bin_with_offset;
+        #[path = "BinaryCigarCodec.rs"]
+        mod binary_cigar_codec;
         #[path = "BinningIndexBuilder.rs"]
         mod binning_index_builder;
         #[path = "BinningIndexContent.rs"]
         mod binning_index_content;
         #[path = "Chunk.rs"]
         mod chunk;
+        #[path = "Cigar.rs"]
+        mod cigar;
+        #[path = "CigarElement.rs"]
+        mod cigar_element;
+        #[path = "CigarOperator.rs"]
+        mod cigar_operator;
+        #[path = "CompressedIndexFileBuffer.rs"]
+        mod compressed_index_file_buffer;
+        #[path = "FileTruncatedException.rs"]
+        mod file_truncated_exception;
         #[path = "GenomicIndexUtil.rs"]
         mod genomic_index_util;
+        #[path = "IndexFileBuffer.rs"]
+        mod index_file_buffer;
+        #[path = "IndexFileBufferFactory.rs"]
+        mod index_file_buffer_factory;
+        #[path = "IndexMerger.rs"]
+        mod index_merger;
+        #[path = "IndexStreamBuffer.rs"]
+        mod index_stream_buffer;
         #[path = "LinearIndex.rs"]
         mod linear_index;
+        #[path = "MemoryMappedFileBuffer.rs"]
+        mod memory_mapped_file_buffer;
         #[path = "QueryInterval.rs"]
         mod query_interval;
+        #[path = "RandomAccessFileBuffer.rs"]
+        mod random_access_file_buffer;
         #[path = "ReservedTagConstants.rs"]
         mod reserved_tag_constants;
+        #[path = "SAMException.rs"]
+        mod sam_exception;
         #[path = "SAMFileSpan.rs"]
         mod sam_file_span;
         #[path = "SAMFlag.rs"]
         mod sam_flag;
+        #[path = "SAMFormatException.rs"]
+        mod sam_format_exception;
         #[path = "SAMTag.rs"]
         mod sam_tag;
         #[path = "SAMTagUtil.rs"]
         mod sam_tag_util;
+        #[path = "SAMValidationError.rs"]
+        mod sam_validation_error;
+        #[path = "SBIIndex.rs"]
+        mod sbi_index;
+        #[path = "SBIIndexMerger.rs"]
+        mod sbi_index_merger;
+        #[path = "SBIIndexWriter.rs"]
+        mod sbi_index_writer;
+        #[path = "TextCigarCodec.rs"]
+        mod text_cigar_codec;
         #[path = "ValidationStringency.rs"]
         mod validation_stringency;
 
@@ -94,20 +132,47 @@ pub mod htsjdk {
         pub use bin::Bin;
         pub use bin_list::BinList;
         pub use bin_with_offset::BinWithOffset;
+        pub use binary_cigar_codec::{BinaryCigarCodec, ByteOrder};
         pub use binning_index_builder::{BinningIndexBuilder, FeatureToBeIndexed};
         pub use binning_index_content::{BinningIndexContent, BinningIndexContentBinList};
         pub use chunk::Chunk;
+        pub use cigar::Cigar;
+        pub use cigar_element::CigarElement;
+        pub use cigar_operator::CigarOperator;
+        pub use compressed_index_file_buffer::CompressedIndexFileBuffer;
+        pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
+        pub use index_file_buffer::IndexFileBuffer;
+        pub use index_file_buffer_factory::IndexFileBufferFactory;
+        pub use index_merger::IndexMerger;
+        pub use index_stream_buffer::IndexStreamBuffer;
         pub use linear_index::LinearIndex;
+        pub use memory_mapped_file_buffer::MemoryMappedFileBuffer;
         pub use query_interval::QueryInterval;
+        pub use random_access_file_buffer::RandomAccessFileBuffer;
         pub use reserved_tag_constants::ReservedTagConstants;
+        pub use sam_exception::SAMException;
         pub use sam_file_span::SAMFileSpan;
         pub use sam_flag::SAMFlag;
+        pub use sam_format_exception::SAMFormatException;
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
+        pub use sam_validation_error::{
+            SAMValidationError, Severity as SAMValidationErrorSeverity,
+            Type as SAMValidationErrorType,
+        };
+        pub use sbi_index::{SBIIndex, SBIIndexHeader};
+        pub use sbi_index_merger::SBIIndexMerger;
+        pub use sbi_index_writer::SBIIndexWriter;
+        pub use text_cigar_codec::TextCigarCodec;
         pub use validation_stringency::ValidationStringency;
 
         pub mod cram {
+            #[path = "CRAMException.rs"]
+            mod cram_exception;
+
+            pub use cram_exception::CRAMException;
+
             pub mod common {
                 #[path = "CRAMVersion.rs"]
                 mod cram_version;
@@ -122,6 +187,10 @@ pub mod htsjdk {
             }
 
             pub mod io {
+                #[path = "BitInputStream.rs"]
+                mod bit_input_stream;
+                #[path = "BitOutputStream.rs"]
+                mod bit_output_stream;
                 #[path = "CountingInputStream.rs"]
                 mod counting_input_stream;
                 #[path = "CRAMByteReader.rs"]
@@ -132,6 +201,14 @@ pub mod htsjdk {
                 mod cram_int;
                 #[path = "CramIntArray.rs"]
                 mod cram_int_array;
+                #[path = "CRC32InputStream.rs"]
+                mod crc32_input_stream;
+                #[path = "CRC32OutputStream.rs"]
+                mod crc32_output_stream;
+                #[path = "DefaultBitInputStream.rs"]
+                mod default_bit_input_stream;
+                #[path = "DefaultBitOutputStream.rs"]
+                mod default_bit_output_stream;
                 #[path = "InputStreamUtils.rs"]
                 mod input_stream_utils;
                 #[path = "ITF8.rs"]
@@ -139,14 +216,43 @@ pub mod htsjdk {
                 #[path = "LTF8.rs"]
                 mod ltf8;
 
+                pub use bit_input_stream::BitInputStream;
+                pub use bit_output_stream::BitOutputStream;
                 pub use counting_input_stream::CountingInputStream;
                 pub use cram_byte_reader::CRAMByteReader;
                 pub use cram_byte_writer::CRAMByteWriter;
                 pub use cram_int::CramInt;
                 pub use cram_int_array::CramIntArray;
+                pub use crc32_input_stream::CRC32InputStream;
+                pub use crc32_output_stream::CRC32OutputStream;
+                pub use default_bit_input_stream::DefaultBitInputStream;
+                pub use default_bit_output_stream::DefaultBitOutputStream;
                 pub use input_stream_utils::{CramInput, InputStreamUtils};
                 pub use itf8::ITF8;
                 pub use ltf8::LTF8;
+            }
+
+            pub mod structure {
+                #[path = "DataSeries.rs"]
+                mod data_series;
+                #[path = "DataSeriesType.rs"]
+                mod data_series_type;
+                #[path = "EncodingID.rs"]
+                mod encoding_id;
+
+                pub use data_series::DataSeries;
+                pub use data_series_type::DataSeriesType;
+                pub use encoding_id::EncodingID;
+
+                pub mod block {
+                    #[path = "BlockCompressionMethod.rs"]
+                    mod block_compression_method;
+                    #[path = "BlockContentType.rs"]
+                    mod block_content_type;
+
+                    pub use block_compression_method::BlockCompressionMethod;
+                    pub use block_content_type::BlockContentType;
+                }
             }
         }
 
@@ -197,6 +303,14 @@ pub mod htsjdk {
             mod binary_codec;
             #[path = "BlockCompressedFilePointerUtil.rs"]
             mod block_compressed_file_pointer_util;
+            #[path = "BlockCompressedInputStream.rs"]
+            mod block_compressed_input_stream;
+            #[path = "BlockCompressedOutputStream.rs"]
+            mod block_compressed_output_stream;
+            #[path = "BlockCompressedStreamConstants.rs"]
+            mod block_compressed_stream_constants;
+            #[path = "BlockGunzipper.rs"]
+            mod block_gunzipper;
             #[path = "BufferedLineReader.rs"]
             mod buffered_line_reader;
             #[path = "CloseableIterator.rs"]
@@ -215,6 +329,8 @@ pub mod htsjdk {
             mod fastq_quality_format;
             #[path = "FileExtensions.rs"]
             mod file_extensions;
+            #[path = "GZIIndex.rs"]
+            mod gzi_index;
             #[path = "Interval.rs"]
             mod interval;
             #[path = "IntervalTree.rs"]
@@ -259,6 +375,8 @@ pub mod htsjdk {
             mod runtime_eof_exception;
             #[path = "RuntimeIOException.rs"]
             mod runtime_io_exception;
+            #[path = "RuntimeScriptException.rs"]
+            mod runtime_script_exception;
             #[path = "SamConstants.rs"]
             mod sam_constants;
             #[path = "SolexaQualityConverter.rs"]
@@ -267,6 +385,8 @@ pub mod htsjdk {
             mod string_line_reader;
             #[path = "StringUtil.rs"]
             mod string_util;
+            #[path = "TerminatorlessBlockCompressedOutputStream.rs"]
+            mod terminatorless_block_compressed_output_stream;
             #[path = "Tuple.rs"]
             mod tuple;
 
@@ -274,6 +394,12 @@ pub mod htsjdk {
             pub use ascii_writer::AsciiWriter;
             pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;
+            pub use block_compressed_input_stream::{
+                BlockCompressedInputStream, DecompressedBlock, FileTermination,
+            };
+            pub use block_compressed_output_stream::{BgzfOutput, BlockCompressedOutputStream};
+            pub use block_compressed_stream_constants::BlockCompressedStreamConstants;
+            pub use block_gunzipper::BlockGunzipper;
             pub use buffered_line_reader::BufferedLineReader;
             pub use closeable_iterator::{CloseableIterator, IteratorError, IteratorStream};
             pub use code_util::CodeUtil;
@@ -283,6 +409,7 @@ pub mod htsjdk {
             pub use fast_line_reader::FastLineReader;
             pub use fastq_quality_format::FastqQualityFormat;
             pub use file_extensions::FileExtensions;
+            pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use interval::Interval;
             pub use interval_tree::{
                 IntervalTree, IntervalTreeIterator, IntervalTreeNode, IntervalTreeValuesIterator,
@@ -309,11 +436,23 @@ pub mod htsjdk {
             pub use resource_limited_map_functor::ResourceLimitedMapFunctor;
             pub use runtime_eof_exception::RuntimeEOFException;
             pub use runtime_io_exception::RuntimeIOException;
+            pub use runtime_script_exception::RuntimeScriptException;
             pub use sam_constants::SamConstants;
             pub use solexa_quality_converter::SolexaQualityConverter;
             pub use string_line_reader::StringLineReader;
             pub use string_util::StringUtil;
+            pub use terminatorless_block_compressed_output_stream::TerminatorlessBlockCompressedOutputStream;
             pub use tuple::{Tuple, TupleElement};
+
+            pub mod zip {
+                #[path = "DeflaterFactory.rs"]
+                mod deflater_factory;
+                #[path = "InflaterFactory.rs"]
+                mod inflater_factory;
+
+                pub use deflater_factory::DeflaterFactory;
+                pub use inflater_factory::InflaterFactory;
+            }
         }
     }
 
@@ -330,6 +469,8 @@ pub mod htsjdk {
         mod named_feature;
         #[path = "SimpleFeature.rs"]
         mod simple_feature;
+        #[path = "TribbleException.rs"]
+        mod tribble_exception;
 
         pub use feature::Feature;
         pub use feature_codec_header::FeatureCodecHeader;
@@ -337,6 +478,7 @@ pub mod htsjdk {
         pub use name_aware_codec::NameAwareCodec;
         pub use named_feature::NamedFeature;
         pub use simple_feature::SimpleFeature;
+        pub use tribble_exception::{TribbleException, TribbleExceptionKind};
 
         pub mod annotation {
             #[path = "Strand.rs"]
@@ -357,6 +499,37 @@ pub mod htsjdk {
 
                 pub use interval_impl::Interval;
             }
+        }
+
+        pub mod readers {
+            #[path = "AsciiLineReader.rs"]
+            mod ascii_line_reader;
+            #[path = "AsciiLineReaderIterator.rs"]
+            mod ascii_line_reader_iterator;
+            #[path = "BlockCompressedAsciiLineReader.rs"]
+            mod block_compressed_ascii_line_reader;
+            #[path = "LineIterator.rs"]
+            mod line_iterator;
+            #[path = "LineIteratorImpl.rs"]
+            mod line_iterator_impl;
+            #[path = "LineReader.rs"]
+            mod line_reader;
+            #[path = "Positional.rs"]
+            mod positional;
+            #[path = "PositionalBufferedStream.rs"]
+            mod positional_buffered_stream;
+            #[path = "SynchronousLineReader.rs"]
+            mod synchronous_line_reader;
+
+            pub use ascii_line_reader::AsciiLineReader;
+            pub use ascii_line_reader_iterator::AsciiLineReaderIterator;
+            pub use block_compressed_ascii_line_reader::BlockCompressedAsciiLineReader;
+            pub use line_iterator::LineIterator;
+            pub use line_iterator_impl::LineIteratorImpl;
+            pub use line_reader::LineReader;
+            pub use positional::Positional;
+            pub use positional_buffered_stream::PositionalBufferedStream;
+            pub use synchronous_line_reader::SynchronousLineReader;
         }
 
         pub mod util {

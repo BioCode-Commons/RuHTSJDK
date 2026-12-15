@@ -1,0 +1,210 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2009 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Errors with an optional diagnostic and an optional nested cause.
+//!
+//! Native callers can use `Error::source` to walk the cause chain. Passing
+//! an explicit message preserves it independently of the cause's display text.
+//! Rust `Display` emits the diagnostic used by I/O clients. `toString()`
+//! returns the Java exception class name followed by the diagnostic, if any.
+#![allow(non_snake_case)]
+use std::{error::Error, fmt};
+
+pub(super) fn qualified(class: &str, message: Option<&str>) -> String {
+    match message {
+        Some(message) => format!("{class}: {message}"),
+        None => class.to_owned(),
+    }
+}
+
+// Throwable(Throwable) captures the cause's Java toString() at construction,
+// including the class name even when the original message is null.
+fn cause_description(cause: &(dyn Error + 'static)) -> String {
+    macro_rules! native {
+        ($($ty:ty),*) => {
+            $(if let Some(e) = cause.downcast_ref::<$ty>() {
+                return e.toString();
+            })*
+        };
+    }
+    native!(
+        SAMException,
+        super::SAMFormatException,
+        super::FileTruncatedException,
+        super::cram::CRAMException,
+        super::util::RuntimeScriptException,
+        super::util::RuntimeIOException,
+        super::util::RuntimeEOFException,
+        crate::htsjdk::tribble::TribbleException
+    );
+    if cause.is::<std::io::Error>() {
+        return format!("java.io.IOException: {cause}");
+    }
+    // A third-party Rust error need not have a corresponding Java class.
+    cause.to_string()
+}
+
+#[derive(Debug, Default)]
+pub struct SAMException {
+    message: Option<String>,
+    cause: Option<Box<dyn Error + Send + Sync>>,
+}
+impl SAMException {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn withMessage(message: impl Into<String>) -> Self {
+        Self {
+            message: Some(message.into()),
+            cause: None,
+        }
+    }
+    pub fn withCause(cause: impl Error + Send + Sync + 'static) -> Self {
+        Self::withMessageAndCause(cause_description(&cause), cause)
+    }
+    /// Nullable form of the cause-only constructor.
+    pub fn withOptionalCause(cause: Option<Box<dyn Error + Send + Sync>>) -> Self {
+        let message = cause.as_deref().map(|e| cause_description(e));
+        Self { message, cause }
+    }
+    /// An explicitly null message stays null even when a cause is present.
+    pub fn withOptionalMessageAndCause(
+        message: Option<&str>,
+        cause: Option<Box<dyn Error + Send + Sync>>,
+    ) -> Self {
+        Self {
+            message: message.map(str::to_owned),
+            cause,
+        }
+    }
+    pub fn getClassName(&self) -> &'static str {
+        "htsjdk.samtools.SAMException"
+    }
+    pub fn toString(&self) -> String {
+        qualified(self.getClassName(), self.getMessage())
+    }
+    pub fn withMessageAndCause(
+        message: impl Into<String>,
+        cause: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            message: Some(message.into()),
+            cause: Some(Box::new(cause)),
+        }
+    }
+    pub fn getMessage(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+    pub fn getCause(&self) -> Option<&(dyn Error + 'static)> {
+        self.source()
+    }
+}
+impl fmt::Display for SAMException {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.getMessage().unwrap_or("SAMException"))
+    }
+}
+impl Error for SAMException {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause.as_deref().map(|c| c as &(dyn Error + 'static))
+    }
+}
+
+// The corresponding Java classes have identical constructors. Keep distinct
+// types so that io::Error payloads can be downcast without parsing text.
+macro_rules! native_exception {
+    ($name:ident) => {
+        #[derive(Debug, Default)]
+        pub struct $name($crate::htsjdk::samtools::SAMException);
+        #[allow(non_snake_case)]
+        impl $name {
+            pub fn new() -> Self {
+                Self::default()
+            }
+            pub fn withMessage(message: impl Into<String>) -> Self {
+                Self($crate::htsjdk::samtools::SAMException::withMessage(message))
+            }
+            pub fn withCause(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+                Self($crate::htsjdk::samtools::SAMException::withCause(cause))
+            }
+            pub fn withOptionalCause(
+                cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+            ) -> Self {
+                Self($crate::htsjdk::samtools::SAMException::withOptionalCause(
+                    cause,
+                ))
+            }
+            pub fn withMessageAndCause(
+                message: impl Into<String>,
+                cause: impl std::error::Error + Send + Sync + 'static,
+            ) -> Self {
+                Self($crate::htsjdk::samtools::SAMException::withMessageAndCause(
+                    message, cause,
+                ))
+            }
+            pub fn withOptionalMessageAndCause(
+                message: Option<&str>,
+                cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+            ) -> Self {
+                Self(
+                    $crate::htsjdk::samtools::SAMException::withOptionalMessageAndCause(
+                        message, cause,
+                    ),
+                )
+            }
+            pub fn getClassName(&self) -> &'static str {
+                match stringify!($name) {
+                    "CRAMException" => concat!("htsjdk.samtools.cram.", stringify!($name)),
+                    "RuntimeScriptException" | "RuntimeIOException" | "RuntimeEOFException" => {
+                        concat!("htsjdk.samtools.util.", stringify!($name))
+                    }
+                    _ => concat!("htsjdk.samtools.", stringify!($name)),
+                }
+            }
+            pub fn toString(&self) -> String {
+                $crate::htsjdk::samtools::sam_exception::qualified(
+                    self.getClassName(),
+                    self.getMessage(),
+                )
+            }
+            pub fn getMessage(&self) -> Option<&str> {
+                self.0.getMessage()
+            }
+            pub fn getCause(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.0.getCause()
+            }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.getMessage().unwrap_or(stringify!($name)))
+            }
+        }
+        impl std::error::Error for $name {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.getCause()
+            }
+        }
+    };
+}
+pub(super) use native_exception;

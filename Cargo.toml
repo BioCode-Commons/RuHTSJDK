@@ -8,3 +8,7 @@ description = "Incremental native Rust port of HTSJDK for RuGATK and RuPicard"
 
 [lib]
 path = "src/main/rust/lib.rs"
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

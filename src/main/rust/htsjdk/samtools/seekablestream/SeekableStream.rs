@@ -125,46 +125,78 @@ pub trait SeekableStream {
     }
 }
 
-impl<T: SeekableStream + ?Sized> SeekableStream for Box<T> {
-    fn length(&self) -> io::Result<i64> {
-        (**self).length()
-    }
-    fn position(&self) -> io::Result<i64> {
-        (**self).position()
-    }
-    fn seek(&mut self, position: i64) -> io::Result<()> {
-        (**self).seek(position)
-    }
-    fn close(&mut self) -> io::Result<()> {
-        (**self).close()
-    }
-    fn eof(&self) -> io::Result<bool> {
-        (**self).eof()
-    }
-    fn getSource(&self) -> Option<&str> {
-        (**self).getSource()
-    }
-    fn mark_slot(&mut self) -> &mut Option<i64> {
-        (**self).mark_slot()
-    }
-    fn readNullable(
-        &mut self,
-        buffer: Option<&mut [u8]>,
-        offset: i32,
-        length: i32,
-    ) -> io::Result<i32> {
-        (**self).readNullable(buffer, offset, length)
-    }
-    fn read(&mut self) -> io::Result<i32> {
-        (**self).read()
-    }
-    fn readBuffer(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
-        (**self).readBuffer(buffer)
-    }
-    fn skip(&mut self, count: i64) -> io::Result<i64> {
-        (**self).skip(count)
-    }
+// Forward each overload to the underlying stream, including overrides for
+// range reads and mark/reset. Both borrowed and owned wrappers retain state.
+macro_rules! forward_seekable {
+    ($receiver:ty) => {
+        impl<T: SeekableStream + ?Sized> SeekableStream for $receiver {
+            fn length(&self) -> io::Result<i64> {
+                (**self).length()
+            }
+            fn position(&self) -> io::Result<i64> {
+                (**self).position()
+            }
+            fn seek(&mut self, position: i64) -> io::Result<()> {
+                (**self).seek(position)
+            }
+            fn close(&mut self) -> io::Result<()> {
+                (**self).close()
+            }
+            fn eof(&self) -> io::Result<bool> {
+                (**self).eof()
+            }
+            fn getSource(&self) -> Option<&str> {
+                (**self).getSource()
+            }
+            fn mark_slot(&mut self) -> &mut Option<i64> {
+                (**self).mark_slot()
+            }
+            fn readNullable(
+                &mut self,
+                buffer: Option<&mut [u8]>,
+                offset: i32,
+                length: i32,
+            ) -> io::Result<i32> {
+                (**self).readNullable(buffer, offset, length)
+            }
+            fn read(&mut self) -> io::Result<i32> {
+                (**self).read()
+            }
+            fn readBuffer(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
+                (**self).readBuffer(buffer)
+            }
+            fn skip(&mut self, count: i64) -> io::Result<i64> {
+                (**self).skip(count)
+            }
+
+            fn readRange(
+                &mut self,
+                buffer: &mut [u8],
+                offset: i32,
+                length: i32,
+            ) -> io::Result<i32> {
+                (**self).readRange(buffer, offset, length)
+            }
+            fn readFully(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+                (**self).readFully(buffer)
+            }
+            fn available(&self) -> io::Result<i32> {
+                (**self).available()
+            }
+            fn mark(&mut self, limit: i32) -> io::Result<()> {
+                (**self).mark(limit)
+            }
+            fn reset(&mut self) -> io::Result<()> {
+                (**self).reset()
+            }
+            fn markSupported(&self) -> bool {
+                (**self).markSupported()
+            }
+        }
+    };
 }
+forward_seekable!(Box<T>);
+forward_seekable!(&mut T);
 
 pub(super) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())

@@ -213,7 +213,7 @@ fn line_end(bytes: &[u8]) -> Option<usize> {
 
 // Java's UTF-8 decoder replaces an encoded surrogate with one U+FFFD,
 // while Rust's loss replacement splits its component bytes.
-pub(super) fn decode_utf8(bytes: Vec<u8>) -> String {
+pub(crate) fn decode_utf8(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|error| {
         let mut bytes = error.as_bytes();
         let mut decoded = String::with_capacity(bytes.len());

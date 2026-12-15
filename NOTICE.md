@@ -7,3 +7,7 @@ The [Murmur3](src/main/rust/htsjdk/samtools/util/Murmur3.rs) implementation adap
 The Rust adaptations of `MutableInt`, `CountingInputStream` and `InputStreamUtils` retain their [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) notices. These files use native integer and stream types in place of their Java counterparts.
 
 The [seekable file stream](src/main/rust/htsjdk/samtools/seekablestream/SeekableFileStream.rs) and [Tribble index interval](src/main/rust/htsjdk/tribble/index/interval/Interval.rs) retain the upstream [GNU Lesser General Public License, version 2.1](LICENSES/LGPL-2.1.txt) notices. RuHTSJDK adapted these two files to Rust on 15 December 2026, using Rust file ownership and optional index blocks.
+
+The Rust adaptations of the CRAM bit interfaces, default bit streams, data series, encoding IDs and block enums retain their [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) notices. These ports use Rust traits, enums and checked stream operations.
+
+The [ASCII line reader](src/main/rust/htsjdk/tribble/readers/AsciiLineReader.rs) and [positional buffered stream](src/main/rust/htsjdk/tribble/readers/PositionalBufferedStream.rs) retain their upstream [GNU Lesser General Public License, version 2.1](LICENSES/LGPL-2.1.txt) notices. RuHTSJDK adapted both files on 15 December 2026 to support Rust streams and explicit byte positions.

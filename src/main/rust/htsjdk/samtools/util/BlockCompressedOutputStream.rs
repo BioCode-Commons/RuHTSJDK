@@ -1,0 +1,440 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2009 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! BGZF compression with virtual file pointers and optional GZI indexing.
+//! Call `close` explicitly. Dropping the stream does not finish a partial block.
+#![allow(non_snake_case)]
+
+use super::{
+    zip::DeflaterFactory, BlockCompressedFilePointerUtil as Pointer,
+    BlockCompressedStreamConstants as C, GZIIndexer, LocationAware,
+};
+use flate2::{Compress, FlushCompress, Status};
+use std::{
+    fs::File,
+    io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        RwLock,
+    },
+};
+
+static LEVEL: AtomicI32 = AtomicI32::new(C::DEFAULT_COMPRESSION_LEVEL);
+static FACTORY: RwLock<DeflaterFactory> = RwLock::new(DeflaterFactory::new());
+
+/// Identifies the two input cases of `maybeBgzfWrapOutputStream` without
+/// requiring a borrowed Rust writer to implement runtime type identification.
+pub enum BgzfOutput<'a> {
+    Plain(Box<dyn Write + 'a>),
+    Wrapped(Box<BlockCompressedOutputStream<'a>>),
+}
+
+impl<'a> BgzfOutput<'a> {
+    pub fn plain(output: impl Write + 'a) -> Self {
+        Self::Plain(Box::new(output))
+    }
+}
+
+impl<'a> From<BlockCompressedOutputStream<'a>> for BgzfOutput<'a> {
+    fn from(output: BlockCompressedOutputStream<'a>) -> Self {
+        Self::Wrapped(Box::new(output))
+    }
+}
+
+/// A BGZF writer. The destination and optional index can be owned or borrowed.
+/// Use `&mut Vec<u8>` to retain in-memory output once the stream goes out of scope.
+pub struct BlockCompressedOutputStream<'a> {
+    output: Option<Box<dyn Write + 'a>>,
+    file: Option<PathBuf>,
+    indexer: Option<GZIIndexer<Box<dyn Write + 'a>>>,
+    compressor: Compress,
+    raw: Vec<u8>,
+    block: Vec<u8>,
+    address: i64,
+    // Retain partial writes until a complete block is on the destination.
+    block_len: usize,
+    written: usize,
+    deferred_error: Option<io::Error>,
+    closing: Option<bool>,
+    pub(super) terminatorless: bool,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message.into())
+}
+
+fn closed() -> io::Error {
+    io::Error::new(ErrorKind::BrokenPipe, "Stream closed")
+}
+
+impl<'a> BlockCompressedOutputStream<'a> {
+    pub fn setDefaultCompressionLevel(level: i32) -> Result<(), String> {
+        if !(0..=9).contains(&level) {
+            return Err(format!("Invalid compression level: {level}"));
+        }
+        LEVEL.store(level, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn getDefaultCompressionLevel() -> i32 {
+        LEVEL.load(Ordering::Relaxed)
+    }
+
+    pub fn setDefaultDeflaterFactory(
+        factory: impl Into<Option<DeflaterFactory>>,
+    ) -> Result<(), &'static str> {
+        let factory = factory.into().ok_or("null deflaterFactory")?;
+        *FACTORY.write().unwrap_or_else(|e| e.into_inner()) = factory;
+        Ok(())
+    }
+
+    pub fn getDefaultDeflaterFactory() -> DeflaterFactory {
+        *FACTORY.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::createWithCompressionLevel(path, Self::getDefaultCompressionLevel())
+    }
+
+    pub fn createWithCompressionLevel(path: impl AsRef<Path>, level: i32) -> io::Result<Self> {
+        Self::createWithDeflaterFactory(path, level, Self::getDefaultDeflaterFactory())
+    }
+
+    pub fn createWithDeflaterFactory(
+        path: impl AsRef<Path>,
+        level: i32,
+        factory: DeflaterFactory,
+    ) -> io::Result<Self> {
+        let path = path.as_ref();
+        let output = BufWriter::with_capacity(128 * 1024, File::create(path)?);
+        Self::withDeflaterFactory(output, Some(path), level, factory)
+    }
+
+    /// Supply the optional file path to check the terminator after closing a regular file.
+    pub fn new(output: impl Write + 'a, file: Option<&Path>) -> io::Result<Self> {
+        Self::withCompressionLevel(output, file, Self::getDefaultCompressionLevel())
+    }
+
+    pub fn withCompressionLevel(
+        output: impl Write + 'a,
+        file: Option<&Path>,
+        level: i32,
+    ) -> io::Result<Self> {
+        Self::withDeflaterFactory(output, file, level, Self::getDefaultDeflaterFactory())
+    }
+
+    pub fn withDeflaterFactory(
+        output: impl Write + 'a,
+        file: Option<&Path>,
+        level: i32,
+        factory: DeflaterFactory,
+    ) -> io::Result<Self> {
+        let compressor = factory.makeDeflater(level, true).map_err(invalid)?;
+        let mut block = vec![0; C::MAX_COMPRESSED_BLOCK_SIZE];
+        block[..C::BLOCK_LENGTH_OFFSET].copy_from_slice(&C::GZIP_BLOCK_PREAMBLE);
+        Ok(Self {
+            output: Some(Box::new(output)),
+            file: file.map(Path::to_path_buf),
+            indexer: None,
+            compressor,
+            raw: Vec::with_capacity(C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE),
+            block,
+            address: 0,
+            block_len: 0,
+            written: 0,
+            deferred_error: None,
+            closing: None,
+            terminatorless: false,
+        })
+    }
+
+    /// Pass `BgzfOutput::plain(writer)` for a new destination, or an existing
+    /// BGZF stream directly to retain its state and original file association.
+    pub fn maybeBgzfWrapOutputStream(
+        location: Option<&Path>,
+        output: impl Into<BgzfOutput<'a>>,
+    ) -> io::Result<Self> {
+        match output.into() {
+            BgzfOutput::Plain(writer) => Self::new(writer, location),
+            BgzfOutput::Wrapped(stream) => Ok(*stream),
+        }
+    }
+
+    /// The first block can still be buffered. Once a block has been emitted
+    /// the indexer would miss its starting position, so attachment fails.
+    /// The upstream indexer includes the initial (0, 0) pair explicitly.
+    pub fn addIndexer(&mut self, output: impl Write + 'a) -> io::Result<()> {
+        self.attach_indexer(output, false)
+    }
+
+    /// Write a loadable .gzi with checked 64-bit logical offsets and
+    /// an implicit initial block. Call before the first block is emitted.
+    pub fn addIndexer64(&mut self, output: impl Write + 'a) -> io::Result<()> {
+        self.attach_indexer(output, true)
+    }
+
+    fn attach_indexer(&mut self, output: impl Write + 'a, wide: bool) -> io::Result<()> {
+        if self.address != 0 {
+            return Err(invalid("Cannot add gzi indexer if this BlockCompressedOutput stream has already written Gzipped blocks"));
+        }
+        let output: Box<dyn Write + 'a> = Box::new(output);
+        self.indexer = Some(if wide {
+            GZIIndexer::for_stream64(output)
+        } else {
+            GZIIndexer::new(output)
+        });
+        Ok(())
+    }
+
+    pub fn getFilePointer(&self) -> i64 {
+        // Emission bounds the address to 48 bits and each raw block fits in 16.
+        (self.address << 16) | self.raw.len() as i64
+    }
+
+    pub fn getPosition(&self) -> i64 {
+        self.getFilePointer()
+    }
+
+    /// Java's whole-array overload consumes the entire slice on success.
+    pub fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let n = self.prepare_write(bytes.len())?;
+            self.append(&bytes[..n])?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    pub fn writeRange(&mut self, bytes: &[u8], mut start: i32, mut count: i32) -> io::Result<()> {
+        while count > 0 {
+            let n = self.prepare_write(count as usize)?;
+            // System.arraycopy checks each chunk separately.
+            let chunk = bytes
+                .get(start as usize..)
+                .and_then(|tail| tail.get(..n))
+                .ok_or_else(|| invalid("ArrayIndexOutOfBoundsException"))?;
+            self.append(chunk)?;
+            start = start.wrapping_add(n as i32);
+            count -= n as i32;
+        }
+        Ok(())
+    }
+
+    pub fn writeByte(&mut self, byte: i32) -> io::Result<()> {
+        self.write(&[byte as u8])
+    }
+
+    fn check_open(&mut self) -> io::Result<()> {
+        if let Some(error) = self.deferred_error.take() {
+            return Err(error);
+        }
+        if self.closing.is_some() || self.output.is_none() {
+            return Err(closed());
+        }
+        Ok(())
+    }
+
+    fn prepare_write(&mut self, requested: usize) -> io::Result<usize> {
+        self.check_open()?;
+        if self.block_len != 0 || self.raw.len() == C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE {
+            self.deflate_block()?;
+        }
+        Ok(requested.min(C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE - self.raw.len()))
+    }
+
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        self.raw.extend_from_slice(data);
+        if self.raw.len() == C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE {
+            self.deflate_block()?;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self) -> io::Result<()> {
+        self.compressor.reset();
+        let payload = &mut self.block
+            [C::BLOCK_HEADER_LENGTH..C::MAX_COMPRESSED_BLOCK_SIZE - C::BLOCK_FOOTER_LENGTH];
+        let status = self
+            .compressor
+            .compress(&self.raw, payload, FlushCompress::Finish)
+            .map_err(io::Error::other)?;
+        let size =
+            if status == Status::StreamEnd && self.compressor.total_in() == self.raw.len() as u64 {
+                self.compressor.total_out() as usize
+            } else {
+                // A single final DEFLATE stored block always fits. Retain the
+                // original boundary so pointers already handed out remain valid.
+                let len = self.raw.len() as u16;
+                payload[0] = 1;
+                payload[1..3].copy_from_slice(&len.to_le_bytes());
+                payload[3..5].copy_from_slice(&(!len).to_le_bytes());
+                payload[5..5 + self.raw.len()].copy_from_slice(&self.raw);
+                5 + self.raw.len()
+            };
+        let footer = C::BLOCK_HEADER_LENGTH + size;
+        let total = footer + C::BLOCK_FOOTER_LENGTH;
+        Pointer::makeFilePointerAtStart(self.address + total as i64).map_err(invalid)?;
+        self.block[C::BLOCK_LENGTH_OFFSET..C::BLOCK_HEADER_LENGTH]
+            .copy_from_slice(&((total - 1) as u16).to_le_bytes());
+        self.block[footer..footer + 4].copy_from_slice(&crc32fast::hash(&self.raw).to_le_bytes());
+        self.block[footer + 4..total].copy_from_slice(&(self.raw.len() as u32).to_le_bytes());
+        self.block_len = total;
+        Ok(())
+    }
+
+    fn send_block(&mut self) -> io::Result<()> {
+        let writer = self.output.as_mut().ok_or_else(closed)?;
+        while self.written < self.block_len {
+            match writer.write(&self.block[self.written..self.block_len]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "failed to write BGZF block",
+                    ))
+                }
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn deflate_block(&mut self) -> io::Result<()> {
+        if self.raw.is_empty() {
+            return Ok(());
+        }
+        if self.block_len == 0 {
+            self.encode()?;
+        }
+        self.send_block()?;
+        if let Some(indexer) = &mut self.indexer {
+            indexer
+                .addGzipBlock(self.address, self.raw.len() as i64)
+                .map_err(invalid)?;
+        }
+        self.address += self.block_len as i64;
+        self.written = 0;
+        self.block_len = 0;
+        self.raw.clear();
+        Ok(())
+    }
+
+    /// Force a partial block, changing the block boundaries of the output.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.check_open()?;
+        self.deflate_block()?;
+        self.output.as_mut().ok_or_else(closed)?.flush()
+    }
+
+    /// Finish the final data block, append the canonical terminator, and close
+    /// the indexer. Borrowed writers are flushed and remain owned by the caller.
+    pub fn close(&mut self) -> io::Result<()> {
+        if self.terminatorless {
+            // The subclass bypasses the base class's indexer close as well.
+            if self.output.is_some() && self.closing.is_none() {
+                self.flush()?;
+                self.output.take();
+                return Ok(());
+            }
+        }
+        self.closeWithTerminator(self.closing.unwrap_or(true))
+    }
+
+    /// Java's explicit close(boolean) always finishes the index, even when the
+    /// empty terminal member is omitted. The member never advances the pointer.
+    pub fn closeWithTerminator(&mut self, write_terminator: bool) -> io::Result<()> {
+        if self.output.is_none() {
+            return Ok(());
+        }
+        if let Some(previous) = self.closing {
+            if previous != write_terminator {
+                return Err(invalid("Cannot change the terminator during close"));
+            }
+        } else {
+            self.flush()?;
+            self.closing = Some(write_terminator);
+            if write_terminator {
+                self.block_len = C::EMPTY_GZIP_BLOCK.len();
+                self.block[..self.block_len].copy_from_slice(&C::EMPTY_GZIP_BLOCK);
+            }
+        }
+        if write_terminator {
+            self.send_block()?;
+            self.output.as_mut().ok_or_else(closed)?.flush()?;
+        }
+        self.output.take();
+        if let Some(indexer) = &mut self.indexer {
+            indexer.close()?;
+        }
+        if write_terminator {
+            if let Some(path) = self.file.as_deref().filter(|p| p.is_file()) {
+                Self::verify_terminator(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_terminator(path: &Path) -> io::Result<()> {
+        let mut file = File::open(path)?;
+        let mut tail = [0; C::EMPTY_GZIP_BLOCK.len()];
+        if file.metadata()?.len() >= tail.len() as u64 {
+            file.seek(SeekFrom::End(-(tail.len() as i64)))?;
+            file.read_exact(&mut tail)?;
+            if tail == C::EMPTY_GZIP_BLOCK {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other(format!(
+            "Terminator block not found after closing BGZF file {}",
+            path.display()
+        )))
+    }
+}
+
+impl LocationAware for BlockCompressedOutputStream<'_> {
+    fn getPosition(&self) -> i64 {
+        self.getFilePointer()
+    }
+}
+
+impl Write for BlockCompressedOutputStream<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let n = self.prepare_write(bytes.len())?;
+        if let Err(error) = self.append(&bytes[..n]) {
+            // Rust forbids returning an error after accepting bytes. Report
+            // the failure on the next write, flush or close, retaining progress.
+            self.deferred_error = Some(error);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        BlockCompressedOutputStream::flush(self)
+    }
+}
