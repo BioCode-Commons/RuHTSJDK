@@ -15,3 +15,5 @@ The [ASCII line reader](src/main/rust/htsjdk/tribble/readers/AsciiLineReader.rs)
 The CRAM header and descriptor types, stream codecs, Huffman, Golomb and external encoding ports retain the source notices supplied with HTSJDK. Where indicated in each file, the [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) applies. The Rust adaptations use explicit stream lifetimes, content-ID lookups and typed errors.
 
 The Rust adaptations of the CRAM read feature classes and `ReadTag` retain their [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) notices. They use Rust byte buffers, typed tags and explicit error values.
+
+The BAM, FASTQ, downsampling, sequence and CRAM digest adaptations retain the upstream source notices. The default DEFLATE backend uses the Rust `libdeflater` bindings and the C `libdeflate` library. Their source distributions include their respective licenses.

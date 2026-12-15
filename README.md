@@ -11,6 +11,8 @@ The fifth batch covers SAM program and sequence header records, binary SAM attri
 
 The sixth batch adds SAM headers and sequence dictionaries, text and binary tag conversion, line parsing, in-memory SAM records, pair handling, ordering, duplicate scoring, record iterators, CRAM read features and tag serialization. It also reads positional text lines in buffered spans. Whole-file BAM, CRAM and VCF support is still in development.
 
+The seventh batch adds BAM record codecs, BAI readers and writers, SAM and BAM output, FASTQ conversion, downsampling, locus and clipping utilities, sequence comparisons and CRAM CRC32 accumulation. For incremental BAI construction, attach the original virtual file span to each aligned record. Use the record iterator overload of `BAMIndexer::createIndex` with its matching header.
+
 Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to `SAMLineParser`. Date and numeric conversion default to English number symbols and UTC. Set a fixed time zone offset when rendering dates for a different locale. Header parsing accepts ISO-8601 and common legacy English date formats.
 
 A shallow `SAMRecord` clone shares its read and quality arrays, array-valued tags and any existing transient cache. Assigning a replacement array detaches that field. Drop the guard returned by `getReadBasesMut` or `getBaseQualitiesMut` to publish edits to shallow copies. A borrowed slice keeps its old view until you read the field again. Use `deepCopy` for independent buffers. Its header is shared and the copy has no file source.
@@ -25,7 +27,7 @@ Text helpers count Java string offsets in UTF-16 units. Use `wordWrapUtf16` or `
 
 The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes a separate candidate API.
 
-The library uses Rust 2021, flate2 with its zlib-rs backend, crc32fast and RustCrypto md-5. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
+The library uses Rust 2021, libdeflater, flate2 with zlib-rs, crc32fast and RustCrypto md-5. The default build needs a C compiler. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
 
 ```rust
 use ruhtsjdk::htsjdk::samtools::util::{Interval, Locatable};
@@ -46,9 +48,11 @@ Use the documented checked methods when matching Java exceptions. Rust iterators
 
 ## BGZF and large files
 
-The default build uses the pure Rust zlib-rs backend. To use the optional native [libdeflate](https://github.com/ebiggers/libdeflate) backend for BGZF members, build with `cargo build --release --locked --features bgzf-libdeflate`. This enables the [libdeflater](https://docs.rs/libdeflater/1.27.1/libdeflater/) Rust bindings and requires a C compiler at build time. Neither configuration loads a JVM. A custom inflater takes precedence. The streaming flate2 interfaces and ordinary gzip streams keep their default backend.
+The default build uses the [libdeflater](https://docs.rs/libdeflater/1.27.1/libdeflater/) bindings to call the C [libdeflate](https://github.com/ebiggers/libdeflate) library directly. This is the default for raw DEFLATE and zlib members created through the codec factories, BGZF reading and writing, and single-member GZIP operations. A Java runtime and JNI are never required. Incremental streams retain their flate2 interface and use zlib-rs. The original `bgzf-libdeflate` feature name remains available as an alias for `libdeflate`.
 
-With the feature enabled, BGZF decoders still check the declared sizes and honor the caller's CRC setting. Rejected members fall back to the streaming decoder for compatible errors. The encoder keeps the same logical block boundaries when a member would exceed 64 KiB. Compressed sizes and virtual offsets can change. Always use the index produced for that specific file.
+To opt out of native compression, use `cargo build --release --locked --no-default-features`.
+
+BGZF decoders check the declared sizes and honor the caller's CRC setting. A caller-supplied inflater takes precedence. Rejected BGZF members fall back to the streaming decoder for compatible errors. The writer can emit an uncompressed DEFLATE block when the compressed payload does not fit. Compressed sizes and virtual offsets can change. Always use the index produced for that specific file.
 
 Use `BlockCompressedInputStream::open` to read a local file, or pass a caller-provided seekable stream for another transport. Enable `setCheckCrcs(true)` when the reader must check each member. For an overstated BGZF member size, the compatibility path follows the default HTSJDK libdeflate adapter, which reports the requested output length after successful inflation. CRC checking detects a resulting checksum mismatch. Impossible sizes beyond the DEFLATE expansion bound are rejected before allocation. The index buffer named `MemoryMappedFileBuffer` reads from the open file at explicit offsets. It sees in-place edits and keeps the length observed at open. It does not allocate the entire file or require an unsafe memory mapping.
 
@@ -62,7 +66,11 @@ The native CIGAR hash uses stable operator ordinals. For a hash from a particula
 
 The port uses a separate, pinned upstream process for differential validation on real inputs. Each new or changed feature must pass the ordinary workload and a 10x workload before release. Both use eight servers with different inputs and three alternating Java/Rust pairs per server. Each pair must agree on decoded results, record order, numerical values, error behavior and applicable index lookups. A measured run includes process startup. Record the median elapsed time and the highest peak RSS across the three runs on each server.
 
+A pair runs the two programs sequentially with the same 32 logical CPUs available. Several independent groups can run at once on disjoint CPU sets. Each operation keeps its native threading behavior. Asynchronous I/O and prefetching use background workers. For runs with CPU timing, divide user plus system CPU time by elapsed time to estimate the average number of busy logical CPUs. This includes runtime work such as JVM compilation and garbage collection.
+
 For repeated workloads, run the same operations ten times in one process and check every pass against the ordinary output. Label these results as repeated work. For data scaling, select a continuous sequence of complete input blocks with approximately ten times as many decoded bytes, and report the input size separately. Keep index scans below the compatibility limit unless specifically validating the 64-bit extension.
+
+For compatible DEFLATE operations, use the default libdeflate backend for every published timing. Retire measurements from a replaced backend before comparing performance. Leave a workload pending until both the ordinary run and the 10x run pass with libdeflate. Record the build and backend with every result.
 
 Differences affecting downstream use block acceptance. Test harnesses, input data, measurement logs and reports stay outside the repository. Production changes land in batches of 50 accepted upstream source files, followed by a final remainder. Documentation can be published independently.
 

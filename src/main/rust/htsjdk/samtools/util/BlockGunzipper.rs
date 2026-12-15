@@ -26,8 +26,9 @@
 //! Input and output may start at arbitrary offsets in larger buffers.
 #![allow(non_snake_case)]
 use super::super::SAMFormatException;
+use super::zip::LibdeflateInflater;
 use super::{zip::InflaterFactory, BlockCompressedStreamConstants as C};
-use flate2::{Decompress, FlushDecompress};
+use flate2::FlushDecompress;
 use std::{
     io::{self, ErrorKind},
     sync::RwLock,
@@ -35,9 +36,7 @@ use std::{
 
 static FACTORY: RwLock<InflaterFactory> = RwLock::new(InflaterFactory::new());
 pub struct BlockGunzipper {
-    inflater: Decompress,
-    #[cfg(feature = "bgzf-libdeflate")]
-    native: Option<libdeflater::Decompressor>,
+    inflater: LibdeflateInflater,
     scratch: Vec<u8>,
     check_crcs: bool,
 }
@@ -62,8 +61,6 @@ impl BlockGunzipper {
     pub fn withInflaterFactory(factory: InflaterFactory) -> Self {
         Self {
             inflater: factory.makeInflater(true),
-            #[cfg(feature = "bgzf-libdeflate")]
-            native: factory.whole_block.then(libdeflater::Decompressor::new),
             scratch: Vec::new(),
             check_crcs: false,
         }
@@ -141,14 +138,11 @@ impl BlockGunzipper {
     }
 
     fn inflate_member(&mut self, compressed: &[u8], expected: usize) -> io::Result<usize> {
-        // Try the optional one-shot codec only on complete members. A caller's
-        // custom inflater always wins. Route rejected streams through the
-        // streaming decoder to keep error handling identical in both builds.
-        #[cfg(feature = "bgzf-libdeflate")]
-        if let Some(decoder) = self.native.as_mut() {
-            if let Ok(written) = decoder.deflate_decompress(compressed, &mut self.scratch) {
-                return Ok(written);
-            }
+        // Caller-supplied inflaters and rejected members use the streaming
+        // decoder for compatible diagnostics.
+        #[cfg(feature = "libdeflate")]
+        if let Some(Ok(written)) = self.inflater.nativeBlock(compressed, &mut self.scratch) {
+            return Ok(written);
         }
         self.inflater.reset(false);
         let status = self

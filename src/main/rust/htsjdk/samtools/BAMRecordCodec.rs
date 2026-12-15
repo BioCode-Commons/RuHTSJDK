@@ -1,0 +1,449 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2009 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! BAM record framing for streams positioned immediately after the header.
+//! All fields are little-endian. No container or BGZF framing is added here.
+//! Use encode for a SAMRecord or encodeBAM to retain unmodified BAM bytes.
+#![allow(non_snake_case)]
+
+use super::{
+    util::{BinaryCodec, RuntimeEOFException, SortingCollectionCodec},
+    BAMFileConstants, BAMRecord, BAMRecordError, BinaryCigarCodec, BinaryTagCodec, Cigar,
+    CigarElement, CigarOperator, DefaultSAMRecordFactory, GenomicIndexUtil, SAMFileHeader,
+    SAMRecord, SAMRecordError, SAMRecordFactory, SAMTag, SAMTagValue, ValidationStringency,
+};
+use std::{
+    io::{self, Read, Write},
+    sync::Arc,
+};
+
+type Result<T> = std::result::Result<T, BAMRecordError>;
+
+pub struct BAMRecordCodec<'stream> {
+    header: Option<Arc<SAMFileHeader>>,
+    factory: Arc<dyn SAMRecordFactory + Send + Sync>,
+    binary: BinaryCodec<'stream>,
+    warned: bool,
+}
+
+/// The factory and header are shared. A clone starts without an input or output.
+impl Clone for BAMRecordCodec<'_> {
+    fn clone(&self) -> Self {
+        Self::withFactory(self.header.clone(), self.factory.clone())
+    }
+}
+
+impl<'stream> BAMRecordCodec<'stream> {
+    pub fn new(header: impl Into<Option<Arc<SAMFileHeader>>>) -> Self {
+        Self::withFactory(header, Arc::new(DefaultSAMRecordFactory::new()))
+    }
+    pub fn withFactory(
+        header: impl Into<Option<Arc<SAMFileHeader>>>,
+        factory: Arc<dyn SAMRecordFactory + Send + Sync>,
+    ) -> Self {
+        Self {
+            header: header.into(),
+            factory,
+            binary: BinaryCodec::new(),
+            warned: false,
+        }
+    }
+    pub fn setOutputStream(&mut self, output: impl Write + 'stream) {
+        self.binary.setOutputStream(output);
+    }
+    pub fn setOutputStreamWithFilename(
+        &mut self,
+        output: impl Write + 'stream,
+        filename: Option<&str>,
+    ) {
+        self.setOutputStream(output);
+        self.binary.setOutputFileName(filename);
+    }
+    pub fn setInputStream(&mut self, input: impl Read + 'stream) {
+        self.binary.setInputStream(input);
+    }
+    pub fn setInputStreamWithFilename(
+        &mut self,
+        input: impl Read + 'stream,
+        filename: Option<&str>,
+    ) {
+        self.setInputStream(input);
+        self.binary.setInputFileName(filename);
+    }
+    pub fn decode(&mut self) -> Result<Option<BAMRecord>> {
+        Self::read(&mut self.binary, self.header.clone(), self.factory.as_ref())
+    }
+    /// Borrow a stream for one record without replacing the installed input.
+    pub fn decodeFrom(&self, stream: impl Read) -> Result<Option<BAMRecord>> {
+        Self::read(
+            &mut BinaryCodec::fromInputStream(stream),
+            self.header.clone(),
+            self.factory.as_ref(),
+        )
+    }
+    fn read(
+        binary: &mut BinaryCodec<'_>,
+        header: Option<Arc<SAMFileHeader>>,
+        factory: &dyn SAMRecordFactory,
+    ) -> Result<Option<BAMRecord>> {
+        let length = match binary.readInt() {
+            Ok(v) => v,
+            // HTSJDK treats even a partial length prefix as end of stream.
+            Err(e)
+                if e.get_ref()
+                    .is_some_and(|inner| inner.is::<RuntimeEOFException>()) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if length < BAMFileConstants::FIXED_BLOCK_SIZE {
+            return Err(SAMRecordError::Format(format!("Invalid record length: {length}")).into());
+        }
+        let reference = binary.readInt()?;
+        let start = binary.readInt()?.wrapping_add(1);
+        let name_len = binary.readUByte()?;
+        let quality = binary.readUByte()?;
+        let bin = binary.readUShort()?;
+        let cigar_len = binary.readUShort()?;
+        let flags = binary.readUShort()?;
+        let read_len = binary.readInt()?;
+        let mate = binary.readInt()?;
+        let mate_start = binary.readInt()?.wrapping_add(1);
+        let insert_size = binary.readInt()?;
+        let variable = Self::readVariable(
+            binary,
+            (length - BAMFileConstants::FIXED_BLOCK_SIZE) as usize,
+        )?;
+        factory
+            .createBAMRecord(
+                header,
+                reference,
+                start,
+                name_len,
+                quality,
+                bin,
+                cigar_len,
+                flags,
+                read_len,
+                mate,
+                mate_start,
+                insert_size,
+                variable,
+            )
+            .map(Some)
+    }
+    /// For very large size declarations, grow the buffer as input arrives.
+    /// A short corrupt frame cannot force a multi-gigabyte allocation.
+    fn readVariable(binary: &mut BinaryCodec<'_>, length: usize) -> Result<Vec<u8>> {
+        const STEP: usize = 1024 * 1024;
+        let mut data = vec![0; length.min(STEP)];
+        if length <= STEP {
+            binary.readBytes(&mut data)?;
+            return Ok(data);
+        }
+        let mut received = 0;
+        while received < length {
+            if received == data.len() {
+                let chunk = (length - received).min(STEP);
+                data.try_reserve(chunk).map_err(io::Error::other)?;
+                data.resize(received + chunk, 0);
+            }
+            let remaining = data.len() - received;
+            let count = binary.readBytesOrFewer(&mut data, received as i32, remaining as i32)?;
+            if count <= 0 {
+                let input = binary.getInputFileName().map_or_else(
+                    || "streamed file (filename not available)".to_owned(),
+                    |name| format!("file: {name}"),
+                );
+                let message=format!("Premature EOF. Expected {length} but only received {received}; BinaryCodec in readmode; {input}");
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    RuntimeEOFException::withMessage(message),
+                )
+                .into());
+            }
+            received += count as usize;
+        }
+        Ok(data)
+    }
+    pub fn makeSentinelCigar(cigar: &Cigar) -> Result<Cigar> {
+        let read = cigar.getReadLength();
+        let span = cigar.getReferenceLength();
+        if read > BAMRecord::MAX_CIGAR_ELEMENT_LENGTH {
+            return Err(SAMRecordError::IllegalArgument(format!(
+                "Cannot encode (to BAM) a record with more than {} cigar operations and a read-length greater than {}.",
+                BAMRecord::MAX_CIGAR_OPERATORS,BAMRecord::MAX_CIGAR_ELEMENT_LENGTH)).into());
+        }
+        if span > BAMRecord::MAX_CIGAR_ELEMENT_LENGTH {
+            return Err(SAMRecordError::IllegalArgument(format!(
+                "Cannot encode (to BAM) a record that has than {} cigar operations and spans more than {} bases on the reference.",
+                BAMRecord::MAX_CIGAR_OPERATORS,BAMRecord::MAX_CIGAR_ELEMENT_LENGTH)).into());
+        }
+        Ok(Cigar::fromCigarElements(vec![
+            CigarElement::new(read, CigarOperator::S).map_err(SAMRecordError::IllegalArgument)?,
+            CigarElement::new(span, CigarOperator::N).map_err(SAMRecordError::IllegalArgument)?,
+        ]))
+    }
+    pub fn encode(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+        Self::writeSAM(&mut self.binary, &mut self.warned, alignment)
+    }
+    pub fn encodeBAM(&mut self, alignment: &mut BAMRecord) -> Result<()> {
+        Self::writeBAM(&mut self.binary, &mut self.warned, alignment)
+    }
+    pub fn encodeTo(&mut self, alignment: &mut SAMRecord, stream: impl Write) -> Result<()> {
+        Self::writeSAM(
+            &mut BinaryCodec::fromOutputStream(stream),
+            &mut self.warned,
+            alignment,
+        )
+    }
+    pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
+        Self::writeBAM(
+            &mut BinaryCodec::fromOutputStream(stream),
+            &mut self.warned,
+            alignment,
+        )
+    }
+    fn writeBAM(
+        binary: &mut BinaryCodec<'_>,
+        warned: &mut bool,
+        alignment: &mut BAMRecord,
+    ) -> Result<()> {
+        let count = alignment.getCigar()?.numCigarElements();
+        if count <= BAMRecord::MAX_CIGAR_OPERATORS {
+            if let Some(data) = alignment.getVariableBinaryRepresentation() {
+                let size = alignment.getAttributesBinarySize();
+                if size >= 0 {
+                    let name_len = alignment.getReadNameLength()?;
+                    let block_size =
+                        Self::blockSize(name_len, count, alignment.getReadLength(), size)?;
+                    Self::writeFixed(
+                        binary,
+                        warned,
+                        alignment.encodingFields(),
+                        block_size,
+                        name_len,
+                        count,
+                        alignment.getReadLength(),
+                    )?;
+                    binary.writeBytes(data)?;
+                    return Ok(());
+                }
+                // A negative attribute size is impossible on a valid frame.
+                // Defer the error to the field decoder for a precise diagnostic.
+                return Err(SAMRecordError::Format(
+                    "BAM variable fields exceed record length".into(),
+                )
+                .into());
+            }
+        }
+        Self::writeSAM(binary, warned, alignment.decodedForEncoding()?)
+    }
+    fn writeSAM(
+        binary: &mut BinaryCodec<'_>,
+        warned: &mut bool,
+        alignment: &mut SAMRecord,
+    ) -> Result<()> {
+        let cigar = alignment.getCigar()?;
+        if cigar.numCigarElements() <= BAMRecord::MAX_CIGAR_OPERATORS {
+            return Self::writeDecoded(binary, warned, alignment, cigar);
+        }
+        // A failed long-CIGAR write leaves the temporary CG attribute
+        // installed. The original removes it only after a successful write.
+        let words = BinaryCigarCodec::encode(cigar);
+        alignment.setAttribute(SAMTag::CG, SAMTagValue::from(words))?;
+        let sentinel = Self::makeSentinelCigar(alignment.getCigar()?)?;
+        Self::writeDecoded(binary, warned, alignment, &sentinel)?;
+        alignment.setAttribute(SAMTag::CG, None)?;
+        Ok(())
+    }
+    fn blockSize(name_len: i32, count: i32, read_len: i32, tag_len: i32) -> Result<i32> {
+        let n = i64::from(BAMFileConstants::FIXED_BLOCK_SIZE)
+            + i64::from(name_len)
+            + 1
+            + i64::from(count) * i64::from(BAMRecord::CIGAR_SIZE_MULTIPLIER)
+            + (i64::from(read_len) + 1) / 2
+            + i64::from(read_len)
+            + i64::from(tag_len);
+        i32::try_from(n)
+            .map_err(|_| SAMRecordError::Format(format!("Invalid record length: {n}")).into())
+    }
+    fn writeFixed(
+        binary: &mut BinaryCodec<'_>,
+        warned: &mut bool,
+        alignment: &SAMRecord,
+        block_size: i32,
+        name_len: i32,
+        count: i32,
+        read_len: i32,
+    ) -> Result<()> {
+        let mut bin = 0;
+        if alignment.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START {
+            let too_large = alignment
+                .getHeader()
+                .and_then(|h| h.getSequence(alignment.getReferenceName()))
+                .is_some_and(|s| s.getSequenceLength() > GenomicIndexUtil::BIN_GENOMIC_SPAN);
+            if !too_large {
+                bin = alignment.computeIndexingBin()?;
+            } else if !*warned
+                && alignment.getValidationStringency() != ValidationStringency::SILENT
+            {
+                eprintln!("Reference length is too large for BAM bin field.");
+                eprintln!(
+                    "Reads on references longer than {}bp will have bin set to 0.",
+                    GenomicIndexUtil::BIN_GENOMIC_SPAN
+                );
+                *warned = true;
+            }
+        }
+        binary.writeInt(block_size)?;
+        binary.writeInt(alignment.getReferenceIndex()?)?;
+        binary.writeInt(alignment.getAlignmentStart().wrapping_sub(1))?;
+        binary.writeUByte(name_len.wrapping_add(1) as i16)?;
+        binary.writeUByte(alignment.getMappingQuality() as i16)?;
+        binary.writeUShort(bin)?;
+        binary.writeUShort(count)?;
+        binary.writeUShort(alignment.getFlags())?;
+        binary.writeInt(read_len)?;
+        binary.writeInt(alignment.getMateReferenceIndex()?)?;
+        binary.writeInt(alignment.getMateAlignmentStart().wrapping_sub(1))?;
+        binary.writeInt(alignment.getInferredInsertSize())?;
+        Ok(())
+    }
+    fn writeDecoded(
+        binary: &mut BinaryCodec<'_>,
+        warned: &mut bool,
+        alignment: &SAMRecord,
+        cigar: &Cigar,
+    ) -> Result<()> {
+        let read_len = alignment.getReadLength();
+        let name_len = alignment.getReadNameLength()?;
+        let count = cigar.numCigarElements();
+        let mut tag_len = 0_i32;
+        if let Some(head) = alignment.getBinaryAttributes() {
+            for tag in head.iter() {
+                tag_len = tag_len
+                    .checked_add(BinaryTagCodec::getTagSize(tag.value())?)
+                    .ok_or_else(|| {
+                        SAMRecordError::Format("BAM attributes exceed record length".into())
+                    })?;
+            }
+        }
+        let block_size = Self::blockSize(name_len, count, read_len, tag_len)?;
+        Self::writeFixed(
+            binary, warned, alignment, block_size, name_len, count, read_len,
+        )?;
+        let name = alignment
+            .getReadName()
+            .ok_or_else(|| SAMRecordError::NullPointer("Read name is null".into()))?;
+        let qualities=alignment.getBaseQualities().ok_or_else(||SAMRecordError::NullPointer(
+            "Cannot read the array length because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?;
+        if !qualities.is_empty() && qualities.len() != read_len as usize {
+            return Err(BAMRecordError::Runtime(format!("Mismatch between read length and quals length writing read {name}; read length: {read_len}; quals length: {}",qualities.len())));
+        }
+        binary.writeString(name, false, true)?;
+        for word in BinaryCigarCodec::encode(cigar) {
+            binary.writeInt(word)?;
+        }
+        let bases = alignment.getReadBases().ok_or_else(|| {
+            SAMRecordError::NullPointer(
+                "Cannot read the array length because \"readBases\" is null".into(),
+            )
+        })?;
+        let packed = pack_bases(bases, name)?;
+        binary.writeBytes(&packed)?;
+        if qualities.is_empty() {
+            binary.writeBytes(&vec![0xff; read_len as usize])?;
+        } else {
+            binary.writeBytes(qualities)?;
+        }
+        if let Some(head) = alignment.getBinaryAttributes() {
+            let mut tags = BinaryTagCodec::new(binary);
+            for tag in head.iter() {
+                tags.writeTag(tag.tag(), tag.value(), tag.isUnsignedArray())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+const CODE: [u8; 256] = {
+    let mut code = [0xff; 256];
+    let mut i = 0;
+    while i < BAMRecord::BASES.len() {
+        let b = BAMRecord::BASES[i];
+        code[b as usize] = i as u8;
+        code[b.to_ascii_lowercase() as usize] = i as u8;
+        i += 1;
+    }
+    code[b'.' as usize] = 15;
+    code
+};
+
+fn pack_bases(bases: &[u8], name: &str) -> Result<Vec<u8>> {
+    let mut packed = Vec::with_capacity(bases.len().div_ceil(2));
+    for pair in bases.chunks(2) {
+        let hi = CODE[pair[0] as usize];
+        let lo = pair.get(1).map_or(0, |&b| CODE[b as usize]);
+        if hi == 0xff || lo == 0xff {
+            let (side, b) = if hi == 0xff {
+                ("High", pair[0])
+            } else {
+                ("Low", pair[1])
+            };
+            let ch = char::from_u32(b as i8 as u16 as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
+            return Err(SAMRecordError::IllegalState(format!(
+                "Bad base passed to charToCompressedBase{side}: {ch}({}) in read: {name}",
+                b as i8
+            ))
+            .into());
+        }
+        packed.push((hi << 4) | lo);
+    }
+    Ok(packed)
+}
+
+impl SortingCollectionCodec<SAMRecord> for BAMRecordCodec<'_> {
+    fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
+        let cigar = value.getCigar().map_err(io::Error::other)?;
+        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
+            return self
+                .encodeTo(&mut value.clone(), stream)
+                .map_err(io::Error::other);
+        }
+        Self::writeDecoded(
+            &mut BinaryCodec::fromOutputStream(stream),
+            &mut self.warned,
+            value,
+            cigar,
+        )
+        .map_err(io::Error::other)
+    }
+    fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
+        self.decodeFrom(stream)
+            .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
+            .map_err(io::Error::other)
+    }
+}

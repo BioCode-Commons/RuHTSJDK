@@ -26,11 +26,11 @@
 //! Call `close` explicitly. Dropping the stream does not finish a partial block.
 #![allow(non_snake_case)]
 
+use super::zip::LibdeflateDeflater;
 use super::{
     zip::DeflaterFactory, BlockCompressedFilePointerUtil as Pointer,
     BlockCompressedStreamConstants as C, GZIIndexer, LocationAware,
 };
-use flate2::{Compress, FlushCompress, Status};
 use std::{
     fs::File,
     io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -69,9 +69,7 @@ pub struct BlockCompressedOutputStream<'a> {
     output: Option<Box<dyn Write + 'a>>,
     file: Option<PathBuf>,
     indexer: Option<GZIIndexer<Box<dyn Write + 'a>>>,
-    compressor: Compress,
-    #[cfg(feature = "bgzf-libdeflate")]
-    native: libdeflater::Compressor,
+    compressor: LibdeflateDeflater,
     raw: Vec<u8>,
     block: Vec<u8>,
     address: i64,
@@ -161,13 +159,6 @@ impl<'a> BlockCompressedOutputStream<'a> {
             file: file.map(Path::to_path_buf),
             indexer: None,
             compressor,
-            #[cfg(feature = "bgzf-libdeflate")]
-            native: libdeflater::Compressor::new(if level == -1 {
-                libdeflater::CompressionLvl::default()
-            } else {
-                libdeflater::CompressionLvl::new(level)
-                    .map_err(|_| invalid("invalid compression level"))?
-            }),
             raw: Vec::with_capacity(C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE),
             block,
             address: 0,
@@ -284,30 +275,21 @@ impl<'a> BlockCompressedOutputStream<'a> {
     fn encode(&mut self) -> io::Result<()> {
         let payload = &mut self.block
             [C::BLOCK_HEADER_LENGTH..C::MAX_COMPRESSED_BLOCK_SIZE - C::BLOCK_FOOTER_LENGTH];
-        // libdeflate may need more output space than the member permits.
-        // Preserve the block boundary using the same fallback as the default build.
-        #[cfg(feature = "bgzf-libdeflate")]
-        if let Ok(size) = self.native.deflate_compress(&self.raw, payload) {
-            return self.finish_member(size);
-        }
         self.compressor.reset();
-        let status = self
-            .compressor
-            .compress(&self.raw, payload, FlushCompress::Finish)
-            .map_err(io::Error::other)?;
-        let size =
-            if status == Status::StreamEnd && self.compressor.total_in() == self.raw.len() as u64 {
-                self.compressor.total_out() as usize
-            } else {
-                // A single final DEFLATE stored block always fits. Retain the
-                // original boundary so pointers already handed out remain valid.
-                let len = self.raw.len() as u16;
-                payload[0] = 1;
-                payload[1..3].copy_from_slice(&len.to_le_bytes());
-                payload[3..5].copy_from_slice(&(!len).to_le_bytes());
-                payload[5..5 + self.raw.len()].copy_from_slice(&self.raw);
-                5 + self.raw.len()
-            };
+        self.compressor.finish();
+        let n = self.compressor.deflate(&self.raw, payload)?;
+        let size = if self.compressor.finished() && n != 0 {
+            n
+        } else {
+            // A single final DEFLATE stored block always fits. Retain the
+            // original boundary so pointers already handed out remain valid.
+            let len = self.raw.len() as u16;
+            payload[0] = 1;
+            payload[1..3].copy_from_slice(&len.to_le_bytes());
+            payload[3..5].copy_from_slice(&(!len).to_le_bytes());
+            payload[5..5 + self.raw.len()].copy_from_slice(&self.raw);
+            5 + self.raw.len()
+        };
         self.finish_member(size)
     }
 

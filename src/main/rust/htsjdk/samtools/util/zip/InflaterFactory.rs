@@ -24,12 +24,11 @@
 
 //! Native DEFLATE decoders. A gzip-compatible stream has no zlib wrapper.
 #![allow(non_snake_case)]
+use super::LibdeflateInflater;
 use flate2::Decompress;
 #[derive(Clone, Copy, Debug)]
 pub struct InflaterFactory {
-    create: fn(bool) -> Decompress,
-    #[cfg(feature = "bgzf-libdeflate")]
-    pub(crate) whole_block: bool,
+    create: Option<fn(bool) -> Decompress>,
 }
 impl Default for InflaterFactory {
     fn default() -> Self {
@@ -38,20 +37,17 @@ impl Default for InflaterFactory {
 }
 impl InflaterFactory {
     pub const fn new() -> Self {
-        Self {
-            create: |raw| Decompress::new(!raw),
-            #[cfg(feature = "bgzf-libdeflate")]
-            whole_block: true,
-        }
+        Self { create: None }
     }
     pub const fn withFactory(create: fn(bool) -> Decompress) -> Self {
         Self {
-            create,
-            #[cfg(feature = "bgzf-libdeflate")]
-            whole_block: false,
+            create: Some(create),
         }
     }
-    pub fn makeInflater(&self, gzipCompatible: bool) -> Decompress {
-        (self.create)(gzipCompatible)
+    pub fn makeInflater(&self, gzipCompatible: bool) -> LibdeflateInflater {
+        match self.create {
+            None => LibdeflateInflater::new(gzipCompatible),
+            Some(f) => LibdeflateInflater::custom(gzipCompatible, f(gzipCompatible)),
+        }
     }
 }

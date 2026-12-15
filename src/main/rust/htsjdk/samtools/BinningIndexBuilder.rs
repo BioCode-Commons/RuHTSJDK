@@ -49,6 +49,13 @@ pub struct BinningIndexBuilder {
 }
 
 impl BinningIndexBuilder {
+    /// Synchronize chunk handles explicitly shared across BAM indexers.
+    pub(super) fn bin_mut(&mut self, number: i32) -> Option<&mut Bin> {
+        self.bins
+            .get_mut(number as usize)
+            .and_then(Option::as_deref_mut)
+    }
+
     const UNINITIALIZED_WINDOW: i64 = -1;
 
     /// Create an index for a reference of unknown length.

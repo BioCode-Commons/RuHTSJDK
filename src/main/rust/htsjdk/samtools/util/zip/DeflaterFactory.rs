@@ -24,27 +24,22 @@
 
 //! Native DEFLATE encoders with Java compression-level semantics.
 #![allow(non_snake_case)]
-use flate2::{Compress, Compression};
+use super::LibdeflateDeflater;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeflaterFactory;
 impl DeflaterFactory {
     pub const fn new() -> Self {
         Self
     }
+    /// Use raw DEFLATE for a gzip member and zlib framing otherwise.
     pub fn makeDeflater(
         &self,
         compressionLevel: i32,
         gzipCompatible: bool,
-    ) -> Result<Compress, &'static str> {
-        let level = match compressionLevel {
-            -1 => Compression::default(),
-            0..=9 => Compression::new(compressionLevel as u32),
-            _ => return Err("invalid compression level"),
-        };
-        Ok(Compress::new(level, !gzipCompatible))
+    ) -> Result<LibdeflateDeflater, &'static str> {
+        LibdeflateDeflater::new(compressionLevel, gzipCompatible)
     }
-    /// True for builds with the optional native BGZF backend. The streaming API uses flate2.
     pub const fn isLibdeflateAvailable() -> bool {
-        cfg!(feature = "bgzf-libdeflate")
+        cfg!(feature = "libdeflate")
     }
 }

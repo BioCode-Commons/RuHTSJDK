@@ -51,20 +51,42 @@ pub mod htsjdk {
     }
 
     pub mod samtools {
+        #[path = "AbstractBAMFileIndex.rs"]
+        mod abstract_bam_file_index;
         #[path = "AbstractSAMHeaderRecord.rs"]
         mod abstract_sam_header_record;
         #[path = "AlignmentBlock.rs"]
         mod alignment_block;
+        #[path = "AsyncSAMFileWriter.rs"]
+        mod async_sam_file_writer;
         #[path = "BAMFileConstants.rs"]
         mod bam_file_constants;
         #[path = "BAMFileSpan.rs"]
         mod bam_file_span;
+        #[path = "BAMFileWriter.rs"]
+        mod bam_file_writer;
+        #[path = "BAMIndex.rs"]
+        mod bam_index;
+        #[path = "BAMIndexContent.rs"]
+        mod bam_index_content;
+        #[path = "BAMIndexMetaData.rs"]
+        mod bam_index_meta_data;
+        #[path = "BAMIndexWriter.rs"]
+        mod bam_index_writer;
+        #[path = "BAMIndexer.rs"]
+        mod bam_indexer;
+        #[path = "BAMRecord.rs"]
+        mod bam_record;
+        #[path = "BAMRecordCodec.rs"]
+        mod bam_record_codec;
         #[path = "Bin.rs"]
         mod bin;
         #[path = "BinList.rs"]
         mod bin_list;
         #[path = "BinWithOffset.rs"]
         mod bin_with_offset;
+        #[path = "BinaryBAMIndexWriter.rs"]
+        mod binary_bam_index_writer;
         #[path = "BinaryCigarCodec.rs"]
         mod binary_cigar_codec;
         #[path = "BinaryTagCodec.rs"]
@@ -73,6 +95,12 @@ pub mod htsjdk {
         mod binning_index_builder;
         #[path = "BinningIndexContent.rs"]
         mod binning_index_content;
+        #[path = "BrowseableBAMIndex.rs"]
+        mod browseable_bam_index;
+        #[path = "CachingBAMFileIndex.rs"]
+        mod caching_bam_file_index;
+        #[path = "ChainedDownsamplingIterator.rs"]
+        mod chained_downsampling_iterator;
         #[path = "Chunk.rs"]
         mod chunk;
         #[path = "Cigar.rs"]
@@ -85,6 +113,14 @@ pub mod htsjdk {
         mod comparable_sam_record_iterator;
         #[path = "CompressedIndexFileBuffer.rs"]
         mod compressed_index_file_buffer;
+        #[path = "ConstantMemoryDownsamplingIterator.rs"]
+        mod constant_memory_downsampling_iterator;
+        #[path = "DefaultSAMRecordFactory.rs"]
+        mod default_sam_record_factory;
+        #[path = "DiskBasedBAMFileIndex.rs"]
+        mod disk_based_bam_file_index;
+        #[path = "DownsamplingIterator.rs"]
+        mod downsampling_iterator;
         #[path = "DuplicateScoringStrategy.rs"]
         mod duplicate_scoring_strategy;
         #[path = "DuplicateSet.rs"]
@@ -93,6 +129,8 @@ pub mod htsjdk {
         mod file_truncated_exception;
         #[path = "GenomicIndexUtil.rs"]
         mod genomic_index_util;
+        #[path = "HighAccuracyDownsamplingIterator.rs"]
+        mod high_accuracy_downsampling_iterator;
         #[path = "IndexFileBuffer.rs"]
         mod index_file_buffer;
         #[path = "IndexFileBufferFactory.rs"]
@@ -125,6 +163,10 @@ pub mod htsjdk {
         mod sam_file_source;
         #[path = "SAMFileSpan.rs"]
         mod sam_file_span;
+        #[path = "SAMFileWriter.rs"]
+        mod sam_file_writer;
+        #[path = "SAMFileWriterImpl.rs"]
+        mod sam_file_writer_impl;
         #[path = "SamFiles.rs"]
         mod sam_files;
         #[path = "SAMFlag.rs"]
@@ -151,6 +193,8 @@ pub mod htsjdk {
         mod sam_record_coordinate_comparator;
         #[path = "SAMRecordDuplicateComparator.rs"]
         mod sam_record_duplicate_comparator;
+        #[path = "SAMRecordFactory.rs"]
+        mod sam_record_factory;
         #[path = "SAMRecordIterator.rs"]
         mod sam_record_iterator;
         #[path = "SAMRecordQueryHashComparator.rs"]
@@ -173,6 +217,8 @@ pub mod htsjdk {
         mod sam_tag_util;
         #[path = "SAMTextHeaderCodec.rs"]
         mod sam_text_header_codec;
+        #[path = "SAMTextWriter.rs"]
+        mod sam_text_writer;
         #[path = "SAMValidationError.rs"]
         mod sam_validation_error;
         #[path = "SBIIndex.rs"]
@@ -193,30 +239,51 @@ pub mod htsjdk {
         mod text_cigar_codec;
         #[path = "TextTagCodec.rs"]
         mod text_tag_codec;
+        #[path = "TextualBAMIndexWriter.rs"]
+        mod textual_bam_index_writer;
         #[path = "ValidationStringency.rs"]
         mod validation_stringency;
 
+        pub use abstract_bam_file_index::AbstractBAMFileIndex;
         pub use abstract_sam_header_record::AbstractSAMHeaderRecord;
         pub use alignment_block::AlignmentBlock;
+        pub use async_sam_file_writer::AsyncSAMFileWriter;
         pub use bam_file_constants::BAMFileConstants;
         pub use bam_file_span::BAMFileSpan;
+        pub use bam_file_writer::{BAMFileWriter, BAMOutput};
+        pub use bam_index::{BAMIndex, BAMIndexError};
+        pub use bam_index_content::BAMIndexContent;
+        pub use bam_index_meta_data::BAMIndexMetaData;
+        pub use bam_index_writer::BAMIndexWriter;
+        pub use bam_indexer::{BAMIndexer, SharedBAMFileSpan};
+        pub use bam_record::{BAMRecord, BAMRecordError};
+        pub use bam_record_codec::BAMRecordCodec;
         pub use bin::Bin;
         pub use bin_list::BinList;
         pub use bin_with_offset::BinWithOffset;
+        pub use binary_bam_index_writer::BinaryBAMIndexWriter;
         pub use binary_cigar_codec::{BinaryCigarCodec, ByteOrder};
         pub use binary_tag_codec::{BinaryTagCodec, SAMTagCodecError};
         pub use binning_index_builder::{BinningIndexBuilder, FeatureToBeIndexed};
         pub use binning_index_content::{BinningIndexContent, BinningIndexContentBinList};
+        pub use browseable_bam_index::BrowseableBAMIndex;
+        pub use caching_bam_file_index::CachingBAMFileIndex;
+        pub use chained_downsampling_iterator::ChainedDownsamplingIterator;
         pub use chunk::Chunk;
         pub use cigar::Cigar;
         pub use cigar_element::CigarElement;
         pub use cigar_operator::CigarOperator;
         pub use comparable_sam_record_iterator::ComparableSamRecordIterator;
         pub use compressed_index_file_buffer::CompressedIndexFileBuffer;
+        pub use constant_memory_downsampling_iterator::ConstantMemoryDownsamplingIterator;
+        pub use default_sam_record_factory::DefaultSAMRecordFactory;
+        pub use disk_based_bam_file_index::DiskBasedBAMFileIndex;
+        pub use downsampling_iterator::DownsamplingIterator;
         pub use duplicate_scoring_strategy::{DuplicateScoringStrategy, ScoringStrategy};
         pub use duplicate_set::DuplicateSet;
         pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
+        pub use high_accuracy_downsampling_iterator::HighAccuracyDownsamplingIterator;
         pub use index_file_buffer::IndexFileBuffer;
         pub use index_file_buffer_factory::IndexFileBufferFactory;
         pub use index_merger::IndexMerger;
@@ -233,6 +300,8 @@ pub mod htsjdk {
         pub use sam_file_header::{GroupOrder, PgIdGenerator, SAMFileHeader, SortOrder};
         pub use sam_file_source::SAMFileSource;
         pub use sam_file_span::SAMFileSpan;
+        pub use sam_file_writer::{SAMFileWriter, SAMWriterError};
+        pub use sam_file_writer_impl::{SAMFileWriterImpl, SAMWriterSink};
         pub use sam_files::SamFiles;
         pub use sam_flag::SAMFlag;
         pub use sam_flag_field::{SamFlagField, SamFlagFieldError};
@@ -249,6 +318,7 @@ pub mod htsjdk {
         pub use sam_record_comparator::SAMRecordComparator;
         pub use sam_record_coordinate_comparator::SAMRecordCoordinateComparator;
         pub use sam_record_duplicate_comparator::SAMRecordDuplicateComparator;
+        pub use sam_record_factory::SAMRecordFactory;
         pub use sam_record_iterator::{AssertingIterator, SAMRecordIterator};
         pub use sam_record_query_hash_comparator::SAMRecordQueryHashComparator;
         pub use sam_record_query_name_comparator::SAMRecordQueryNameComparator;
@@ -260,6 +330,7 @@ pub mod htsjdk {
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
         pub use sam_text_header_codec::{SAMHeaderError, SAMTextHeaderCodec};
+        pub use sam_text_writer::{SAMTextOutput, SAMTextWriter};
         pub use sam_validation_error::{
             SAMValidationError, Severity as SAMValidationErrorSeverity,
             Type as SAMValidationErrorType,
@@ -273,6 +344,7 @@ pub mod htsjdk {
         pub use tag_value_and_unsigned_array_flag::TagValueAndUnsignedArrayFlag;
         pub use text_cigar_codec::TextCigarCodec;
         pub use text_tag_codec::{DecodedTag, TextTagCodec};
+        pub use textual_bam_index_writer::TextualBAMIndexWriter;
         pub use validation_stringency::ValidationStringency;
 
         pub mod cram {
@@ -393,6 +465,22 @@ pub mod htsjdk {
                     pub use rans_params::{RANSOrder, RANSParams};
                     pub use utils::Utils;
                 }
+            }
+
+            pub mod digest {
+                #[path = "AbstractSerialDigest.rs"]
+                mod abstract_serial_digest;
+                #[path = "Combine.rs"]
+                mod combine;
+                #[path = "Crc32Hasher.rs"]
+                mod crc32_hasher;
+                #[path = "IntegerSumCombine.rs"]
+                mod integer_sum_combine;
+
+                pub use abstract_serial_digest::AbstractSerialDigest;
+                pub use combine::Combine;
+                pub use crc32_hasher::Crc32Hasher;
+                pub use integer_sum_combine::IntegerSumCombine;
             }
 
             pub mod encoding {
@@ -686,6 +774,34 @@ pub mod htsjdk {
             }
         }
 
+        pub mod fastq {
+            #[path = "AsyncFastqWriter.rs"]
+            mod async_fastq_writer;
+            #[path = "BasicFastqWriter.rs"]
+            mod basic_fastq_writer;
+            #[path = "FastqConstants.rs"]
+            mod fastq_constants;
+            #[path = "FastqEncoder.rs"]
+            mod fastq_encoder;
+            #[path = "FastqReader.rs"]
+            mod fastq_reader;
+            #[path = "FastqRecord.rs"]
+            mod fastq_record;
+            #[path = "FastqWriter.rs"]
+            mod fastq_writer;
+            #[path = "FastqWriterFactory.rs"]
+            mod fastq_writer_factory;
+
+            pub use async_fastq_writer::AsyncFastqWriter;
+            pub use basic_fastq_writer::BasicFastqWriter;
+            pub use fastq_constants::{FastqConstants, FastqExtensions};
+            pub use fastq_encoder::FastqEncoder;
+            pub use fastq_reader::FastqReader;
+            pub use fastq_record::FastqRecord;
+            pub use fastq_writer::FastqWriter;
+            pub use fastq_writer_factory::FastqWriterFactory;
+        }
+
         pub mod metrics {
             #[path = "Header.rs"]
             mod header;
@@ -738,10 +854,18 @@ pub mod htsjdk {
         }
 
         pub mod util {
+            #[path = "AbstractAsyncWriter.rs"]
+            mod abstract_async_writer;
             #[path = "AbstractIterator.rs"]
             mod abstract_iterator;
+            #[path = "AbstractLocusInfo.rs"]
+            mod abstract_locus_info;
+            #[path = "AbstractRecordAndOffset.rs"]
+            mod abstract_record_and_offset;
             #[path = "AsciiWriter.rs"]
             mod ascii_writer;
+            #[path = "AsyncBufferedIterator.rs"]
+            mod async_buffered_iterator;
             #[path = "BinaryCodec.rs"]
             mod binary_codec;
             #[path = "BlockCompressedFilePointerUtil.rs"]
@@ -756,6 +880,8 @@ pub mod htsjdk {
             mod block_gunzipper;
             #[path = "BufferedLineReader.rs"]
             mod buffered_line_reader;
+            #[path = "CigarUtil.rs"]
+            mod cigar_util;
             #[path = "CloseableIterator.rs"]
             mod closeable_iterator;
             #[path = "CodeUtil.rs"]
@@ -772,6 +898,10 @@ pub mod htsjdk {
             mod date_parser;
             #[path = "DelegatingIterator.rs"]
             mod delegating_iterator;
+            #[path = "DiskBackedQueue.rs"]
+            mod disk_backed_queue;
+            #[path = "EdgingRecordAndOffset.rs"]
+            mod edging_record_and_offset;
             #[path = "FastLineReader.rs"]
             mod fast_line_reader;
             #[path = "FastqQualityFormat.rs"]
@@ -784,6 +914,8 @@ pub mod htsjdk {
             mod format_util;
             #[path = "GZIIndex.rs"]
             mod gzi_index;
+            #[path = "GzipCodec.rs"]
+            mod gzip_codec;
             #[path = "Interval.rs"]
             mod interval;
             #[path = "IntervalCoordinateComparator.rs"]
@@ -816,6 +948,8 @@ pub mod htsjdk {
             mod locus_comparator;
             #[path = "LocusImpl.rs"]
             mod locus_impl;
+            #[path = "Log.rs"]
+            mod log;
             #[path = "Md5CalculatingInputStream.rs"]
             mod md5_calculating_input_stream;
             #[path = "Md5CalculatingOutputStream.rs"]
@@ -832,6 +966,8 @@ pub mod htsjdk {
             mod peekable_iterator;
             #[path = "PositionalOutputStream.rs"]
             mod positional_output_stream;
+            #[path = "ProgressLoggerInterface.rs"]
+            mod progress_logger_interface;
             #[path = "QualityUtil.rs"]
             mod quality_util;
             #[path = "ReferenceSequenceMask.rs"]
@@ -850,8 +986,12 @@ pub mod htsjdk {
             mod sam_constants;
             #[path = "SAMRecordPrefetchingIterator.rs"]
             mod sam_record_prefetching_iterator;
+            #[path = "SamRecordTrackingBuffer.rs"]
+            mod sam_record_tracking_buffer;
             #[path = "SamRecordWithOrdinal.rs"]
             mod sam_record_with_ordinal;
+            #[path = "SequenceUtil.rs"]
+            mod sequence_util;
             #[path = "SolexaQualityConverter.rs"]
             mod solexa_quality_converter;
             #[path = "SortingCollection.rs"]
@@ -875,8 +1015,12 @@ pub mod htsjdk {
             #[path = "WholeGenomeReferenceSequenceMask.rs"]
             mod whole_genome_reference_sequence_mask;
 
+            pub use abstract_async_writer::{AbstractAsyncWriter, AsyncWriterSink};
             pub use abstract_iterator::AbstractIterator;
+            pub use abstract_locus_info::AbstractLocusInfo;
+            pub use abstract_record_and_offset::{AbstractRecordAndOffset, AlignmentType};
             pub use ascii_writer::AsciiWriter;
+            pub use async_buffered_iterator::AsyncBufferedIterator;
             pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;
             pub use block_compressed_input_stream::{
@@ -888,6 +1032,7 @@ pub mod htsjdk {
             #[allow(unused_imports)]
             pub(crate) use buffered_line_reader::decode_utf8;
             pub use buffered_line_reader::BufferedLineReader;
+            pub use cigar_util::CigarUtil;
             pub use closeable_iterator::{CloseableIterator, IteratorError, IteratorStream};
             pub use code_util::CodeUtil;
             pub use comparable_tuple::{ComparableTuple, JavaComparable};
@@ -896,12 +1041,17 @@ pub mod htsjdk {
             pub use custom_gzip_output_stream::CustomGzipOutputStream;
             pub use date_parser::{DateParser, InvalidDateException};
             pub use delegating_iterator::DelegatingIterator;
+            pub use disk_backed_queue::DiskBackedQueue;
+            pub use edging_record_and_offset::{EdgingRecordAndOffset, EdgingRecordType};
             pub use fast_line_reader::FastLineReader;
             pub use fastq_quality_format::FastqQualityFormat;
             pub use file_append_stream_lru_cache::FileAppendStreamLRUCache;
             pub use file_extensions::FileExtensions;
             pub use format_util::{FormatType, FormatUtil, FormatValue};
+            #[allow(unused_imports)]
+            pub(crate) use gzi_index::file_uri;
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
+            pub use gzip_codec::{GzipCodec, GzipFormat};
             pub use interval::Interval;
             pub use interval_coordinate_comparator::IntervalCoordinateComparator;
             pub use interval_tree::{
@@ -922,6 +1072,7 @@ pub mod htsjdk {
             pub use locus::Locus;
             pub use locus_comparator::LocusComparator;
             pub use locus_impl::LocusImpl;
+            pub use log::{Log, LogLevel, LogPart, LogStream};
             pub use md5_calculating_input_stream::Md5CalculatingInputStream;
             pub use md5_calculating_output_stream::Md5CalculatingOutputStream;
             pub use merging_iterator::{MergingIterator, MergingIteratorError};
@@ -930,6 +1081,7 @@ pub mod htsjdk {
             pub use peek_iterator::PeekIterator;
             pub use peekable_iterator::PeekableIterator;
             pub use positional_output_stream::PositionalOutputStream;
+            pub use progress_logger_interface::ProgressLoggerInterface;
             pub use quality_util::{QualityRecord, QualityUtil};
             pub use reference_sequence_mask::ReferenceSequenceMask;
             pub use resource_limited_map::ResourceLimitedMap;
@@ -941,7 +1093,11 @@ pub mod htsjdk {
             pub use sam_record_prefetching_iterator::{
                 SAMRecordPrefetchError, SAMRecordPrefetchingIterator,
             };
+            pub use sam_record_tracking_buffer::SamRecordTrackingBuffer;
             pub use sam_record_with_ordinal::SamRecordWithOrdinal;
+            pub use sequence_util::{
+                SequenceListsDifferException, SequenceUtil, SequenceUtilError,
+            };
             pub use solexa_quality_converter::SolexaQualityConverter;
             pub use sorting_collection::{
                 SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
@@ -961,9 +1117,15 @@ pub mod htsjdk {
                 mod deflater_factory;
                 #[path = "InflaterFactory.rs"]
                 mod inflater_factory;
+                #[path = "LibdeflateDeflater.rs"]
+                mod libdeflate_deflater;
+                #[path = "LibdeflateInflater.rs"]
+                mod libdeflate_inflater;
 
                 pub use deflater_factory::DeflaterFactory;
                 pub use inflater_factory::InflaterFactory;
+                pub use libdeflate_deflater::LibdeflateDeflater;
+                pub use libdeflate_inflater::LibdeflateInflater;
             }
         }
     }
