@@ -105,10 +105,14 @@ pub mod htsjdk {
         mod sam_exception;
         #[path = "SAMFileSpan.rs"]
         mod sam_file_span;
+        #[path = "SamFiles.rs"]
+        mod sam_files;
         #[path = "SAMFlag.rs"]
         mod sam_flag;
         #[path = "SAMFormatException.rs"]
         mod sam_format_exception;
+        #[path = "SamStreams.rs"]
+        mod sam_streams;
         #[path = "SAMTag.rs"]
         mod sam_tag;
         #[path = "SAMTagUtil.rs"]
@@ -153,8 +157,10 @@ pub mod htsjdk {
         pub use reserved_tag_constants::ReservedTagConstants;
         pub use sam_exception::SAMException;
         pub use sam_file_span::SAMFileSpan;
+        pub use sam_files::SamFiles;
         pub use sam_flag::SAMFlag;
         pub use sam_format_exception::SAMFormatException;
+        pub use sam_streams::SamStreams;
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
         pub use sam_validation_error::{
@@ -168,10 +174,23 @@ pub mod htsjdk {
         pub use validation_stringency::ValidationStringency;
 
         pub mod cram {
+            #[path = "BAIEntry.rs"]
+            mod bai_entry;
+            #[path = "CRAIEntry.rs"]
+            mod crai_entry;
             #[path = "CRAMException.rs"]
             mod cram_exception;
 
+            pub use bai_entry::BAIEntry;
+            pub use crai_entry::CRAIEntry;
             pub use cram_exception::CRAMException;
+
+            pub mod build {
+                #[path = "Utils.rs"]
+                mod utils;
+
+                pub use utils::Utils;
+            }
 
             pub mod common {
                 #[path = "CRAMVersion.rs"]
@@ -184,6 +203,94 @@ pub mod htsjdk {
                 pub use cram_version::{CRAMVersion, CRAMVersionError};
                 pub use cram_versions::CramVersions;
                 pub use mutable_int::MutableInt;
+            }
+
+            pub mod compression {
+                #[path = "CompressionUtils.rs"]
+                mod compression_utils;
+
+                pub use compression_utils::CompressionUtils;
+
+                pub mod fqzcomp {
+                    #[path = "FQZGlobalFlags.rs"]
+                    mod fqz_global_flags;
+                    #[path = "FQZModels.rs"]
+                    mod fqz_models;
+                    #[path = "FQZParam.rs"]
+                    mod fqz_param;
+                    #[path = "FQZParams.rs"]
+                    mod fqz_params;
+                    #[path = "FQZState.rs"]
+                    mod fqz_state;
+                    #[path = "FQZUtils.rs"]
+                    mod fqz_utils;
+
+                    pub use fqz_global_flags::FQZGlobalFlags;
+                    pub use fqz_models::FQZModels;
+                    pub use fqz_param::FQZParam;
+                    pub use fqz_params::FQZParams;
+                    pub use fqz_state::FQZState;
+                    pub use fqz_utils::FQZUtils;
+                }
+
+                pub mod range {
+                    #[path = "ByteModel.rs"]
+                    mod byte_model;
+                    #[path = "Constants.rs"]
+                    mod constants;
+                    #[path = "RangeCoder.rs"]
+                    mod range_coder;
+                    #[path = "RangeParams.rs"]
+                    mod range_params;
+
+                    pub use byte_model::ByteModel;
+                    pub use constants::Constants;
+                    pub use range_coder::RangeCoder;
+                    pub use range_params::{RangeOrder, RangeParams};
+                }
+
+                pub mod rans {
+                    #[path = "Constants.rs"]
+                    mod constants;
+                    #[path = "RANS4x8Decode.rs"]
+                    mod rans4x8_decode;
+                    #[path = "RANS4x8Encode.rs"]
+                    mod rans4x8_encode;
+                    #[path = "RANS4x8Params.rs"]
+                    mod rans4x8_params;
+                    #[path = "RANSDecode.rs"]
+                    mod rans_decode;
+                    #[path = "RANSDecodingSymbol.rs"]
+                    mod rans_decoding_symbol;
+                    #[path = "RANSEncode.rs"]
+                    mod rans_encode;
+                    #[path = "RANSEncodingSymbol.rs"]
+                    mod rans_encoding_symbol;
+                    #[path = "RANSNx16Decode.rs"]
+                    mod rans_nx16_decode;
+                    #[path = "RANSNx16Encode.rs"]
+                    mod rans_nx16_encode;
+                    #[path = "RANSNx16Params.rs"]
+                    mod rans_nx16_params;
+                    #[path = "RANSParams.rs"]
+                    mod rans_params;
+                    #[path = "Utils.rs"]
+                    mod utils;
+
+                    pub use constants::Constants;
+                    pub use rans4x8_decode::RANS4x8Decode;
+                    pub use rans4x8_encode::RANS4x8Encode;
+                    pub use rans4x8_params::RANS4x8Params;
+                    pub use rans_decode::RANSDecode;
+                    pub use rans_decoding_symbol::RANSDecodingSymbol;
+                    pub use rans_encode::RANSEncode;
+                    pub use rans_encoding_symbol::RANSEncodingSymbol;
+                    pub use rans_nx16_decode::RANSNx16Decode;
+                    pub use rans_nx16_encode::RANSNx16Encode;
+                    pub use rans_nx16_params::RANSNx16Params;
+                    pub use rans_params::{RANSOrder, RANSParams};
+                    pub use utils::Utils;
+                }
             }
 
             pub mod io {
@@ -232,17 +339,48 @@ pub mod htsjdk {
                 pub use ltf8::LTF8;
             }
 
+            pub mod r#ref {
+                #[path = "ReferenceContext.rs"]
+                mod reference_context;
+                #[path = "ReferenceContextType.rs"]
+                mod reference_context_type;
+
+                pub use reference_context::ReferenceContext;
+                pub use reference_context_type::ReferenceContextType;
+            }
+
             pub mod structure {
+                #[path = "AlignmentContext.rs"]
+                mod alignment_context;
+                #[path = "AlignmentSpan.rs"]
+                mod alignment_span;
+                #[path = "CompressorDescriptor.rs"]
+                mod compressor_descriptor;
+                #[path = "ContainerHeader.rs"]
+                mod container_header;
+                #[path = "CramHeader.rs"]
+                mod cram_header;
                 #[path = "DataSeries.rs"]
                 mod data_series;
                 #[path = "DataSeriesType.rs"]
                 mod data_series_type;
+                #[path = "EncodingDescriptor.rs"]
+                mod encoding_descriptor;
                 #[path = "EncodingID.rs"]
                 mod encoding_id;
+                #[path = "TagKeyCache.rs"]
+                mod tag_key_cache;
 
+                pub use alignment_context::AlignmentContext;
+                pub use alignment_span::AlignmentSpan;
+                pub use compressor_descriptor::CompressorDescriptor;
+                pub use container_header::ContainerHeader;
+                pub use cram_header::CramHeader;
                 pub use data_series::DataSeries;
                 pub use data_series_type::DataSeriesType;
+                pub use encoding_descriptor::EncodingDescriptor;
                 pub use encoding_id::EncodingID;
+                pub use tag_key_cache::{TagKeyCache, TagKeyInfo};
 
                 pub mod block {
                     #[path = "BlockCompressionMethod.rs"]
@@ -254,6 +392,19 @@ pub mod htsjdk {
                     pub use block_content_type::BlockContentType;
                 }
             }
+        }
+
+        pub mod metrics {
+            #[path = "Header.rs"]
+            mod header;
+            #[path = "StringHeader.rs"]
+            mod string_header;
+            #[path = "VersionHeader.rs"]
+            mod version_header;
+
+            pub use header::Header;
+            pub use string_header::StringHeader;
+            pub use version_header::VersionHeader;
         }
 
         pub mod reference {
@@ -321,12 +472,18 @@ pub mod htsjdk {
             mod comparable_tuple;
             #[path = "CoordMath.rs"]
             mod coord_math;
+            #[path = "CoordSpanInputSteam.rs"]
+            mod coord_span_input_steam;
+            #[path = "CustomGzipOutputStream.rs"]
+            mod custom_gzip_output_stream;
             #[path = "DelegatingIterator.rs"]
             mod delegating_iterator;
             #[path = "FastLineReader.rs"]
             mod fast_line_reader;
             #[path = "FastqQualityFormat.rs"]
             mod fastq_quality_format;
+            #[path = "FileAppendStreamLRUCache.rs"]
+            mod file_append_stream_lru_cache;
             #[path = "FileExtensions.rs"]
             mod file_extensions;
             #[path = "GZIIndex.rs"]
@@ -357,6 +514,10 @@ pub mod htsjdk {
             mod locus_comparator;
             #[path = "LocusImpl.rs"]
             mod locus_impl;
+            #[path = "Md5CalculatingInputStream.rs"]
+            mod md5_calculating_input_stream;
+            #[path = "Md5CalculatingOutputStream.rs"]
+            mod md5_calculating_output_stream;
             #[path = "Murmur3.rs"]
             mod murmur3;
             #[path = "OverlapDetector.rs"]
@@ -381,10 +542,18 @@ pub mod htsjdk {
             mod sam_constants;
             #[path = "SolexaQualityConverter.rs"]
             mod solexa_quality_converter;
+            #[path = "SortingCollection.rs"]
+            mod sorting_collection;
+            #[path = "SortingLongCollection.rs"]
+            mod sorting_long_collection;
+            #[path = "StopWatch.rs"]
+            mod stop_watch;
             #[path = "StringLineReader.rs"]
             mod string_line_reader;
             #[path = "StringUtil.rs"]
             mod string_util;
+            #[path = "TempStreamFactory.rs"]
+            mod temp_stream_factory;
             #[path = "TerminatorlessBlockCompressedOutputStream.rs"]
             mod terminatorless_block_compressed_output_stream;
             #[path = "Tuple.rs"]
@@ -405,9 +574,12 @@ pub mod htsjdk {
             pub use code_util::CodeUtil;
             pub use comparable_tuple::{ComparableTuple, JavaComparable};
             pub use coord_math::CoordMath;
+            pub use coord_span_input_steam::CoordSpanInputSteam;
+            pub use custom_gzip_output_stream::CustomGzipOutputStream;
             pub use delegating_iterator::DelegatingIterator;
             pub use fast_line_reader::FastLineReader;
             pub use fastq_quality_format::FastqQualityFormat;
+            pub use file_append_stream_lru_cache::FileAppendStreamLRUCache;
             pub use file_extensions::FileExtensions;
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use interval::Interval;
@@ -427,6 +599,8 @@ pub mod htsjdk {
             pub use locus::Locus;
             pub use locus_comparator::LocusComparator;
             pub use locus_impl::LocusImpl;
+            pub use md5_calculating_input_stream::Md5CalculatingInputStream;
+            pub use md5_calculating_output_stream::Md5CalculatingOutputStream;
             pub use murmur3::Murmur3;
             pub use overlap_detector::OverlapDetector;
             pub use peek_iterator::PeekIterator;
@@ -439,8 +613,14 @@ pub mod htsjdk {
             pub use runtime_script_exception::RuntimeScriptException;
             pub use sam_constants::SamConstants;
             pub use solexa_quality_converter::SolexaQualityConverter;
+            pub use sorting_collection::{
+                SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
+            };
+            pub use sorting_long_collection::SortingLongCollection;
+            pub use stop_watch::StopWatch;
             pub use string_line_reader::StringLineReader;
             pub use string_util::StringUtil;
+            pub use temp_stream_factory::TempStreamFactory;
             pub use terminatorless_block_compressed_output_stream::TerminatorlessBlockCompressedOutputStream;
             pub use tuple::{Tuple, TupleElement};
 

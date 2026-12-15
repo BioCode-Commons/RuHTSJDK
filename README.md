@@ -4,7 +4,10 @@ RuHTSJDK is an incremental Rust port of [HTSJDK 5.0.0](https://github.com/samtoo
 
 ## Available components
 
-The first three source batches include coordinate arithmetic and interval queries, SAM flags and tags, BGZF virtual pointers, in-memory index ranges, Tribble feature types, line I/O, quality conversions, hashing and iterators. Additional components include local seekable streams, binary and little-endian I/O, CRAM integer encodings, interval trees, reference index parsing, and format version types. The third batch adds CIGAR validation and codecs, BGZF I/O, GZI and SBI indexes, index buffers, CRAM bit and CRC streams, data series identifiers and Tribble text readers. Whole-file BAM, CRAM and VCF support is still in development.
+The first three source batches include coordinate arithmetic and interval queries, SAM flags and tags, BGZF virtual pointers, in-memory index ranges, Tribble feature types, line I/O, quality conversions, hashing and iterators. Additional components include local seekable streams, binary and little-endian I/O, CRAM integer encodings, interval trees, reference index parsing, and format version types. The third batch adds CIGAR validation and codecs, BGZF I/O, GZI and SBI indexes, index buffers, CRAM bit and CRC streams, data series identifiers and Tribble text readers.
+The fourth batch adds CRAM container headers, reference contexts, BAI and CRAI entries, rANS 4x8 and Nx16 codecs, range coding primitives and FQZComp parameter and model types. It also adds SAM stream and index detection, MD5 streams, temporary sorting, file append caching, coordinate-span input, custom gzip output, metrics headers and a stopwatch. Whole-file BAM, CRAM and VCF support is still in development.
+
+Temporary sort files use the uncompressed stream format. They are private to the running sort. Compressed streams are compared after decoding, including byte order, length and content. The MD5 stream wrappers implement file checksums for compatibility.
 
 The local seekable streams implement read-only access. The reference index reader handles uncompressed five-column FAI files. Rust borrows keep caller-owned streams open. Use owned stream values to transfer responsibility for closing them. Interval trees traverse keys by start and end position. Overlap detectors return sets. Code that needs a particular order for unordered values should sort them explicitly.
 
@@ -12,7 +15,7 @@ Text helpers count Java string offsets in UTF-16 units. Use `wordWrapUtf16` or `
 
 The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes a separate candidate API.
 
-The library uses Rust 2021, flate2 with its zlib-rs backend, and crc32fast. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
+The library uses Rust 2021, flate2 with its zlib-rs backend, crc32fast and RustCrypto md-5. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
 
 ```rust
 use ruhtsjdk::htsjdk::samtools::util::{Interval, Locatable};
@@ -43,6 +46,10 @@ The native CIGAR hash uses stable operator ordinals. For a hash from a particula
 
 ## Integration policy
 
-The port uses a separate, pinned upstream process for differential validation on real inputs. Verification compares outcomes and checks wall time and peak memory. Differences affecting downstream use block acceptance. Test harnesses, input data, measurement logs and reports stay outside the repository. Production changes land in batches of 50 accepted upstream source files, followed by a final remainder. Documentation can be published independently.
+The port uses a separate, pinned upstream process for differential validation on real inputs. Each new or changed feature must pass the ordinary workload and a 10x workload before release. Both use eight servers with different inputs and three alternating Java/Rust pairs per server. Each pair must agree on decoded results, record order, numerical values, error behavior and applicable index lookups. A measured run includes process startup. Record the median elapsed time and the highest peak RSS across the three runs on each server.
+
+For repeated workloads, run the same operations ten times in one process and check every pass against the ordinary output. Label these results as repeated work. For data scaling, select a continuous sequence of complete input blocks with approximately ten times as many decoded bytes, and report the input size separately. Keep index scans below the compatibility limit unless specifically validating the 64-bit extension.
+
+Differences affecting downstream use block acceptance. Test harnesses, input data, measurement logs and reports stay outside the repository. Production changes land in batches of 50 accepted upstream source files, followed by a final remainder. Documentation can be published independently.
 
 See [source and licensing notices](NOTICE.md) for upstream attribution.

@@ -10,5 +10,6 @@ description = "Incremental native Rust port of HTSJDK for RuGATK and RuPicard"
 path = "src/main/rust/lib.rs"
 
 [dependencies]
+md-5 = "0.10.6"
 crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
