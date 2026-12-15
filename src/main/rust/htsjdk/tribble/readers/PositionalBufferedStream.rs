@@ -81,6 +81,48 @@ impl<R: Read> PositionalBufferedStream<R> {
         Ok(())
     }
 
+    /// Consume one byte-oriented line in buffered spans. Each byte maps to
+    /// the Java character of the same value, even in a valid UTF-8 sequence.
+    pub(super) fn read_ascii_line(&mut self, length: &mut i32) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        loop {
+            self.refill()?;
+            if self.eof {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                *length = 0;
+                return Ok(Some(line));
+            }
+            let available = &self.buffer[self.next..self.end];
+            let n = available
+                .iter()
+                .position(|&b| matches!(b, 10 | 13))
+                .unwrap_or(available.len());
+            let data = &available[..n];
+            // Extend the common ASCII path in one operation. On non-ASCII
+            // input, decoding UTF-8 would combine successive input bytes.
+            if data.is_ascii() {
+                line.push_str(std::str::from_utf8(data).expect("ASCII is valid UTF-8"));
+            } else {
+                line.extend(data.iter().copied().map(char::from));
+            }
+            let terminator = available.get(n).copied();
+            let consumed = n + usize::from(terminator.is_some());
+            self.next += consumed;
+            self.position = self.position.wrapping_add(consumed as i64);
+            if let Some(last) = terminator {
+                if last == 13 && self.peek()? == 10 {
+                    self.read()?;
+                    *length = 2;
+                } else {
+                    *length = 1;
+                }
+                return Ok(Some(line));
+            }
+        }
+    }
+
     pub fn getPosition(&self) -> i64 {
         self.position
     }

@@ -120,27 +120,7 @@ fn read_line<R: Read>(
     stream: &mut PositionalBufferedStream<R>,
     length: &mut i32,
 ) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    loop {
-        match stream.read()? {
-            -1 if line.is_empty() => return Ok(None),
-            -1 => {
-                *length = 0;
-                break;
-            }
-            13 if stream.peek()? == 10 => {
-                stream.read()?;
-                *length = 2;
-                break;
-            }
-            10 | 13 => {
-                *length = 1;
-                break;
-            }
-            byte => line.push(char::from(byte as u8)),
-        }
-    }
-    Ok(Some(line))
+    stream.read_ascii_line(length)
 }
 
 impl<R: Read> LineReader for AsciiLineReader<R> {

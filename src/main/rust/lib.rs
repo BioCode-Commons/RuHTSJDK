@@ -81,8 +81,14 @@ pub mod htsjdk {
         mod cigar_element;
         #[path = "CigarOperator.rs"]
         mod cigar_operator;
+        #[path = "ComparableSamRecordIterator.rs"]
+        mod comparable_sam_record_iterator;
         #[path = "CompressedIndexFileBuffer.rs"]
         mod compressed_index_file_buffer;
+        #[path = "DuplicateScoringStrategy.rs"]
+        mod duplicate_scoring_strategy;
+        #[path = "DuplicateSet.rs"]
+        mod duplicate_set;
         #[path = "FileTruncatedException.rs"]
         mod file_truncated_exception;
         #[path = "GenomicIndexUtil.rs"]
@@ -99,6 +105,8 @@ pub mod htsjdk {
         mod linear_index;
         #[path = "MemoryMappedFileBuffer.rs"]
         mod memory_mapped_file_buffer;
+        #[path = "NotPrimarySkippingIterator.rs"]
+        mod not_primary_skipping_iterator;
         #[path = "QueryInterval.rs"]
         mod query_interval;
         #[path = "RandomAccessFileBuffer.rs"]
@@ -111,26 +119,60 @@ pub mod htsjdk {
         mod sam_binary_tag_and_value;
         #[path = "SAMException.rs"]
         mod sam_exception;
+        #[path = "SAMFileHeader.rs"]
+        mod sam_file_header;
+        #[path = "SAMFileSource.rs"]
+        mod sam_file_source;
         #[path = "SAMFileSpan.rs"]
         mod sam_file_span;
         #[path = "SamFiles.rs"]
         mod sam_files;
         #[path = "SAMFlag.rs"]
         mod sam_flag;
+        #[path = "SamFlagField.rs"]
+        mod sam_flag_field;
         #[path = "SAMFormatException.rs"]
         mod sam_format_exception;
         #[path = "SAMHeaderRecordComparator.rs"]
         mod sam_header_record_comparator;
+        #[path = "SAMLineParser.rs"]
+        mod sam_line_parser;
+        #[path = "SamPairUtil.rs"]
+        mod sam_pair_util;
         #[path = "SAMProgramRecord.rs"]
         mod sam_program_record;
+        #[path = "SAMReadGroupRecord.rs"]
+        mod sam_read_group_record;
+        #[path = "SAMRecord.rs"]
+        mod sam_record;
+        #[path = "SAMRecordComparator.rs"]
+        mod sam_record_comparator;
+        #[path = "SAMRecordCoordinateComparator.rs"]
+        mod sam_record_coordinate_comparator;
+        #[path = "SAMRecordDuplicateComparator.rs"]
+        mod sam_record_duplicate_comparator;
+        #[path = "SAMRecordIterator.rs"]
+        mod sam_record_iterator;
+        #[path = "SAMRecordQueryHashComparator.rs"]
+        mod sam_record_query_hash_comparator;
+        #[path = "SAMRecordQueryNameComparator.rs"]
+        mod sam_record_query_name_comparator;
+        #[path = "SAMSequenceDictionary.rs"]
+        mod sam_sequence_dictionary;
+        #[path = "SAMSequenceDictionaryCodec.rs"]
+        mod sam_sequence_dictionary_codec;
         #[path = "SAMSequenceRecord.rs"]
         mod sam_sequence_record;
+        #[path = "SAMSortOrderChecker.rs"]
+        mod sam_sort_order_checker;
         #[path = "SamStreams.rs"]
         mod sam_streams;
         #[path = "SAMTag.rs"]
         mod sam_tag;
         #[path = "SAMTagUtil.rs"]
         mod sam_tag_util;
+        #[path = "SAMTextHeaderCodec.rs"]
+        mod sam_text_header_codec;
         #[path = "SAMValidationError.rs"]
         mod sam_validation_error;
         #[path = "SBIIndex.rs"]
@@ -139,12 +181,18 @@ pub mod htsjdk {
         mod sbi_index_merger;
         #[path = "SBIIndexWriter.rs"]
         mod sbi_index_writer;
+        #[path = "SecondaryAlignmentSkippingIterator.rs"]
+        mod secondary_alignment_skipping_iterator;
+        #[path = "SecondaryOrSupplementarySkippingIterator.rs"]
+        mod secondary_or_supplementary_skipping_iterator;
         #[path = "SQTagUtil.rs"]
         mod sq_tag_util;
         #[path = "TagValueAndUnsignedArrayFlag.rs"]
         mod tag_value_and_unsigned_array_flag;
         #[path = "TextCigarCodec.rs"]
         mod text_cigar_codec;
+        #[path = "TextTagCodec.rs"]
+        mod text_tag_codec;
         #[path = "ValidationStringency.rs"]
         mod validation_stringency;
 
@@ -163,7 +211,10 @@ pub mod htsjdk {
         pub use cigar::Cigar;
         pub use cigar_element::CigarElement;
         pub use cigar_operator::CigarOperator;
+        pub use comparable_sam_record_iterator::ComparableSamRecordIterator;
         pub use compressed_index_file_buffer::CompressedIndexFileBuffer;
+        pub use duplicate_scoring_strategy::{DuplicateScoringStrategy, ScoringStrategy};
+        pub use duplicate_set::DuplicateSet;
         pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
         pub use index_file_buffer::IndexFileBuffer;
@@ -172,22 +223,43 @@ pub mod htsjdk {
         pub use index_stream_buffer::IndexStreamBuffer;
         pub use linear_index::LinearIndex;
         pub use memory_mapped_file_buffer::MemoryMappedFileBuffer;
+        pub use not_primary_skipping_iterator::NotPrimarySkippingIterator;
         pub use query_interval::QueryInterval;
         pub use random_access_file_buffer::RandomAccessFileBuffer;
         pub use reserved_tag_constants::ReservedTagConstants;
         pub use sam_binary_tag_and_unsigned_array_value::SAMBinaryTagAndUnsignedArrayValue;
         pub use sam_binary_tag_and_value::{SAMBinaryTagAndValue, SAMTagArray, SAMTagValue};
         pub use sam_exception::SAMException;
+        pub use sam_file_header::{GroupOrder, PgIdGenerator, SAMFileHeader, SortOrder};
+        pub use sam_file_source::SAMFileSource;
         pub use sam_file_span::SAMFileSpan;
         pub use sam_files::SamFiles;
         pub use sam_flag::SAMFlag;
+        pub use sam_flag_field::{SamFlagField, SamFlagFieldError};
         pub use sam_format_exception::SAMFormatException;
         pub use sam_header_record_comparator::SAMHeaderRecordComparator;
+        pub use sam_line_parser::{SAMLineError, SAMLineParser};
+        pub use sam_pair_util::{PairOrientation, SamPairError, SamPairUtil, SetMateInfoIterator};
         pub use sam_program_record::SAMProgramRecord;
+        pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
+        pub use sam_record::{
+            SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBufferMut,
+            SAMRecordError, SAMTagAndValue,
+        };
+        pub use sam_record_comparator::SAMRecordComparator;
+        pub use sam_record_coordinate_comparator::SAMRecordCoordinateComparator;
+        pub use sam_record_duplicate_comparator::SAMRecordDuplicateComparator;
+        pub use sam_record_iterator::{AssertingIterator, SAMRecordIterator};
+        pub use sam_record_query_hash_comparator::SAMRecordQueryHashComparator;
+        pub use sam_record_query_name_comparator::SAMRecordQueryNameComparator;
+        pub use sam_sequence_dictionary::SAMSequenceDictionary;
+        pub use sam_sequence_dictionary_codec::SAMSequenceDictionaryCodec;
         pub use sam_sequence_record::SAMSequenceRecord;
+        pub use sam_sort_order_checker::SAMSortOrderChecker;
         pub use sam_streams::SamStreams;
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
+        pub use sam_text_header_codec::{SAMHeaderError, SAMTextHeaderCodec};
         pub use sam_validation_error::{
             SAMValidationError, Severity as SAMValidationErrorSeverity,
             Type as SAMValidationErrorType,
@@ -195,9 +267,12 @@ pub mod htsjdk {
         pub use sbi_index::{SBIIndex, SBIIndexHeader};
         pub use sbi_index_merger::SBIIndexMerger;
         pub use sbi_index_writer::SBIIndexWriter;
+        pub use secondary_alignment_skipping_iterator::SecondaryAlignmentSkippingIterator;
+        pub use secondary_or_supplementary_skipping_iterator::SecondaryOrSupplementarySkippingIterator;
         pub use sq_tag_util::{SQBase, SQTagUtil};
         pub use tag_value_and_unsigned_array_flag::TagValueAndUnsignedArrayFlag;
         pub use text_cigar_codec::TextCigarCodec;
+        pub use text_tag_codec::{DecodedTag, TextTagCodec};
         pub use validation_stringency::ValidationStringency;
 
         pub mod cram {
@@ -462,6 +537,49 @@ pub mod htsjdk {
                     pub use external_long_codec::ExternalLongCodec;
                     pub use external_long_encoding::ExternalLongEncoding;
                 }
+
+                pub mod readfeatures {
+                    #[path = "BaseQualityScore.rs"]
+                    mod base_quality_score;
+                    #[path = "Bases.rs"]
+                    mod bases;
+                    #[path = "Deletion.rs"]
+                    mod deletion;
+                    #[path = "HardClip.rs"]
+                    mod hard_clip;
+                    #[path = "InsertBase.rs"]
+                    mod insert_base;
+                    #[path = "Insertion.rs"]
+                    mod insertion;
+                    #[path = "Padding.rs"]
+                    mod padding;
+                    #[path = "ReadBase.rs"]
+                    mod read_base;
+                    #[path = "ReadFeature.rs"]
+                    mod read_feature;
+                    #[path = "RefSkip.rs"]
+                    mod ref_skip;
+                    #[path = "Scores.rs"]
+                    mod scores;
+                    #[path = "SoftClip.rs"]
+                    mod soft_clip;
+                    #[path = "Substitution.rs"]
+                    mod substitution;
+
+                    pub use base_quality_score::BaseQualityScore;
+                    pub use bases::Bases;
+                    pub use deletion::Deletion;
+                    pub use hard_clip::HardClip;
+                    pub use insert_base::InsertBase;
+                    pub use insertion::Insertion;
+                    pub use padding::Padding;
+                    pub use read_base::ReadBase;
+                    pub use read_feature::ReadFeature;
+                    pub use ref_skip::RefSkip;
+                    pub use scores::Scores;
+                    pub use soft_clip::SoftClip;
+                    pub use substitution::Substitution;
+                }
             }
 
             pub mod io {
@@ -539,6 +657,8 @@ pub mod htsjdk {
                 mod encoding_descriptor;
                 #[path = "EncodingID.rs"]
                 mod encoding_id;
+                #[path = "ReadTag.rs"]
+                mod read_tag;
                 #[path = "TagKeyCache.rs"]
                 mod tag_key_cache;
 
@@ -551,6 +671,7 @@ pub mod htsjdk {
                 pub use data_series_type::DataSeriesType;
                 pub use encoding_descriptor::EncodingDescriptor;
                 pub use encoding_id::EncodingID;
+                pub use read_tag::{ReadTag, ReadTagError};
                 pub use tag_key_cache::{TagKeyCache, TagKeyInfo};
 
                 pub mod block {
@@ -647,6 +768,8 @@ pub mod htsjdk {
             mod coord_span_input_steam;
             #[path = "CustomGzipOutputStream.rs"]
             mod custom_gzip_output_stream;
+            #[path = "DateParser.rs"]
+            mod date_parser;
             #[path = "DelegatingIterator.rs"]
             mod delegating_iterator;
             #[path = "FastLineReader.rs"]
@@ -657,14 +780,20 @@ pub mod htsjdk {
             mod file_append_stream_lru_cache;
             #[path = "FileExtensions.rs"]
             mod file_extensions;
+            #[path = "FormatUtil.rs"]
+            mod format_util;
             #[path = "GZIIndex.rs"]
             mod gzi_index;
             #[path = "Interval.rs"]
             mod interval;
+            #[path = "IntervalCoordinateComparator.rs"]
+            mod interval_coordinate_comparator;
             #[path = "IntervalTree.rs"]
             mod interval_tree;
             #[path = "IntervalTreeMap.rs"]
             mod interval_tree_map;
+            #[path = "Iso8601Date.rs"]
+            mod iso8601_date;
             #[path = "IterableAdapter.rs"]
             mod iterable_adapter;
             #[path = "IterableOnceIterator.rs"]
@@ -675,6 +804,8 @@ pub mod htsjdk {
             mod lazy;
             #[path = "LineReader.rs"]
             mod line_reader;
+            #[path = "ListMap.rs"]
+            mod list_map;
             #[path = "Locatable.rs"]
             mod locatable;
             #[path = "LocationAware.rs"]
@@ -689,6 +820,8 @@ pub mod htsjdk {
             mod md5_calculating_input_stream;
             #[path = "Md5CalculatingOutputStream.rs"]
             mod md5_calculating_output_stream;
+            #[path = "MergingIterator.rs"]
+            mod merging_iterator;
             #[path = "Murmur3.rs"]
             mod murmur3;
             #[path = "OverlapDetector.rs"]
@@ -699,6 +832,10 @@ pub mod htsjdk {
             mod peekable_iterator;
             #[path = "PositionalOutputStream.rs"]
             mod positional_output_stream;
+            #[path = "QualityUtil.rs"]
+            mod quality_util;
+            #[path = "ReferenceSequenceMask.rs"]
+            mod reference_sequence_mask;
             #[path = "ResourceLimitedMap.rs"]
             mod resource_limited_map;
             #[path = "ResourceLimitedMapFunctor.rs"]
@@ -711,6 +848,10 @@ pub mod htsjdk {
             mod runtime_script_exception;
             #[path = "SamConstants.rs"]
             mod sam_constants;
+            #[path = "SAMRecordPrefetchingIterator.rs"]
+            mod sam_record_prefetching_iterator;
+            #[path = "SamRecordWithOrdinal.rs"]
+            mod sam_record_with_ordinal;
             #[path = "SolexaQualityConverter.rs"]
             mod solexa_quality_converter;
             #[path = "SortingCollection.rs"]
@@ -727,8 +868,12 @@ pub mod htsjdk {
             mod temp_stream_factory;
             #[path = "TerminatorlessBlockCompressedOutputStream.rs"]
             mod terminatorless_block_compressed_output_stream;
+            #[path = "TrimmingUtil.rs"]
+            mod trimming_util;
             #[path = "Tuple.rs"]
             mod tuple;
+            #[path = "WholeGenomeReferenceSequenceMask.rs"]
+            mod whole_genome_reference_sequence_mask;
 
             pub use abstract_iterator::AbstractIterator;
             pub use ascii_writer::AsciiWriter;
@@ -740,6 +885,8 @@ pub mod htsjdk {
             pub use block_compressed_output_stream::{BgzfOutput, BlockCompressedOutputStream};
             pub use block_compressed_stream_constants::BlockCompressedStreamConstants;
             pub use block_gunzipper::BlockGunzipper;
+            #[allow(unused_imports)]
+            pub(crate) use buffered_line_reader::decode_utf8;
             pub use buffered_line_reader::BufferedLineReader;
             pub use closeable_iterator::{CloseableIterator, IteratorError, IteratorStream};
             pub use code_util::CodeUtil;
@@ -747,24 +894,29 @@ pub mod htsjdk {
             pub use coord_math::CoordMath;
             pub use coord_span_input_steam::CoordSpanInputSteam;
             pub use custom_gzip_output_stream::CustomGzipOutputStream;
+            pub use date_parser::{DateParser, InvalidDateException};
             pub use delegating_iterator::DelegatingIterator;
             pub use fast_line_reader::FastLineReader;
             pub use fastq_quality_format::FastqQualityFormat;
             pub use file_append_stream_lru_cache::FileAppendStreamLRUCache;
             pub use file_extensions::FileExtensions;
+            pub use format_util::{FormatType, FormatUtil, FormatValue};
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use interval::Interval;
+            pub use interval_coordinate_comparator::IntervalCoordinateComparator;
             pub use interval_tree::{
                 IntervalTree, IntervalTreeIterator, IntervalTreeNode, IntervalTreeValuesIterator,
             };
             pub use interval_tree_map::{
                 IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
             };
+            pub use iso8601_date::Iso8601Date;
             pub use iterable_adapter::IterableAdapter;
             pub use iterable_once_iterator::IterableOnceIterator;
             pub use iterables::Iterables;
             pub use lazy::{Lazy, LazyInitializer};
             pub use line_reader::LineReader;
+            pub use list_map::ListMap;
             pub use locatable::Locatable;
             pub use location_aware::LocationAware;
             pub use locus::Locus;
@@ -772,17 +924,24 @@ pub mod htsjdk {
             pub use locus_impl::LocusImpl;
             pub use md5_calculating_input_stream::Md5CalculatingInputStream;
             pub use md5_calculating_output_stream::Md5CalculatingOutputStream;
+            pub use merging_iterator::{MergingIterator, MergingIteratorError};
             pub use murmur3::Murmur3;
             pub use overlap_detector::OverlapDetector;
             pub use peek_iterator::PeekIterator;
             pub use peekable_iterator::PeekableIterator;
             pub use positional_output_stream::PositionalOutputStream;
+            pub use quality_util::{QualityRecord, QualityUtil};
+            pub use reference_sequence_mask::ReferenceSequenceMask;
             pub use resource_limited_map::ResourceLimitedMap;
             pub use resource_limited_map_functor::ResourceLimitedMapFunctor;
             pub use runtime_eof_exception::RuntimeEOFException;
             pub use runtime_io_exception::RuntimeIOException;
             pub use runtime_script_exception::RuntimeScriptException;
             pub use sam_constants::SamConstants;
+            pub use sam_record_prefetching_iterator::{
+                SAMRecordPrefetchError, SAMRecordPrefetchingIterator,
+            };
+            pub use sam_record_with_ordinal::SamRecordWithOrdinal;
             pub use solexa_quality_converter::SolexaQualityConverter;
             pub use sorting_collection::{
                 SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
@@ -793,7 +952,9 @@ pub mod htsjdk {
             pub use string_util::StringUtil;
             pub use temp_stream_factory::TempStreamFactory;
             pub use terminatorless_block_compressed_output_stream::TerminatorlessBlockCompressedOutputStream;
+            pub use trimming_util::TrimmingUtil;
             pub use tuple::{Tuple, TupleElement};
+            pub use whole_genome_reference_sequence_mask::WholeGenomeReferenceSequenceMask;
 
             pub mod zip {
                 #[path = "DeflaterFactory.rs"]

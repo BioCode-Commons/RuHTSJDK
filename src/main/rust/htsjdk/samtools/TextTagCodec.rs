@@ -1,0 +1,438 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2009 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Typed SAM text fields, including the legacy H input representation.
+//!
+//! An unsigned array uses the same fixed-width storage as a signed one.
+//! The separate flag controls widening when the tag is emitted as text.
+#![allow(non_snake_case)]
+
+use super::{
+    util::{FormatUtil, InvalidDateException, Iso8601Date, StringUtil},
+    BinaryTagCodec, SAMFormatException, SAMTagValue as Value, TagValueAndUnsignedArrayFlag,
+};
+use std::fmt::{Display, Write};
+
+/// Immutable key and value returned by decode. The flag is explicit even
+/// for scalar types so a caller can pass this directly to a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTag {
+    key: String,
+    value: TagValueAndUnsignedArrayFlag,
+}
+impl DecodedTag {
+    pub fn getKey(&self) -> &str {
+        &self.key
+    }
+    pub fn getValue(&self) -> &Value {
+        &self.value.value
+    }
+    pub fn isUnsignedArray(&self) -> bool {
+        self.value.isUnsignedArray
+    }
+    pub fn intoParts(self) -> (String, TagValueAndUnsignedArrayFlag) {
+        (self.key, self.value)
+    }
+    pub fn setValue(&mut self, _value: Value) -> Result<(), super::util::IteratorError> {
+        Err(super::util::IteratorError::UnsupportedOperationException(
+            None,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextTagCodec;
+impl TextTagCodec {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub fn encode(&self, name: &str, value: &Value) -> Result<String, String> {
+        let mut text = String::with_capacity(name.len() + 16);
+        text.push_str(name);
+        if let Some(number) = value.asInteger() {
+            BinaryTagCodec::getTagValueType(value).map_err(|e| e.to_string())?;
+            let _ = write!(text, ":i:{number}");
+            return Ok(text);
+        }
+        match value {
+            Value::String(s) => {
+                text.push_str(":Z:");
+                text.push_str(s);
+            }
+            Value::Character(c) => {
+                text.push_str(":A:");
+                text.push(
+                    char::from_u32(u32::from(*c))
+                        .ok_or("Unpaired UTF-16 code unit in character tag")?,
+                );
+            }
+            Value::Float(n) => {
+                text.push_str(":f:");
+                format_float(*n, &mut text);
+            }
+            _ => append_array(&mut text, value, false)?,
+        }
+        Ok(text)
+    }
+    /// Preserve a single Java surrogate code unit in a character tag.
+    pub fn encodeUtf16(&self, name: &str, value: &Value) -> Result<Vec<u16>, String> {
+        if let Value::Character(c) = value {
+            let mut text: Vec<_> = name.encode_utf16().collect();
+            text.extend([':' as u16, 'A' as u16, ':' as u16, *c]);
+            return Ok(text);
+        }
+        Ok(self.encode(name, value)?.encode_utf16().collect())
+    }
+    pub fn encodeUnsignedArray(&self, name: &str, array: &Value) -> Result<String, String> {
+        let mut text = name.to_owned();
+        append_array(&mut text, array, true)?;
+        Ok(text)
+    }
+    pub fn encodeUntypedTag(&self, name: &str, value: impl Display) -> String {
+        format!("{name}:{value}")
+    }
+
+    pub fn decode(&self, text: &str) -> Result<DecodedTag, SAMFormatException> {
+        let mut fields = [""; 3];
+        let n = StringUtil::splitConcatenateExcessTokens(text, &mut fields, ':')
+            .map_err(SAMFormatException::withMessage)?;
+        if n < 2 {
+            return Err(SAMFormatException::withMessage(format!(
+                "Not enough fields in tag '{text}'"
+            )));
+        }
+        let [key, kind, s] = fields;
+        let value = if kind == "B" {
+            array(s)?
+        } else {
+            let value = match kind {
+                "Z" => Value::String(s.to_owned()),
+                "A" => {
+                    let mut chars = s.encode_utf16();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Value::Character(c),
+                        _ => {
+                            return Err(SAMFormatException::withMessage(
+                                "Tag of type A should have a single-character value",
+                            ))
+                        }
+                    }
+                }
+                "i" => {
+                    let n = FormatUtil::new().parseLong(s).map_err(|_| {
+                        SAMFormatException::withMessage(
+                            "Tag of type i should have signed decimal value",
+                        )
+                    })?;
+                    if let Ok(n) = i32::try_from(n) {
+                        Value::Integer(n)
+                    } else if u32::try_from(n).is_ok() {
+                        Value::Long(n)
+                    } else {
+                        return Err(SAMFormatException::withMessage(format!("Integer is out of range for both a 32-bit signed and unsigned integer: {s}")));
+                    }
+                }
+                "f" => Value::Float(parse_float(s).ok_or_else(|| {
+                    SAMFormatException::withMessage(
+                        "Tag of type f should have single-precision floating point value",
+                    )
+                })?),
+                "H" => StringUtil::hexStringToBytes(s)
+                    .map_err(|_| {
+                        SAMFormatException::withMessage(
+                            "Tag of type H should have valid hex string with even number of digits",
+                        )
+                    })?
+                    .into(),
+                _ => {
+                    return Err(SAMFormatException::withMessage(format!(
+                        "Unrecognized tag type: {kind}"
+                    )))
+                }
+            };
+            TagValueAndUnsignedArrayFlag::signed(value)
+        };
+        Ok(DecodedTag {
+            key: key.to_owned(),
+            value,
+        })
+    }
+
+    /// Parse ISO-8601 first, then common English date/time forms in UTC.
+    /// The legacy JVM Date parser's locale-specific grammar is not portable.
+    pub fn decodeDate(&self, text: &str) -> Result<Iso8601Date, InvalidDateException> {
+        Iso8601Date::new(text).or_else(|_| {
+            legacy_date(text).ok_or_else(|| {
+                InvalidDateException::withMessage(format!("Could not parse as date: {text}"))
+            })
+        })
+    }
+}
+
+fn parse_float(text: &str) -> Option<f32> {
+    if matches!(text, "?" | "-?") {
+        return None;
+    }
+    FormatUtil::new().parseFloat(text).ok()
+}
+
+// Java Float.toString changes to scientific notation below 1e-3 and at
+// 1e7. A fractional digit is required even for an integral significand.
+fn format_float(n: f32, out: &mut String) {
+    if n.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if n.is_sign_negative() {
+        out.push('-');
+    }
+    let n = n.abs();
+    if n.is_infinite() {
+        out.push_str("Infinity");
+        return;
+    }
+    if n == 0.0 {
+        out.push_str("0.0");
+        return;
+    }
+    if (1e-3..1e7).contains(&n) {
+        let _ = write!(out, "{n:?}");
+        return;
+    }
+    let scientific = format!("{n:e}");
+    if let Some((sig, exp)) = scientific.split_once('e') {
+        if sig.contains('.') {
+            out.push_str(sig);
+        } else {
+            // Very small subnormals may have only one round-tripping
+            // digit. Choose the closest two-digit decimal in this case.
+            let rounded = format!("{n:.1e}");
+            if let Some((digits, power)) = rounded.split_once('e') {
+                out.push_str(digits);
+                out.push('E');
+                out.push_str(power);
+                return;
+            }
+        }
+        out.push('E');
+        out.push_str(exp);
+    }
+}
+fn append_array(out: &mut String, value: &Value, unsigned: bool) -> Result<(), String> {
+    out.push_str(":B:");
+    match value {
+        Value::ByteArray(a) => a.read(|xs| {
+            out.push(if unsigned { 'C' } else { 'c' });
+            for &x in xs {
+                let n = if unsigned {
+                    i32::from(x)
+                } else {
+                    i32::from(x as i8)
+                };
+                let _ = write!(out, ",{n}");
+            }
+        }),
+        Value::ShortArray(a) => a.read(|xs| {
+            out.push(if unsigned { 'S' } else { 's' });
+            for &x in xs {
+                let n = if unsigned {
+                    i32::from(x as u16)
+                } else {
+                    i32::from(x)
+                };
+                let _ = write!(out, ",{n}");
+            }
+        }),
+        Value::IntArray(a) => a.read(|xs| {
+            out.push(if unsigned { 'I' } else { 'i' });
+            for &x in xs {
+                let n = if unsigned {
+                    i64::from(x as u32)
+                } else {
+                    i64::from(x)
+                };
+                let _ = write!(out, ",{n}");
+            }
+        }),
+        Value::FloatArray(_) if unsigned => {
+            return Err("Unrecognized unsigned array type float".to_owned())
+        }
+        Value::FloatArray(a) => a.read(|xs| {
+            out.push('f');
+            for &x in xs {
+                out.push(',');
+                format_float(x, out);
+            }
+        }),
+        _ => {
+            return Err(format!(
+                "Non-array passed to encodeUnsignedArray: class {}",
+                value.className()
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn array(text: &str) -> Result<TagValueAndUnsignedArrayFlag, SAMFormatException> {
+    let (element, values) = text.split_once(',').unwrap_or((text, ""));
+    if element.encode_utf16().count() != 1 {
+        return Err(SAMFormatException::withMessage(format!(
+            "Unrecognized element type for array tag value: {element}"
+        )));
+    }
+    let values = values.trim_end_matches(',');
+    let fields = values.split(',').filter(|_| !values.is_empty());
+    if element == "f" {
+        let floats = fields
+            .map(|s| {
+                parse_float(s).ok_or_else(|| {
+                    SAMFormatException::withMessage(
+                        "Array tag of type f should have single-precision floating point value",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(TagValueAndUnsignedArrayFlag::signed(floats.into()));
+    }
+    let (lower, upper, unsigned) = match element {
+        "c" => (-128, 127, false),
+        "C" => (0, 255, true),
+        "s" => (-32768, 32767, false),
+        "S" => (0, 65535, true),
+        "i" => (i64::from(i32::MIN), i64::from(i32::MAX), false),
+        "I" | "İ" => (0, i64::from(u32::MAX), true),
+        _ => {
+            return Err(SAMFormatException::withMessage(format!(
+                "Unrecognized array tag element type: {element}"
+            )))
+        }
+    };
+    let parse = FormatUtil::new();
+    let nums = fields.map(|s| {
+        let n = parse.parseLong(s).map_err(|_| {
+            SAMFormatException::withMessage(format!(
+                "Array tag of type {element} should have integral value"
+            ))
+        })?;
+        if !(lower..=upper).contains(&n) {
+            return Err(SAMFormatException::withMessage(format!(
+                "Value for element of array tag of type {element} is out of allowed range: {n}"
+            )));
+        }
+        Ok(n)
+    });
+    let value = match element {
+        "c" | "C" => Value::from(
+            nums.map(|n| n.map(|n| n as u8))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        "s" | "S" => Value::from(
+            nums.map(|n| n.map(|n| n as i16))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        _ => Value::from(
+            nums.map(|n| n.map(|n| n as i32))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    };
+    Ok(TagValueAndUnsignedArrayFlag::new(value, unsigned))
+}
+
+fn legacy_date(input: &str) -> Option<Iso8601Date> {
+    let mut month = None;
+    let mut numbers = Vec::new();
+    let mut time = [0u32; 3];
+    let mut meridiem = None;
+    let mut zone = "Z";
+    for token in input
+        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '/')
+        .filter(|s| !s.is_empty())
+    {
+        if token.starts_with(['+', '-'])
+            && token.len() == 5
+            && token[1..].bytes().all(|c| c.is_ascii_digit())
+        {
+            zone = token;
+            continue;
+        }
+        if token.contains(':') {
+            let mut fields = token.split(':');
+            time[0] = fields.next()?.parse().ok()?;
+            time[1] = fields.next()?.parse().ok()?;
+            time[2] = fields.next().unwrap_or("0").parse().ok()?;
+            if fields.next().is_some() {
+                return None;
+            }
+            continue;
+        }
+        if let Ok(n) = token.parse::<u32>() {
+            numbers.push(n);
+            continue;
+        }
+        let word = token.to_ascii_lowercase();
+        match word.as_str() {
+            "utc" | "gmt" | "ut" => zone = "Z",
+            "est" | "cdt" => zone = "-0500",
+            "edt" => zone = "-0400",
+            "cst" | "mdt" => zone = "-0600",
+            "mst" | "pdt" => zone = "-0700",
+            "pst" => zone = "-0800",
+            "am" | "pm" => meridiem = Some(word == "pm"),
+            _ => {
+                let prefix = word.get(..3)?;
+                if matches!(
+                    prefix,
+                    "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+                ) {
+                    continue;
+                }
+                month = Some(
+                    [
+                        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                        "nov", "dec",
+                    ]
+                    .iter()
+                    .position(|&m| m == prefix)? as u32
+                        + 1,
+                );
+            }
+        }
+    }
+    let (year, month, day) = match (month, numbers.as_slice()) {
+        (Some(m), [day, year]) => (*year, m, *day),
+        (None, [year, m, d]) if *year >= 100 => (*year, *m, *d),
+        (None, [m, d, year]) => (*year, *m, *d),
+        _ => return None,
+    };
+    if !(100..=9999).contains(&year) {
+        return None;
+    }
+    if let Some(pm) = meridiem {
+        time[0] = time[0] % 12 + if pm { 12 } else { 0 };
+    }
+    let [h, m, s] = time;
+    Iso8601Date::new(&format!("{year}-{month}-{day}T{h}:{m}:{s}{zone}")).ok()
+}
