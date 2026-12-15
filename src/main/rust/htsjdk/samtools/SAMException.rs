@@ -67,6 +67,7 @@ fn cause_description(cause: &(dyn Error + 'static)) -> String {
 
 #[derive(Debug, Default)]
 pub struct SAMException {
+    class_name: Option<&'static str>,
     message: Option<String>,
     cause: Option<Box<dyn Error + Send + Sync>>,
 }
@@ -78,6 +79,7 @@ impl SAMException {
         Self {
             message: Some(message.into()),
             cause: None,
+            ..Self::default()
         }
     }
     pub fn withCause(cause: impl Error + Send + Sync + 'static) -> Self {
@@ -86,7 +88,11 @@ impl SAMException {
     /// Nullable form of the cause-only constructor.
     pub fn withOptionalCause(cause: Option<Box<dyn Error + Send + Sync>>) -> Self {
         let message = cause.as_deref().map(|e| cause_description(e));
-        Self { message, cause }
+        Self {
+            message,
+            cause,
+            ..Self::default()
+        }
     }
     /// An explicitly null message stays null even when a cause is present.
     pub fn withOptionalMessageAndCause(
@@ -96,10 +102,20 @@ impl SAMException {
         Self {
             message: message.map(str::to_owned),
             cause,
+            ..Self::default()
+        }
+    }
+    /// Retain the Java exception class for operations unavailable on
+    /// a source, independently of the human-readable diagnostic.
+    pub(crate) fn unsupportedOperation(message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some("java.lang.UnsupportedOperationException"),
+            message: Some(message.into()),
+            ..Self::default()
         }
     }
     pub fn getClassName(&self) -> &'static str {
-        "htsjdk.samtools.SAMException"
+        self.class_name.unwrap_or("htsjdk.samtools.SAMException")
     }
     pub fn toString(&self) -> String {
         qualified(self.getClassName(), self.getMessage())
@@ -111,6 +127,7 @@ impl SAMException {
         Self {
             message: Some(message.into()),
             cause: Some(Box::new(cause)),
+            ..Self::default()
         }
     }
     pub fn getMessage(&self) -> Option<&str> {

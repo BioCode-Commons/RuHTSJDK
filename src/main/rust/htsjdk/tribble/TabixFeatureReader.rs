@@ -1,0 +1,246 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2013 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Read local BGZF features sequentially or through a Tabix index.
+//! Header parsing and full traversals each use an independent compressed
+//! input. Queries borrow the indexed stream and reuse the original codec.
+#![allow(non_snake_case)]
+
+use super::{
+    readers::{
+        LineReader, PositionalBufferedStream, SynchronousLineReader, TabixIteratorLineReader,
+        TabixReader,
+    },
+    util::local_path,
+    AbstractFeatureReader, AsciiFeatureCodec, CloseableTribbleIterator, EmptyIterator,
+    FeatureCodecHeader, FeatureReader,
+};
+use crate::htsjdk::samtools::util::{
+    BlockCompressedInputStream, CloseableIterator, IteratorError, Locatable, TupleElement,
+};
+use std::{fs::File, io};
+
+pub struct TabixFeatureReader<C: AsciiFeatureCodec> {
+    path: String,
+    codec: C,
+    header: FeatureCodecHeader<C::Header>,
+    tabix: TabixReader<'static>,
+    names: Vec<String>,
+}
+
+impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
+    pub fn new(file: &str, codec: C) -> io::Result<Self> {
+        Self::withIndex(file, None, codec)
+    }
+
+    pub fn withIndex(file: &str, index: Option<&str>, codec: C) -> io::Result<Self> {
+        Self::withWrappers(file, index, codec, None, None)
+    }
+
+    /// Local files bypass the custom-provider channel wrappers.
+    pub fn withWrappers(
+        file: &str,
+        index: Option<&str>,
+        mut codec: C,
+        wrapper: Option<fn(File) -> File>,
+        index_wrapper: Option<fn(File) -> File>,
+    ) -> io::Result<Self> {
+        let path = codec.getPathToDataFile(file).map_err(io::Error::other)?;
+        let tabix = TabixReader::withWrappers(&path, index, wrapper, index_wrapper)?;
+        let names = sequence_names(&tabix);
+        let header = Self::readHeader(&path, &mut codec)
+            .map_err(|err| AbstractFeatureReader::headerError(&path, err))?;
+        Ok(Self {
+            path,
+            codec,
+            header,
+            tabix,
+            names,
+        })
+    }
+
+    fn open(
+        path: &str,
+    ) -> io::Result<PositionalBufferedStream<BlockCompressedInputStream<'static>>> {
+        Ok(PositionalBufferedStream::new(
+            BlockCompressedInputStream::fromFile(local_path(path)?)?,
+        ))
+    }
+
+    fn readHeader(path: &str, codec: &mut C) -> io::Result<FeatureCodecHeader<C::Header>> {
+        let mut source = codec.makeSourceFromStream(Self::open(path)?)?;
+        let result = codec.readHeader(&mut source);
+        codec.close(&mut source);
+        result
+    }
+}
+
+fn sequence_names(reader: &TabixReader<'_>) -> Vec<String> {
+    // TabixReader uses a HashMap initialized to the number of references.
+    // Reconstruct bucket order for ordinary Java string keys and break ties
+    // by the original dictionary order, independent of Rust's hash seed.
+    let mut names: Vec<_> = reader.getChromosomes().into_iter().collect();
+    let mut capacity = names.len().next_power_of_two();
+    if names.len() > (capacity * 3) / 4 {
+        capacity *= 2;
+    }
+    names.sort_by_cached_key(|name| {
+        let hash = name.javaHashCode() as u32;
+        (
+            (hash ^ (hash >> 16)) as usize & (capacity - 1),
+            reader.chr2tid(name),
+        )
+    });
+    names.into_iter().map(str::to_owned).collect()
+}
+
+impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
+    type Record = C::Record;
+    type Header = C::Header;
+
+    fn hasIndex(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+    fn getSequenceNames(&mut self) -> io::Result<Vec<&str>> {
+        Ok(self.names.iter().map(String::as_str).collect())
+    }
+    fn getHeader(&self) -> Option<&C::Header> {
+        self.header.getHeaderValue()
+    }
+
+    fn query(
+        &mut self,
+        chr: &str,
+        start: i32,
+        end: i32,
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        let tid = self.tabix.chr2tid(chr);
+        if tid < 0 {
+            return Ok(Box::new(EmptyIterator::<C::Record>::new()));
+        }
+        let begin = start.wrapping_sub(1);
+        let lines = TabixIteratorLineReader::new(self.tabix.query(tid, begin, end));
+        Ok(Box::new(TabixFeatureIterator::new(
+            &self.path,
+            &mut self.codec,
+            lines,
+            begin,
+            end,
+        )?))
+    }
+
+    fn iterator(&mut self) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        let lines = SynchronousLineReader::new(Self::open(&self.path)?);
+        Ok(Box::new(TabixFeatureIterator::new(
+            &self.path,
+            &mut self.codec,
+            lines,
+            0,
+            i32::MAX,
+        )?))
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.tabix.close();
+        Ok(())
+    }
+}
+
+/// The Java inner FeatureIterator eagerly reads the first matching record.
+/// The lower bound is exclusive and the upper bound is inclusive.
+pub struct TabixFeatureIterator<'a, C: AsciiFeatureCodec> {
+    path: &'a str,
+    codec: &'a mut C,
+    lines: Box<dyn LineReader + 'a>,
+    begin: i32,
+    end: i32,
+    current: Option<C::Record>,
+}
+
+impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
+    fn new(
+        path: &'a str,
+        codec: &'a mut C,
+        lines: impl LineReader + 'a,
+        begin: i32,
+        end: i32,
+    ) -> io::Result<Self> {
+        let mut cursor = Self {
+            path,
+            codec,
+            lines: Box::new(lines),
+            begin,
+            end,
+            current: None,
+        };
+        cursor.readNextRecord()?;
+        Ok(cursor)
+    }
+
+    fn readNextRecord(&mut self) -> io::Result<()> {
+        while let Some(line) = self.lines.readLine()? {
+            let Some(feature) = self.codec.decodeLine(&line).map_err(|e| {
+                AbstractFeatureReader::decodeError(self.path, e, || {
+                    format!("Error parsing line: {line}")
+                })
+            })?
+            else {
+                continue;
+            };
+            if feature.getStart() > self.end {
+                break;
+            }
+            if feature.getEnd() <= self.begin {
+                continue;
+            }
+            self.current = Some(feature);
+            break;
+        }
+        Ok(())
+    }
+}
+
+impl<C: AsciiFeatureCodec> Iterator for TabixFeatureIterator<'_, C> {
+    type Item = io::Result<C::Record>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let record = self.current.take()?;
+        Some(match self.readNextRecord() {
+            Ok(()) => Ok(record),
+            Err(e) => Err(AbstractFeatureReader::nextError(&record, e)),
+        })
+    }
+}
+impl<C: AsciiFeatureCodec> CloseableIterator for TabixFeatureIterator<'_, C> {
+    fn hasNext(&mut self) -> bool {
+        self.current.is_some()
+    }
+    fn close(&mut self) {
+        self.lines.close();
+    }
+    fn remove(&mut self) -> Result<(), IteratorError> {
+        Err(IteratorError::UnsupportedOperationException(Some(
+            "Remove is not supported in Iterators",
+        )))
+    }
+}

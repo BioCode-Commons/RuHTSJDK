@@ -15,6 +15,8 @@ The seventh batch adds BAM record codecs, BAI readers and writers, SAM and BAM o
 
 The eighth batch adds BED feature codecs, linear and interval indexes, Tabix indexes, SAM record predicates and interval spill records. The linear index defaults to a density threshold of 100 features and an occupied bin width limit of 1,024,000 bases. Use `LinearIndexCreator::withOptimizationLimits` or `LinearIndex::optimizeWithLimits` to override both limits. Set the occupied width limit to zero to disable that check.
 
+The ninth batch adds local FASTA sources, indexed feature readers, GFF3 codecs, interval lists, typed metrics, and the first VCF header and allele types. Indexed FASTA and BGZF FASTA use local FAI and GZI sidecars. A sequential FASTA source reports an unsupported operation for random access. The error carrier exposes the original exception class through `getClassName()`. Use `Defaults::fromProperties` for an independent settings snapshot. Constructing a snapshot leaves process-wide settings unchanged.
+
 Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to `SAMLineParser`. Date and numeric conversion default to English number symbols and UTC. Set a fixed time zone offset when rendering dates for a different locale. Header parsing accepts ISO-8601 and common legacy English date formats.
 
 A shallow `SAMRecord` clone shares its read and quality arrays, array-valued tags and any existing transient cache. Assigning a replacement array detaches that field. Drop the guard returned by `getReadBasesMut` or `getBaseQualitiesMut` to publish edits to shallow copies. A borrowed slice keeps its old view until you read the field again. Use `deepCopy` for independent buffers. Its header is shared and the copy has no file source.

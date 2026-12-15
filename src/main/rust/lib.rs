@@ -117,6 +117,8 @@ pub mod htsjdk {
         mod constant_memory_downsampling_iterator;
         #[path = "DefaultSAMRecordFactory.rs"]
         mod default_sam_record_factory;
+        #[path = "Defaults.rs"]
+        mod defaults;
         #[path = "DiskBasedBAMFileIndex.rs"]
         mod disk_based_bam_file_index;
         #[path = "DownsamplingIterator.rs"]
@@ -277,6 +279,7 @@ pub mod htsjdk {
         pub use compressed_index_file_buffer::CompressedIndexFileBuffer;
         pub use constant_memory_downsampling_iterator::ConstantMemoryDownsamplingIterator;
         pub use default_sam_record_factory::DefaultSAMRecordFactory;
+        pub use defaults::{DefaultSettings, DefaultValue, Defaults};
         pub use disk_based_bam_file_index::DiskBasedBAMFileIndex;
         pub use downsampling_iterator::DownsamplingIterator;
         pub use duplicate_scoring_strategy::{DuplicateScoringStrategy, ScoringStrategy};
@@ -858,27 +861,59 @@ pub mod htsjdk {
         pub mod metrics {
             #[path = "Header.rs"]
             mod header;
+            #[path = "MetricBase.rs"]
+            mod metric_base;
+            #[path = "MetricsFile.rs"]
+            mod metrics_file;
             #[path = "StringHeader.rs"]
             mod string_header;
             #[path = "VersionHeader.rs"]
             mod version_header;
 
             pub use header::Header;
+            pub use metric_base::{MetricBase, MetricField};
+            pub use metrics_file::{
+                MetricColumn, MetricHeader, MetricHistogramKey, MetricSchema, MetricsFile,
+            };
             pub use string_header::StringHeader;
             pub use version_header::VersionHeader;
         }
 
         pub mod reference {
+            #[path = "AbstractFastaSequenceFile.rs"]
+            mod abstract_fasta_sequence_file;
+            #[path = "AbstractIndexedFastaSequenceFile.rs"]
+            mod abstract_indexed_fasta_sequence_file;
+            #[path = "BlockCompressedIndexedFastaSequenceFile.rs"]
+            mod block_compressed_indexed_fasta_sequence_file;
+            #[path = "FastaSequenceFile.rs"]
+            mod fasta_sequence_file;
             #[path = "FastaSequenceIndex.rs"]
             mod fasta_sequence_index;
             #[path = "FastaSequenceIndexEntry.rs"]
             mod fasta_sequence_index_entry;
+            #[path = "IndexedFastaSequenceFile.rs"]
+            mod indexed_fasta_sequence_file;
             #[path = "ReferenceSequence.rs"]
             mod reference_sequence;
+            #[path = "ReferenceSequenceFile.rs"]
+            mod reference_sequence_file;
+            #[path = "ReferenceSequenceFileFactory.rs"]
+            mod reference_sequence_file_factory;
+            #[path = "ReferenceSequenceFileWalker.rs"]
+            mod reference_sequence_file_walker;
 
+            pub use abstract_fasta_sequence_file::AbstractFastaSequenceFile;
+            pub use abstract_indexed_fasta_sequence_file::AbstractIndexedFastaSequenceFile;
+            pub use block_compressed_indexed_fasta_sequence_file::BlockCompressedIndexedFastaSequenceFile;
+            pub use fasta_sequence_file::FastaSequenceFile;
             pub use fasta_sequence_index::FastaSequenceIndex;
             pub use fasta_sequence_index_entry::FastaSequenceIndexEntry;
+            pub use indexed_fasta_sequence_file::IndexedFastaSequenceFile;
             pub use reference_sequence::ReferenceSequence;
+            pub use reference_sequence_file::ReferenceSequenceFile;
+            pub use reference_sequence_file_factory::ReferenceSequenceFileFactory;
+            pub use reference_sequence_file_walker::ReferenceSequenceFileWalker;
         }
 
         pub mod seekablestream {
@@ -913,6 +948,8 @@ pub mod htsjdk {
             mod abstract_iterator;
             #[path = "AbstractLocusInfo.rs"]
             mod abstract_locus_info;
+            #[path = "AbstractProgressLogger.rs"]
+            mod abstract_progress_logger;
             #[path = "AbstractRecordAndOffset.rs"]
             mod abstract_record_and_offset;
             #[path = "AsciiWriter.rs"]
@@ -937,8 +974,12 @@ pub mod htsjdk {
             mod cigar_util;
             #[path = "CloseableIterator.rs"]
             mod closeable_iterator;
+            #[path = "CloserUtil.rs"]
+            mod closer_util;
             #[path = "CodeUtil.rs"]
             mod code_util;
+            #[path = "CollectionUtil.rs"]
+            mod collection_util;
             #[path = "ComparableTuple.rs"]
             mod comparable_tuple;
             #[path = "CoordMath.rs"]
@@ -969,16 +1010,26 @@ pub mod htsjdk {
             mod gzi_index;
             #[path = "GzipCodec.rs"]
             mod gzip_codec;
+            #[path = "Histogram.rs"]
+            mod histogram;
             #[path = "Interval.rs"]
             mod interval;
             #[path = "IntervalCodec.rs"]
             mod interval_codec;
             #[path = "IntervalCoordinateComparator.rs"]
             mod interval_coordinate_comparator;
+            #[path = "IntervalList.rs"]
+            mod interval_list;
+            #[path = "IntervalListReferenceSequenceMask.rs"]
+            mod interval_list_reference_sequence_mask;
+            #[path = "IntervalListWriter.rs"]
+            mod interval_list_writer;
             #[path = "IntervalTree.rs"]
             mod interval_tree;
             #[path = "IntervalTreeMap.rs"]
             mod interval_tree_map;
+            #[path = "IntervalUtil.rs"]
+            mod interval_util;
             #[path = "Iso8601Date.rs"]
             mod iso8601_date;
             #[path = "IterableAdapter.rs"]
@@ -1021,12 +1072,18 @@ pub mod htsjdk {
             mod peekable_iterator;
             #[path = "PositionalOutputStream.rs"]
             mod positional_output_stream;
+            #[path = "ProgressLogger.rs"]
+            mod progress_logger;
             #[path = "ProgressLoggerInterface.rs"]
             mod progress_logger_interface;
+            #[path = "QualityEncodingDetector.rs"]
+            mod quality_encoding_detector;
             #[path = "QualityUtil.rs"]
             mod quality_util;
             #[path = "ReferenceSequenceMask.rs"]
             mod reference_sequence_mask;
+            #[path = "RelativeIso8601Date.rs"]
+            mod relative_iso8601_date;
             #[path = "ResourceLimitedMap.rs"]
             mod resource_limited_map;
             #[path = "ResourceLimitedMapFunctor.rs"]
@@ -1073,6 +1130,7 @@ pub mod htsjdk {
             pub use abstract_async_writer::{AbstractAsyncWriter, AsyncWriterSink};
             pub use abstract_iterator::AbstractIterator;
             pub use abstract_locus_info::AbstractLocusInfo;
+            pub use abstract_progress_logger::AbstractProgressLogger;
             pub use abstract_record_and_offset::{AbstractRecordAndOffset, AlignmentType};
             pub use ascii_writer::AsciiWriter;
             pub use async_buffered_iterator::AsyncBufferedIterator;
@@ -1089,7 +1147,12 @@ pub mod htsjdk {
             pub use buffered_line_reader::BufferedLineReader;
             pub use cigar_util::CigarUtil;
             pub use closeable_iterator::{CloseableIterator, IteratorError, IteratorStream};
+            pub use closer_util::{Closeable, CloserUtil};
             pub use code_util::CodeUtil;
+            pub use collection_util::{
+                CollectionSet, CollectionUtil, DefaultingMap, DefaultingMapFactory, MultiMap,
+                ObjectToStringComparator, Partitioner,
+            };
             pub use comparable_tuple::{ComparableTuple, JavaComparable};
             pub use coord_math::CoordMath;
             pub use coord_span_input_steam::CoordSpanInputSteam;
@@ -1107,15 +1170,20 @@ pub mod htsjdk {
             pub(crate) use gzi_index::file_uri;
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use gzip_codec::{GzipCodec, GzipFormat};
+            pub use histogram::{Histogram, HistogramBin, HistogramKey};
             pub use interval::Interval;
             pub use interval_codec::IntervalCodec;
             pub use interval_coordinate_comparator::IntervalCoordinateComparator;
+            pub use interval_list::{IntervalList, IntervalMergerIterator};
+            pub use interval_list_reference_sequence_mask::IntervalListReferenceSequenceMask;
+            pub use interval_list_writer::IntervalListWriter;
             pub use interval_tree::{
                 IntervalTree, IntervalTreeIterator, IntervalTreeNode, IntervalTreeValuesIterator,
             };
             pub use interval_tree_map::{
                 IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
             };
+            pub use interval_util::{IntervalCombiner, IntervalUtil};
             pub use iso8601_date::Iso8601Date;
             pub use iterable_adapter::IterableAdapter;
             pub use iterable_once_iterator::IterableOnceIterator;
@@ -1137,9 +1205,14 @@ pub mod htsjdk {
             pub use peek_iterator::PeekIterator;
             pub use peekable_iterator::PeekableIterator;
             pub use positional_output_stream::PositionalOutputStream;
+            pub use progress_logger::ProgressLogger;
             pub use progress_logger_interface::ProgressLoggerInterface;
+            pub use quality_encoding_detector::{
+                FileContext, QualityEncodingDetector, SamQualityRecord,
+            };
             pub use quality_util::{QualityRecord, QualityUtil};
             pub use reference_sequence_mask::ReferenceSequenceMask;
+            pub use relative_iso8601_date::RelativeIso8601Date;
             pub use resource_limited_map::ResourceLimitedMap;
             pub use resource_limited_map_functor::ResourceLimitedMapFunctor;
             pub use runtime_eof_exception::RuntimeEOFException;
@@ -1189,16 +1262,22 @@ pub mod htsjdk {
     pub mod tribble {
         #[path = "AbstractFeatureCodec.rs"]
         mod abstract_feature_codec;
+        #[path = "AbstractFeatureReader.rs"]
+        mod abstract_feature_reader;
         #[path = "AsciiFeatureCodec.rs"]
         mod ascii_feature_codec;
         #[path = "BinaryFeatureCodec.rs"]
         mod binary_feature_codec;
+        #[path = "CloseableTribbleIterator.rs"]
+        mod closeable_tribble_iterator;
         #[path = "Feature.rs"]
         mod feature;
         #[path = "FeatureCodec.rs"]
         mod feature_codec;
         #[path = "FeatureCodecHeader.rs"]
         mod feature_codec_header;
+        #[path = "FeatureReader.rs"]
+        mod feature_reader;
         #[path = "MutableFeature.rs"]
         mod mutable_feature;
         #[path = "NameAwareCodec.rs"]
@@ -1207,23 +1286,34 @@ pub mod htsjdk {
         mod named_feature;
         #[path = "SimpleFeature.rs"]
         mod simple_feature;
+        #[path = "TabixFeatureReader.rs"]
+        mod tabix_feature_reader;
         #[path = "TribbleException.rs"]
         mod tribble_exception;
         #[path = "Tribble.rs"]
         mod tribble_impl;
+        #[path = "TribbleIndexedFeatureReader.rs"]
+        mod tribble_indexed_feature_reader;
 
         pub use abstract_feature_codec::AbstractFeatureCodec;
+        pub use abstract_feature_reader::{AbstractFeatureReader, ComponentMethods, EmptyIterator};
         pub use ascii_feature_codec::AsciiFeatureCodec;
         pub use binary_feature_codec::BinaryFeatureCodec;
+        pub use closeable_tribble_iterator::CloseableTribbleIterator;
         pub use feature::Feature;
         pub use feature_codec::{CodecSource, FeatureCodec};
         pub use feature_codec_header::FeatureCodecHeader;
+        pub use feature_reader::FeatureReader;
         pub use mutable_feature::MutableFeature;
         pub use name_aware_codec::NameAwareCodec;
         pub use named_feature::NamedFeature;
         pub use simple_feature::SimpleFeature;
+        pub use tabix_feature_reader::{TabixFeatureIterator, TabixFeatureReader};
         pub use tribble_exception::{TribbleException, TribbleExceptionKind};
         pub use tribble_impl::Tribble;
+        pub use tribble_indexed_feature_reader::{
+            TribbleFeatureIterator, TribbleIndexedFeatureReader,
+        };
 
         pub mod annotation {
             #[path = "Strand.rs"]
@@ -1248,6 +1338,41 @@ pub mod htsjdk {
             pub use simple_bed_feature::SimpleBEDFeature;
         }
 
+        pub mod exception {
+            #[path = "CodecLineParsingException.rs"]
+            mod codec_line_parsing_exception;
+            #[path = "UnsortedFileException.rs"]
+            mod unsorted_file_exception;
+
+            pub use codec_line_parsing_exception::CodecLineParsingException;
+            pub use unsorted_file_exception::UnsortedFileException;
+        }
+
+        pub mod gff {
+            #[path = "Gff3BaseData.rs"]
+            mod gff3_base_data;
+            #[path = "Gff3Codec.rs"]
+            mod gff3_codec;
+            #[path = "Gff3Constants.rs"]
+            mod gff3_constants;
+            #[path = "Gff3Feature.rs"]
+            mod gff3_feature;
+            #[path = "Gff3FeatureImpl.rs"]
+            mod gff3_feature_impl;
+            #[path = "Gff3Writer.rs"]
+            mod gff3_writer;
+            #[path = "SequenceRegion.rs"]
+            mod sequence_region;
+
+            pub use gff3_base_data::Gff3BaseData;
+            pub use gff3_codec::{DecodeDepth, Gff3Codec, Gff3Directive};
+            pub use gff3_constants::Gff3Constants;
+            pub use gff3_feature::Gff3Feature;
+            pub use gff3_feature_impl::Gff3FeatureImpl;
+            pub use gff3_writer::Gff3Writer;
+            pub use sequence_region::SequenceRegion;
+        }
+
         pub mod index {
             #[path = "AbstractIndex.rs"]
             mod abstract_index;
@@ -1255,8 +1380,12 @@ pub mod htsjdk {
             mod block;
             #[path = "ChrIndex.rs"]
             mod chr_index;
+            #[path = "DynamicIndexCreator.rs"]
+            mod dynamic_index_creator;
             #[path = "IndexCreator.rs"]
             mod index_creator;
+            #[path = "IndexFactory.rs"]
+            mod index_factory;
             #[path = "Index.rs"]
             mod index_impl;
             #[path = "MutableIndex.rs"]
@@ -1267,7 +1396,12 @@ pub mod htsjdk {
             pub use abstract_index::{AbstractIndex, IndexType};
             pub use block::Block;
             pub use chr_index::ChrIndex;
+            pub use dynamic_index_creator::DynamicIndexCreator;
             pub use index_creator::IndexCreator;
+            pub use index_factory::{
+                FactoryCodec, IndexBalanceApproach, IndexFactory, IndexType as FactoryIndexType,
+                LoadedIndex,
+            };
             pub use index_impl::Index;
             pub use mutable_index::MutableIndex;
             pub use tribble_index_creator::TribbleIndexCreator;
@@ -1321,6 +1455,14 @@ pub mod htsjdk {
                 pub use tabix_index_creator::TabixIndexCreator;
                 pub use tabix_index_merger::TabixIndexMerger;
             }
+        }
+
+        #[allow(non_snake_case)]
+        pub mod IntervalList {
+            #[path = "IntervalListCodec.rs"]
+            mod interval_list_codec;
+
+            pub use interval_list_codec::IntervalListCodec;
         }
 
         pub mod readers {
@@ -1390,6 +1532,50 @@ pub mod htsjdk {
                     HardyWeinbergCalculation, HardyWeinbergError,
                 };
             }
+        }
+    }
+
+    pub mod variant {
+        /// Variant data types and numeric expressions for downstream filters.
+        pub mod variantcontext {
+            #[path = "Allele.rs"]
+            mod allele;
+            #[path = "GenotypeType.rs"]
+            mod genotype_type;
+            #[path = "SimpleAllele.rs"]
+            mod simple_allele;
+            #[path = "StructuralVariantType.rs"]
+            mod structural_variant_type;
+
+            pub use allele::{Allele, AlleleError};
+            pub use genotype_type::GenotypeType;
+            pub use simple_allele::SimpleAllele;
+            pub use structural_variant_type::StructuralVariantType;
+        }
+
+        pub mod vcf {
+            #[path = "VCFConstants.rs"]
+            mod vcf_constants;
+            #[path = "VCFHeaderLineCount.rs"]
+            mod vcf_header_line_count;
+            #[path = "VCFHeaderLineType.rs"]
+            mod vcf_header_line_type;
+            #[path = "VCFHeaderVersion.rs"]
+            mod vcf_header_version;
+            #[path = "VCFPassThruTextTransformer.rs"]
+            mod vcf_pass_thru_text_transformer;
+            #[path = "VCFPercentEncodedTextTransformer.rs"]
+            mod vcf_percent_encoded_text_transformer;
+            #[path = "VCFTextTransformer.rs"]
+            mod vcf_text_transformer;
+
+            pub use vcf_constants::VCFConstants;
+            pub use vcf_header_line_count::VCFHeaderLineCount;
+            pub use vcf_header_line_type::VCFHeaderLineType;
+            pub use vcf_header_version::{VCFHeaderVersion, VCFHeaderVersionError};
+            pub use vcf_pass_thru_text_transformer::VCFPassThruTextTransformer;
+            pub use vcf_percent_encoded_text_transformer::VCFPercentEncodedTextTransformer;
+            pub use vcf_text_transformer::VCFTextTransformer;
         }
     }
 }
