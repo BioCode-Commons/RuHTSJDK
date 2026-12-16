@@ -153,9 +153,12 @@ impl<'a> FactorySAMFileWriter<'a> {
         self.inner.setSortOrderChecking(check)
     }
     pub fn close(&mut self) -> Result<()> {
+        // The inner close is idempotent even after a failed first attempt.
+        // Do not publish a digest on a later close of incomplete output.
+        let digest = self.digest.take();
         self.inner.close()?;
         self.worker_closed = self.asynchronous;
-        if let Some(digest) = self.digest.take() {
+        if let Some(digest) = digest {
             digest.0.borrow_mut().close()?;
         }
         Ok(())
@@ -625,5 +628,37 @@ impl Settings {
             }
             Ok(FactorySAMFileWriter::new(writer, format))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_close_after_sam_failure_does_not_publish_a_digest() {
+        struct FailFlush;
+        impl Write for FailFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("primary failed"))
+            }
+        }
+
+        let digest = Digest(Rc::new(RefCell::new(Md5CalculatingOutputStream::new(
+            Box::new(io::sink()),
+            None,
+        ))));
+        let mut writer = FactorySAMFileWriter::new(SAMTextWriter::new(FailFlush), Format::SAM_TYPE);
+        writer.digest = Some(digest.clone());
+        assert!(writer
+            .close()
+            .unwrap_err()
+            .to_string()
+            .contains("primary failed"));
+        writer.close().unwrap();
+        assert!(digest.0.borrow().md5().is_err());
     }
 }

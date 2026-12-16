@@ -36,7 +36,6 @@ use std::{fmt, io};
 pub enum SAMWriterError {
     /// ArrayBlockingQueue rejects nonpositive capacities without a message.
     InvalidAsyncQueueSize,
-    Sam(SAMException),
     Record(SAMRecordError),
     Header(SAMHeaderError),
     Flag(SamFlagFieldError),
@@ -48,13 +47,18 @@ impl SAMWriterError {
     pub fn className(&self) -> &'static str {
         match self {
             Self::InvalidAsyncQueueSize => "java.lang.IllegalArgumentException",
-            Self::Sam(e) => e.getClassName(),
             Self::Record(e) => e.className(),
             Self::Header(e) => e.className(),
             Self::Flag(e) => e.className(),
             Self::Binary(e) => e.className(),
             Self::Sorting(e) => e.className(),
-            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Io(e) => e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<SAMException>())
+                .map_or(
+                    "htsjdk.samtools.util.RuntimeIOException",
+                    SAMException::getClassName,
+                ),
         }
     }
     pub fn getMessage(&self) -> Option<String> {
@@ -71,15 +75,15 @@ impl fmt::Display for SAMWriterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidAsyncQueueSize => f.write_str(self.className()),
-            Self::Sam(e) => fmt::Display::fmt(e, f),
             Self::Record(e) => fmt::Display::fmt(e, f),
             Self::Header(e) => fmt::Display::fmt(e, f),
             Self::Flag(e) => fmt::Display::fmt(e, f),
             Self::Binary(e) => fmt::Display::fmt(e, f),
             Self::Sorting(e) => fmt::Display::fmt(e, f),
             Self::Io(e)
-                if e.get_ref()
-                    .is_some_and(|inner| inner.is::<RuntimeIOException>()) =>
+                if e.get_ref().is_some_and(|inner| {
+                    inner.is::<RuntimeIOException>() || inner.is::<SAMException>()
+                }) =>
             {
                 fmt::Display::fmt(e, f)
             }
@@ -91,7 +95,6 @@ impl std::error::Error for SAMWriterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidAsyncQueueSize => None,
-            Self::Sam(e) => Some(e),
             Self::Record(e) => Some(e),
             Self::Header(e) => Some(e),
             Self::Flag(e) => Some(e),

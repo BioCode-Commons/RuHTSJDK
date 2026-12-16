@@ -71,16 +71,17 @@ impl Md5Digest {
         let bytes = std::mem::take(&mut self.state).finalize();
         let hash = self.hash.insert(format!("{bytes:x}"));
         if let Some(path) = &self.file {
-            let mut file = File::create(path).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    super::RuntimeIOException::withMessageAndCause(
-                        format!("{}: {e}", path.display()),
-                        e,
-                    ),
-                )
-            })?;
-            file.write_all(hash.as_bytes())?;
+            File::create(path)
+                .and_then(|mut file| file.write_all(hash.as_bytes()))
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        super::RuntimeIOException::withMessageAndCause(
+                            format!("{}: {e}", path.display()),
+                            e,
+                        ),
+                    )
+                })?;
         }
         Ok(())
     }
