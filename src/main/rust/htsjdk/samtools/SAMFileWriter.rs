@@ -26,8 +26,9 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{ProgressLoggerInterface, SortingError},
-    BAMRecordError, SAMFileHeader, SAMHeaderError, SAMRecord, SAMRecordError, SamFlagFieldError,
+    util::{ProgressLoggerInterface, RuntimeIOException, SortingError},
+    BAMRecordError, SAMException, SAMFileHeader, SAMHeaderError, SAMRecord, SAMRecordError,
+    SamFlagFieldError,
 };
 use std::{fmt, io};
 
@@ -35,6 +36,7 @@ use std::{fmt, io};
 pub enum SAMWriterError {
     /// ArrayBlockingQueue rejects nonpositive capacities without a message.
     InvalidAsyncQueueSize,
+    Sam(SAMException),
     Record(SAMRecordError),
     Header(SAMHeaderError),
     Flag(SamFlagFieldError),
@@ -46,6 +48,7 @@ impl SAMWriterError {
     pub fn className(&self) -> &'static str {
         match self {
             Self::InvalidAsyncQueueSize => "java.lang.IllegalArgumentException",
+            Self::Sam(e) => e.getClassName(),
             Self::Record(e) => e.className(),
             Self::Header(e) => e.className(),
             Self::Flag(e) => e.className(),
@@ -68,11 +71,18 @@ impl fmt::Display for SAMWriterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidAsyncQueueSize => f.write_str(self.className()),
+            Self::Sam(e) => fmt::Display::fmt(e, f),
             Self::Record(e) => fmt::Display::fmt(e, f),
             Self::Header(e) => fmt::Display::fmt(e, f),
             Self::Flag(e) => fmt::Display::fmt(e, f),
             Self::Binary(e) => fmt::Display::fmt(e, f),
             Self::Sorting(e) => fmt::Display::fmt(e, f),
+            Self::Io(e)
+                if e.get_ref()
+                    .is_some_and(|inner| inner.is::<RuntimeIOException>()) =>
+            {
+                fmt::Display::fmt(e, f)
+            }
             Self::Io(e) => write!(f, "java.io.IOException: {e}"),
         }
     }
@@ -81,6 +91,7 @@ impl std::error::Error for SAMWriterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidAsyncQueueSize => None,
+            Self::Sam(e) => Some(e),
             Self::Record(e) => Some(e),
             Self::Header(e) => Some(e),
             Self::Flag(e) => Some(e),

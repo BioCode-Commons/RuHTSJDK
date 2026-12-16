@@ -33,8 +33,8 @@ use super::{
         ProgressLoggerInterface,
     },
     BAMFileConstants, BAMFileSpan, BAMIndexer, BAMRecord, BAMRecordCodec, Chunk, SAMAttributeError,
-    SAMFileHeader, SAMFileSource, SAMFileWriter, SAMFileWriterImpl, SAMRecord, SAMRecordError,
-    SAMTextHeaderCodec, SAMWriterError, SAMWriterSink, SortOrder,
+    SAMException, SAMFileHeader, SAMFileSource, SAMFileWriter, SAMFileWriterImpl, SAMRecord,
+    SAMRecordError, SAMTextHeaderCodec, SAMWriterError, SAMWriterSink, SortOrder,
 };
 use std::{
     io::{self, Write},
@@ -63,6 +63,7 @@ pub struct BAMOutput<'a> {
     codec: BAMRecordCodec<'static>,
     dictionary: Option<Vec<(String, i32)>>,
     index: Option<BAMIndexer<'static>>,
+    close_output: Option<Box<dyn FnOnce() -> io::Result<()> + 'a>>,
 }
 
 /// SAMFileWriterImpl handles SAM records, sort checking and disk-backed sorts.
@@ -92,6 +93,7 @@ impl<'a> BAMFileWriter<'a> {
                 codec: BAMRecordCodec::new(None),
                 dictionary: None,
                 index: None,
+                close_output: None,
             }),
         }
     }
@@ -143,6 +145,12 @@ impl<'a> BAMFileWriter<'a> {
         ))
     }
 
+    /// Finish a wrapped sink (for example an MD5 sidecar) after the
+    /// BGZF terminator and before the last BAI reference and counts.
+    pub fn setOutputCloseAction(&mut self, close: impl FnOnce() -> io::Result<()> + 'a) {
+        self.writer.getWriter().close_output = Some(Box::new(close));
+    }
+
     pub fn enableBamIndexConstruction(&mut self) -> Result<()> {
         let order=self.writer.getSortOrder().ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because the return value of \"htsjdk.samtools.BAMFileWriter.getSortOrder()\" is null".into()))?;
@@ -159,8 +167,12 @@ impl<'a> BAMFileWriter<'a> {
             .writer
             .getFileHeader()
             .ok_or_else(|| sam_error("Not creating BAM index"))?;
-        let index =
-            BAMIndexer::fromFile(path, header).map_err(|_| sam_error("Not creating BAM index"))?;
+        let index = BAMIndexer::fromFile(path, header).map_err(|cause| {
+            SAMWriterError::Sam(SAMException::withMessageAndCause(
+                "Not creating BAM index",
+                cause,
+            ))
+        })?;
         self.writer.getWriter().index = Some(index);
         Ok(())
     }
@@ -294,6 +306,9 @@ impl SAMWriterSink for BAMOutput<'_> {
     }
     fn finish(&mut self) -> Result<()> {
         self.stream.close()?;
+        if let Some(close) = self.close_output.take() {
+            close()?;
+        }
         if let Some(index) = &mut self.index {
             index
                 .finish()
