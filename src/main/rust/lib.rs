@@ -50,6 +50,16 @@ pub mod htsjdk {
         }
     }
 
+    pub mod io {
+        #[path = "AsyncWriterPool.rs"]
+        mod async_writer_pool;
+        #[path = "Writer.rs"]
+        mod writer;
+
+        pub use async_writer_pool::{AsyncWriterPool, PooledWriter, WriterQueue};
+        pub use writer::{Writer, WriterError};
+    }
+
     pub mod samtools {
         #[path = "AbstractBAMFileIndex.rs"]
         mod abstract_bam_file_index;
@@ -61,6 +71,10 @@ pub mod htsjdk {
         mod async_sam_file_writer;
         #[path = "BAMFileConstants.rs"]
         mod bam_file_constants;
+        #[path = "BamFileIoUtils.rs"]
+        mod bam_file_io_utils;
+        #[path = "BAMFileReader.rs"]
+        mod bam_file_reader;
         #[path = "BAMFileSpan.rs"]
         mod bam_file_span;
         #[path = "BAMFileWriter.rs"]
@@ -69,16 +83,30 @@ pub mod htsjdk {
         mod bam_index;
         #[path = "BAMIndexContent.rs"]
         mod bam_index_content;
+        #[path = "BAMIndexMerger.rs"]
+        mod bam_index_merger;
         #[path = "BAMIndexMetaData.rs"]
         mod bam_index_meta_data;
+        #[path = "BamIndexValidator.rs"]
+        mod bam_index_validator;
         #[path = "BAMIndexWriter.rs"]
         mod bam_index_writer;
         #[path = "BAMIndexer.rs"]
         mod bam_indexer;
+        #[path = "BAMIteratorFilter.rs"]
+        mod bam_iterator_filter;
+        #[path = "BAMQueryMultipleIntervalsIteratorFilter.rs"]
+        mod bam_query_multiple_intervals_iterator_filter;
         #[path = "BAMRecord.rs"]
         mod bam_record;
         #[path = "BAMRecordCodec.rs"]
         mod bam_record_codec;
+        #[path = "BAMStartingAtIteratorFilter.rs"]
+        mod bam_starting_at_iterator_filter;
+        #[path = "BAMStreamWriter.rs"]
+        mod bam_stream_writer;
+        #[path = "BAMSBIIndexer.rs"]
+        mod bamsbi_indexer;
         #[path = "Bin.rs"]
         mod bin;
         #[path = "BinList.rs"]
@@ -99,6 +127,8 @@ pub mod htsjdk {
         mod browseable_bam_index;
         #[path = "CachingBAMFileIndex.rs"]
         mod caching_bam_file_index;
+        #[path = "CachingBamFileIndexOptimizedForMerging.rs"]
+        mod caching_bam_file_index_optimized_for_merging;
         #[path = "ChainedDownsamplingIterator.rs"]
         mod chained_downsampling_iterator;
         #[path = "Chunk.rs"]
@@ -115,6 +145,24 @@ pub mod htsjdk {
         mod compressed_index_file_buffer;
         #[path = "ConstantMemoryDownsamplingIterator.rs"]
         mod constant_memory_downsampling_iterator;
+        #[path = "CoordinateSortedPairInfoMap.rs"]
+        mod coordinate_sorted_pair_info_map;
+        #[path = "CRAMContainerStreamWriter.rs"]
+        mod cram_container_stream_writer;
+        #[path = "CRAMFileReader.rs"]
+        mod cram_file_reader;
+        #[path = "CRAMFileWriter.rs"]
+        mod cram_file_writer;
+        #[path = "CRAMIndexer.rs"]
+        mod cram_indexer;
+        #[path = "CRAMIterator.rs"]
+        mod cram_iterator;
+        #[path = "CRAMBAIIndexer.rs"]
+        mod crambai_indexer;
+        #[path = "CRAMCRAIIndexer.rs"]
+        mod cramcrai_indexer;
+        #[path = "CSIIndex.rs"]
+        mod csi_index;
         #[path = "DefaultSAMRecordFactory.rs"]
         mod default_sam_record_factory;
         #[path = "Defaults.rs"]
@@ -165,8 +213,12 @@ pub mod htsjdk {
         mod sam_file_source;
         #[path = "SAMFileSpan.rs"]
         mod sam_file_span;
+        #[path = "SamFileValidator.rs"]
+        mod sam_file_validator;
         #[path = "SAMFileWriter.rs"]
         mod sam_file_writer;
+        #[path = "SAMFileWriterFactory.rs"]
+        mod sam_file_writer_factory;
         #[path = "SAMFileWriterImpl.rs"]
         mod sam_file_writer_impl;
         #[path = "SamFiles.rs"]
@@ -179,6 +231,10 @@ pub mod htsjdk {
         mod sam_format_exception;
         #[path = "SAMHeaderRecordComparator.rs"]
         mod sam_header_record_comparator;
+        #[path = "SamIndexes.rs"]
+        mod sam_indexes;
+        #[path = "SamInputResource.rs"]
+        mod sam_input_resource;
         #[path = "SAMLineParser.rs"]
         mod sam_line_parser;
         #[path = "SamPairUtil.rs"]
@@ -187,6 +243,10 @@ pub mod htsjdk {
         mod sam_program_record;
         #[path = "SAMReadGroupRecord.rs"]
         mod sam_read_group_record;
+        #[path = "SamReader.rs"]
+        mod sam_reader;
+        #[path = "SamReaderFactory.rs"]
+        mod sam_reader_factory;
         #[path = "SAMRecord.rs"]
         mod sam_record;
         #[path = "SAMRecordComparator.rs"]
@@ -219,8 +279,12 @@ pub mod htsjdk {
         mod sam_tag_util;
         #[path = "SAMTextHeaderCodec.rs"]
         mod sam_text_header_codec;
+        #[path = "SAMTextReader.rs"]
+        mod sam_text_reader;
         #[path = "SAMTextWriter.rs"]
         mod sam_text_writer;
+        #[path = "SAMUtils.rs"]
+        mod sam_utils;
         #[path = "SAMValidationError.rs"]
         mod sam_validation_error;
         #[path = "SBIIndex.rs"]
@@ -235,6 +299,8 @@ pub mod htsjdk {
         mod secondary_or_supplementary_skipping_iterator;
         #[path = "SQTagUtil.rs"]
         mod sq_tag_util;
+        #[path = "StreamInflatingIndexingOutputStream.rs"]
+        mod stream_inflating_indexing_output_stream;
         #[path = "TagValueAndUnsignedArrayFlag.rs"]
         mod tag_value_and_unsigned_array_flag;
         #[path = "TextCigarCodec.rs"]
@@ -251,15 +317,29 @@ pub mod htsjdk {
         pub use alignment_block::AlignmentBlock;
         pub use async_sam_file_writer::AsyncSAMFileWriter;
         pub use bam_file_constants::BAMFileConstants;
+        pub use bam_file_io_utils::BamFileIoUtils;
+        pub use bam_file_reader::{
+            BAMFileIterator, BAMFileReader, BAMFileReaderError, BAMIndexType, BAMReaderIndex,
+            BAMReaderType,
+        };
         pub use bam_file_span::BAMFileSpan;
         pub use bam_file_writer::{BAMFileWriter, BAMOutput};
         pub use bam_index::{BAMIndex, BAMIndexError};
         pub use bam_index_content::BAMIndexContent;
+        pub use bam_index_merger::{BAMIndexMergeSource, BAMIndexMerger};
         pub use bam_index_meta_data::BAMIndexMetaData;
+        pub use bam_index_validator::{BamIndexValidator, IndexValidationStringency};
         pub use bam_index_writer::BAMIndexWriter;
         pub use bam_indexer::{BAMIndexer, SharedBAMFileSpan};
+        pub use bam_iterator_filter::{
+            BAMIteratorFilter, FilteringIteratorState, IntervalComparison,
+        };
+        pub use bam_query_multiple_intervals_iterator_filter::BAMQueryMultipleIntervalsIteratorFilter;
         pub use bam_record::{BAMRecord, BAMRecordError};
         pub use bam_record_codec::BAMRecordCodec;
+        pub use bam_starting_at_iterator_filter::BAMStartingAtIteratorFilter;
+        pub use bam_stream_writer::{BAMStreamWriter, BAMStreamWriterError};
+        pub use bamsbi_indexer::BAMSBIIndexer;
         pub use bin::Bin;
         pub use bin_list::BinList;
         pub use bin_with_offset::BinWithOffset;
@@ -270,6 +350,7 @@ pub mod htsjdk {
         pub use binning_index_content::{BinningIndexContent, BinningIndexContentBinList};
         pub use browseable_bam_index::BrowseableBAMIndex;
         pub use caching_bam_file_index::CachingBAMFileIndex;
+        pub use caching_bam_file_index_optimized_for_merging::CachingBamFileIndexOptimizedForMerging;
         pub use chained_downsampling_iterator::ChainedDownsamplingIterator;
         pub use chunk::Chunk;
         pub use cigar::Cigar;
@@ -278,6 +359,17 @@ pub mod htsjdk {
         pub use comparable_sam_record_iterator::ComparableSamRecordIterator;
         pub use compressed_index_file_buffer::CompressedIndexFileBuffer;
         pub use constant_memory_downsampling_iterator::ConstantMemoryDownsamplingIterator;
+        pub use coordinate_sorted_pair_info_map::{
+            CoordinateSortedPairInfoMap, PairInfoCodec, PairInfoIterator, PairInfoMapError,
+        };
+        pub use cram_container_stream_writer::CRAMContainerStreamWriter;
+        pub use cram_file_reader::{CRAMFileReader, CRAMIntervalIterator};
+        pub use cram_file_writer::{CRAMFileWriter, CRAMOutput};
+        pub use cram_indexer::CRAMIndexer;
+        pub use cram_iterator::CRAMIterator;
+        pub use crambai_indexer::CRAMBAIIndexer;
+        pub use cramcrai_indexer::CRAMCRAIIndexer;
+        pub use csi_index::{CSIIndex, CSIIndexBinList, CSIIndexContent};
         pub use default_sam_record_factory::DefaultSAMRecordFactory;
         pub use defaults::{DefaultSettings, DefaultValue, Defaults};
         pub use disk_based_bam_file_index::DiskBasedBAMFileIndex;
@@ -303,17 +395,30 @@ pub mod htsjdk {
         pub use sam_file_header::{GroupOrder, PgIdGenerator, SAMFileHeader, SortOrder};
         pub use sam_file_source::SAMFileSource;
         pub use sam_file_span::SAMFileSpan;
+        pub use sam_file_validator::{
+            SamFileValidationFailure, SamFileValidator, ValidationMetrics,
+        };
         pub use sam_file_writer::{SAMFileWriter, SAMWriterError};
+        pub use sam_file_writer_factory::{FactorySAMFileWriter, SAMFileWriterFactory};
         pub use sam_file_writer_impl::{SAMFileWriterImpl, SAMWriterSink};
         pub use sam_files::SamFiles;
         pub use sam_flag::SAMFlag;
         pub use sam_flag_field::{SamFlagField, SamFlagFieldError};
         pub use sam_format_exception::SAMFormatException;
         pub use sam_header_record_comparator::SAMHeaderRecordComparator;
+        pub use sam_indexes::SamIndexes;
+        pub use sam_input_resource::{InputResource, InputResourceType, SamInputResource};
         pub use sam_line_parser::{SAMLineError, SAMLineParser};
         pub use sam_pair_util::{PairOrientation, SamPairError, SamPairUtil, SetMateInfoIterator};
         pub use sam_program_record::SAMProgramRecord;
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
+        pub use sam_reader::{
+            PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReaderImplementation,
+            SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
+        };
+        pub use sam_reader_factory::{
+            FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
+        };
         pub(crate) use sam_record::RecordBytes;
         pub use sam_record::{
             SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBufferMut,
@@ -334,7 +439,9 @@ pub mod htsjdk {
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
         pub use sam_text_header_codec::{SAMHeaderError, SAMTextHeaderCodec};
+        pub use sam_text_reader::{SAMTextReader, SAMTextRecordIterator};
         pub use sam_text_writer::{SAMTextOutput, SAMTextWriter};
+        pub use sam_utils::{SAMUtils, SAMUtilsError};
         pub use sam_validation_error::{
             SAMValidationError, Severity as SAMValidationErrorSeverity,
             Type as SAMValidationErrorType,
@@ -345,6 +452,9 @@ pub mod htsjdk {
         pub use secondary_alignment_skipping_iterator::SecondaryAlignmentSkippingIterator;
         pub use secondary_or_supplementary_skipping_iterator::SecondaryOrSupplementarySkippingIterator;
         pub use sq_tag_util::{SQBase, SQTagUtil};
+        pub use stream_inflating_indexing_output_stream::{
+            Indexer, StreamInflatingIndexingOutputStream,
+        };
         pub use tag_value_and_unsigned_array_flag::TagValueAndUnsignedArrayFlag;
         pub use text_cigar_codec::TextCigarCodec;
         pub use text_tag_codec::{DecodedTag, TextTagCodec};
@@ -356,26 +466,51 @@ pub mod htsjdk {
             mod bai_entry;
             #[path = "CRAIEntry.rs"]
             mod crai_entry;
+            #[path = "CRAIIndex.rs"]
+            mod crai_index;
+            #[path = "CRAIIndexMerger.rs"]
+            mod crai_index_merger;
             #[path = "CRAMException.rs"]
             mod cram_exception;
+            #[path = "CramStats.rs"]
+            mod cram_stats;
 
             pub use bai_entry::BAIEntry;
             pub use crai_entry::CRAIEntry;
+            pub use crai_index::CRAIIndex;
+            pub use crai_index_merger::CRAIIndexMerger;
             pub use cram_exception::CRAMException;
+            pub use cram_stats::CramStats;
 
             pub mod build {
                 #[path = "CompressionHeaderFactory.rs"]
                 mod compression_header_factory;
+                #[path = "ContainerFactory.rs"]
+                mod container_factory;
+                #[path = "CramContainerHeaderIterator.rs"]
+                mod cram_container_header_iterator;
+                #[path = "CramContainerIterator.rs"]
+                mod cram_container_iterator;
                 #[path = "CramIO.rs"]
                 mod cram_io;
                 #[path = "CRAMReferenceRegion.rs"]
                 mod cram_reference_region;
+                #[path = "CramSpanContainerIterator.rs"]
+                mod cram_span_container_iterator;
+                #[path = "SliceFactory.rs"]
+                mod slice_factory;
                 #[path = "Utils.rs"]
                 mod utils;
 
                 pub use compression_header_factory::{ByteSizeRange, CompressionHeaderFactory};
+                pub use container_factory::ContainerFactory;
+                pub use cram_container_header_iterator::CramContainerHeaderIterator;
+                pub use cram_container_iterator::CramContainerIterator;
                 pub use cram_io::CramIO;
+                pub(crate) use cram_reference_region::CRAMReferenceCache;
                 pub use cram_reference_region::CRAMReferenceRegion;
+                pub use cram_span_container_iterator::CramSpanContainerIterator;
+                pub use slice_factory::{SliceFactory, SliceRecordList};
                 pub use utils::Utils;
             }
 
@@ -846,12 +981,15 @@ pub mod htsjdk {
                 mod reference_context;
                 #[path = "ReferenceContextType.rs"]
                 mod reference_context_type;
+                #[path = "ReferenceSource.rs"]
+                mod reference_source;
 
                 pub use cram_lazy_reference_source::CRAMLazyReferenceSource;
                 pub use cram_reference_source::CRAMReferenceSource;
                 pub use gave_up_exception::GaveUpException;
                 pub use reference_context::ReferenceContext;
                 pub use reference_context_type::ReferenceContextType;
+                pub use reference_source::ReferenceSource;
             }
 
             pub mod structure {
@@ -867,6 +1005,8 @@ pub mod htsjdk {
                 mod compressor_cache;
                 #[path = "CompressorDescriptor.rs"]
                 mod compressor_descriptor;
+                #[path = "Container.rs"]
+                mod container;
                 #[path = "ContainerHeader.rs"]
                 mod container_header;
                 #[path = "CRAMCodecModelContext.rs"]
@@ -891,6 +1031,8 @@ pub mod htsjdk {
                 mod encoding_id;
                 #[path = "ReadTag.rs"]
                 mod read_tag;
+                #[path = "Slice.rs"]
+                mod slice;
                 #[path = "SliceBlocks.rs"]
                 mod slice_blocks;
                 #[path = "SliceBlocksReadStreams.rs"]
@@ -910,6 +1052,7 @@ pub mod htsjdk {
                 pub use compression_header_encoding_map::CompressionHeaderEncodingMap;
                 pub use compressor_cache::CompressorCache;
                 pub use compressor_descriptor::CompressorDescriptor;
+                pub use container::Container;
                 pub use container_header::ContainerHeader;
                 pub use cram_codec_model_context::{CRAMCodecModelContext, CodecRecord};
                 pub use cram_compression_profile::CRAMCompressionProfile;
@@ -926,6 +1069,7 @@ pub mod htsjdk {
                 pub use encoding_descriptor::EncodingDescriptor;
                 pub use encoding_id::EncodingID;
                 pub use read_tag::{ReadTag, ReadTagError};
+                pub use slice::{MultiRefAlignmentSpans, Slice};
                 pub use slice_blocks::SliceBlocks;
                 pub use slice_blocks_read_streams::SliceBlocksReadStreams;
                 pub use slice_blocks_write_streams::SliceBlocksWriteStreams;
@@ -985,8 +1129,16 @@ pub mod htsjdk {
             mod duplicate_read_filter;
             #[path = "FailsVendorReadQualityFilter.rs"]
             mod fails_vendor_read_quality_filter;
+            #[path = "FilteringIterator.rs"]
+            mod filtering_iterator;
+            #[path = "FilteringSamIterator.rs"]
+            mod filtering_sam_iterator;
             #[path = "InsertSizeFilter.rs"]
             mod insert_size_filter;
+            #[path = "IntervalFilter.rs"]
+            mod interval_filter;
+            #[path = "IntervalKeepPairFilter.rs"]
+            mod interval_keep_pair_filter;
             #[path = "InvertFilter.rs"]
             mod invert_filter;
             #[path = "MappingQualityFilter.rs"]
@@ -1014,7 +1166,12 @@ pub mod htsjdk {
             pub use aligned_filter::AlignedFilter;
             pub use duplicate_read_filter::DuplicateReadFilter;
             pub use fails_vendor_read_quality_filter::FailsVendorReadQualityFilter;
+            #[allow(deprecated)]
+            pub use filtering_iterator::FilteringIterator;
+            pub use filtering_sam_iterator::{FilteringIteratorError, FilteringSamIterator};
             pub use insert_size_filter::InsertSizeFilter;
+            pub use interval_filter::IntervalFilter;
+            pub use interval_keep_pair_filter::IntervalKeepPairFilter;
             pub use invert_filter::InvertFilter;
             pub use mapping_quality_filter::MappingQualityFilter;
             #[allow(deprecated)]
@@ -1073,6 +1230,8 @@ pub mod htsjdk {
             mod reference_sequence_file_factory;
             #[path = "ReferenceSequenceFileWalker.rs"]
             mod reference_sequence_file_walker;
+            #[path = "SamLocusAndReferenceIterator.rs"]
+            mod sam_locus_and_reference_iterator;
 
             pub use abstract_fasta_sequence_file::AbstractFastaSequenceFile;
             pub use abstract_indexed_fasta_sequence_file::AbstractIndexedFastaSequenceFile;
@@ -1085,6 +1244,9 @@ pub mod htsjdk {
             pub use reference_sequence_file::ReferenceSequenceFile;
             pub use reference_sequence_file_factory::ReferenceSequenceFileFactory;
             pub use reference_sequence_file_walker::ReferenceSequenceFileWalker;
+            pub use sam_locus_and_reference_iterator::{
+                SAMLocusAndReference, SamLocusAndReferenceError, SamLocusAndReferenceIterator,
+            };
         }
 
         pub mod seekablestream {
@@ -1119,6 +1281,8 @@ pub mod htsjdk {
             mod abstract_iterator;
             #[path = "AbstractLocusInfo.rs"]
             mod abstract_locus_info;
+            #[path = "AbstractLocusIterator.rs"]
+            mod abstract_locus_iterator;
             #[path = "AbstractProgressLogger.rs"]
             mod abstract_progress_logger;
             #[path = "AbstractRecordAndOffset.rs"]
@@ -1167,6 +1331,8 @@ pub mod htsjdk {
             mod delegating_iterator;
             #[path = "DiskBackedQueue.rs"]
             mod disk_backed_queue;
+            #[path = "EdgeReadIterator.rs"]
+            mod edge_read_iterator;
             #[path = "EdgingRecordAndOffset.rs"]
             mod edging_record_and_offset;
             #[path = "FastLineReader.rs"]
@@ -1269,6 +1435,10 @@ pub mod htsjdk {
             mod runtime_script_exception;
             #[path = "SamConstants.rs"]
             mod sam_constants;
+            #[path = "SamLocusIterator.rs"]
+            mod sam_locus_iterator;
+            #[path = "SamRecordIntervalIteratorFactory.rs"]
+            mod sam_record_interval_iterator_factory;
             #[path = "SAMRecordPrefetchingIterator.rs"]
             mod sam_record_prefetching_iterator;
             #[path = "SamRecordTrackingBuffer.rs"]
@@ -1303,6 +1473,7 @@ pub mod htsjdk {
             pub use abstract_async_writer::{AbstractAsyncWriter, AsyncWriterSink};
             pub use abstract_iterator::AbstractIterator;
             pub use abstract_locus_info::AbstractLocusInfo;
+            pub use abstract_locus_iterator::{AbstractLocusIterator, LocusIteratorError};
             pub use abstract_progress_logger::AbstractProgressLogger;
             pub use abstract_record_and_offset::{AbstractRecordAndOffset, AlignmentType};
             pub use ascii_writer::AsciiWriter;
@@ -1334,6 +1505,7 @@ pub mod htsjdk {
             pub use date_parser::{DateParser, InvalidDateException};
             pub use delegating_iterator::DelegatingIterator;
             pub use disk_backed_queue::DiskBackedQueue;
+            pub use edge_read_iterator::EdgeReadIterator;
             pub use edging_record_and_offset::{EdgingRecordAndOffset, EdgingRecordType};
             pub use fast_line_reader::FastLineReader;
             pub use fastq_quality_format::FastqQualityFormat;
@@ -1393,6 +1565,10 @@ pub mod htsjdk {
             pub use runtime_io_exception::RuntimeIOException;
             pub use runtime_script_exception::RuntimeScriptException;
             pub use sam_constants::SamConstants;
+            pub use sam_locus_iterator::{LocusInfo, RecordAndOffset, SamLocusIterator};
+            pub use sam_record_interval_iterator_factory::{
+                SamRecordIntervalIterator, SamRecordIntervalIteratorFactory,
+            };
             pub use sam_record_prefetching_iterator::{
                 SAMRecordPrefetchError, SAMRecordPrefetchingIterator,
             };

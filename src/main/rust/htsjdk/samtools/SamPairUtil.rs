@@ -281,7 +281,7 @@ impl SamPairUtil {
     }
     fn mateCigar(r: &mut SAMRecord, mate: &SAMRecord, set: bool) -> PairResult<()> {
         let value = if set && !mate.getReadUnmappedFlag() {
-            mate.getCigarString().map(SAMTagValue::from)
+            mate.tryGetCigarString()?.map(SAMTagValue::from)
         } else {
             None
         };

@@ -1,6 +1,6 @@
 # RuHTSJDK
 
-RuHTSJDK is an incremental Rust port of [HTSJDK 5.0.0](https://github.com/samtools/htsjdk/tree/fb578787cd8aa2f5b3900b0f3150993d5841e013) for [RuGATK](https://github.com/BioCode-Commons/RuGATK) and other Rust consumers. The reference version matches [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/build.gradle). Production builds and execution must work without Java, JNI or a JVM.
+RuHTSJDK is an incremental Rust port of [HTSJDK 5.0.0](https://github.com/samtools/htsjdk/tree/fb578787cd8aa2f5b3900b0f3150993d5841e013) for [RuGATK](https://github.com/BioCode-Commons/RuGATK) and other Rust consumers. The reference version matches [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/build.gradle). The library builds and runs without Java, JNI or a JVM.
 
 ## Available components
 
@@ -9,7 +9,7 @@ The fourth batch adds CRAM container headers, reference contexts, BAI and CRAI e
 
 The fifth batch covers SAM program and sequence header records, binary SAM attributes, and CRAM scalar and byte-array codecs. The CRAM encodings select a core bit stream or an external block by content ID. Call `buildReadCodecFrom` or `buildWriteCodecFrom` to resolve the stream against a slice. Call `buildReadCodec` or `buildWriteCodec` when the stream is already selected.
 
-The sixth batch adds SAM headers and sequence dictionaries, text and binary tag conversion, line parsing, in-memory SAM records, pair handling, ordering, duplicate scoring, record iterators, CRAM read features and tag serialization. It also reads positional text lines in buffered spans. Whole-file BAM, CRAM and VCF support is still in development.
+The sixth batch adds SAM headers and sequence dictionaries, text and binary tag conversion, line parsing, in-memory SAM records, pair handling, ordering, duplicate scoring, record iterators, CRAM read features and tag serialization. It also reads positional text lines in buffered spans.
 
 The seventh batch adds BAM record codecs, BAI readers and writers, SAM and BAM output, FASTQ conversion, downsampling, locus and clipping utilities, sequence comparisons and CRAM CRC32 accumulation. For incremental BAI construction, attach the original virtual file span to each aligned record. Use the record iterator overload of `BAMIndexer::createIndex` with its matching header.
 
@@ -18,6 +18,14 @@ The eighth batch adds BED feature codecs, linear and interval indexes, Tabix ind
 The ninth batch adds local FASTA sources, indexed feature readers, GFF3 codecs, interval lists, typed metrics, and the first VCF header and allele types. Indexed FASTA and BGZF FASTA use local FAI and GZI sidecars. A sequential FASTA source reports an unsupported operation for random access. The error carrier exposes the original exception class through `getClassName()`. Use `Defaults::fromProperties` for an independent settings snapshot. Constructing a snapshot leaves process-wide settings unchanged.
 
 The tenth batch includes CRAM block compression, read features, encoding selection, compression headers, data series, content digests and record I/O. Native BZIP2 and XZ streams use Rust codecs. GZIP members use libdeflate by default. Compare decoded output when independent encoders produce different compressed representations. The asynchronous BGZF reader uses a bounded queue and accepts owned input. The numeric parser preserves the JDK diagnostic for a repeated decimal point in the significand.
+
+The eleventh batch adds native local SAM, BAM and CRAM readers, interval and locus iterators, index readers, stream writers and bounded asynchronous writer queues. Reader and reference adapters use local files or caller-supplied resources. These APIs do not provide automatic network access. The asynchronous pool releases blocked writers after an error.
+
+RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
+
+When rebuilding a multi-reference index, HTSJDK 5.0.0 and RuHTSJDK calculate a mapped span as `end - start`. A query at the last aligned base can miss a read when that base falls in the next index bin. Keep a verified CRAI with its matching CRAM and compare boundary queries against a sequential scan after rebuilding the index.
+
+Local BAM readers can defer auxiliary field decoding until the first tag access. Use `tryGetBinaryAttributes` to distinguish absent tags from malformed data. Materialized records can retain the original bytes, including tag order and integer widths. Before eager decoding, setting a field to null can restore a value from those bytes. Changing a field prevents writers from reusing the original block. Compare BAM output after BGZF decompression.
 
 Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to `SAMLineParser`. Date and numeric conversion default to English number symbols and UTC. Set a fixed time zone offset when rendering dates for a different locale. Header parsing accepts ISO-8601 and common legacy English date formats.
 
@@ -54,9 +62,9 @@ Use the documented checked methods when matching Java exceptions. Rust iterators
 
 ## BGZF and large files
 
-The default build uses the [libdeflater](https://docs.rs/libdeflater/1.27.1/libdeflater/) bindings to call the C [libdeflate](https://github.com/ebiggers/libdeflate) library directly. This is the default for raw DEFLATE and zlib members created through the codec factories, BGZF reading and writing, and single-member GZIP operations. A Java runtime and JNI are never required. Incremental streams retain their flate2 interface and use zlib-rs. The original `bgzf-libdeflate` feature name remains available as an alias for `libdeflate`.
+The default build uses the [libdeflater](https://docs.rs/libdeflater/1.27.1/libdeflater/) bindings to call the C [libdeflate](https://github.com/ebiggers/libdeflate) library directly. This is the default for raw DEFLATE and zlib members created through the codec factories, BGZF reading and writing, and single-member GZIP operations including CRAM GZIP blocks. A Java runtime and JNI are never required. Incremental streams retain their flate2 interface and use zlib-rs. The original `bgzf-libdeflate` feature name remains available as an alias for `libdeflate`.
 
-To opt out of native compression, use `cargo build --release --locked --no-default-features`.
+To disable default features, use `cargo build --release --locked --no-default-features`. Compressor selection can depend on encoded size. Different builds may choose different CRAM compression methods for the same input.
 
 BGZF decoders check the declared sizes and honor the caller's CRC setting. A caller-supplied inflater takes precedence. Rejected BGZF members fall back to the streaming decoder for compatible errors. The writer can emit an uncompressed DEFLATE block when the compressed payload does not fit. Compressed sizes and virtual offsets can change. Always use the index produced for that specific file.
 
@@ -67,17 +75,5 @@ HTSJDK 5.0.0 accumulates the uncompressed offset in a signed 32-bit integer when
 Use `BlockCompressedOutputStream::addIndexer64` when writing a new file with an index. This extension omits the implicit first block at offset zero so the reader can load the sidecar directly. The original `addIndexer` and both low-level incremental constructors record every supplied block start, including an explicit zero pair that the upstream reader rejects.
 
 The native CIGAR hash uses stable operator ordinals. For a hash from a particular JVM execution, pass the nine operator identity hashes in BAM opcode order to `hashCodeWithOperatorHashes`. The ordinary equality checks and encoded CIGAR bytes do not depend on those identities.
-
-## Integration policy
-
-The port uses a separate, pinned upstream process for differential validation on real inputs. Each new or changed feature must pass the ordinary workload and a 10x workload before release. Both use eight servers with different inputs and three alternating Java/Rust pairs per server. Each pair must agree on decoded results, record order, numerical values, error behavior and applicable index lookups. A measured run includes process startup. Record the median elapsed time and the highest peak RSS across the three runs on each server.
-
-A pair runs the two programs sequentially with the same 32 logical CPUs available. Several independent groups can run at once on disjoint CPU sets. Each operation keeps its native threading behavior. Asynchronous I/O and prefetching use background workers. For runs with CPU timing, divide user plus system CPU time by elapsed time to estimate the average number of busy logical CPUs. This includes runtime work such as JVM compilation and garbage collection.
-
-For repeated workloads, run the same operations ten times in one process and check every pass against the ordinary output. Label these results as repeated work. For data scaling, select a continuous sequence of complete input blocks with approximately ten times as many decoded bytes, and report the input size separately. Keep index scans below the compatibility limit unless specifically validating the 64-bit extension.
-
-For compatible DEFLATE operations, use the default libdeflate backend for every published timing. Retire measurements from a replaced backend before comparing performance. Leave a workload pending until both the ordinary run and the 10x run pass with libdeflate. Record the build and backend with every result.
-
-Differences affecting downstream use block acceptance. Test harnesses, input data, measurement logs and reports stay outside the repository. Production changes land in batches of 50 accepted upstream source files, followed by a final remainder. Documentation can be published independently.
 
 See [source and licensing notices](NOTICE.md) for upstream attribution.

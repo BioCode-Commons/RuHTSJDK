@@ -28,7 +28,8 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{BinaryCodec, RuntimeEOFException, SortingCollectionCodec},
+    cram::io::CramInput,
+    util::{BinaryCodec, BlockCompressedInputStream, RuntimeEOFException, SortingCollectionCodec},
     BAMFileConstants, BAMRecord, BAMRecordError, BinaryCigarCodec, BinaryTagCodec, Cigar,
     CigarElement, CigarOperator, DefaultSAMRecordFactory, GenomicIndexUtil, SAMFileHeader,
     SAMRecord, SAMRecordError, SAMRecordFactory, SAMTag, SAMTagValue, ValidationStringency,
@@ -96,11 +97,68 @@ impl<'stream> BAMRecordCodec<'stream> {
     }
     /// Borrow a stream for one record without replacing the installed input.
     pub fn decodeFrom(&self, stream: impl Read) -> Result<Option<BAMRecord>> {
-        Self::read(
-            &mut BinaryCodec::fromInputStream(stream),
-            self.header.clone(),
-            self.factory.as_ref(),
-        )
+        self.decodeFromWithFilename(stream, None)
+    }
+    pub(super) fn decodeFromWithFilename(
+        &self,
+        stream: impl Read,
+        filename: Option<&str>,
+    ) -> Result<Option<BAMRecord>> {
+        let mut binary = BinaryCodec::fromInputStream(stream);
+        binary.setInputFileName(filename);
+        Self::read(&mut binary, self.header.clone(), self.factory.as_ref())
+    }
+    /// HTSJDK fills each field across BGZF members. A short read can
+    /// consume the empty terminator before the codec retries.
+    pub(super) fn decodeFromCramInput(
+        &self,
+        stream: impl CramInput,
+        filename: Option<&str>,
+    ) -> Result<Option<BAMRecord>> {
+        let mut binary = BinaryCodec::fromCramInput(stream);
+        binary.setInputFileName(filename);
+        Self::read(&mut binary, self.header.clone(), self.factory.as_ref())
+    }
+    /// Decode directly only when the full frame already resides in one
+    /// synchronous BGZF buffer. For an invalid length, a split frame or EOF
+    /// the original codec still performs every read and reports its filename.
+    pub(super) fn decodeFromBGZF(
+        &self,
+        stream: &mut BlockCompressedInputStream<'_>,
+        filename: Option<&str>,
+    ) -> Result<Option<BAMRecord>> {
+        const FIXED: usize = BAMFileConstants::FIXED_BLOCK_SIZE as usize;
+        let frame = stream.takeBuffered(|bytes| {
+            let (prefix, body) = bytes.split_first_chunk::<4>()?;
+            let length = usize::try_from(i32::from_le_bytes(*prefix)).ok()?;
+            let fields = body.get(..length)?.split_first_chunk::<FIXED>()?;
+            Some((4 + length, fields))
+        });
+        let Some((fixed, variable)) = frame else {
+            return self.decodeFromCramInput(stream, filename);
+        };
+        // The stream now points past the variable block, including when
+        // the factory rejects a reference index or returns another error.
+        let int =
+            |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
+        let ushort = |i: usize| i32::from(u16::from_le_bytes([fixed[i], fixed[i + 1]]));
+        self.factory
+            .createBAMRecord(
+                self.header.clone(),
+                int(0),
+                int(4).wrapping_add(1),
+                i16::from(fixed[8]),
+                i16::from(fixed[9]),
+                ushort(10),
+                ushort(12),
+                ushort(14),
+                int(16),
+                int(20),
+                int(24).wrapping_add(1),
+                int(28),
+                variable.to_vec(),
+            )
+            .map(Some)
     }
     fn read(
         binary: &mut BinaryCodec<'_>,
@@ -341,8 +399,21 @@ impl<'stream> BAMRecordCodec<'stream> {
         let read_len = alignment.getReadLength();
         let name_len = alignment.getReadNameLength()?;
         let count = cigar.numCigarElements();
+        if let Some(data) = alignment.getVariableBinaryRepresentation() {
+            let block_size = Self::blockSize(
+                name_len,
+                count,
+                read_len,
+                alignment.getAttributesBinarySize(),
+            )?;
+            Self::writeFixed(
+                binary, warned, alignment, block_size, name_len, count, read_len,
+            )?;
+            binary.writeBytes(data)?;
+            return Ok(());
+        }
         let mut tag_len = 0_i32;
-        if let Some(head) = alignment.getBinaryAttributes() {
+        if let Some(head) = alignment.tryGetBinaryAttributes()? {
             for tag in head.iter() {
                 tag_len = tag_len
                     .checked_add(BinaryTagCodec::getTagSize(tag.value())?)
@@ -379,7 +450,7 @@ impl<'stream> BAMRecordCodec<'stream> {
         } else {
             binary.writeBytes(qualities)?;
         }
-        if let Some(head) = alignment.getBinaryAttributes() {
+        if let Some(head) = alignment.tryGetBinaryAttributes()? {
             let mut tags = BinaryTagCodec::new(binary);
             for tag in head.iter() {
                 tags.writeTag(tag.tag(), tag.value(), tag.isUnsignedArray())?;

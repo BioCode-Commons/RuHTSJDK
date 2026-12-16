@@ -191,6 +191,7 @@ impl CRAMCompressionRecord {
         let read_length = record.getReadLength();
         let alignment_start = record.getAlignmentStart();
         let original = record.getReadBases();
+        let missing_sequence = original.is_none() || record.isNullSequenceSentinel();
         let bases = normalize(original.unwrap_or_default().to_vec())?;
         let (features, alignment_end) = if unmapped {
             (Features::new(), AlignmentContext::NO_ALIGNMENT_END)
@@ -229,18 +230,25 @@ impl CRAMCompressionRecord {
                 SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX,
             )
         };
-        if version.compatibleWith(&CramVersions::CRAM_v3)
-            && original.ok_or("Cannot invoke \"Object.equals(Object)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadBases()\" is null")?.is_empty() {
-            cram_flags|=Self::CF_UNKNOWN_BASES;
+        // Java byte[].equals tests array identity. An empty array obtained
+        // from deepCopy has the same contents as NULL_SEQUENCE but does not
+        // set the unknown-bases bit.
+        if version.compatibleWith(&CramVersions::CRAM_v3) {
+            if original.is_none() {
+                return Err("Cannot invoke \"Object.equals(Object)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadBases()\" is null".into());
+            }
+            if missing_sequence {
+                cram_flags |= Self::CF_UNKNOWN_BASES;
+            }
         }
 
         let mut qualities = record.qualityBuffer().ok_or(
             "Cannot invoke \"Object.equals(Object)\" because \"this.qualityScores\" is null",
         )?;
-        if !RecordBytes::current(&qualities).is_empty() {
+        if !record.isNullQualitiesSentinel() {
             cram_flags |= Self::CF_QS_PRESERVED_AS_ARRAY;
         } else if !features.getReadFeaturesList().is_empty() {
-            qualities = RecordBytes::new(vec![
+            qualities = RecordBytes::from_array(vec![
                 Self::MISSING_QUALITY_SCORE as u8;
                 read_length as usize
             ]);
@@ -299,7 +307,11 @@ impl CRAMCompressionRecord {
             cram_flags,
             template_size: record.getInferredInsertSize(),
             name: record.getReadName().map(str::to_owned),
-            bases: RecordBytes::new(bases),
+            bases: if missing_sequence {
+                RecordBytes::new(bases)
+            } else {
+                RecordBytes::from_array(bases)
+            },
             qualities,
             cached_cigar: None,
             tag_ids: Some(Arc::new(Mutex::new(MutableInt::new()))),
@@ -448,7 +460,11 @@ impl CRAMCompressionRecord {
                 *scores.get_mut(p as usize).ok_or_else(|| bounds(p, n))? = q as u8;
                 missing = false;
             }
-            self.qualities = RecordBytes::new(if missing { Vec::new() } else { scores });
+            self.qualities = if missing {
+                Arc::default()
+            } else {
+                RecordBytes::from_array(scores)
+            };
         }
         Ok(())
     }

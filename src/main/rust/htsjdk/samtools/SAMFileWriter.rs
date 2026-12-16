@@ -33,6 +33,8 @@ use std::{fmt, io};
 
 #[derive(Debug)]
 pub enum SAMWriterError {
+    /// ArrayBlockingQueue rejects nonpositive capacities without a message.
+    InvalidAsyncQueueSize,
     Record(SAMRecordError),
     Header(SAMHeaderError),
     Flag(SamFlagFieldError),
@@ -43,6 +45,7 @@ pub enum SAMWriterError {
 impl SAMWriterError {
     pub fn className(&self) -> &'static str {
         match self {
+            Self::InvalidAsyncQueueSize => "java.lang.IllegalArgumentException",
             Self::Record(e) => e.className(),
             Self::Header(e) => e.className(),
             Self::Flag(e) => e.className(),
@@ -53,8 +56,10 @@ impl SAMWriterError {
     }
     pub fn getMessage(&self) -> Option<String> {
         match self {
+            Self::InvalidAsyncQueueSize => None,
             Self::Binary(e) => e.getMessage(),
             Self::Sorting(e) => e.getMessage(),
+            Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
             _ => Some(self.to_string()),
         }
     }
@@ -62,6 +67,7 @@ impl SAMWriterError {
 impl fmt::Display for SAMWriterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidAsyncQueueSize => f.write_str(self.className()),
             Self::Record(e) => fmt::Display::fmt(e, f),
             Self::Header(e) => fmt::Display::fmt(e, f),
             Self::Flag(e) => fmt::Display::fmt(e, f),
@@ -74,6 +80,7 @@ impl fmt::Display for SAMWriterError {
 impl std::error::Error for SAMWriterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidAsyncQueueSize => None,
             Self::Record(e) => Some(e),
             Self::Header(e) => Some(e),
             Self::Flag(e) => Some(e),

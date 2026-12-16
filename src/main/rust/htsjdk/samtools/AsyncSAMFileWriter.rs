@@ -5,7 +5,7 @@
 
 use super::{
     util::{AbstractAsyncWriter, ProgressLoggerInterface, RuntimeIOException, SortingError},
-    SAMFileHeader, SAMFileWriter, SAMRecord, SAMRecordError, SAMWriterError,
+    SAMFileHeader, SAMFileWriter, SAMRecord, SAMWriterError,
 };
 use std::{
     io,
@@ -53,7 +53,11 @@ impl AsyncSAMFileWriter {
         F: FnOnce() -> Result<W> + Send + 'static,
     {
         if queueSize <= 0 {
-            return Err(SAMRecordError::IllegalArgument(String::new()).into());
+            // The factory constructs the synchronous writer, including
+            // header output, before the async wrapper allocates its queue.
+            // A header failure therefore takes precedence over capacity.
+            drop(factory()?);
+            return Err(SAMWriterError::InvalidAsyncQueueSize);
         }
         let (sender, receiver) = mpsc::sync_channel(queueSize as usize);
         let (ready, init) = mpsc::sync_channel(0);

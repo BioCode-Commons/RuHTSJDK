@@ -55,6 +55,8 @@ impl ReferenceContext {
     pub fn equals<'a>(&self, other: impl Into<Option<&'a Self>>) -> bool {
         other.into() == Some(self)
     }
+    /// Combine the stable native reference type hash with the reference ID
+    /// using HTSJDK's signed 32-bit arithmetic.
     pub const fn hashCode(&self) -> i32 {
         self.getType()
             .hashCode()

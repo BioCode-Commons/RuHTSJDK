@@ -4,7 +4,7 @@
 
 RuGATK owns command-line parsing, traversal, record selection, filter labels and output formatting. RuHTSJDK compiles a named predicate once and evaluates it against a typed site and an optional sample. A match is a boolean fact. The caller decides whether it selects a record or adds a filter.
 
-This document describes the first Rust candidate. This API has not yet been published on `main`. Keep the current RuGATK path active until the corresponding tool passes end-to-end comparison. Unsupported expressions must produce an explicit diagnostic before processing records. There is no Java fallback inside RuHTSJDK.
+This document describes the first Rust candidate. Keep the current RuGATK path active until the corresponding tool passes end-to-end comparison. Unsupported expressions must produce an explicit diagnostic before processing records. There is no Java fallback inside RuHTSJDK.
 
 | Reference | Pinned source |
 | --- | --- |
@@ -123,8 +123,6 @@ Follow [initialization and splitting](https://github.com/broadinstitute/gatk/blo
 | [VariantEval](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/tools/walkers/varianteval/stratifications/JexlExpression.java) | Keep the baseline `none` state, then all matching names in Java string order. Preserve inherited compilation in AlleleFrequencyQC. | Numeric decisions available. Caller integration pending. |
 | [JexlExpressionReadTagValueFilter](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/engine/filters/JexlExpressionReadTagValueFilter.java) | Separate read-tag adapter with string attributes, lazy compilation on first read, AND and early exit. An empty list passes. Preserve the direct engine's error behavior. | Outside the variant API. Do not coerce read tags into site fields. |
 
-## 5. Handoff and acceptance
+## 5. Migrating a caller
 
 Pin the RuHTSJDK source revision and the contract revision together. Enable the adapter for one caller and one supported expression profile at a time. Keep the existing path for unported tools. A capability check must reject any unsupported invocation before creating output. When a required field type is only known during traversal, propagate the error and discard incomplete output.
-
-Compare the original tool and the candidate on identical real inputs. Check per-rule decisions, missing and error paths, record order, filter labels, complete decoded outputs, headers, index queries and exit status. Inspect wall time and peak RSS on comparable runs. A matching scalar predicate alone cannot qualify a whole command. For a dependency-related discrepancy, isolate the library and version against the same input, document the first divergent value privately and hold the affected change.

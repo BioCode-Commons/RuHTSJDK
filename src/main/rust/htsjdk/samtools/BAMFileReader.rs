@@ -1,0 +1,1239 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2009 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! BAM reader with lazy records and BAI or CSI queries.
+//!
+//! Existing constructors remain synchronous and permit borrowed sources.
+//! The explicit asynchronous overloads transfer owned data sources to a
+//! bounded BGZF worker. The index remains on the calling thread.
+//!
+//! An iterator borrows the reader exclusively, preventing competing iterators
+//! from moving the stream while a query is in progress. Drop the iterator
+//! before starting another query.
+#![allow(non_snake_case, non_camel_case_types)]
+
+use super::{
+    seekablestream::SeekableStream,
+    util::{
+        zip::InflaterFactory, AsyncBlockCompressedInputStream, BinaryCodec,
+        BlockCompressedInputStream, BlockGunzipper, BufferedLineReader, FileExtensions,
+    },
+    BAMFileConstants, BAMFileSpan, BAMIndex, BAMIndexContent, BAMIndexError, BAMIteratorFilter,
+    BAMQueryMultipleIntervalsIteratorFilter, BAMRecord, BAMRecordCodec, BAMRecordError,
+    BAMStartingAtIteratorFilter, BrowseableBAMIndex, CSIIndex, CachingBAMFileIndex, Chunk,
+    DefaultSAMRecordFactory, DiskBasedBAMFileIndex, FilteringIteratorState, QueryInterval,
+    SAMFileHeader, SAMFileSource, SAMHeaderError, SAMRecord, SAMRecordError, SAMRecordFactory,
+    SAMSequenceDictionary, SAMSequenceRecord, SAMTextHeaderCodec, SamFiles, SamIndexes,
+    ValidationStringency,
+};
+use std::{
+    any::Any,
+    borrow::Cow,
+    cell::RefCell,
+    fmt,
+    io::{self, Read},
+    ops::DerefMut,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Debug)]
+pub enum BAMFileReaderError {
+    Io(io::Error),
+    Record(BAMRecordError),
+    Header(SAMHeaderError),
+    Index(BAMIndexError),
+    Format(String),
+    Sam(String),
+    IllegalState(String),
+    IllegalArgument(String),
+    Unsupported(String),
+    ClosedIterator,
+    NoSuchElement(String),
+}
+type Error = BAMFileReaderError;
+type Result<T> = std::result::Result<T, Error>;
+
+impl BAMFileReaderError {
+    pub fn className(&self) -> &'static str {
+        match self {
+            Self::Io(e) if e.to_string() == "Invalid BAM file header" => "java.io.IOException",
+            Self::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                "htsjdk.samtools.util.RuntimeEOFException"
+            }
+            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Record(e) => e.className(),
+            Self::Header(e) => e.className(),
+            Self::Index(e) => e.className(),
+            Self::Format(_) => "htsjdk.samtools.SAMFormatException",
+            Self::Sam(_) => "htsjdk.samtools.SAMException",
+            Self::IllegalState(_) => "java.lang.IllegalStateException",
+            Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
+            Self::Unsupported(_) => "java.lang.UnsupportedOperationException",
+            Self::ClosedIterator => "java.lang.AssertionError",
+            Self::NoSuchElement(_) => "java.util.NoSuchElementException",
+        }
+    }
+    pub fn getMessage(&self) -> Option<String> {
+        match self {
+            Self::Index(e) => e.getMessage(),
+            Self::Record(e) => e.getMessage(),
+            _ => Some(self.to_string()),
+        }
+    }
+}
+impl fmt::Display for BAMFileReaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => fmt::Display::fmt(e, f),
+            Self::Record(e) => fmt::Display::fmt(e, f),
+            Self::Header(e) => fmt::Display::fmt(e, f),
+            Self::Index(e) => fmt::Display::fmt(e, f),
+            Self::Format(s)
+            | Self::Sam(s)
+            | Self::IllegalState(s)
+            | Self::IllegalArgument(s)
+            | Self::Unsupported(s)
+            | Self::NoSuchElement(s) => f.write_str(s),
+            Self::ClosedIterator => f.write_str("Iterator has been closed"),
+        }
+    }
+}
+impl std::error::Error for BAMFileReaderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Record(e) => Some(e),
+            Self::Header(e) => Some(e),
+            Self::Index(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+impl From<io::Error> for BAMFileReaderError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<BAMRecordError> for BAMFileReaderError {
+    fn from(e: BAMRecordError) -> Self {
+        Self::Record(e)
+    }
+}
+impl From<SAMRecordError> for BAMFileReaderError {
+    fn from(e: SAMRecordError) -> Self {
+        Self::Record(e.into())
+    }
+}
+impl From<SAMHeaderError> for BAMFileReaderError {
+    fn from(e: SAMHeaderError) -> Self {
+        Self::Header(e)
+    }
+}
+impl From<BAMIndexError> for BAMFileReaderError {
+    fn from(e: BAMIndexError) -> Self {
+        Self::Index(e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BAMIndexType {
+    BAI,
+    CSI,
+}
+impl BAMIndexType {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::BAI => "BAI",
+            Self::CSI => "CSI",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BAMReaderType {
+    BAM_TYPE,
+    BAM_CSI_TYPE,
+}
+impl BAMReaderType {
+    pub const fn name(self) -> &'static str {
+        "BAM"
+    }
+    pub const fn fileExtension(self) -> &'static str {
+        "bam"
+    }
+    pub const fn indexExtension(self) -> &'static str {
+        match self {
+            Self::BAM_TYPE => "bai",
+            Self::BAM_CSI_TYPE => "csi",
+        }
+    }
+    pub fn hasValidFileExtension<'s>(self, name: impl Into<Option<&'s str>>) -> bool {
+        name.into()
+            .is_some_and(|s| s.ends_with(FileExtensions::BAM))
+    }
+}
+impl fmt::Display for BAMReaderType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TypeImpl{{name='BAM', fileExtension='bam', indexExtension='{}'}}",
+            self.indexExtension()
+        )
+    }
+}
+
+// Both the reader and its loaded index retain the same stream. Closing the
+// index resets an in-memory stream but closes a file stream. A subsequent
+// getIndexType must observe the result of that particular close operation.
+type IndexStream<'a> = Rc<RefCell<Box<dyn SeekableStream + 'a>>>;
+struct IndexHandle<'a> {
+    stream: IndexStream<'a>,
+    source: Option<String>,
+    mark: Option<i64>,
+}
+impl SeekableStream for IndexHandle<'_> {
+    fn length(&self) -> io::Result<i64> {
+        self.stream.borrow().length()
+    }
+    fn position(&self) -> io::Result<i64> {
+        self.stream.borrow().position()
+    }
+    fn seek(&mut self, position: i64) -> io::Result<()> {
+        self.stream.borrow_mut().seek(position)
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.stream.borrow_mut().close()
+    }
+    fn eof(&self) -> io::Result<bool> {
+        self.stream.borrow().eof()
+    }
+    fn getSource(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+    fn mark_slot(&mut self) -> &mut Option<i64> {
+        &mut self.mark
+    }
+    fn readNullable(
+        &mut self,
+        buffer: Option<&mut [u8]>,
+        offset: i32,
+        length: i32,
+    ) -> io::Result<i32> {
+        self.stream
+            .borrow_mut()
+            .readNullable(buffer, offset, length)
+    }
+    fn readRange(&mut self, buffer: &mut [u8], offset: i32, length: i32) -> io::Result<i32> {
+        self.stream.borrow_mut().readRange(buffer, offset, length)
+    }
+    fn readBuffer(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
+        self.stream.borrow_mut().readBuffer(buffer)
+    }
+    fn read(&mut self) -> io::Result<i32> {
+        self.stream.borrow_mut().read()
+    }
+    fn skip(&mut self, count: i64) -> io::Result<i64> {
+        self.stream.borrow_mut().skip(count)
+    }
+}
+
+type Factory = Arc<dyn SAMRecordFactory + Send + Sync>;
+type Source = Arc<dyn Any + Send + Sync>;
+
+/// Browseable indexes available on a BAM reader. A BAI query borrows the
+/// cached reference. A generic CSI query returns an owned projection to
+/// plain bins. Use asCSIIndex for the sparse bins and their lower offsets.
+pub trait BAMReaderIndex<'input>: BrowseableBAMIndex {
+    fn getNumberOfReferences(&mut self) -> std::result::Result<i32, BAMIndexError>;
+    fn getNoCoordinateCount(&mut self) -> std::result::Result<Option<i64>, BAMIndexError>;
+    fn getQueryResults(
+        &mut self,
+        reference: i32,
+    ) -> std::result::Result<Option<Cow<'_, BAMIndexContent>>, BAMIndexError>;
+    fn asCachedBAI(&mut self) -> Option<&mut CachingBAMFileIndex<'input>> {
+        None
+    }
+    fn asCSIIndex(&mut self) -> Option<&mut CSIIndex<'input>> {
+        None
+    }
+}
+impl<'input> BAMReaderIndex<'input> for CachingBAMFileIndex<'input> {
+    fn getNumberOfReferences(&mut self) -> std::result::Result<i32, BAMIndexError> {
+        self.deref_mut().getNumberOfReferences()
+    }
+    fn getNoCoordinateCount(&mut self) -> std::result::Result<Option<i64>, BAMIndexError> {
+        self.deref_mut().getNoCoordinateCount()
+    }
+    fn getQueryResults(
+        &mut self,
+        reference: i32,
+    ) -> std::result::Result<Option<Cow<'_, BAMIndexContent>>, BAMIndexError> {
+        Ok(Self::getQueryResults(self, reference)?.map(Cow::Borrowed))
+    }
+    fn asCachedBAI(&mut self) -> Option<&mut CachingBAMFileIndex<'input>> {
+        Some(self)
+    }
+}
+impl<'input> BAMReaderIndex<'input> for CSIIndex<'input> {
+    fn getNumberOfReferences(&mut self) -> std::result::Result<i32, BAMIndexError> {
+        Ok(Self::getNumberOfReferences(self))
+    }
+    fn getNoCoordinateCount(&mut self) -> std::result::Result<Option<i64>, BAMIndexError> {
+        Self::getNoCoordinateCount(self)
+    }
+    fn getQueryResults(
+        &mut self,
+        reference: i32,
+    ) -> std::result::Result<Option<Cow<'_, BAMIndexContent>>, BAMIndexError> {
+        Self::getQueryResults(self, reference)?
+            .map(|content| content.toBAMIndexContent().map(Cow::Owned))
+            .transpose()
+    }
+    fn asCSIIndex(&mut self) -> Option<&mut CSIIndex<'input>> {
+        Some(self)
+    }
+}
+
+enum LoadedIndex<'a> {
+    Cached(Box<CachingBAMFileIndex<'a>>),
+    Disk(Box<DiskBasedBAMFileIndex<'a>>),
+    Csi(Box<CSIIndex<'a>>),
+}
+impl<'a> LoadedIndex<'a> {
+    fn as_index(&mut self) -> &mut (dyn BAMIndex + 'a) {
+        match self {
+            Self::Cached(index) => index.as_mut(),
+            Self::Disk(index) => index.as_mut(),
+            Self::Csi(index) => index.as_mut(),
+        }
+    }
+}
+
+/// Keep header parsing, decoding and query cursors independent of the
+/// decompression policy. Only foreground virtual positions are observable.
+enum BamInput<'a> {
+    Sync(Box<BlockCompressedInputStream<'a>>),
+    Async(Box<AsyncBlockCompressedInputStream>),
+}
+impl BamInput<'_> {
+    fn seek(&mut self, position: i64) -> io::Result<()> {
+        match self {
+            Self::Sync(input) => input.seek(position),
+            Self::Async(input) => input.seek(position),
+        }
+    }
+    fn setCheckCrcs(&mut self, enabled: bool) {
+        match self {
+            Self::Sync(input) => input.setCheckCrcs(enabled),
+            Self::Async(input) => input.setCheckCrcs(enabled),
+        }
+    }
+    fn getFilePointer(&self) -> i64 {
+        match self {
+            Self::Sync(input) => input.getFilePointer(),
+            Self::Async(input) => input.getFilePointer(),
+        }
+    }
+    fn close(&mut self) -> io::Result<()> {
+        match self {
+            Self::Sync(input) => input.close(),
+            Self::Async(input) => input.close(),
+        }
+    }
+}
+impl Read for BamInput<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Sync(input) => Read::read(input.as_mut(), bytes),
+            Self::Async(input) => Read::read(input.as_mut(), bytes),
+        }
+    }
+}
+
+pub struct BAMFileReader<'a> {
+    stream: BamInput<'a>,
+    input_file_name: Option<String>,
+    seekable: bool,
+    first: i64,
+    header: Option<Arc<SAMFileHeader>>,
+    index_file: Option<PathBuf>,
+    index_stream: Option<IndexStream<'a>>,
+    index: Option<LoadedIndex<'a>>,
+    cache: bool,
+    map: bool,
+    eager: bool,
+    stringency: ValidationStringency,
+    factory: Factory,
+    source: Option<Source>,
+}
+
+impl<'a> BAMFileReader<'a> {
+    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+        Self::withOptions(
+            path,
+            None,
+            false,
+            ValidationStringency::DEFAULT_STRINGENCY,
+            Arc::new(DefaultSAMRecordFactory::new()),
+            BlockGunzipper::getDefaultInflaterFactory(),
+        )
+    }
+    pub fn withOptions(
+        path: impl AsRef<Path>,
+        index: Option<&Path>,
+        eagerDecode: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        Self::withAsyncOptions(
+            path,
+            index,
+            eagerDecode,
+            false,
+            stringency,
+            factory,
+            inflater,
+        )
+    }
+    /// The file constructor with an explicit HTSJDK asynchronous I/O switch.
+    pub fn withAsyncOptions(
+        path: impl AsRef<Path>,
+        index: Option<&Path>,
+        eagerDecode: bool,
+        useAsynchronousIO: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let stream = if useAsynchronousIO {
+            BamInput::Async(Box::new(
+                AsyncBlockCompressedInputStream::fromFileWithInflaterFactory(path, inflater)?,
+            ))
+        } else {
+            BamInput::Sync(Box::new(
+                BlockCompressedInputStream::fromFileWithInflaterFactory(path, inflater)?,
+            ))
+        };
+        let index = index
+            .map(Path::to_owned)
+            .or_else(|| SamFiles::findIndex(path));
+        let name = std::path::absolute(path)?;
+        let mut reader = Self::fromCompressed(
+            stream,
+            true,
+            index,
+            eagerDecode,
+            stringency,
+            factory,
+            Some(&name.to_string_lossy()),
+        )?;
+        // Only the File constructor supplies a diagnostic name to the record
+        // codec. A SeekableStream source is used solely for header errors.
+        reader.input_file_name = Some(name.to_string_lossy().into_owned());
+        if let Some(idx) = reader.index_file.as_ref() {
+            if let (Ok(file_time), Ok(index_time)) = (
+                path.metadata().and_then(|m| m.modified()),
+                idx.metadata().and_then(|m| m.modified()),
+            ) {
+                if file_time
+                    .duration_since(index_time)
+                    .is_ok_and(|age| age > Duration::from_secs(5))
+                {
+                    eprintln!(
+                        "WARNING: BAM index file {} is older than BAM {}",
+                        std::path::absolute(idx)?.display(),
+                        name.display()
+                    );
+                }
+            }
+        }
+        Ok(reader)
+    }
+    pub fn fromInputStream(
+        stream: impl Read + 'a,
+        index: Option<&Path>,
+        eagerDecode: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        Self::fromCompressed(
+            BamInput::Sync(Box::new(BlockCompressedInputStream::withInflaterFactory(
+                stream, inflater,
+            ))),
+            false,
+            index.map(Path::to_owned),
+            eagerDecode,
+            stringency,
+            factory,
+            None,
+        )
+    }
+    pub fn fromSeekable(
+        stream: impl SeekableStream + 'a,
+        index: Option<&Path>,
+        eagerDecode: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        let name = stream.getSource().map(str::to_owned);
+        Self::fromCompressed(
+            BamInput::Sync(Box::new(
+                BlockCompressedInputStream::fromSeekableWithInflaterFactory(stream, inflater),
+            )),
+            true,
+            index.map(Path::to_owned),
+            eagerDecode,
+            stringency,
+            factory,
+            name.as_deref(),
+        )
+    }
+    pub fn fromSeekableWithIndex(
+        stream: impl SeekableStream + 'a,
+        index: impl SeekableStream + 'a,
+        eagerDecode: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        let mut reader =
+            Self::fromSeekable(stream, None, eagerDecode, stringency, factory, inflater)?;
+        reader.index_stream = Some(Rc::new(RefCell::new(Box::new(index))));
+        Ok(reader)
+    }
+    /// An owned, potentially nonseekable data source. For borrowed input
+    /// the synchronous fromInputStream overload has no Send restriction.
+    pub fn fromInputStreamWithAsyncIo(
+        stream: impl Read + Send + 'static,
+        index: Option<&Path>,
+        eagerDecode: bool,
+        useAsynchronousIO: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        if !useAsynchronousIO {
+            return Self::fromInputStream(
+                stream,
+                index,
+                eagerDecode,
+                stringency,
+                factory,
+                inflater,
+            );
+        }
+        Self::fromCompressed(
+            BamInput::Async(Box::new(
+                AsyncBlockCompressedInputStream::withInflaterFactory(stream, inflater),
+            )),
+            false,
+            index.map(Path::to_owned),
+            eagerDecode,
+            stringency,
+            factory,
+            None,
+        )
+    }
+    pub fn fromSeekableWithAsyncIo(
+        stream: impl SeekableStream + Send + 'static,
+        index: Option<&Path>,
+        eagerDecode: bool,
+        useAsynchronousIO: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        if !useAsynchronousIO {
+            return Self::fromSeekable(stream, index, eagerDecode, stringency, factory, inflater);
+        }
+        let name = stream.getSource().map(str::to_owned);
+        Self::fromCompressed(
+            BamInput::Async(Box::new(
+                AsyncBlockCompressedInputStream::fromSeekableWithInflaterFactory(stream, inflater),
+            )),
+            true,
+            index.map(Path::to_owned),
+            eagerDecode,
+            stringency,
+            factory,
+            name.as_deref(),
+        )
+    }
+    /// The index is never read by the decompression worker and may borrow
+    /// data even when the BAM source is read asynchronously.
+    pub fn fromSeekableWithIndexAndAsyncIo(
+        stream: impl SeekableStream + Send + 'static,
+        index: impl SeekableStream + 'a,
+        eagerDecode: bool,
+        useAsynchronousIO: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        inflater: InflaterFactory,
+    ) -> Result<Self> {
+        let mut reader = Self::fromSeekableWithAsyncIo(
+            stream,
+            None,
+            eagerDecode,
+            useAsynchronousIO,
+            stringency,
+            factory,
+            inflater,
+        )?;
+        reader.index_stream = Some(Rc::new(RefCell::new(Box::new(index))));
+        Ok(reader)
+    }
+    pub fn isAsynchronous(&self) -> bool {
+        matches!(self.stream, BamInput::Async(_))
+    }
+    fn fromCompressed(
+        mut stream: BamInput<'a>,
+        seekable: bool,
+        index_file: Option<PathBuf>,
+        eager: bool,
+        stringency: ValidationStringency,
+        factory: Factory,
+        name: Option<&str>,
+    ) -> Result<Self> {
+        let header = Self::readHeader(
+            &mut BinaryCodec::fromInputStream(&mut stream),
+            stringency,
+            name,
+        )?;
+        let first = if seekable { stream.getFilePointer() } else { 0 };
+        Ok(Self {
+            stream,
+            input_file_name: None,
+            seekable,
+            first,
+            header: Some(Arc::new(header)),
+            index_file,
+            index_stream: None,
+            index: None,
+            cache: false,
+            map: true,
+            eager,
+            stringency,
+            factory,
+            source: None,
+        })
+    }
+    pub fn findVirtualOffsetOfFirstRecord(path: impl AsRef<Path>) -> Result<i64> {
+        let mut reader = Self::withOptions(
+            path,
+            None,
+            false,
+            ValidationStringency::SILENT,
+            Arc::new(DefaultSAMRecordFactory::new()),
+            BlockGunzipper::getDefaultInflaterFactory(),
+        )?;
+        let offset = reader.first;
+        reader.close()?;
+        Ok(offset)
+    }
+    /// The borrowed input remains open and may be repositioned by the caller.
+    pub fn findVirtualOffsetOfFirstRecordInStream(stream: &mut dyn SeekableStream) -> Result<i64> {
+        let source = stream.getSource().map(str::to_owned);
+        let mut compressed = BlockCompressedInputStream::fromSeekable(stream);
+        Self::readHeader(
+            &mut BinaryCodec::fromInputStream(&mut compressed),
+            ValidationStringency::SILENT,
+            source.as_deref(),
+        )?;
+        Ok(compressed.getFilePointer())
+    }
+    pub fn readHeader(
+        stream: &mut BinaryCodec<'_>,
+        stringency: ValidationStringency,
+        source: Option<&str>,
+    ) -> Result<SAMFileHeader> {
+        let mut magic = [0; 4];
+        stream.readBytes(&mut magic)?;
+        if magic != BAMFileConstants::BAM_MAGIC {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid BAM file header").into(),
+            );
+        }
+        let length = stream.readInt()?;
+        let text = stream.readString(length)?;
+        let mut codec = SAMTextHeaderCodec::new();
+        codec
+            .setValidationStringency(stringency)
+            .map_err(|s| Error::IllegalArgument(s.into()))?;
+        let mut header = codec.decode(&mut BufferedLineReader::fromString(&text), source)?;
+        let count = stream.readInt()?;
+        let source = source.unwrap_or("null");
+        let dict = header.getSequenceDictionary();
+        if dict.isEmpty() {
+            if count < 0 {
+                return Err(Error::IllegalArgument(format!("Illegal Capacity: {count}")));
+            }
+            let mut records = Vec::new();
+            for _ in 0..count {
+                records.push(Self::readSequenceRecord(stream, source)?);
+            }
+            header.setSequenceDictionary(
+                SAMSequenceDictionary::fromSequences(records).map_err(Error::IllegalArgument)?,
+            );
+        } else {
+            if dict.size() != count {
+                return Err(Error::Format(format!("Number of sequences in text header ({}) != number of sequences in binary header ({count}) for file {source}",dict.size())));
+            }
+            for (i, text) in dict.getSequences().iter().enumerate() {
+                let binary = Self::readSequenceRecord(stream, source)?;
+                if text.getSequenceName() != binary.getSequenceName() {
+                    return Err(Error::Format(format!(
+                        "For sequence {i}, text and binary have different names in file {source}"
+                    )));
+                }
+                if text.getSequenceLength() != binary.getSequenceLength() {
+                    return Err(Error::Format(format!(
+                        "For sequence {i}, text and binary have different lengths in file {source}"
+                    )));
+                }
+            }
+        }
+        Ok(header)
+    }
+    fn readSequenceRecord(stream: &mut BinaryCodec<'_>, source: &str) -> Result<SAMSequenceRecord> {
+        let length = stream.readInt()?;
+        if length <= 1 {
+            return Err(Error::Format(format!(
+                "Invalid BAM file header: missing sequence name in file {source}"
+            )));
+        }
+        let name = stream.readString(length - 1)?;
+        stream.readByte()?;
+        let length = stream.readInt()?;
+        SAMSequenceRecord::new(SAMSequenceRecord::truncateSequenceName(&name), length)
+            .map_err(|e| Error::Sam(e.to_string()))
+    }
+    /// Attach a caller-owned reader identity and the exact virtual span to each record.
+    pub fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
+        self.source = if enabled { reader } else { None };
+    }
+    pub fn enableIndexCaching(&mut self, enabled: bool) -> Result<()> {
+        if self.index.is_some() {
+            return Err(Error::Sam(
+                "Unable to turn on index caching; index file has already been loaded.".into(),
+            ));
+        }
+        self.cache = enabled;
+        Ok(())
+    }
+    pub fn enableIndexMemoryMapping(&mut self, enabled: bool) -> Result<()> {
+        if self.index.is_some() {
+            return Err(Error::Sam(
+                "Unable to change index memory mapping; index file has already been loaded.".into(),
+            ));
+        }
+        self.map = enabled;
+        Ok(())
+    }
+    pub fn enableCrcChecking(&mut self, enabled: bool) {
+        self.stream.setCheckCrcs(enabled);
+    }
+    pub fn setSAMRecordFactory(&mut self, factory: Factory) {
+        self.factory = factory;
+    }
+    pub fn r#type(&mut self) -> Result<BAMReaderType> {
+        if self.index_file.is_some() && self.getIndexType()? == Some(BAMIndexType::CSI) {
+            Ok(BAMReaderType::BAM_CSI_TYPE)
+        } else {
+            Ok(BAMReaderType::BAM_TYPE)
+        }
+    }
+    pub fn isQueryable(&self) -> bool {
+        self.hasIndex()
+    }
+    pub fn hasIndex(&self) -> bool {
+        self.seekable && (self.index_file.is_some() || self.index_stream.is_some())
+    }
+    pub fn getIndexType(&mut self) -> Result<Option<BAMIndexType>> {
+        if let Some(path) = self.index_file.as_ref() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let suffix = name.to_ascii_lowercase();
+            if suffix.ends_with(FileExtensions::BAI_INDEX) {
+                return Ok(Some(BAMIndexType::BAI));
+            }
+            if suffix.ends_with(FileExtensions::CSI) {
+                return Ok(Some(BAMIndexType::CSI));
+            }
+            return Err(Error::Format(format!(
+                "Unknown BAM index file type: {name}"
+            )));
+        }
+        if let Some(stream) = &self.index_stream {
+            let mut stream = stream.borrow_mut();
+            let kind =
+                SamIndexes::getSAMIndexTypeFromStream(&mut **stream).map_err(io::Error::other)?;
+            return match kind {
+                Some(SamIndexes::BAI) => Ok(Some(BAMIndexType::BAI)),
+                Some(SamIndexes::CSI) => Ok(Some(BAMIndexType::CSI)),
+                _ => Err(Error::Format(format!(
+                    "Unknown BAM index file type: {} in {}",
+                    kind.map_or("null", SamIndexes::name),
+                    stream.getSource().unwrap_or("null")
+                ))),
+            };
+        }
+        Ok(None)
+    }
+    fn load_index(&mut self) -> Result<&mut LoadedIndex<'a>> {
+        if !self.hasIndex() {
+            return Err(Error::Sam(
+                "No index is available for this BAM file.".into(),
+            ));
+        }
+        if self.index.is_none() {
+            let csi = self.getIndexType()? == Some(BAMIndexType::CSI);
+            // Java checks the type first, then accesses the header before
+            // opening the index. close clears the header, not the resource.
+            let header = self.header.as_ref().ok_or_else(|| {
+                SAMRecordError::NullPointer(
+                    r#"Cannot invoke "htsjdk.samtools.SAMFileHeader.getSequenceDictionary()" because the return value of "htsjdk.samtools.BAMFileReader.getFileHeader()" is null"#.into(),
+                )
+            })?;
+            let dictionary = Some(header.getSequenceDictionary());
+            let index = if let Some(path) = &self.index_file {
+                if csi {
+                    LoadedIndex::Csi(Box::new(CSIIndex::withMemoryMapping(
+                        path, dictionary, self.map,
+                    )?))
+                } else if self.cache {
+                    LoadedIndex::Cached(Box::new(CachingBAMFileIndex::withMemoryMapping(
+                        path, dictionary, self.map,
+                    )?))
+                } else {
+                    LoadedIndex::Disk(Box::new(DiskBasedBAMFileIndex::withMemoryMapping(
+                        path, dictionary, self.map,
+                    )?))
+                }
+            } else {
+                let shared = self
+                    .index_stream
+                    .as_ref()
+                    .ok_or_else(|| Error::Sam("No index is available for this BAM file.".into()))?;
+                let stream = IndexHandle {
+                    source: shared.borrow().getSource().map(str::to_owned),
+                    stream: shared.clone(),
+                    mark: None,
+                };
+                if csi {
+                    LoadedIndex::Csi(Box::new(CSIIndex::fromSeekable(stream, dictionary)?))
+                } else {
+                    LoadedIndex::Cached(Box::new(CachingBAMFileIndex::fromSeekable(
+                        stream, dictionary,
+                    )?))
+                }
+            };
+            self.index = Some(index);
+        }
+        self.index
+            .as_mut()
+            .ok_or_else(|| Error::Sam("No index is available for this BAM file.".into()))
+    }
+    pub fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
+        Ok(self.load_index()?.as_index())
+    }
+    // Statistics also work for an uncached, disk-backed BAI. Do not
+    // switch caching policy or replace a previously opened index.
+    pub(super) fn indexReferenceCount(&mut self) -> Result<i32> {
+        Ok(match self.load_index()? {
+            LoadedIndex::Cached(index) => index.getNumberOfReferences()?,
+            LoadedIndex::Disk(index) => index.getNumberOfReferences()?,
+            LoadedIndex::Csi(index) => CSIIndex::getNumberOfReferences(index),
+        })
+    }
+    pub(super) fn indexNoCoordinateCount(&mut self) -> Result<Option<i64>> {
+        Ok(match self.load_index()? {
+            LoadedIndex::Cached(index) => index.getNoCoordinateCount()?,
+            LoadedIndex::Disk(index) => index.getNoCoordinateCount()?,
+            LoadedIndex::Csi(index) => index.getNoCoordinateCount()?,
+        })
+    }
+    pub fn hasBrowseableIndex(&mut self) -> Result<bool> {
+        Ok(self.hasIndex() && !matches!(self.load_index()?, LoadedIndex::Disk(_)))
+    }
+    pub fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'a> + 'a)> {
+        match self.load_index()? {
+            LoadedIndex::Cached(index) => Ok(index.as_mut()),
+            LoadedIndex::Csi(index) => Ok(index.as_mut()),
+            LoadedIndex::Disk(_) => Err(Error::Sam(
+                "Cannot return index: index created by BAM is not browseable.".into(),
+            )),
+        }
+    }
+    pub fn setEagerDecode(&mut self, desired: bool) {
+        self.eager = desired;
+    }
+    pub fn close(&mut self) -> Result<()> {
+        self.stream.close()?;
+        if let Some(index) = self.index.as_mut() {
+            index.as_index().close()?;
+        }
+        self.header = None;
+        self.index = None;
+        Ok(())
+    }
+    pub fn getFileHeader(&self) -> Option<&SAMFileHeader> {
+        self.header.as_deref()
+    }
+    pub fn setValidationStringency(&mut self, policy: ValidationStringency) {
+        self.stringency = policy;
+    }
+    pub fn getValidationStringency(&self) -> ValidationStringency {
+        self.stringency
+    }
+    fn open_header(&self) -> Result<&SAMFileHeader> {
+        self.getFileHeader()
+            .ok_or_else(|| Error::IllegalState("File reader is closed".into()))
+    }
+    fn query_header(&self) -> Result<&SAMFileHeader> {
+        let header = self.open_header()?;
+        if !self.seekable {
+            return Err(Error::Unsupported(
+                "Cannot query stream-based BAM file".into(),
+            ));
+        }
+        Ok(header)
+    }
+    pub fn getIterator(&mut self) -> Result<BAMFileIterator<'_, 'a>> {
+        self.open_header()?;
+        if self.seekable {
+            self.stream.seek(self.first)?;
+        }
+        BAMFileIterator::new(self, None, None, false)
+    }
+    pub fn getIteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<BAMFileIterator<'_, 'a>> {
+        self.open_header()?;
+        BAMFileIterator::new(
+            self,
+            Some(span.toCoordinateArray().unwrap_or_default()),
+            None,
+            false,
+        )
+    }
+    pub fn getFilePointerSpanningReads(&self) -> BAMFileSpan {
+        BAMFileSpan::fromChunk(Chunk::new(self.first, i64::MAX))
+    }
+    pub fn querySequence(
+        &mut self,
+        sequence: &str,
+        start: i32,
+        end: i32,
+        contained: bool,
+    ) -> Result<BAMFileIterator<'_, 'a>> {
+        let referenceIndex = self.query_header()?.getSequenceIndex(sequence);
+        if referenceIndex == -1 {
+            return BAMFileIterator::empty(self);
+        }
+        self.query(
+            &[QueryInterval {
+                referenceIndex,
+                start,
+                end,
+            }],
+            contained,
+        )
+    }
+    pub fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> Result<BAMFileIterator<'_, 'a>> {
+        self.query_header()?;
+        QueryInterval::assertIntervalsOptimized(intervals).map_err(Error::IllegalArgument)?;
+        let span = Self::getFileSpan(intervals, self.getIndex()?)?;
+        let pointers = span.and_then(|s| s.toCoordinateArray()).unwrap_or_default();
+        BAMFileIterator::new(
+            self,
+            Some(pointers),
+            Some(Box::new(BAMQueryMultipleIntervalsIteratorFilter::new(
+                intervals, contained,
+            ))),
+            false,
+        )
+    }
+    pub fn queryAlignmentStart(
+        &mut self,
+        sequence: &str,
+        start: i32,
+    ) -> Result<BAMFileIterator<'_, 'a>> {
+        let reference = self.query_header()?.getSequenceIndex(sequence);
+        if reference == -1 {
+            return BAMFileIterator::empty(self);
+        }
+        let span = self.getIndex()?.getSpanOverlapping(reference, start, 0)?;
+        let pointers = span.and_then(|s| s.toCoordinateArray()).unwrap_or_default();
+        BAMFileIterator::new(
+            self,
+            Some(pointers),
+            Some(Box::new(BAMStartingAtIteratorFilter::new(reference, start))),
+            false,
+        )
+    }
+    pub fn queryUnmapped(&mut self) -> Result<BAMFileIterator<'_, 'a>> {
+        self.query_header()?;
+        let start = self.getIndex()?.getStartOfLastLinearBin()?;
+        self.stream
+            .seek(if start == -1 { self.first } else { start })?;
+        let mut it = BAMFileIterator::new(self, None, None, false)?;
+        // HTSJDK skips only the leading placed records. Once it reaches the
+        // first unplaced record, all remaining records are returned.
+        while let Some(record) = it.next.as_ref() {
+            if record.getReferenceIndex()? == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
+                break;
+            }
+            it.advance_input()?;
+        }
+        Ok(it)
+    }
+    pub fn getFileSpan(
+        intervals: &[QueryInterval],
+        index: &mut dyn BAMIndex,
+    ) -> Result<Option<BAMFileSpan>> {
+        if intervals.is_empty() {
+            return Ok(None);
+        }
+        let mut spans = Vec::with_capacity(intervals.len());
+        for interval in intervals {
+            spans.push(index.getSpanOverlapping(
+                interval.referenceIndex,
+                interval.start,
+                interval.end,
+            )?);
+        }
+        Ok(Some(BAMFileSpan::merge(&mut spans)))
+    }
+    pub fn createIndexIterator(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+        filePointers: Option<&[i64]>,
+    ) -> Result<BAMFileIterator<'_, 'a>> {
+        QueryInterval::assertIntervalsOptimized(intervals).map_err(Error::IllegalArgument)?;
+        // The raw-pointer overload skips the normal query guard. It
+        // constructs BAMFileIterator directly and binds the codec input.
+        // Here javac passes the enclosing BAMFileReader as parameter 1.
+        if self.header.is_none() {
+            return Err(SAMRecordError::NullPointer(
+                r#"Cannot invoke "htsjdk.samtools.util.BinaryCodec.getInputStream()" because "<parameter1>.mStream" is null"#.into(),
+            ).into());
+        }
+        BAMFileIterator::new(
+            self,
+            Some(filePointers.unwrap_or_default().to_vec()),
+            Some(Box::new(BAMQueryMultipleIntervalsIteratorFilter::new(
+                intervals, contained,
+            ))),
+            false,
+        )
+    }
+    pub fn getVirtualFilePointer(&self) -> i64 {
+        self.stream.getFilePointer()
+    }
+}
+
+/// Native iterator over a reader. Filtered iteration retains the underlying
+/// iterator's one-record lookahead so observed stream positions match HTSJDK.
+pub struct BAMFileIterator<'reader, 'input> {
+    reader: &'reader mut BAMFileReader<'input>,
+    codec: BAMRecordCodec<'static>,
+    pointers: Option<std::vec::IntoIter<i64>>,
+    limit: i64,
+    filter: Option<Box<dyn BAMIteratorFilter>>,
+    next: Option<BAMRecord>,
+    underlying: Option<BAMRecord>,
+    ordinal: i64,
+    empty: bool,
+    closed: bool,
+}
+impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
+    fn empty(reader: &'reader mut BAMFileReader<'input>) -> Result<Self> {
+        Self::new(reader, Some(Vec::new()), None, true)
+    }
+    fn new(
+        reader: &'reader mut BAMFileReader<'input>,
+        pointers: Option<Vec<i64>>,
+        filter: Option<Box<dyn BAMIteratorFilter>>,
+        empty: bool,
+    ) -> Result<Self> {
+        let codec = BAMRecordCodec::withFactory(reader.header.clone(), reader.factory.clone());
+        let mut it = Self {
+            reader,
+            codec,
+            pointers: pointers.map(Vec::into_iter),
+            limit: -1,
+            filter,
+            next: None,
+            underlying: None,
+            ordinal: 0,
+            empty,
+            closed: false,
+        };
+        if it.filter.is_some() {
+            it.advance_input()?;
+        }
+        it.advance()?;
+        Ok(it)
+    }
+    fn read_record(&mut self) -> Result<Option<BAMRecord>> {
+        let stream = &mut self.reader.stream;
+        if let Some(pointers) = self.pointers.as_mut() {
+            while stream.getFilePointer() >= self.limit {
+                let Some(start) = pointers.next() else {
+                    return Ok(None);
+                };
+                let Some(end) = pointers.next() else {
+                    return Err(Error::IllegalArgument(
+                        "Expected start and end file pointers".into(),
+                    ));
+                };
+                stream.seek(start)?;
+                self.limit = end;
+            }
+        }
+        let start = stream.getFilePointer();
+        let filename = self.reader.input_file_name.as_deref();
+        let decoded = match stream {
+            BamInput::Sync(input) => self.codec.decodeFromBGZF(input, filename),
+            BamInput::Async(input) => self.codec.decodeFromCramInput(input.as_mut(), filename),
+        };
+        let Some(mut record) = decoded? else {
+            return Ok(None);
+        };
+        let end = stream.getFilePointer();
+        self.ordinal = self.ordinal.wrapping_add(1);
+        record.setValidationStringency(self.reader.stringency);
+        if let Some(reader) = self.reader.source.as_ref() {
+            let span = BAMFileSpan::fromChunk(Chunk::new(start, end));
+            record.setFileSource(Arc::new(SAMFileSource::new(
+                Some(reader.clone()),
+                Some(span),
+            )));
+        }
+        Ok(Some(record))
+    }
+    // Java installs the decoded record before validation. A read or factory
+    // failure retains the previous lookahead, while a validation failure
+    // leaves the newly decoded record available to the next call.
+    fn advance_input(&mut self) -> Result<Option<BAMRecord>> {
+        let decoded = self.read_record()?;
+        let slot = if self.filter.is_some() {
+            &mut self.underlying
+        } else {
+            &mut self.next
+        };
+        let previous = std::mem::replace(slot, decoded);
+        let Some(record) = slot.as_mut() else {
+            return Ok(previous);
+        };
+        let policy = self.reader.stringency;
+        if policy != ValidationStringency::SILENT {
+            let strict = policy == ValidationStringency::STRICT;
+            if let Some(errors) = SAMRecord::validateFields(record, strict)? {
+                for mut e in errors {
+                    e.setRecordNumber(self.ordinal);
+                    if strict {
+                        return Err(Error::Format(format!("SAM validation error: {e}")));
+                    }
+                    eprintln!("Ignoring SAM validation error: {e}");
+                }
+            }
+        }
+        if self.reader.eager {
+            record.eagerDecode()?;
+        }
+        Ok(previous)
+    }
+    fn advance(&mut self) -> Result<Option<BAMRecord>> {
+        if self.filter.is_none() {
+            return self.advance_input();
+        }
+        // A filtered iterator has its own lookahead. Update it only when
+        // the wrapped iterator and the filter both completed successfully.
+        while self.underlying.is_some() {
+            let Some(mut record) = self.advance_input()? else {
+                break;
+            };
+            let Some(filter) = self.filter.as_mut() else {
+                break;
+            };
+            match filter.compareToBAMFilter(&mut record)? {
+                FilteringIteratorState::MATCHES_FILTER => return Ok(self.next.replace(record)),
+                FilteringIteratorState::STOP_ITERATION => break,
+                FilteringIteratorState::CONTINUE_ITERATION => {}
+            }
+        }
+        Ok(self.next.take())
+    }
+    pub fn getVirtualFilePointer(&self) -> i64 {
+        self.reader.getVirtualFilePointer()
+    }
+    pub fn hasNext(&self) -> Result<bool> {
+        if self.closed && !self.empty {
+            return Err(Error::ClosedIterator);
+        }
+        Ok(self.next.is_some())
+    }
+    /// Java's empty, unfiltered and filtered iterators differ at exhaustion.
+    /// Rust Iterator::next instead returns None for all three.
+    pub fn nextRecord(&mut self) -> Result<Option<BAMRecord>> {
+        if !self.hasNext()? {
+            if self.empty {
+                return Err(Error::NoSuchElement("next called on empty iterator".into()));
+            }
+            if self.filter.is_some() {
+                return Err(Error::NoSuchElement(
+                    "BAMQueryFilteringIterator: no next element available".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        self.advance()
+    }
+    pub fn remove(&self) -> Result<()> {
+        Err(Error::Unsupported("Not supported: remove".into()))
+    }
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.next = None;
+        self.underlying = None;
+    }
+}
+impl Iterator for BAMFileIterator<'_, '_> {
+    type Item = Result<BAMRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.closed || self.next.is_none() {
+            return None;
+        }
+        self.nextRecord().transpose()
+    }
+}

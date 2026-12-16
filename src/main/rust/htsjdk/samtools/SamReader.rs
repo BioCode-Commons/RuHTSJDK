@@ -1,0 +1,739 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2016 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Common SAM and BAM reading interfaces. The adapter exposes owned SAM
+//! records with deferred binary attributes and typed read errors.
+//! Use BAMFileReader directly for access to the original BAM variable block.
+#![allow(non_snake_case, non_camel_case_types)]
+
+use super::{
+    util::{CloseableIterator, IteratorError},
+    BAMFileIterator, BAMFileReader, BAMFileReaderError, BAMFileSpan, BAMIndex, BAMIndexError,
+    BAMReaderIndex, BAMReaderType, QueryInterval, SAMFileHeader, SAMHeaderError, SAMLineError,
+    SAMRecord, SAMRecordError, SAMRecordFactory, SAMSortOrderChecker, SAMTextReader, SortOrder,
+    ValidationStringency,
+};
+use std::{any::Any, fmt, io, sync::Arc};
+
+type Result<T> = std::result::Result<T, SamReaderError>;
+type Factory = Arc<dyn SAMRecordFactory + Send + Sync>;
+type Source = Arc<dyn Any + Send + Sync>;
+
+#[derive(Debug)]
+pub enum SamReaderError {
+    Bam(BAMFileReaderError),
+    Index(BAMIndexError),
+    Indexing(super::SAMException),
+    Io(io::Error),
+    Record(SAMRecordError),
+    Header(SAMHeaderError),
+    Line(SAMLineError),
+    Unsupported(Option<&'static str>),
+    Validation(String, Box<Self>),
+    Bounds(String),
+}
+impl SamReaderError {
+    pub fn className(&self) -> &'static str {
+        match self {
+            Self::Bam(e) => e.className(),
+            Self::Index(e) => e.className(),
+            Self::Indexing(_) => "htsjdk.samtools.SAMException",
+            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Record(e) => e.className(),
+            Self::Header(e) => e.className(),
+            Self::Line(e) => e.className(),
+            Self::Unsupported(_) => "java.lang.UnsupportedOperationException",
+            Self::Validation(..) => "htsjdk.samtools.SAMException",
+            Self::Bounds(_) => "java.lang.IndexOutOfBoundsException",
+        }
+    }
+    pub fn getMessage(&self) -> Option<String> {
+        match self {
+            Self::Bam(e) => e.getMessage(),
+            Self::Index(e) => e.getMessage(),
+            Self::Indexing(e) => e.getMessage().map(str::to_owned),
+            Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
+            Self::Unsupported(s) => s.map(str::to_owned),
+            _ => Some(self.to_string()),
+        }
+    }
+    pub(super) fn illegal_state(message: impl Into<String>) -> Self {
+        Self::Record(SAMRecordError::IllegalState(message.into()))
+    }
+    pub(super) fn illegal_argument(message: impl Into<String>) -> Self {
+        Self::Record(SAMRecordError::IllegalArgument(message.into()))
+    }
+}
+impl fmt::Display for SamReaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bam(e) => fmt::Display::fmt(e, f),
+            Self::Index(e) => fmt::Display::fmt(e, f),
+            Self::Indexing(e) => fmt::Display::fmt(e, f),
+            Self::Io(e) => fmt::Display::fmt(e, f),
+            Self::Record(e) => fmt::Display::fmt(e, f),
+            Self::Header(e) => fmt::Display::fmt(e, f),
+            Self::Line(e) => fmt::Display::fmt(e, f),
+            Self::Unsupported(s) => f.write_str(s.unwrap_or_else(|| self.className())),
+            Self::Validation(s, _) | Self::Bounds(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for SamReaderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bam(e) => Some(e),
+            Self::Index(e) => Some(e),
+            Self::Indexing(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Record(e) => Some(e),
+            Self::Header(e) => Some(e),
+            Self::Line(e) => Some(e),
+            Self::Validation(_, e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+macro_rules! from_error {
+    ($t:ty,$kind:ident) => {
+        impl From<$t> for SamReaderError {
+            fn from(e: $t) -> Self {
+                Self::$kind(e)
+            }
+        }
+    };
+}
+from_error!(BAMFileReaderError, Bam);
+from_error!(BAMIndexError, Index);
+from_error!(super::SAMException, Indexing);
+from_error!(io::Error, Io);
+from_error!(SAMRecordError, Record);
+from_error!(SAMHeaderError, Header);
+from_error!(SAMLineError, Line);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SamReaderType {
+    CRAM_TYPE,
+    BAM_TYPE,
+    SAM_TYPE,
+    BAM_CSI_TYPE,
+    BAM_HTSGET_TYPE,
+}
+impl SamReaderType {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CRAM_TYPE => "CRAM",
+            Self::SAM_TYPE => "SAM",
+            _ => "BAM",
+        }
+    }
+    pub const fn fileExtension(self) -> &'static str {
+        match self {
+            Self::CRAM_TYPE => "cram",
+            Self::SAM_TYPE => "sam",
+            _ => "bam",
+        }
+    }
+    pub const fn indexExtension(self) -> Option<&'static str> {
+        match self {
+            Self::CRAM_TYPE => Some("crai"),
+            Self::BAM_TYPE => Some("bai"),
+            Self::BAM_CSI_TYPE => Some("csi"),
+            _ => None,
+        }
+    }
+    pub fn hasValidFileExtension<'s>(self, name: impl Into<Option<&'s str>>) -> bool {
+        name.into().is_some_and(|s| {
+            s.strip_suffix(self.fileExtension())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+}
+impl From<BAMReaderType> for SamReaderType {
+    fn from(t: BAMReaderType) -> Self {
+        match t {
+            BAMReaderType::BAM_TYPE => Self::BAM_TYPE,
+            BAMReaderType::BAM_CSI_TYPE => Self::BAM_CSI_TYPE,
+        }
+    }
+}
+impl fmt::Display for SamReaderType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TypeImpl{{name='{}', fileExtension='{}', indexExtension='{}'}}",
+            self.name(),
+            self.fileExtension(),
+            self.indexExtension().unwrap_or("null")
+        )
+    }
+}
+
+// Index validation calls next() without inspecting any record fields. Keep
+// it on the same iterator so opening errors, lookahead failures and closure
+// happen at their usual stages. Other readers retain ordinary next semantics.
+trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
+    fn validate_next(&mut self) -> Result<()> {
+        self.next().transpose().map(|_| ())
+    }
+}
+
+struct Plain<I>(I);
+impl<I: Iterator> Iterator for Plain<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+}
+impl<I: CloseableIterator> CloseableIterator for Plain<I> {
+    fn hasNext(&mut self) -> bool {
+        self.0.hasNext()
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+    fn remove(&mut self) -> std::result::Result<(), IteratorError> {
+        self.0.remove()
+    }
+}
+impl<I: CloseableIterator<Item = Result<SAMRecord>>> ReadBackend for Plain<I> {}
+
+struct Materialize<'r, 'input>(BAMFileIterator<'r, 'input>);
+impl Iterator for Materialize<'_, '_> {
+    type Item = Result<SAMRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|result| {
+            let record = result?;
+            record
+                .intoReaderRecord()
+                .map_err(|e| SamReaderError::from(BAMFileReaderError::from(e)))
+        })
+    }
+}
+impl CloseableIterator for Materialize<'_, '_> {
+    fn hasNext(&mut self) -> bool {
+        self.0.hasNext().unwrap_or(false)
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+    fn remove(&mut self) -> std::result::Result<(), IteratorError> {
+        Err(IteratorError::UnsupportedOperationException(Some(
+            "Not supported: remove",
+        )))
+    }
+}
+
+impl ReadBackend for Materialize<'_, '_> {
+    fn validate_next(&mut self) -> Result<()> {
+        let _ = self.0.next().transpose()?;
+        Ok(())
+    }
+}
+
+/// Fallible counterpart to the asserting iterator for readers that can
+/// report parsing, indexing and I/O errors as well as record errors.
+pub struct SamReadIterator<'r> {
+    inner: Box<dyn ReadBackend + 'r>,
+    checker: Option<SAMSortOrderChecker>,
+}
+impl<'r> SamReadIterator<'r> {
+    pub fn new(inner: impl CloseableIterator<Item = Result<SAMRecord>> + 'r) -> Self {
+        Self {
+            inner: Box::new(Plain(inner)),
+            checker: None,
+        }
+    }
+    fn from_bam(it: BAMFileIterator<'r, '_>) -> Self {
+        Self {
+            inner: Box::new(Materialize(it)),
+            checker: None,
+        }
+    }
+    pub(super) fn validate_next(&mut self) -> Result<()> {
+        if self.checker.is_some() {
+            self.next().transpose().map(|_| ())
+        } else {
+            self.inner.validate_next()
+        }
+    }
+    pub fn assertSorted(&mut self, order: impl Into<Option<SortOrder>>) -> &mut Self {
+        self.checker = Some(SAMSortOrderChecker::new(order));
+        self
+    }
+    pub fn hasNext(&mut self) -> bool {
+        self.inner.hasNext()
+    }
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+    pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
+        self.inner.remove()
+    }
+    fn validate(&mut self, record: SAMRecord) -> Result<SAMRecord> {
+        if let Some(checker) = self.checker.as_mut() {
+            if let Some(
+                order @ (SortOrder::coordinate | SortOrder::queryname | SortOrder::duplicate),
+            ) = checker.getSortOrder()
+            {
+                if let (false, Some(previous)) = checker.checkAndReplace(record.clone())? {
+                    return Err(SamReaderError::illegal_state(format!(
+                        "Record {} should come after {} when sorting with {order} ordering.",
+                        previous.getSAMString()?,
+                        record.getSAMString()?
+                    )));
+                }
+            }
+        }
+        Ok(record)
+    }
+}
+impl Iterator for SamReadIterator<'_> {
+    type Item = Result<SAMRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next()?;
+        Some(item.and_then(|record| self.validate(record)))
+    }
+}
+impl CloseableIterator for SamReadIterator<'_> {
+    fn hasNext(&mut self) -> bool {
+        Self::hasNext(self)
+    }
+    fn close(&mut self) {
+        Self::close(self)
+    }
+    fn remove(&mut self) -> std::result::Result<(), IteratorError> {
+        Self::remove(self)
+    }
+}
+
+/// Cached BAI and CSI expose a common browseable index. A disk-only BAI
+/// still permits span queries through getIndex.
+pub trait SamReaderIndexing<'input> {
+    fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'input)>;
+    fn hasBrowseableIndex(&mut self) -> Result<bool>;
+    fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'input> + 'input)>;
+    fn iteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>>;
+    fn getFilePointerSpanningReads(&self) -> Result<BAMFileSpan>;
+}
+
+pub trait PrimitiveSamReader<'input>: SamReaderIndexing<'input> {
+    fn r#type(&mut self) -> Result<SamReaderType>;
+    fn hasIndex(&self) -> bool;
+    fn isQueryable(&self) -> bool {
+        self.hasIndex()
+    }
+    fn getFileHeader(&self) -> Option<&SAMFileHeader>;
+    fn getIterator(&mut self) -> Result<SamReadIterator<'_>>;
+    fn getIteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>> {
+        self.iteratorForSpan(span)
+    }
+    fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> Result<SamReadIterator<'_>>;
+    fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>>;
+    fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>>;
+    fn close(&mut self) -> Result<()>;
+    fn getValidationStringency(&self) -> ValidationStringency;
+}
+pub trait ReaderImplementation<'input>: PrimitiveSamReader<'input> {
+    fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool);
+    fn enableIndexCaching(&mut self, enabled: bool) -> Result<()>;
+    fn enableIndexMemoryMapping(&mut self, enabled: bool) -> Result<()>;
+    fn enableCrcChecking(&mut self, enabled: bool);
+    fn setSAMRecordFactory(&mut self, factory: Factory);
+    fn setValidationStringency(&mut self, policy: ValidationStringency);
+}
+
+macro_rules! reader_options {
+    ($reader:ident) => {
+        impl<'a> ReaderImplementation<'a> for $reader<'a> {
+            fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
+                Self::enableFileSource(self, reader, enabled);
+            }
+            fn enableIndexCaching(&mut self, enabled: bool) -> Result<()> {
+                Self::enableIndexCaching(self, enabled)?;
+                Ok(())
+            }
+            fn enableIndexMemoryMapping(&mut self, enabled: bool) -> Result<()> {
+                Self::enableIndexMemoryMapping(self, enabled)?;
+                Ok(())
+            }
+            fn enableCrcChecking(&mut self, enabled: bool) {
+                Self::enableCrcChecking(self, enabled);
+            }
+            fn setSAMRecordFactory(&mut self, factory: Factory) {
+                Self::setSAMRecordFactory(self, factory);
+            }
+            fn setValidationStringency(&mut self, policy: ValidationStringency) {
+                Self::setValidationStringency(self, policy);
+            }
+        }
+    };
+}
+reader_options!(SAMTextReader);
+reader_options!(BAMFileReader);
+
+impl<'a> SamReaderIndexing<'a> for BAMFileReader<'a> {
+    fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
+        Ok(Self::getIndex(self)?)
+    }
+    fn hasBrowseableIndex(&mut self) -> Result<bool> {
+        Ok(Self::hasBrowseableIndex(self)?)
+    }
+    fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'a> + 'a)> {
+        Ok(Self::getBrowseableIndex(self)?)
+    }
+    fn iteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::from_bam(Self::getIteratorForSpan(
+            self, span,
+        )?))
+    }
+    fn getFilePointerSpanningReads(&self) -> Result<BAMFileSpan> {
+        Ok(Self::getFilePointerSpanningReads(self))
+    }
+}
+impl<'a> PrimitiveSamReader<'a> for BAMFileReader<'a> {
+    fn r#type(&mut self) -> Result<SamReaderType> {
+        Ok(Self::r#type(self)?.into())
+    }
+    fn hasIndex(&self) -> bool {
+        Self::hasIndex(self)
+    }
+    fn getFileHeader(&self) -> Option<&SAMFileHeader> {
+        Self::getFileHeader(self)
+    }
+    fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::from_bam(Self::getIterator(self)?))
+    }
+    fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::from_bam(Self::query(
+            self, intervals, contained,
+        )?))
+    }
+    fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::from_bam(Self::queryAlignmentStart(
+            self, sequence, start,
+        )?))
+    }
+    fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::from_bam(Self::queryUnmapped(self)?))
+    }
+    fn close(&mut self) -> Result<()> {
+        Ok(Self::close(self)?)
+    }
+    fn getValidationStringency(&self) -> ValidationStringency {
+        Self::getValidationStringency(self)
+    }
+}
+
+impl<'a> SamReaderIndexing<'a> for SAMTextReader<'a> {
+    fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
+        Self::getIndex(self)
+    }
+    fn hasBrowseableIndex(&mut self) -> Result<bool> {
+        Self::hasBrowseableIndex(self)
+    }
+    fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'a> + 'a)> {
+        Self::getBrowseableIndex(self)
+    }
+    fn iteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::new(Self::getIteratorForSpan(self, span)?))
+    }
+    fn getFilePointerSpanningReads(&self) -> Result<BAMFileSpan> {
+        Self::getFilePointerSpanningReads(self)
+    }
+}
+impl<'a> PrimitiveSamReader<'a> for SAMTextReader<'a> {
+    fn r#type(&mut self) -> Result<SamReaderType> {
+        Ok(SAMTextReader::r#type(self))
+    }
+    fn hasIndex(&self) -> bool {
+        Self::hasIndex(self)
+    }
+    fn getFileHeader(&self) -> Option<&SAMFileHeader> {
+        Some(Self::getFileHeader(self))
+    }
+    fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::new(Self::getIterator(self)?))
+    }
+    fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::new(Self::query(
+            self, intervals, contained,
+        )?))
+    }
+    fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::new(Self::queryAlignmentStart(
+            self, sequence, start,
+        )?))
+    }
+    fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>> {
+        Ok(SamReadIterator::new(Self::queryUnmapped(self)?))
+    }
+    fn close(&mut self) -> Result<()> {
+        Self::close(self);
+        Ok(())
+    }
+    fn getValidationStringency(&self) -> ValidationStringency {
+        Self::getValidationStringency(self)
+    }
+}
+
+/// A SAM-level view of a concrete reader. Resource descriptions are supplied
+/// by the opener, allowing local paths and custom stream identifiers.
+pub trait SamReader<'input>: SamReaderIndexing<'input> {
+    fn getFileHeader(&self) -> Option<&SAMFileHeader>;
+    fn r#type(&mut self) -> Result<SamReaderType>;
+    fn getResourceDescription(&self) -> &str;
+    fn isQueryable(&self) -> bool {
+        self.hasIndex()
+    }
+    fn hasIndex(&self) -> bool;
+    fn indexing(&mut self) -> &mut dyn SamReaderIndexing<'input>;
+    fn iterator(&mut self) -> Result<SamReadIterator<'_>>;
+    fn close(&mut self) -> Result<()>;
+    fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> Result<SamReadIterator<'_>>;
+    fn querySequence(
+        &mut self,
+        sequence: &str,
+        start: i32,
+        end: i32,
+        contained: bool,
+    ) -> Result<SamReadIterator<'_>> {
+        let header = self
+            .getFileHeader()
+            .ok_or_else(|| SamReaderError::illegal_state("File reader is closed"))?;
+        // Unlike the primitive BAM reader, the adapter constructs a checked
+        // interval even when the requested reference name is unknown.
+        let interval = QueryInterval::new(header.getSequenceIndex(sequence), start, end)
+            .map_err(SamReaderError::illegal_argument)?;
+        self.query(&[interval], contained)
+    }
+    fn queryOverlapping(&mut self, intervals: &[QueryInterval]) -> Result<SamReadIterator<'_>> {
+        self.query(intervals, false)
+    }
+    fn queryContained(&mut self, intervals: &[QueryInterval]) -> Result<SamReadIterator<'_>> {
+        self.query(intervals, true)
+    }
+    fn queryOverlappingSequence(
+        &mut self,
+        sequence: &str,
+        start: i32,
+        end: i32,
+    ) -> Result<SamReadIterator<'_>> {
+        self.querySequence(sequence, start, end, false)
+    }
+    fn queryContainedSequence(
+        &mut self,
+        sequence: &str,
+        start: i32,
+        end: i32,
+    ) -> Result<SamReadIterator<'_>> {
+        self.querySequence(sequence, start, end, true)
+    }
+    fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>>;
+    fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>>;
+    fn queryMate(&mut self, record: &SAMRecord) -> Result<Option<SAMRecord>> {
+        if !record.getReadPairedFlag() {
+            return Err(SamReaderError::illegal_argument(
+                "queryMate called for unpaired read.",
+            ));
+        }
+        let first = record.getFirstOfPairFlag()?;
+        if first == record.getSecondOfPairFlag()? {
+            return Err(SamReaderError::illegal_argument(
+                "SAMRecord must be either first and second of pair, but not both.",
+            ));
+        }
+        let mut it = if record.getMateReferenceIndex()? == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
+            self.queryUnmapped()?
+        } else {
+            self.queryAlignmentStart(
+                record.getMateReferenceName(),
+                record.getMateAlignmentStart(),
+            )?
+        };
+        let result = find_mate(record, first, &mut it);
+        it.close();
+        result
+    }
+}
+
+fn find_mate(
+    record: &SAMRecord,
+    first: bool,
+    it: &mut SamReadIterator<'_>,
+) -> Result<Option<SAMRecord>> {
+    let mut mate = None;
+    let name = record.getReadName();
+    for result in it {
+        let next = result?;
+        if !next.getReadPairedFlag() {
+            if next.getReadName() == name {
+                return Err(SAMRecordError::Format(format!(
+                    "Paired and unpaired reads with same name: {}",
+                    name.unwrap_or("null")
+                ))
+                .into());
+            }
+            continue;
+        }
+        if if first {
+            next.getFirstOfPairFlag()?
+        } else {
+            next.getSecondOfPairFlag()?
+        } {
+            continue;
+        }
+        if next.getReadName() == name {
+            if mate.is_some() {
+                return Err(SAMRecordError::Format(format!(
+                    "Multiple SAMRecord with read name {} for {} end.",
+                    name.unwrap_or("null"),
+                    if first { "second" } else { "first" }
+                ))
+                .into());
+            }
+            mate = Some(next);
+        }
+    }
+    Ok(mate)
+}
+
+pub struct PrimitiveSamReaderToSamReaderAdapter<R> {
+    reader: R,
+    description: String,
+}
+impl<R> PrimitiveSamReaderToSamReaderAdapter<R> {
+    pub fn new(reader: R, resource: impl Into<String>) -> Self {
+        Self {
+            reader,
+            description: resource.into(),
+        }
+    }
+    pub fn underlyingReader(&mut self) -> &mut R {
+        &mut self.reader
+    }
+    pub fn intoInner(self) -> R {
+        self.reader
+    }
+}
+impl<'a, R: PrimitiveSamReader<'a>> SamReaderIndexing<'a>
+    for PrimitiveSamReaderToSamReaderAdapter<R>
+{
+    fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
+        self.reader.getIndex()
+    }
+    fn hasBrowseableIndex(&mut self) -> Result<bool> {
+        self.reader.hasBrowseableIndex()
+    }
+    fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'a> + 'a)> {
+        self.reader.getBrowseableIndex()
+    }
+    fn iteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>> {
+        self.reader.getIteratorForSpan(span)
+    }
+    fn getFilePointerSpanningReads(&self) -> Result<BAMFileSpan> {
+        self.reader.getFilePointerSpanningReads()
+    }
+}
+impl<'a, R: PrimitiveSamReader<'a>> SamReader<'a> for PrimitiveSamReaderToSamReaderAdapter<R> {
+    fn getFileHeader(&self) -> Option<&SAMFileHeader> {
+        self.reader.getFileHeader()
+    }
+    fn r#type(&mut self) -> Result<SamReaderType> {
+        self.reader.r#type()
+    }
+    fn getResourceDescription(&self) -> &str {
+        &self.description
+    }
+    fn isQueryable(&self) -> bool {
+        self.reader.isQueryable()
+    }
+    fn hasIndex(&self) -> bool {
+        self.reader.hasIndex()
+    }
+    fn indexing(&mut self) -> &mut dyn SamReaderIndexing<'a> {
+        self
+    }
+    fn iterator(&mut self) -> Result<SamReadIterator<'_>> {
+        self.reader.getIterator()
+    }
+    fn close(&mut self) -> Result<()> {
+        self.reader.close()
+    }
+    fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> Result<SamReadIterator<'_>> {
+        self.reader.query(intervals, contained)
+    }
+    fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>> {
+        self.reader.queryUnmapped()
+    }
+    fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>> {
+        self.reader.queryAlignmentStart(sequence, start)
+    }
+}
+
+impl super::BAMIndexer<'_> {
+    /// Build a BAI using the reader's own header. Enable file sources before
+    /// reading so that each placed record carries its original BAM span.
+    /// The reader remains open and belongs to the caller.
+    pub fn createIndexFromReader(
+        reader: &mut dyn SamReader<'_>,
+        output: impl AsRef<std::path::Path>,
+    ) -> Result<()> {
+        Self::createIndexFromReaderWithLog(reader, output, None)
+    }
+
+    /// Report progress after each million records fetched. Errors returned by
+    /// the reader are propagated before the corresponding record is indexed.
+    pub fn createIndexFromReaderWithLog(
+        reader: &mut dyn SamReader<'_>,
+        output: impl AsRef<std::path::Path>,
+        log: Option<&super::util::Log>,
+    ) -> Result<()> {
+        let header = reader
+            .getFileHeader()
+            .ok_or_else(|| SamReaderError::illegal_state("File reader is closed"))?;
+        let indexer = Self::fromFile(output, header)?;
+        indexer.index_records(reader.iterator()?, log)
+    }
+}

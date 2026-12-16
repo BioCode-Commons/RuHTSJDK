@@ -1,0 +1,366 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2010 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Mate information grouped by reference. One partition is held in memory,
+//! while the rest use append-only files in a private temporary directory.
+#![allow(non_snake_case)]
+
+use super::util::{FileAppendStreamLRUCache, TupleElement};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::{self, File},
+    hash::Hash,
+    io::{self, BufReader, Read, Write},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// The stream is borrowed for each call so switching references never leaves
+/// a codec holding a closed descriptor.
+pub trait PairInfoCodec<K, V> {
+    fn encode(&mut self, output: &mut dyn Write, key: &K, value: &V) -> io::Result<()>;
+    fn decode(&mut self, input: &mut dyn Read) -> io::Result<(K, V)>;
+}
+
+#[derive(Debug)]
+pub enum PairInfoMapError {
+    IllegalArgument(String),
+    IllegalState(String),
+    Duplicate(String),
+    NoSuchElement,
+    UnsupportedOperation,
+    Io(io::Error),
+}
+impl PairInfoMapError {
+    pub fn className(&self) -> &'static str {
+        match self {
+            Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
+            Self::IllegalState(_) => "java.lang.IllegalStateException",
+            Self::Duplicate(_) | Self::Io(_) => "htsjdk.samtools.SAMException",
+            Self::NoSuchElement => "java.util.NoSuchElementException",
+            Self::UnsupportedOperation => "java.lang.UnsupportedOperationException",
+        }
+    }
+    pub fn getMessage(&self) -> Option<&str> {
+        match self {
+            Self::IllegalArgument(s) | Self::IllegalState(s) | Self::Duplicate(s) => Some(s),
+            Self::NoSuchElement | Self::UnsupportedOperation => None,
+            Self::Io(_) => Some("Error loading new map from disk."),
+        }
+    }
+}
+impl From<io::Error> for PairInfoMapError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+impl fmt::Display for PairInfoMapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.getMessage().unwrap_or(self.className()))
+    }
+}
+impl std::error::Error for PairInfoMapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Io(e) = self {
+            Some(e)
+        } else {
+            None
+        }
+    }
+}
+
+// Match ordinary Java HashMap bucket traversal, including insertion order
+// within buckets and the retained capacity of a cleared map. The API does
+// not guarantee iteration order for colliding keys.
+fn bucket(key: &impl TupleElement, capacity: usize) -> usize {
+    let hash = key.javaHashCode() as u32;
+    ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
+}
+pub(super) struct BucketMap<K, V> {
+    items: HashMap<K, (usize, V)>,
+    capacity: usize,
+    ordinal: usize,
+}
+impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
+    pub(super) fn new() -> Self {
+        Self {
+            items: HashMap::new(),
+            capacity: 16,
+            ordinal: 0,
+        }
+    }
+    pub(super) fn insert(&mut self, key: K, value: V) {
+        if let Some(item) = self.items.get_mut(&key) {
+            item.1 = value;
+            return;
+        }
+        self.items.insert(key, (self.ordinal, value));
+        self.ordinal = self.ordinal.wrapping_add(1);
+        if self.items.len() > self.capacity / 4 * 3 && self.capacity < (1 << 30) {
+            self.capacity *= 2;
+        }
+    }
+    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+        self.items.remove(key).map(|(_, v)| v)
+    }
+    pub(super) fn entries(&self) -> Vec<(&K, &V)> {
+        let mut entries: Vec<_> = self.items.iter().collect();
+        entries.sort_unstable_by_key(|(key, (ordinal, _))| (bucket(*key, self.capacity), *ordinal));
+        entries
+            .into_iter()
+            .map(|(key, (_, value))| (key, value))
+            .collect()
+    }
+}
+
+pub struct CoordinateSortedPairInfoMap<K, V, C> {
+    dir: PathBuf,
+    streams: FileAppendStreamLRUCache,
+    codec: C,
+    active: Option<i32>,
+    resident: BucketMap<K, V>,
+    counts: BucketMap<i32, i32>,
+}
+
+fn directory() -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    loop {
+        let path = std::env::temp_dir().join(format!(
+            "CSPI.tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
+    CoordinateSortedPairInfoMap<K, V, C>
+{
+    pub fn new(maxOpenFiles: i32, codec: C) -> Result<Self, PairInfoMapError> {
+        let streams = FileAppendStreamLRUCache::new(maxOpenFiles)
+            .map_err(PairInfoMapError::IllegalArgument)?;
+        Ok(Self {
+            dir: directory()?,
+            streams,
+            codec,
+            active: None,
+            resident: BucketMap::new(),
+            counts: BucketMap::new(),
+        })
+    }
+    fn file(&self, index: i32) -> PathBuf {
+        self.dir.join(format!("{index}.tmp"))
+    }
+    fn load(&mut self, index: i32) -> Result<(), PairInfoMapError> {
+        if self.active == Some(index) {
+            return Ok(());
+        }
+        if let Some(previous) = self.active {
+            let path = self.file(previous);
+            if path.try_exists()? {
+                return Err(PairInfoMapError::IllegalState(format!(
+                    "{} should not exist.",
+                    path.display()
+                )));
+            }
+            if !self.resident.items.is_empty() {
+                let output = self.streams.get(&path)?.ok_or_else(no_stream)?;
+                for (name, value) in self.resident.entries() {
+                    self.codec.encode(output, name, value)?;
+                }
+                self.counts
+                    .insert(previous, self.resident.items.len() as i32);
+                self.resident.items.clear();
+            }
+        }
+        self.active = Some(index);
+        let path = self.file(index);
+        if let Some(mut writer) = self.streams.remove(&path) {
+            writer.flush()?;
+        }
+        let count = self.counts.remove(&index);
+        if path.try_exists()? {
+            let count = count.ok_or_else(|| {
+                PairInfoMapError::IllegalState(format!("null numRecords for {}", path.display()))
+            })?;
+            let mut input = BufReader::new(File::open(&path)?);
+            for _ in 0..count {
+                let (key, value) = self.codec.decode(&mut input)?;
+                if self.resident.items.contains_key(&key) {
+                    return Err(PairInfoMapError::Duplicate(format!(
+                        "Value was put into PairInfoMap more than once.  {index}: {key}"
+                    )));
+                }
+                self.resident.insert(key, value);
+            }
+            drop(input);
+            fs::remove_file(path)?;
+        } else if count.is_some_and(|n| n > 0) {
+            return Err(PairInfoMapError::IllegalState(format!(
+                "Non-zero numRecords but {} does not exist",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+    pub fn put(&mut self, index: i32, key: K, record: V) -> Result<(), PairInfoMapError> {
+        if self.active == Some(index) {
+            if self.resident.items.contains_key(&key) {
+                return Err(PairInfoMapError::IllegalArgument(format!(
+                    "Putting value into PairInfoMap that already existed. {index}: {key}"
+                )));
+            }
+            self.resident.insert(key, record);
+        } else {
+            let path = self.file(index);
+            let writer = self.streams.get(path)?.ok_or_else(no_stream)?;
+            self.codec.encode(writer, &key, &record)?;
+            let count = self.counts.items.get(&index).map_or(0, |(_, count)| *count);
+            self.counts.insert(index, count.wrapping_add(1));
+        }
+        Ok(())
+    }
+    pub fn remove(&mut self, index: i32, key: &K) -> Result<Option<V>, PairInfoMapError> {
+        self.load(index)?;
+        Ok(self.resident.remove(key))
+    }
+    pub fn size(&self) -> i32 {
+        self.counts
+            .items
+            .values()
+            .fold(self.sizeInRam(), |total, (_, n)| total.wrapping_add(*n))
+    }
+    pub fn sizeInRam(&self) -> i32 {
+        self.resident.items.len() as i32
+    }
+    /// An exclusive borrow enforces the upstream prohibition on simultaneous
+    /// iteration, insertion or removal. Drop also closes the iterator.
+    pub fn iterator(&mut self) -> Result<PairInfoIterator<'_, K, V, C>, PairInfoMapError>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let mut indices: Vec<i32> = self
+            .counts
+            .entries()
+            .into_iter()
+            .map(|(index, _)| *index)
+            .collect();
+        let capacity = (indices.len() * 4 / 3 + 1).max(16).next_power_of_two();
+        indices.extend(self.active);
+        indices.sort_by_key(|index| bucket(index, capacity));
+        let mut iter = PairInfoIterator {
+            map: self,
+            indices: indices.into_iter(),
+            keys: Vec::new().into_iter(),
+            closed: false,
+        };
+        iter.advance()?;
+        Ok(iter)
+    }
+}
+fn no_stream() -> PairInfoMapError {
+    PairInfoMapError::IllegalState("No open file available for pair information".to_owned())
+}
+impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
+    fn drop(&mut self) {
+        let _ = self.streams.finalizeAll();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub struct PairInfoIterator<'a, K, V, C> {
+    map: &'a mut CoordinateSortedPairInfoMap<K, V, C>,
+    indices: std::vec::IntoIter<i32>,
+    keys: std::vec::IntoIter<K>,
+    closed: bool,
+}
+impl<K: Eq + Hash + Clone + TupleElement + fmt::Display, V: Clone, C: PairInfoCodec<K, V>>
+    PairInfoIterator<'_, K, V, C>
+{
+    fn advance(&mut self) -> Result<(), PairInfoMapError> {
+        for index in self.indices.by_ref() {
+            self.map.load(index)?;
+            if !self.map.resident.items.is_empty() {
+                self.keys = self
+                    .map
+                    .resident
+                    .entries()
+                    .into_iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+    pub fn hasNext(&self) -> Result<bool, PairInfoMapError> {
+        if self.closed {
+            return Err(PairInfoMapError::IllegalState(
+                "Iterator has been closed".to_owned(),
+            ));
+        }
+        Ok(self.keys.len() != 0)
+    }
+    pub fn nextEntry(&mut self) -> Result<(K, V), PairInfoMapError> {
+        self.hasNext()?;
+        let key = self.keys.next().ok_or(PairInfoMapError::NoSuchElement)?;
+        let value = self.map.resident.items[&key].1.clone();
+        if self.keys.len() == 0 {
+            self.advance()?;
+        }
+        Ok((key, value))
+    }
+    pub fn remove(&mut self) -> Result<(), PairInfoMapError> {
+        Err(PairInfoMapError::UnsupportedOperation)
+    }
+}
+impl<K: Eq + Hash + Clone + TupleElement + fmt::Display, V: Clone, C: PairInfoCodec<K, V>> Iterator
+    for PairInfoIterator<'_, K, V, C>
+{
+    type Item = Result<(K, V), PairInfoMapError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.closed || self.keys.len() == 0 {
+            None
+        } else {
+            Some(self.nextEntry())
+        }
+    }
+}

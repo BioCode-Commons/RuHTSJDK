@@ -177,7 +177,7 @@ impl<W: Write> SAMTextOutput<W> {
         self.tab()?;
         self.writeString(&r.getMappingQuality().to_string())?;
         self.tab()?;
-        self.required(r.getCigarString())?;
+        self.required(r.tryGetCigarString()?)?;
         self.tab()?;
         let mate = if r.getReferenceName() == r.getMateReferenceName()
             && r.getReferenceName() != SAMRecord::NO_ALIGNMENT_REFERENCE_NAME
@@ -196,7 +196,7 @@ impl<W: Write> SAMTextOutput<W> {
         self.tab()?;
         self.required(r.getBaseQualityString()?.as_deref())?;
         let codec = TextTagCodec::new();
-        if let Some(head) = r.getBinaryAttributes() {
+        if let Some(head) = r.tryGetBinaryAttributes().map_err(SAMRecordError::from)? {
             for tag in head.iter() {
                 self.tab()?;
                 let name = SAMTag::makeStringTag(tag.tag()).map_err(SAMRecordError::Index)?;

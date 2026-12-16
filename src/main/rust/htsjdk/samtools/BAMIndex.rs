@@ -65,6 +65,12 @@ impl BAMIndexError {
         match self {
             Self::Sam(e) => e.getClassName(),
             Self::Io(e)
+                if e.get_ref()
+                    .is_some_and(|source| source.is::<super::util::RuntimeEOFException>()) =>
+            {
+                "htsjdk.samtools.util.RuntimeEOFException"
+            }
+            Self::Io(e)
                 if e.kind() == io::ErrorKind::UnexpectedEof
                     && e.to_string() == "BufferUnderflowException" =>
             {

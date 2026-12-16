@@ -26,8 +26,14 @@
 //! the entire file and survives a transition to the next reference.
 #![allow(non_snake_case)]
 use super::{
-    cram::BAIEntry, util::BlockCompressedFilePointerUtil as Pointer, Chunk, SAMException,
-    SAMRecord, SharedBAMFileSpan,
+    cram::BAIEntry, util::BlockCompressedFilePointerUtil as Pointer, util::BlockGunzipper,
+    BAMFileReader, BAMFileReaderError, BAMIndexError, Chunk, DefaultSAMRecordFactory, SAMException,
+    SAMRecord, SharedBAMFileSpan, ValidationStringency,
+};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +75,104 @@ impl BAMIndexMetaData {
             ))),
         }
     }
+    /// Return one entry per indexed reference, reserving slot zero even
+    /// for an index with no references. HTSJDK stores the file-wide count
+    /// of reads without coordinates in this first entry only.
+    pub fn getIndexStats(
+        bam: &mut BAMFileReader<'_>,
+    ) -> Result<Vec<Option<Self>>, BAMFileReaderError> {
+        let count = bam.indexReferenceCount()?;
+        if count < 0 {
+            return Err(BAMIndexError::NegativeArraySize(count).into());
+        }
+        let index = bam.getIndex()?;
+        let mut stats = Vec::new();
+        for reference in 0..count {
+            stats.push(index.getMetaData(reference)?);
+        }
+        if stats.is_empty() {
+            stats.push(None);
+        }
+        let first = stats[0].get_or_insert_with(Self::new);
+        if let Some(count) = bam.indexNoCoordinateCount()? {
+            first.unplaced = count;
+        }
+        Ok(stats)
+    }
+
+    /// Print the alignment counts and the file-wide no-coordinate count
+    /// using the index discovered beside the input BAM.
+    pub fn printIndexStats(input: impl AsRef<Path>) -> Result<(), BAMFileReaderError> {
+        Self::writeIndexStats(input, io::stdout().lock())
+    }
+
+    /// Write the same output to a caller-supplied stream.
+    pub fn writeIndexStats(
+        input: impl AsRef<Path>,
+        mut output: impl Write,
+    ) -> Result<(), BAMFileReaderError> {
+        let input = input.as_ref();
+        let mut bam = BAMFileReader::withOptions(
+            input,
+            None,
+            false,
+            ValidationStringency::SILENT,
+            Arc::new(DefaultSAMRecordFactory::new()),
+            BlockGunzipper::getDefaultInflaterFactory(),
+        )
+        .map_err(|error| match error {
+            BAMFileReaderError::Io(ref io_error)
+                if matches!(
+                    io_error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) || error.className() == "java.io.IOException" =>
+            {
+                BAMFileReaderError::Sam("Exception in getting index statistics".into())
+            }
+            other => other,
+        })?;
+        if !bam.hasIndex() || bam.getIndexType()?.is_none() {
+            return Err(BAMFileReaderError::Sam(format!(
+                "No index for bam file {}",
+                input.display()
+            )));
+        }
+        let data = Self::getIndexStats(&mut bam)?;
+        let header = bam.getFileHeader().ok_or_else(|| {
+            BAMFileReaderError::Sam("Exception in getting index statistics".into())
+        })?;
+        for (i, sequence) in header
+            .getSequenceDictionary()
+            .getSequences()
+            .iter()
+            .enumerate()
+        {
+            write!(
+                output,
+                "{} length=\t{}",
+                sequence.getSequenceName().unwrap_or("null"),
+                sequence.getSequenceLength()
+            )?;
+            let stats = data.get(i).ok_or_else(|| {
+                BAMIndexError::Index(format!("Index {i} out of bounds for length {}", data.len()))
+            })?;
+            if let Some(stats) = stats {
+                write!(
+                    output,
+                    "\tAligned= {}\tUnaligned= {}",
+                    stats.aligned, stats.unaligned
+                )?;
+            }
+            writeln!(output)?;
+        }
+        writeln!(
+            output,
+            "NoCoordinateCount= {}",
+            data[0].unwrap_or_default().unplaced
+        )?;
+        Ok(())
+    }
+
     pub fn getAlignedRecordCount(&self) -> i32 {
         self.aligned
     }

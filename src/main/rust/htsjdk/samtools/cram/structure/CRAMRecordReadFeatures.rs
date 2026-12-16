@@ -152,7 +152,7 @@ impl CRAMRecordReadFeatures {
                         }
                     }
                 }
-                Op::M | Op::X | Op::EQ => Self::addMismatchReadFeatures(
+                Op::M | Op::X | Op::EQ => Self::add_mismatches(
                     reference,
                     record.getAlignmentStart(),
                     features,
@@ -161,6 +161,7 @@ impl CRAMRecordReadFeatures {
                     n,
                     bases,
                     record.getBaseQualities(),
+                    record.isNullQualitiesSentinel(),
                 )?,
             }
             if op.consumesReadBases() {
@@ -186,6 +187,31 @@ impl CRAMRecordReadFeatures {
         bases: &[u8],
         qualities: Option<&[u8]>,
     ) -> Result<(), String> {
+        Self::add_mismatches(
+            reference,
+            alignment_start,
+            features,
+            from_pos,
+            alignment_offset,
+            count,
+            bases,
+            qualities,
+            matches!(qualities, Some([])),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_mismatches(
+        reference: &[u8],
+        alignment_start: i32,
+        features: &mut Vec<Feature>,
+        from_pos: i32,
+        alignment_offset: i32,
+        count: i32,
+        bases: &[u8],
+        qualities: Option<&[u8]>,
+        missing_qualities: bool,
+    ) -> Result<(), String> {
         let start = alignment_start
             .wrapping_add(alignment_offset)
             .wrapping_sub(1);
@@ -203,7 +229,7 @@ impl CRAMRecordReadFeatures {
                 let q = qualities.ok_or(
                     "Cannot invoke \"Object.equals(Object)\" because \"baseQualities\" is null",
                 )?;
-                let score = if q.is_empty() {
+                let score = if missing_qualities {
                     -1
                 } else {
                     at(q, index)? as i8

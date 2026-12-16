@@ -44,6 +44,17 @@ pub struct CRAMReferenceRegion<'a> {
     start: i32,
     length: i32,
 }
+
+/// Owned cache data retained between container reads. The sequence is
+/// rebound against the same header when the iterator borrows it again.
+pub(crate) struct CRAMReferenceCache {
+    index: i32,
+    record_index: Option<i32>,
+    bases: Option<Vec<u8>>,
+    start: i32,
+    length: i32,
+}
+
 impl<'a> CRAMReferenceRegion<'a> {
     pub const UNINITIALIZED_START: i32 = -1;
     pub const UNINITIALIZED_LENGTH: i32 = -1;
@@ -59,6 +70,35 @@ impl<'a> CRAMReferenceRegion<'a> {
             bases: None,
             start: Self::UNINITIALIZED_START,
             length: Self::UNINITIALIZED_LENGTH,
+        }
+    }
+    pub(crate) fn resume(
+        source: &'a mut dyn CRAMReferenceSource,
+        dictionary: &'a SAMSequenceDictionary,
+        cache: Option<CRAMReferenceCache>,
+    ) -> Self {
+        let Some(cache) = cache else {
+            return Self::new(source, dictionary);
+        };
+        Self {
+            source,
+            dictionary,
+            index: cache.index,
+            record: cache
+                .record_index
+                .and_then(|id| dictionary.getSequenceByIndex(id)),
+            bases: cache.bases,
+            start: cache.start,
+            length: cache.length,
+        }
+    }
+    pub(crate) fn into_cache(self) -> CRAMReferenceCache {
+        CRAMReferenceCache {
+            index: self.index,
+            record_index: self.record.map(SAMSequenceRecord::getSequenceIndex),
+            bases: self.bases,
+            start: self.start,
+            length: self.length,
         }
     }
     pub fn getCurrentReferenceBases(&self) -> Option<&[u8]> {

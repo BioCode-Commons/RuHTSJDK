@@ -45,6 +45,11 @@ pub enum SAMAttributeError {
     Sam(String),
     NullPointer(String),
     Index(String),
+    /// Failure while decoding an auxiliary field from a retained BAM block.
+    Binary {
+        class_name: &'static str,
+        message: Option<String>,
+    },
 }
 impl SAMAttributeError {
     pub fn className(&self) -> &'static str {
@@ -54,6 +59,7 @@ impl SAMAttributeError {
             Self::Sam(_) => "htsjdk.samtools.SAMException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
             Self::Index(_) => "java.lang.ArrayIndexOutOfBoundsException",
+            Self::Binary { class_name, .. } => class_name,
         }
     }
     pub fn getMessage(&self) -> &str {
@@ -63,6 +69,13 @@ impl SAMAttributeError {
             | Self::Sam(s)
             | Self::NullPointer(s)
             | Self::Index(s) => s,
+            Self::Binary { message, .. } => message.as_deref().unwrap_or_default(),
+        }
+    }
+    pub fn getMessageOrNull(&self) -> Option<&str> {
+        match self {
+            Self::Binary { message, .. } => message.as_deref(),
+            _ => Some(self.getMessage()),
         }
     }
 }
@@ -134,10 +147,46 @@ impl SAMTagAndValue {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+// A shallow record clone shares the immutable variable bytes. If a clone
+// precedes the first attribute access, it gets an independent decoder. Once
+// decoded, the ordinary Node clone keeps the existing array sharing rules.
+#[derive(Clone, Debug)]
+struct DeferredTags {
+    original: Arc<BAMVariableData>,
+    offset: i32,
+    policy: ValidationStringency,
+    decoded: OnceLock<Result<Option<Node>, Error>>,
+    reported: OnceLock<()>,
+    callback: OnceLock<()>,
+}
+impl DeferredTags {
+    fn decode(&self) -> &Result<Option<Node>, Error> {
+        self.decoded.get_or_init(|| {
+            let bytes = &self.original.bytes;
+            let length = (bytes.len() as i32).wrapping_sub(self.offset);
+            super::BinaryTagCodec::readTags(bytes, self.offset, length, self.policy).map_err(|e| {
+                Error::Binary {
+                    class_name: e.className(),
+                    message: e.getMessage(),
+                }
+            })
+        })
+    }
+}
+#[derive(Clone, Debug, Default)]
 pub struct SAMRecordAttributes {
     attributes: Option<Node>,
+    deferred: Option<Box<DeferredTags>>,
+    // The CIGAR can consume a CG tag supplied either on disk or by a
+    // setter. Some(None) means CG was the only tag.
+    without_cg: OnceLock<Option<Box<Node>>>,
 }
+impl PartialEq for SAMRecordAttributes {
+    fn eq(&self, other: &Self) -> bool {
+        self.decoded() == other.decoded()
+    }
+}
+impl Eq for SAMRecordAttributes {}
 macro_rules! integer_getter {
     ($name:ident,$type:ty,$range:literal) => {
         pub fn $name(&self, key: impl SAMAttributeKey) -> Result<Option<$type>, Error> {
@@ -207,29 +256,109 @@ fn wrong_type(tag: &str, v: &Value, expected: &str) -> Error {
 
 impl SAMRecordAttributes {
     pub const fn new() -> Self {
-        Self { attributes: None }
+        Self {
+            attributes: None,
+            deferred: None,
+            without_cg: OnceLock::new(),
+        }
     }
     pub fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
-        Self { attributes }
+        Self {
+            attributes,
+            deferred: None,
+            without_cg: OnceLock::new(),
+        }
     }
     pub fn setAttributes(&mut self, attributes: Option<Node>) {
         self.attributes = attributes;
+        self.deferred = None;
+        self.without_cg.take();
     }
+
+    fn decoded(&self) -> Result<Option<&Node>, &Error> {
+        if let Some(list) = self.without_cg.get() {
+            return Ok(list.as_deref());
+        }
+        self.originalTags()
+    }
+    fn originalTags(&self) -> Result<Option<&Node>, &Error> {
+        match &self.deferred {
+            None => Ok(self.attributes.as_ref()),
+            Some(tags) => match tags.decode() {
+                Ok(nodes) => Ok(nodes.as_ref()),
+                Err(_) if tags.reported.get().is_some() => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    /// Checked form of the protected BAM getter. HTSJDK marks the attributes
+    /// decoded before parsing them. After the first failure, later access
+    /// observes the previously empty attribute list.
+    pub fn tryGetBinaryAttributes(&self) -> Result<Option<&Node>, Error> {
+        if let Some(list) = self.without_cg.get() {
+            return Ok(list.as_deref());
+        }
+        self.tryOriginalTags()
+    }
+    fn tryOriginalTags(&self) -> Result<Option<&Node>, Error> {
+        match self.originalTags() {
+            Ok(nodes) => Ok(nodes),
+            Err(error) => {
+                let tags = self.deferred.as_ref().expect("deferred attribute error");
+                if tags.reported.set(()).is_ok() {
+                    Err(error.clone())
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Legacy optional view. Missing or undecodable attributes have no
+    /// binary list. A pending error remains observable by the next checked
+    /// getter, including getAttribute and getAttributes.
     pub fn getBinaryAttributes(&self) -> Option<&Node> {
-        self.attributes.as_ref()
+        self.decoded().ok().flatten()
     }
+    fn materialize(&mut self) -> Result<(), Error> {
+        if let Some(list) = self.without_cg.take() {
+            self.attributes = list.map(|n| *n);
+            self.deferred = None;
+            return Ok(());
+        }
+        if self.deferred.is_some() {
+            self.tryGetBinaryAttributes()?;
+            if let Some(tags) = self.deferred.take() {
+                // The only unsuccessful decode reaching this branch was
+                // already reported by a previous checked getter.
+                self.attributes = match tags.decoded.into_inner() {
+                    Some(Ok(nodes)) => nodes,
+                    Some(Err(_)) => None,
+                    None => unreachable!("checked getter initialized the tag cache"),
+                };
+            }
+        }
+        Ok(())
+    }
+    pub fn tryIntoBinaryAttributes(mut self) -> Result<Option<Node>, Error> {
+        self.materialize()?;
+        Ok(self.attributes)
+    }
+    /// Legacy option-only form. Use tryIntoBinaryAttributes when the source
+    /// may contain malformed binary data.
     pub fn intoBinaryAttributes(self) -> Option<Node> {
-        self.attributes
+        self.tryIntoBinaryAttributes().ok().flatten()
     }
     pub fn clearAttributes(&mut self) {
-        self.attributes = None;
+        self.setAttributes(None);
     }
     pub fn getAttributesBinarySize(&self) -> i32 {
         -1
     }
     pub fn getAttributes(&self) -> Result<Vec<SAMTagAndValue>, Error> {
-        self.attributes
-            .iter()
+        self.tryGetBinaryAttributes()?
+            .into_iter()
             .flat_map(Node::iter)
             .map(|node| {
                 let key = SAMTag::makeStringTag(node.tag()).map_err(Error::Index)?;
@@ -238,13 +367,15 @@ impl SAMRecordAttributes {
             .collect()
     }
     pub fn deepCopy(&self) -> Self {
-        Self {
-            attributes: self.attributes.as_ref().map(Node::deepCopy),
+        match self.decoded() {
+            Ok(nodes) => Self::fromBinaryAttributes(nodes.map(Node::deepCopy)),
+            // Preserve an unreported failure in the infallible copy API.
+            Err(_) => self.clone(),
         }
     }
     fn find(&self, key: impl SAMAttributeKey) -> Result<Option<&Node>, Error> {
         let tag = key.binaryTag()?;
-        Ok(self.attributes.as_ref().and_then(|n| n.find(tag)))
+        Ok(self.tryGetBinaryAttributes()?.and_then(|n| n.find(tag)))
     }
     pub fn hasAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
         Ok(self.find(key)?.is_some())
@@ -287,6 +418,7 @@ impl SAMRecordAttributes {
         unsigned: bool,
     ) -> Result<(), Error> {
         let tag = key.binaryTag()?;
+        self.materialize()?;
         let Some(value) = value else {
             self.attributes = self.attributes.take().and_then(|head| head.remove(tag));
             return Ok(());
@@ -314,8 +446,8 @@ impl SAMRecordAttributes {
     /// Render fields in binary tag order, preserving unsigned array types.
     pub fn textTags(&self) -> Result<Vec<String>, Error> {
         let codec = TextTagCodec::new();
-        self.attributes
-            .iter()
+        self.tryGetBinaryAttributes()?
+            .into_iter()
             .flat_map(Node::iter)
             .map(|node| {
                 let name = SAMTag::makeStringTag(node.tag()).map_err(Error::Index)?;
@@ -369,7 +501,7 @@ impl SAMRecordAttributes {
     }
     pub fn isUnsignedArrayAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
         let tag = key.binaryTag()?;
-        let Some(head) = &self.attributes else {
+        let Some(head) = self.tryGetBinaryAttributes()? else {
             return Err(Error::NullPointer("Cannot invoke \"htsjdk.samtools.SAMBinaryTagAndValue.find(short)\" because \"this.mAttributes\" is null".to_owned()));
         };
         if let Some(node) = head.find(tag) {
@@ -484,6 +616,12 @@ impl SAMRecordError {
             Self::Attribute(e) => e.getMessage(),
         }
     }
+    pub fn getMessageOrNull(&self) -> Option<&str> {
+        match self {
+            Self::Attribute(error) => error.getMessageOrNull(),
+            _ => Some(self.getMessage()),
+        }
+    }
 }
 impl From<SAMAttributeError> for SAMRecordError {
     fn from(e: SAMAttributeError) -> Self {
@@ -577,23 +715,39 @@ impl Reference {
 /// without holding a read lock or invalidating that slice.
 #[derive(Default)]
 pub(crate) struct RecordBytes {
-    data: Vec<u8>,
+    // Within a present buffer, None denotes the shared zero-length SAM
+    // sentinel. Some(empty) is an independently allocated Java byte[0].
+    // A null array is represented outside this type by an absent buffer.
+    data: Option<Vec<u8>>,
     next: OnceLock<Arc<RecordBytes>>,
 }
 
 impl RecordBytes {
     pub(crate) fn new(data: Vec<u8>) -> Arc<Self> {
+        if data.is_empty() {
+            Arc::default()
+        } else {
+            Self::from_array(data)
+        }
+    }
+
+    pub(crate) fn from_array(data: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
-            data,
+            data: Some(data),
             next: OnceLock::new(),
         })
+    }
+
+    fn is_sentinel(&self) -> bool {
+        // Mutable guards cannot change a buffer's length.
+        self.data.is_none()
     }
 
     pub(crate) fn current(mut value: &Self) -> &[u8] {
         while let Some(next) = value.next.get() {
             value = next;
         }
-        &value.data
+        value.data.as_deref().unwrap_or_default()
     }
 
     pub(crate) fn edit(owner: &mut Arc<Self>) -> SAMRecordBufferMut<'_> {
@@ -603,7 +757,11 @@ impl RecordBytes {
         if Arc::strong_count(owner) == 1 {
             // This private type never exposes a weak reference. With one
             // strong reference, only the exclusive owner can create a new one.
-            let data = &mut Arc::get_mut(owner).expect("unique record buffer").data;
+            let data = Arc::get_mut(owner)
+                .expect("unique record buffer")
+                .data
+                .as_deref_mut()
+                .unwrap_or_default();
             return SAMRecordBufferMut(BufferEdit::Exclusive(data));
         }
         let copy = Self::current(owner).to_vec();
@@ -672,6 +830,77 @@ impl Drop for SAMRecordBufferMut<'_> {
     }
 }
 
+/// The runtime type of a materialized alignment can still be BAMRecord in
+/// Java. Preserve its reusable variable block independently of decoded tags.
+#[derive(Debug)]
+struct BAMVariableData {
+    bytes: Vec<u8>,
+    attributes_size: i32,
+    name_size: i16,
+    bases_offset: i32,
+    read_length: i32,
+}
+
+impl BAMVariableData {
+    // Offsets describe the original BAM layout, even after a setter
+    // changes the length of the decoded name, CIGAR or sequence.
+    fn name(&self) -> Option<String> {
+        let n = usize::try_from(self.name_size).ok()?.checked_sub(1)?;
+        Some(StringUtil::bytesToString(self.bytes.get(..n)?))
+    }
+
+    fn bases(&self) -> Option<Arc<RecordBytes>> {
+        let length = usize::try_from(self.read_length).ok()?;
+        if length == 0 {
+            return Some(Arc::default());
+        }
+        let offset = usize::try_from(self.bases_offset).ok()?;
+        let packed = self.bytes.get(offset..)?.get(..length.div_ceil(2))?;
+        let mut bases = Vec::with_capacity(length + 1);
+        for &byte in packed {
+            bases.push(super::BAMRecord::BASES[(byte >> 4) as usize]);
+            bases.push(super::BAMRecord::BASES[(byte & 15) as usize]);
+        }
+        bases.truncate(length);
+        Some(RecordBytes::new(bases))
+    }
+
+    fn qualities(&self) -> Option<Arc<RecordBytes>> {
+        let length = usize::try_from(self.read_length).ok()?;
+        if length == 0 {
+            return Some(Arc::default());
+        }
+        let offset = usize::try_from(self.bases_offset)
+            .ok()?
+            .checked_add(length.div_ceil(2))?;
+        let values = self.bytes.get(offset..)?.get(..length)?;
+        if values[0] == 0xff {
+            Some(Arc::default())
+        } else {
+            Some(RecordBytes::new(values.to_vec()))
+        }
+    }
+}
+
+// A missing field is decoded on the first getter, not on the setter.
+// A clone taken before that getter receives an independent empty cache.
+// A later clone shares the decoded arrays just like other shallow copies.
+#[derive(Clone, Debug, Default)]
+struct RecoveredFields {
+    name: OnceLock<Option<String>>,
+    bases: OnceLock<Option<Arc<RecordBytes>>>,
+    qualities: OnceLock<Option<Arc<RecordBytes>>>,
+}
+
+#[derive(Clone, Debug)]
+struct RetainedBAM {
+    original: Arc<BAMVariableData>,
+    stale: bool,
+    recovered: Option<Box<RecoveredFields>>,
+    // eagerDecode takes &self. Keep its state local to this shallow clone.
+    eager: OnceLock<()>,
+}
+
 /// An in-memory SAM alignment. Each record shares the immutable header and
 /// the input source. In-place edits affect existing shallow clones. Assigning
 /// a new buffer detaches that field without changing the other clones.
@@ -693,6 +922,11 @@ pub struct SAMRecord {
     mate_start: i32,
     insert_size: i32,
     attributes: SAMRecordAttributes,
+    retained_bam: Option<RetainedBAM>,
+    // Eager decoding discards the variable bytes, not mReadLengthValid.
+    bam_read_length: Option<i32>,
+    // This count remains valid after CG replacement and eager decoding.
+    bam_cigar_count: Option<i32>,
     stringency: ValidationStringency,
     source: Option<Arc<SAMFileSource>>,
     transient: OnceLock<Arc<Mutex<TransientCache>>>,
@@ -706,6 +940,8 @@ impl Deref for SAMRecord {
 }
 impl DerefMut for SAMRecord {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // A mutable attribute-list reference can replace the entire list.
+        self.invalidate_bam();
         &mut self.attributes
     }
 }
@@ -748,6 +984,20 @@ macro_rules! flag {
     };
 }
 
+// Keep the standalone tag API while giving record-level accessors the
+// BAMRecord hook which resolves a CG tag before returning the tag list.
+macro_rules! record_tag_getters {
+    ($($method:ident => $ty:ty),+ $(,)?) => {$(
+        pub fn $method(&self, key: impl SAMAttributeKey) -> Result<$ty, Error> {
+            if self.attributes.deferred.is_some() {
+                key.binaryTag()?;
+                self.prepareTags()?;
+            }
+            self.attributes.$method(key)
+        }
+    )+};
+}
+
 impl SAMRecord {
     #[allow(non_upper_case_globals)]
     pub const serialVersionUID: i64 = 1;
@@ -766,22 +1016,84 @@ impl SAMRecord {
     pub const TAGS_TO_REVERSE: &'static [&'static str] = &["OQ", "U2"];
 
     pub fn new(header: impl Into<Option<Arc<SAMFileHeader>>>) -> Self {
+        Self::with_initial_fields(
+            header.into(),
+            Reference::default(),
+            Reference::default(),
+            Some(Arc::default()),
+            Some(Arc::default()),
+            OnceLock::from(Self::NO_ALIGNMENT_CIGAR.to_owned()),
+        )
+    }
+
+    /// Resolve both indices in the same order as the public setters. The
+    /// variable BAM block owns the sequence, qualities, and CIGAR until
+    /// they are first requested. No placeholder buffers are necessary.
+    pub(super) fn for_bam(
+        header: Option<Arc<SAMFileHeader>>,
+        reference_index: i32,
+        mate_index: i32,
+    ) -> RecordResult<Self> {
+        let resolve = |index| -> RecordResult<Reference> {
+            Ok(Reference {
+                name: Self::resolveNameFromIndex(index, header.as_deref())?.to_owned(),
+                index: OnceLock::from(index),
+            })
+        };
+        let reference = resolve(reference_index)?;
+        let mate = resolve(mate_index)?;
+        Ok(Self::with_initial_fields(
+            header,
+            reference,
+            mate,
+            None,
+            None,
+            OnceLock::new(),
+        ))
+    }
+
+    /// A supplementary alignment shares read data, but starts with an
+    /// independent source, tag list, mate state, and transient cache.
+    pub(super) fn newAlignmentForSameRead(&self) -> Self {
+        let mut record = Self::with_initial_fields(
+            self.header.clone(),
+            Reference::default(),
+            Reference::default(),
+            self.base_buffer().cloned(),
+            self.qualityBuffer(),
+            OnceLock::from(Self::NO_ALIGNMENT_CIGAR.to_owned()),
+        );
+        record.name = self.getReadName().map(str::to_owned);
+        record
+    }
+
+    fn with_initial_fields(
+        header: Option<Arc<SAMFileHeader>>,
+        reference: Reference,
+        mate: Reference,
+        bases: Option<Arc<RecordBytes>>,
+        qualities: Option<Arc<RecordBytes>>,
+        cigar_text: OnceLock<String>,
+    ) -> Self {
         Self {
-            header: header.into(),
+            header,
             name: None,
-            bases: Some(Arc::default()),
-            qualities: Some(Arc::default()),
-            reference: Reference::default(),
+            bases,
+            qualities,
+            reference,
             start: Self::NO_ALIGNMENT_START,
             mapq: Self::NO_MAPPING_QUALITY,
-            cigar_text: OnceLock::from(Self::NO_ALIGNMENT_CIGAR.to_owned()),
+            cigar_text,
             cigar: OnceLock::new(),
             blocks: OnceLock::new(),
             flags: 0,
-            mate: Reference::default(),
+            mate,
             mate_start: 0,
             insert_size: 0,
             attributes: SAMRecordAttributes::new(),
+            retained_bam: None,
+            bam_read_length: None,
+            bam_cigar_count: None,
             stringency: ValidationStringency::SILENT,
             source: None,
             transient: OnceLock::new(),
@@ -789,13 +1101,42 @@ impl SAMRecord {
     }
 
     pub fn getReadName(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.name.as_deref().or_else(|| {
+            let raw = self.retained_bam.as_ref()?;
+            raw.recovered
+                .as_ref()?
+                .name
+                .get_or_init(|| {
+                    if raw.eager.get().is_none() {
+                        raw.original.name()
+                    } else {
+                        None
+                    }
+                })
+                .as_deref()
+        })
     }
     pub fn setReadName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
-        self.name = name.into().map(str::to_owned);
+        let value = name.into();
+        if let Some(cache) = self.reset_bam_field(value.is_none()) {
+            cache.name.take();
+        }
+        self.name = value.map(str::to_owned);
     }
     pub fn getReadNameLength(&self) -> RecordResult<i32> {
-        self.getReadName()
+        // SAMRecord.getReadNameLength reads the field directly. It does
+        // not trigger BAMRecord's lazy read-name getter after a null setter.
+        self.name
+            .as_deref()
+            .or_else(|| {
+                self.retained_bam
+                    .as_ref()?
+                    .recovered
+                    .as_ref()?
+                    .name
+                    .get()?
+                    .as_deref()
+            })
             .map(|s| s.encode_utf16().count() as i32)
             .ok_or_else(|| {
                 RecordError::NullPointer(
@@ -815,7 +1156,7 @@ impl SAMRecord {
         text
     }
     pub(crate) fn qualityBuffer(&self) -> Option<Arc<RecordBytes>> {
-        self.qualities.clone()
+        self.quality_buffer().cloned()
     }
 
     pub(crate) fn setSharedBuffers(
@@ -823,20 +1164,64 @@ impl SAMRecord {
         bases: Arc<RecordBytes>,
         qualities: Arc<RecordBytes>,
     ) {
+        self.invalidate_bam();
+        self.bam_read_length = None;
         self.bases = Some(bases);
         self.qualities = Some(qualities);
     }
 
+    fn base_buffer(&self) -> Option<&Arc<RecordBytes>> {
+        self.bases.as_ref().or_else(|| {
+            let raw = self.retained_bam.as_ref()?;
+            raw.recovered
+                .as_ref()?
+                .bases
+                .get_or_init(|| {
+                    if raw.eager.get().is_none() {
+                        raw.original.bases()
+                    } else {
+                        None
+                    }
+                })
+                .as_ref()
+        })
+    }
     pub fn getReadBases(&self) -> Option<&[u8]> {
-        self.bases.as_deref().map(RecordBytes::current)
+        self.base_buffer().map(|v| RecordBytes::current(v))
     }
     pub fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
+        if self.bases.is_none() {
+            self.bases = self.base_buffer().cloned();
+            if let Some(cache) = self.retained_bam.as_mut()?.recovered.as_mut() {
+                cache.bases.take();
+            }
+        }
         self.bases.as_mut().map(RecordBytes::edit)
     }
+    /// Test the identity of the missing-sequence sentinel. A null array
+    /// and a separately allocated empty array both return false.
+    pub fn isNullSequenceSentinel(&self) -> bool {
+        self.base_buffer().is_some_and(|v| v.is_sentinel())
+    }
+    /// An empty vector represents NULL_SEQUENCE. Use setReadBasesArray
+    /// for a separately allocated zero-length array.
     pub fn setReadBases(&mut self, value: impl Into<Option<Vec<u8>>>) {
-        self.bases = value.into().map(RecordBytes::new);
+        self.replace_bases(value.into().map(RecordBytes::new));
+    }
+    pub fn setReadBasesArray(&mut self, value: impl Into<Option<Vec<u8>>>) {
+        self.replace_bases(value.into().map(RecordBytes::from_array));
+    }
+    fn replace_bases(&mut self, value: Option<Arc<RecordBytes>>) {
+        if let Some(cache) = self.reset_bam_field(value.is_none()) {
+            cache.bases.take();
+        }
+        self.bam_read_length = None;
+        self.bases = value;
     }
     pub fn getReadLength(&self) -> i32 {
+        if let Some(length) = self.bam_read_length {
+            return length;
+        }
         self.getReadBases().map_or(0, |s| s.len() as i32)
     }
     pub fn getReadString(&self) -> RecordResult<String> {
@@ -849,10 +1234,13 @@ impl SAMRecord {
         }
     }
     pub fn setReadString<'a>(&mut self, value: impl Into<Option<&'a str>>) {
-        self.setReadBases(value.into().map(|s| {
-            if s == Self::NULL_SEQUENCE_STRING {
-                return Vec::new();
-            }
+        let value = value.into();
+        // The Java sentinel assignment bypasses BAMRecord.setReadBases.
+        if value == Some(Self::NULL_SEQUENCE_STRING) {
+            self.bases = Some(Arc::default());
+            return;
+        }
+        self.setReadBasesArray(value.map(|s| {
             let mut bases = StringUtil::stringToBytes(s);
             for b in &mut bases {
                 *b = if *b == b'.' {
@@ -864,24 +1252,61 @@ impl SAMRecord {
             bases
         }));
     }
+    fn quality_buffer(&self) -> Option<&Arc<RecordBytes>> {
+        self.qualities.as_ref().or_else(|| {
+            let raw = self.retained_bam.as_ref()?;
+            raw.recovered
+                .as_ref()?
+                .qualities
+                .get_or_init(|| {
+                    if raw.eager.get().is_none() {
+                        raw.original.qualities()
+                    } else {
+                        None
+                    }
+                })
+                .as_ref()
+        })
+    }
     pub fn getBaseQualities(&self) -> Option<&[u8]> {
-        self.qualities.as_deref().map(RecordBytes::current)
+        self.quality_buffer().map(|v| RecordBytes::current(v))
     }
     pub fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
+        if self.qualities.is_none() {
+            self.qualities = self.quality_buffer().cloned();
+            if let Some(cache) = self.retained_bam.as_mut()?.recovered.as_mut() {
+                cache.qualities.take();
+            }
+        }
         self.qualities.as_mut().map(RecordBytes::edit)
     }
+    /// Test the identity of the missing-qualities sentinel. A null array
+    /// and a separately allocated empty array both return false.
+    pub fn isNullQualitiesSentinel(&self) -> bool {
+        self.quality_buffer().is_some_and(|v| v.is_sentinel())
+    }
+    /// An empty vector represents NULL_QUALS. Use setBaseQualitiesArray
+    /// for a separately allocated zero-length array.
     pub fn setBaseQualities(&mut self, value: impl Into<Option<Vec<u8>>>) {
-        self.qualities = value.into().map(RecordBytes::new);
+        self.replace_qualities(value.into().map(RecordBytes::new));
+    }
+    pub fn setBaseQualitiesArray(&mut self, value: impl Into<Option<Vec<u8>>>) {
+        self.replace_qualities(value.into().map(RecordBytes::from_array));
+    }
+    fn replace_qualities(&mut self, value: Option<Arc<RecordBytes>>) {
+        if let Some(cache) = self.reset_bam_field(value.is_none()) {
+            cache.qualities.take();
+        }
+        self.qualities = value;
     }
     pub fn setBaseQualityString<'a>(
         &mut self,
         value: impl Into<Option<&'a str>>,
     ) -> RecordResult<()> {
-        self.setBaseQualities(match value.into() {
-            None => None,
-            Some(Self::NULL_QUALS_STRING) => Some(Vec::new()),
-            Some(s) => Some(decode_phred(s)?),
-        });
+        match value.into() {
+            Some(Self::NULL_QUALS_STRING) => self.setBaseQualities(Vec::new()),
+            text => self.setBaseQualitiesArray(text.map(decode_phred).transpose()?),
+        }
         Ok(())
     }
     pub fn getBaseQualityString(&self) -> RecordResult<Option<String>> {
@@ -982,6 +1407,9 @@ impl SAMRecord {
     }
     pub fn setValidationStringency(&mut self, value: ValidationStringency) {
         self.stringency = value;
+        if let Some(tags) = &mut self.attributes.deferred {
+            tags.policy = value;
+        }
     }
     pub fn getFileSource(&self) -> Option<&SAMFileSource> {
         self.source.as_deref()
@@ -990,7 +1418,267 @@ impl SAMRecord {
         self.source = value.into();
     }
     pub fn getVariableBinaryRepresentation(&self) -> Option<&[u8]> {
-        None
+        self.reusableBAM().map(|data| data.bytes.as_slice())
+    }
+    pub fn getAttributesBinarySize(&self) -> i32 {
+        self.reusableBAM().map_or(-1, |data| data.attributes_size)
+    }
+    fn reusableBAM(&self) -> Option<&BAMVariableData> {
+        if self.attributes.without_cg.get().is_some() {
+            return None;
+        }
+        self.retained_bam
+            .as_ref()
+            .filter(|data| !data.stale && data.eager.get().is_none())
+            .map(|data| data.original.as_ref())
+    }
+    // Java marks the binary block stale for writers but can still decode
+    // fields from it until eagerDecode. Normal SAM records have no backing.
+    fn invalidate_bam(&mut self) {
+        if let Some(raw) = &mut self.retained_bam {
+            raw.stale = true;
+        }
+    }
+    fn reset_bam_field(&mut self, missing: bool) -> Option<&mut RecoveredFields> {
+        let raw = self.retained_bam.as_mut()?;
+        raw.stale = true;
+        if missing && raw.eager.get().is_none() {
+            Some(raw.recovered.get_or_insert_with(Box::default).as_mut())
+        } else {
+            raw.recovered.as_deref_mut()
+        }
+    }
+    pub(super) fn retainBAM(
+        &mut self,
+        bytes: Option<Vec<u8>>,
+        attributes_size: i32,
+        name_size: i16,
+        bases_offset: i32,
+        read_length: i32,
+        read_length_valid: bool,
+    ) {
+        self.bam_read_length = read_length_valid.then_some(read_length);
+        self.retained_bam = bytes.map(|bytes| RetainedBAM {
+            original: Arc::new(BAMVariableData {
+                bytes,
+                attributes_size,
+                name_size,
+                bases_offset,
+                read_length,
+            }),
+            stale: attributes_size < 0,
+            // Each pending field gets its own lazy cache per shallow copy.
+            // Already-decoded fields keep sharing their Arc on clone.
+            recovered: (self.bases.is_none() || self.qualities.is_none()).then(Box::default),
+            eager: OnceLock::new(),
+        });
+    }
+
+    pub(super) fn retainCigarCount(&mut self, count: i32) {
+        self.bam_cigar_count = Some(count);
+    }
+
+    // The reader checked the range before retaining these immutable bytes.
+    // Setters for other fields can make the block stale for writing without
+    // changing either original offset or invalidating the CIGAR itself.
+    fn wireCigarWords(&self) -> Option<&[u8]> {
+        self.bam_cigar_count?;
+        let raw = self.retained_bam.as_ref()?;
+        let original = &raw.original;
+        original
+            .bytes
+            .get(original.name_size as usize..original.bases_offset as usize)
+    }
+
+    fn replaceCigar(&mut self) {
+        // A failed expansion has already read the tags. A replacement
+        // CIGAR must not be parsed later by a second callback on that list.
+        if let Some(tags) = self.attributes.deferred.as_ref() {
+            if tags.decoded.get().is_some() {
+                let _ = tags.callback.set(());
+            }
+        }
+        self.bam_cigar_count = None;
+        self.invalidate_bam();
+        self.blocks.take();
+    }
+
+    pub(super) fn deferBAMAttributes(&mut self, offset: i32) {
+        if let Some(raw) = &self.retained_bam {
+            // Even an empty tag block is pending until the first tag access.
+            // This distinction controls whether clear must check the CIGAR.
+            self.attributes.deferred = Some(Box::new(DeferredTags {
+                original: raw.original.clone(),
+                offset,
+                policy: self.stringency,
+                decoded: OnceLock::new(),
+                reported: OnceLock::new(),
+                callback: OnceLock::new(),
+            }));
+        }
+    }
+
+    // Calling through the attribute list directly avoids recursion when
+    // the tag getter triggered this first CIGAR access.
+    fn expandCG(&self, sentinel: &Cigar) -> RecordResult<Option<Cigar>> {
+        // Concurrent readers must resolve against the original tag list,
+        // even if another reader has already hidden CG from public getters.
+        let Some(head) = self.attributes.tryOriginalTags()? else {
+            return Ok(None);
+        };
+        let key = SAMTag::CG.getBinaryTag();
+        let Some(node) = head.find(key) else {
+            return Ok(None);
+        };
+        let logical = super::BAMRecord::decodeCG(sentinel, node.value())?;
+        self.attributes
+            .without_cg
+            .get_or_init(|| head.clone().remove(key).map(Box::new));
+        Ok(Some(logical))
+    }
+
+    fn prepareTags(&self) -> Result<(), Error> {
+        let Some(tags) = self.attributes.deferred.as_deref() else {
+            return Ok(());
+        };
+        // Publish the tag list only after resolving a possible CG. Other
+        // readers wait for the callback and cannot observe a transient CG.
+        // An error belongs to the first caller only. The CIGAR getter uses
+        // the underlying tag list directly and never waits on this lock.
+        let mut result = Ok(());
+        tags.callback.get_or_init(|| {
+            result = self
+                .attributes
+                .hasAttribute(SAMTag::CG)
+                .and_then(|present| {
+                    if present {
+                        self.getCigarOrNull().map_err(|e| Error::Binary {
+                            class_name: e.className(),
+                            message: e.getMessageOrNull().map(str::to_owned),
+                        })?;
+                    }
+                    Ok(())
+                });
+        });
+        result
+    }
+    pub fn tryGetBinaryAttributes(&self) -> Result<Option<&Node>, Error> {
+        self.prepareTags()?;
+        self.attributes.tryGetBinaryAttributes()
+    }
+    pub fn getBinaryAttributes(&self) -> Option<&Node> {
+        if let Some(tags) = self.attributes.deferred.as_deref() {
+            // Leave a malformed tag block for the next checked getter.
+            tags.decode().as_ref().ok()?;
+            self.prepareTags().ok()?;
+        }
+        self.attributes.getBinaryAttributes()
+    }
+    pub fn getAttributes(&self) -> Result<Vec<SAMTagAndValue>, Error> {
+        self.prepareTags()?;
+        self.attributes.getAttributes()
+    }
+    pub fn textTags(&self) -> Result<Vec<String>, Error> {
+        self.prepareTags()?;
+        self.attributes.textTags()
+    }
+    record_tag_getters! {
+        hasAttribute => bool, getAttribute => Option<&Value>,
+        getIntegerAttribute => Option<i32>, getShortAttribute => Option<i16>,
+        getByteAttribute => Option<i8>, getUnsignedIntegerAttribute => Option<i64>,
+        getStringAttribute => Option<&str>, getCharacterAttribute => Option<u16>,
+        getFloatAttribute => Option<f32>,
+        getByteArrayAttribute => Option<&SAMTagArray<u8>>,
+        getUnsignedByteArrayAttribute => Option<&SAMTagArray<u8>>,
+        getSignedByteArrayAttribute => Option<&SAMTagArray<u8>>,
+        getUnsignedShortArrayAttribute => Option<&SAMTagArray<i16>>,
+        getSignedShortArrayAttribute => Option<&SAMTagArray<i16>>,
+        getUnsignedIntArrayAttribute => Option<&SAMTagArray<i32>>,
+        getSignedIntArrayAttribute => Option<&SAMTagArray<i32>>,
+        getFloatArrayAttribute => Option<&SAMTagArray<f32>>,
+    }
+
+    // The original signedness query inspects the list directly. It does
+    // not call the normal tag getter to initialize a pending BAM list.
+    pub fn isUnsignedArrayAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
+        if self
+            .attributes
+            .deferred
+            .as_ref()
+            .is_some_and(|tags| !matches!(tags.decoded.get(), Some(Ok(_))))
+        {
+            return SAMRecordAttributes::new().isUnsignedArrayAttribute(key);
+        }
+        self.attributes.isUnsignedArrayAttribute(key)
+    }
+
+    pub fn setDecodedTag(&mut self, entry: DecodedTag) -> Result<(), Error> {
+        let (key, flagged) = entry.intoParts();
+        self.setAttributeWithSign(key, Some(flagged.value), flagged.isUnsignedArray)
+    }
+    /// Use tryClearAttributes to distinguish a decoding failure from a
+    /// successful clear. A failed clear leaves the tags available for retry.
+    pub fn clearAttributes(&mut self) {
+        let _ = self.tryClearAttributes();
+    }
+
+    /// Clear tags with BAMRecord's checked ordering. While the attributes
+    /// are still pending, resolve the CIGAR first to preserve a possible CG.
+    /// A CIGAR decoding error leaves the original block and tags unchanged.
+    /// A prior tag read, even one that failed, skips this CIGAR check.
+    pub fn tryClearAttributes(&mut self) -> RecordResult<()> {
+        if self
+            .attributes
+            .deferred
+            .as_ref()
+            .is_some_and(|tags| tags.decoded.get().is_none())
+        {
+            self.getCigarOrNull()?;
+        }
+        self.invalidate_bam();
+        self.attributes.clearAttributes();
+        Ok(())
+    }
+
+    // The Java overrides mark the variable data stale only when the
+    // attribute setter succeeds. A rejected key must leave it usable.
+    pub fn setAttribute(
+        &mut self,
+        key: impl SAMAttributeKey,
+        value: impl Into<Option<Value>>,
+    ) -> Result<(), Error> {
+        self.setAttributeWithSign(key, value.into(), false)
+    }
+    pub fn setAttributeWithSign(
+        &mut self,
+        key: impl SAMAttributeKey,
+        value: Option<Value>,
+        unsigned: bool,
+    ) -> Result<(), Error> {
+        if self.attributes.deferred.is_some() {
+            key.binaryTag()?;
+            self.prepareTags()?;
+        }
+        self.attributes.setAttributeWithSign(key, value, unsigned)?;
+        self.invalidate_bam();
+        Ok(())
+    }
+    pub fn setUnsignedArrayAttribute(
+        &mut self,
+        key: impl SAMAttributeKey,
+        value: impl Into<Value>,
+    ) -> Result<(), Error> {
+        let value = value.into();
+        if !matches!(
+            &value,
+            Value::ByteArray(_) | Value::ShortArray(_) | Value::IntArray(_) | Value::FloatArray(_)
+        ) {
+            return Err(Error::IllegalArgument(format!(
+                "Non-array passed to setUnsignedArrayAttribute for tag {}",
+                key.tagName()?
+            )));
+        }
+        self.setAttributeWithSign(key, Some(value), true)
     }
 }
 
@@ -1171,27 +1859,32 @@ impl SAMRecord {
     }
 
     pub fn setCigarString<'a>(&mut self, text: impl Into<Option<&'a str>>) {
+        self.replaceCigar();
         self.cigar_text = text
             .into()
             .map(|s| OnceLock::from(s.to_owned()))
             .unwrap_or_default();
         self.cigar.take();
-        self.blocks.take();
     }
+    /// Optional view for existing callers. Use tryGetCigarString to
+    /// distinguish a missing CIGAR from an error in a retained BAM record.
     pub fn getCigarString(&self) -> Option<&str> {
+        self.tryGetCigarString().ok().flatten()
+    }
+    pub fn tryGetCigarString(&self) -> RecordResult<Option<&str>> {
         if let Some(s) = self.cigar_text.get() {
-            return Some(s);
+            return Ok(Some(s));
         }
-        let cigar = self.cigar.get()?;
-        Some(
+        Ok(self.getCigarOrNull()?.map(|cigar| {
             self.cigar_text
-                .get_or_init(|| TextCigarCodec::encode(cigar)),
-        )
+                .get_or_init(|| TextCigarCodec::encode(cigar))
+                .as_str()
+        }))
     }
     pub fn setCigar(&mut self, cigar: impl Into<Option<Cigar>>) {
+        self.replaceCigar();
         self.cigar = cigar.into().map(OnceLock::from).unwrap_or_default();
         self.cigar_text.take();
-        self.blocks.take();
     }
     fn shouldValidateCigar(&self) -> bool {
         self.header.is_some()
@@ -1204,16 +1897,39 @@ impl SAMRecord {
         if let Some(cigar) = self.cigar.get() {
             return Ok(Some(cigar));
         }
-        let Some(text) = self.cigar_text.get() else {
+        // Decoding failures leave the wire data available for another
+        // attempt. Validation starts after the decoded CIGAR is installed.
+        let decoded = if let Some(words) = self.wireCigarWords() {
+            let wire = super::BinaryCigarCodec::decodeBytes(words)
+                .map_err(RecordError::IllegalArgument)?;
+            if words.len() == 8 && super::BAMRecord::isSentinelCigar(&wire, self.getReadLength()) {
+                match self.expandCG(&wire) {
+                    Ok(Some(long)) => long,
+                    Ok(None) => wire,
+                    Err(error) => {
+                        // HTSJDK installs the sentinel before extracting CG.
+                        // Extraction failures are reported once. A retry
+                        // returns the sentinel with the original tags intact.
+                        if self.cigar.set(wire).is_ok() {
+                            return Err(error);
+                        }
+                        return Ok(self.cigar.get());
+                    }
+                }
+            } else {
+                wire
+            }
+        } else if let Some(text) = self.cigar_text.get() {
+            TextCigarCodec::decode(text).map_err(|msg| {
+                if msg.starts_with("Index ") {
+                    RecordError::Index(msg)
+                } else {
+                    RecordError::IllegalArgument(msg)
+                }
+            })?
+        } else {
             return Ok(None);
         };
-        let decoded = TextCigarCodec::decode(text).map_err(|msg| {
-            if msg.starts_with("Index ") {
-                RecordError::Index(msg)
-            } else {
-                RecordError::IllegalArgument(msg)
-            }
-        })?;
         if self.cigar.set(decoded).is_ok() && self.shouldValidateCigar() {
             if let Some(errors) = self.validateCigar(-1)? {
                 for error in errors {
@@ -1233,6 +1949,9 @@ impl SAMRecord {
             .ok_or_else(|| RecordError::NullPointer("CIGAR is null".into()))
     }
     pub fn getCigarLength(&self) -> RecordResult<i32> {
+        if let Some(count) = self.bam_cigar_count {
+            return Ok(count);
+        }
         Ok(self.getCigar()?.numCigarElements())
     }
     pub fn getAlignmentBlocks(&self) -> RecordResult<&[AlignmentBlock]> {
@@ -1379,7 +2098,7 @@ impl SAMRecord {
             self.reference.name,
             self.start,
             self.mapq,
-            self.getCigarString().unwrap_or("null"),
+            self.tryGetCigarString()?.unwrap_or("null"),
             mate,
             self.mate_start,
             self.insert_size,
@@ -1398,17 +2117,22 @@ impl SAMRecord {
 
     pub fn deepCopy(&self) -> RecordResult<Self> {
         let mut copy = Self::new(self.header.clone());
-        copy.name = self.name.clone();
-        copy.setReadBases(
-            self.getReadBases()
-                .ok_or_else(|| {
-                    RecordError::NullPointer(
-                        "Cannot read the array length because \"original\" is null".into(),
-                    )
-                })?
-                .to_vec(),
-        );
-        copy.setBaseQualities(
+        copy.name = self.getReadName().map(str::to_owned);
+        let mut bases = self
+            .getReadBases()
+            .ok_or_else(|| {
+                RecordError::NullPointer(
+                    "Cannot read the array length because \"original\" is null".into(),
+                )
+            })?
+            .to_vec();
+        // Arrays.copyOf uses the cached BAM read length, which can differ
+        // from the current array after the '*' sentinel assignment.
+        if let Some(length) = self.bam_read_length.and_then(|n| usize::try_from(n).ok()) {
+            bases.resize(length, 0);
+        }
+        copy.setReadBasesArray(bases);
+        copy.setBaseQualitiesArray(
             self.getBaseQualities()
                 .ok_or_else(|| {
                     RecordError::NullPointer(
@@ -1423,18 +2147,27 @@ impl SAMRecord {
         copy.mate.index = self.mate.index.clone();
         copy.start = self.start;
         copy.mapq = self.mapq;
-        copy.setCigarString(self.getCigarString());
+        copy.setCigarString(self.tryGetCigarString()?);
         copy.flags = self.flags;
         copy.mate_start = self.mate_start;
         copy.insert_size = self.insert_size;
         copy.stringency = self.stringency;
-        copy.attributes = self.attributes.deepCopy();
+        copy.attributes = SAMRecordAttributes::fromBinaryAttributes(
+            self.tryGetBinaryAttributes()?.map(Node::deepCopy),
+        );
         Ok(copy)
     }
 
     pub fn eagerDecode(&self) -> RecordResult<()> {
+        let _ = self.getReadName();
         self.getCigarOrNull()?;
         self.getCigarString();
+        if let Some(raw) = &self.retained_bam {
+            let _ = self.getReadBases();
+            let _ = self.getBaseQualities();
+            self.tryGetBinaryAttributes()?;
+            let _ = raw.eager.set(());
+        }
         Ok(())
     }
     /// Record equality deliberately excludes header, source and validation policy.
@@ -1454,7 +2187,7 @@ impl SAMRecord {
         }
         self.eagerDecode()?;
         other.eagerDecode()?;
-        Ok(self.name == other.name
+        Ok(self.getReadName() == other.getReadName()
             && self.attributes == other.attributes
             && self.getBaseQualities() == other.getBaseQualities()
             && self.cigar == other.cigar
@@ -1484,7 +2217,7 @@ impl SAMRecord {
             self.mate.name.javaHashCode(),
             self.mate_start,
             self.insert_size,
-            self.getBinaryAttributes().map_or(0, Node::hashCode),
+            self.tryGetBinaryAttributes()?.map_or(0, Node::hashCode),
             self.reference.index.get().copied().unwrap_or(0),
             self.mate.index.get().copied().unwrap_or(0),
         ]
@@ -1560,65 +2293,128 @@ impl Reference {
     }
 }
 
+/// Validation visits fields in SAMRecord.isValid order. BAM supplies its
+/// declared lengths and decodes variable data only at the corresponding
+/// getter. In particular, a strict flag diagnostic can precede tag decoding.
+pub(super) trait ValidationInput {
+    type Error: From<SAMRecordError>;
+
+    fn fields(&self) -> &SAMRecord;
+    fn diagnosticReadName(&mut self) -> Result<Option<&str>, Self::Error>;
+    fn cigarLength(&self) -> Result<i32, Self::Error>;
+    fn loadAttributes(&mut self) -> Result<(), Self::Error>;
+    fn readLength(&self) -> i32;
+    fn qualities(&mut self) -> Result<Option<&[u8]>, Self::Error>;
+    fn cigarReadLength(&mut self) -> Result<i32, Self::Error>;
+}
+
+impl ValidationInput for &SAMRecord {
+    type Error = SAMRecordError;
+
+    fn fields(&self) -> &SAMRecord {
+        self
+    }
+    fn diagnosticReadName(&mut self) -> RecordResult<Option<&str>> {
+        Ok(self.getReadName())
+    }
+    fn cigarLength(&self) -> RecordResult<i32> {
+        self.getCigarLength()
+    }
+    fn loadAttributes(&mut self) -> RecordResult<()> {
+        // A retained SAM record loads its attributes through castString.
+        Ok(())
+    }
+    fn readLength(&self) -> i32 {
+        self.getReadLength()
+    }
+    fn qualities(&mut self) -> RecordResult<Option<&[u8]>> {
+        Ok(self.getBaseQualities())
+    }
+    fn cigarReadLength(&mut self) -> RecordResult<i32> {
+        Ok(self.getCigar()?.getReadLength())
+    }
+}
+
 impl SAMRecord {
-    fn validatePosition(
-        &self,
-        reference: &Reference,
-        start: i32,
+    fn validatePosition<I: ValidationInput>(
+        input: &mut I,
         mate: bool,
         firstOnly: bool,
         errors: &mut Vec<SAMValidationError>,
-    ) {
+    ) -> Result<(), I::Error> {
         use SAMValidationErrorType::{INVALID_ALIGNMENT_START, INVALID_REFERENCE_INDEX};
-        let mut report = |kind, message: &str| {
-            let name = self.getReadName();
-            if mate {
-                errors.push(SAMValidationError::new(
-                    kind,
-                    Some(&format!("Mate {message}")),
-                    name,
-                ));
-            } else {
-                errors.push(SAMValidationError::new(kind, Some(message), name));
-            }
+        macro_rules! report {
+            ($kind:ident, $message:expr) => {{
+                let message = $message;
+                let name = input.diagnosticReadName()?;
+                if mate {
+                    errors.push(SAMValidationError::new(
+                        $kind,
+                        Some(&format!("Mate {message}")),
+                        name,
+                    ));
+                } else {
+                    errors.push(SAMValidationError::new($kind, Some(message), name));
+                }
+            }};
+        }
+        let record = input.fields();
+        let (reference, start) = if mate {
+            (&record.mate, record.mate_start)
+        } else {
+            (&record.reference, record.start)
         };
         if !reference.has_name() {
             if start != 0 {
-                report(
+                report!(
                     INVALID_ALIGNMENT_START,
-                    "Alignment start should be 0 because reference name = *.",
+                    "Alignment start should be 0 because reference name = *."
                 );
             }
-            return;
+            return Ok(());
         }
         if start == 0 {
-            report(
+            report!(
                 INVALID_ALIGNMENT_START,
-                "Alignment start should != 0 because reference name != *.",
+                "Alignment start should != 0 because reference name != *."
             );
             if firstOnly {
-                return;
+                return Ok(());
             }
         }
-        let Some(header) = self
+        let record = input.fields();
+        let Some(header) = record
             .getHeader()
             .filter(|h| !h.getSequenceDictionary().isEmpty())
         else {
-            return;
+            return Ok(());
         };
-        // Do not force a lazy index lookup: the upstream check distinguishes
-        // a missing cached index from an already resolved index of -1.
+        // Do not force a lazy index lookup. The original distinguishes a
+        // missing cached index from an already resolved index of -1.
+        let reference = if mate {
+            &record.mate
+        } else {
+            &record.reference
+        };
         let seq = match reference.index.get() {
             Some(&index) => header.getSequenceByIndex(index),
             None => header.getSequence(reference.name.as_str()),
         };
         match seq {
-            None=>report(INVALID_REFERENCE_INDEX,"Reference sequence not found in sequence dictionary."),
-            Some(s) if start>s.getSequenceLength()=>report(INVALID_ALIGNMENT_START,&format!(
-                "Alignment start ({start}) must be <= reference sequence length ({}) on reference {}",
-                s.getSequenceLength(),s.getSequenceName().unwrap_or("null"))),
-            Some(_)=>(),
+            None => report!(
+                INVALID_REFERENCE_INDEX,
+                "Reference sequence not found in sequence dictionary."
+            ),
+            Some(s) if start > s.getSequenceLength() => report!(
+                INVALID_ALIGNMENT_START,
+                &format!(
+                    "Alignment start ({start}) must be <= reference sequence length ({}) on reference {}",
+                    s.getSequenceLength(), s.getSequenceName().unwrap_or("null")
+                )
+            ),
+            Some(_) => (),
         }
+        Ok(())
     }
 
     /// Return None if the record is valid, or diagnostics in HTSJDK order.
@@ -1631,6 +2427,14 @@ impl SAMRecord {
         &self,
         firstOnly: bool,
     ) -> RecordResult<Option<Vec<SAMValidationError>>> {
+        let mut input = self;
+        Self::validateFields(&mut input, firstOnly)
+    }
+
+    pub(super) fn validateFields<I: ValidationInput>(
+        input: &mut I,
+        firstOnly: bool,
+    ) -> Result<Option<Vec<SAMValidationError>>, I::Error> {
         use SAMValidationErrorType::*;
         let mut errors = Vec::new();
         macro_rules! report {
@@ -1638,14 +2442,14 @@ impl SAMRecord {
                 errors.push(SAMValidationError::new(
                     $kind,
                     Some($message),
-                    self.getReadName(),
+                    input.diagnosticReadName()?,
                 ));
                 if firstOnly {
                     return Ok(Some(errors));
                 }
             }};
         }
-        if !self.getReadPairedFlag() {
+        if !input.fields().getReadPairedFlag() {
             // Public mate flag getters intentionally reject unpaired reads.
             for (flag, kind, msg) in [
                 (
@@ -1674,92 +2478,95 @@ impl SAMRecord {
                     "Second of pair flag should not be set for unpaired read.",
                 ),
             ] {
-                if flag.isSet(self.flags) {
+                if flag.isSet(input.fields().flags) {
                     report!(kind, msg);
                 }
             }
-            if self.header.is_some()
-                && self.getMateReferenceIndex()? != Self::NO_ALIGNMENT_REFERENCE_INDEX
+            if input.fields().header.is_some()
+                && input.fields().getMateReferenceIndex()? != Self::NO_ALIGNMENT_REFERENCE_INDEX
             {
                 report!(
                     INVALID_MATE_REF_INDEX,
                     "MRNM should not be set for unpaired read."
                 );
             }
-            if self.getMateReferenceName() != Self::NO_ALIGNMENT_REFERENCE_NAME {
+            if input.fields().getMateReferenceName() != Self::NO_ALIGNMENT_REFERENCE_NAME {
                 report!(
                     INVALID_UNPAIRED_MATE_REFERENCE,
                     &format!(
                         "Unpaired read mate reference is {} not * for unpaired read",
-                        self.getMateReferenceName()
+                        input.fields().getMateReferenceName()
                     )
                 );
             }
         } else {
-            self.validatePosition(&self.mate, self.mate_start, true, firstOnly, &mut errors);
+            Self::validatePosition(input, true, firstOnly, &mut errors)?;
             if firstOnly && !errors.is_empty() {
                 return Ok(Some(errors));
             }
-            if !self.mate.has_name() && !self.getMateUnmappedFlag()? {
+            if !input.fields().mate.has_name() && !input.fields().getMateUnmappedFlag()? {
                 report!(
                     INVALID_FLAG_MATE_UNMAPPED,
                     "Mapped mate should have mate reference name"
                 );
             }
-            if !self.getFirstOfPairFlag()? && !self.getSecondOfPairFlag()? {
+            if !input.fields().getFirstOfPairFlag()? && !input.fields().getSecondOfPairFlag()? {
                 report!(
                     PAIRED_READ_NOT_MARKED_AS_FIRST_OR_SECOND,
                     "Paired read should be marked as first of pair or second of pair."
                 );
             }
         }
-        if self.insert_size < -Self::MAX_INSERT_SIZE {
+        if input.fields().insert_size < -Self::MAX_INSERT_SIZE {
             report!(INVALID_INSERT_SIZE, "Insert size out of range");
         }
-        if self.getReadUnmappedFlag() {
-            if self.isSecondaryAlignment() {
+        if input.fields().getReadUnmappedFlag() {
+            if input.fields().isSecondaryAlignment() {
                 report!(
                     INVALID_FLAG_NOT_PRIM_ALIGNMENT,
                     "Secondary alignment flag should not be set for unmapped read."
                 );
             }
-            if self.getSupplementaryAlignmentFlag() {
+            if input.fields().getSupplementaryAlignmentFlag() {
                 report!(
                     INVALID_FLAG_SUPPLEMENTARY_ALIGNMENT,
                     "Supplementary alignment flag should not be set for unmapped read."
                 );
             }
-            if self.mapq != 0 {
+            if input.fields().mapq != 0 {
                 report!(
                     INVALID_MAPPING_QUALITY,
                     "MAPQ should be 0 for unmapped read."
                 );
             }
         } else {
-            if self.mapq >= 256 {
+            if input.fields().mapq >= 256 {
                 report!(INVALID_MAPPING_QUALITY, "MAPQ should be < 256.");
             }
-            if self.getCigarLength()? == 0 {
+            if input.cigarLength()? == 0 {
                 report!(
                     INVALID_CIGAR,
                     "CIGAR should have > zero elements for mapped read."
                 );
             }
-            if self
+            if input
+                .fields()
                 .getHeader()
                 .is_some_and(|h| h.getSequenceDictionary().isEmpty())
             {
                 report!(MISSING_SEQUENCE_DICTIONARY, "Empty sequence dictionary.");
             }
-            if !self.reference.has_name() {
+            if !input.fields().reference.has_name() {
                 report!(
                     INVALID_FLAG_READ_UNMAPPED,
                     "Mapped read should have valid reference name"
                 );
             }
         }
-        if let Some(rg) = self.castString(SAMTag::RG)? {
-            if self
+        input.loadAttributes()?;
+        if let Some(rg) = input.fields().castString(SAMTag::RG)? {
+            if input
+                .fields()
                 .getHeader()
                 .is_some_and(|h| h.getReadGroup(rg).is_none())
             {
@@ -1771,12 +2578,12 @@ impl SAMRecord {
         }
         // Unlike the mate check, the primary reference helper runs all its
         // checks even in first-only mode and may contribute two diagnostics.
-        self.validatePosition(&self.reference, self.start, false, false, &mut errors);
+        Self::validatePosition(input, false, false, &mut errors)?;
         if firstOnly && !errors.is_empty() {
             return Ok(Some(errors));
         }
-        let read_len = self.getReadLength();
-        let qual_len=self.getBaseQualities().ok_or_else(||RecordError::NullPointer(
+        let read_len = input.readLength();
+        let qual_len=input.qualities()?.ok_or_else(||RecordError::NullPointer(
             "Cannot read the array length because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?.len() as i32;
         if read_len != qual_len && qual_len != 0 {
             report!(
@@ -1784,20 +2591,20 @@ impl SAMRecord {
                 "Read length does not match quals length"
             );
         }
-        if self.getMateReferenceName() == Self::NO_ALIGNMENT_REFERENCE_NAME
-            && self.mate_start != Self::NO_ALIGNMENT_START
+        if input.fields().getMateReferenceName() == Self::NO_ALIGNMENT_REFERENCE_NAME
+            && input.fields().mate_start != Self::NO_ALIGNMENT_START
         {
             // The original diagnostic reports the primary start.
             report!(
                 INVALID_UNALIGNED_MATE_START,
                 &format!(
                     "The unaligned mate start position is {}, should be 0",
-                    self.start
+                    input.fields().start
                 )
             );
         }
         if read_len != 0 {
-            let cigar_len = self.getCigar()?.getReadLength();
+            let cigar_len = input.cigarReadLength()?;
             if cigar_len != 0 && cigar_len != read_len {
                 report!(
                     MISMATCH_CIGAR_SEQ_LENGTH,
@@ -1929,6 +2736,11 @@ impl SAMRecord {
             })?;
             reverse_complement(&mut bases);
             drop(bases);
+            // Java calls setReadBases even after modifying the same array.
+            // Invalidate BAM's raw data and cached length before the next
+            // operation, which can itself fail if qualities are null.
+            self.invalidate_bam();
+            self.bam_read_length = None;
             let mut quals = self.getBaseQualitiesMut().ok_or_else(|| {
                 RecordError::NullPointer(
                     "Cannot read the array length because \"array\" is null".into(),
@@ -1939,11 +2751,11 @@ impl SAMRecord {
             let mut bases=self.getReadBases().ok_or_else(||RecordError::NullPointer(
                 "Cannot invoke \"[B.clone()\" because the return value of \"htsjdk.samtools.SAMRecord.getReadBases()\" is null".into()))?.to_vec();
             reverse_complement(&mut bases);
-            self.setReadBases(bases);
+            self.setReadBasesArray(bases);
             let mut quals=self.getBaseQualities().ok_or_else(||RecordError::NullPointer(
                 "Cannot invoke \"[B.clone()\" because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?.to_vec();
             quals.reverse();
-            self.setBaseQualities(quals);
+            self.setBaseQualitiesArray(quals);
         }
         for &tag in tagsToRevcomp.unwrap_or_default() {
             let value = match self.getAttribute(tag)? {

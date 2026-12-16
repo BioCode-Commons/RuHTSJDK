@@ -423,6 +423,28 @@ impl<'a> BlockCompressedInputStream<'a> {
         self.state.borrow().end_of_block()
     }
 
+    /// Consume a complete prefix of the current decoded block. A miss leaves
+    /// the cursor untouched and never loads the next member. Commit before
+    /// returning a view so a consumer error cannot rewind the stream.
+    pub(in crate::htsjdk::samtools) fn takeBuffered<'b, T>(
+        &'b mut self,
+        select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
+    ) -> Option<T> {
+        let state = self.state.get_mut();
+        let block = state.current.as_ref()?;
+        // Leave oversized, nonstandard members to the ordinary Read path.
+        if block.bytes.len() > 1 << 16 {
+            return None;
+        }
+        let remaining = block.bytes.get(state.offset..)?;
+        let (length, value) = select(remaining)?;
+        if length > remaining.len() {
+            return None;
+        }
+        state.offset += length;
+        Some(value)
+    }
+
     pub fn close(&mut self) -> io::Result<()> {
         let state = self.state.get_mut();
         match &mut state.source {

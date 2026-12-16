@@ -494,12 +494,6 @@ impl SequenceUtil {
         offset: i32,
         bisulfite: bool,
     ) -> Result<i32> {
-        if read.getAlignmentStart() <= offset {
-            return Err(Failure::invalid(format!(
-                "read.getAlignmentStart({}) <= referenceOffset({offset})",
-                read.getAlignmentStart()
-            )));
-        }
         mismatch_score(read, reference, offset, bisulfite, false, true)
     }
     pub fn countInsertedBases(cigar: &Cigar) -> i32 {
@@ -912,7 +906,21 @@ fn mismatch_score(
 ) -> Result<i32> {
     let mut score = 0i32;
     let bases = read.getReadBases().unwrap_or_default();
-    let quals = read.getBaseQualities().unwrap_or_default();
+    // Counting mismatches reads only SEQ. A shallow clone of a BAM record
+    // must still be able to decode QUAL independently after that operation.
+    let quals = if qualities {
+        let values = read.getBaseQualities().unwrap_or_default();
+        // This check follows both getters in sumQualitiesOfMismatches.
+        if read.getAlignmentStart() <= offset {
+            return Err(Failure::invalid(format!(
+                "read.getAlignmentStart({}) <= referenceOffset({offset})",
+                read.getAlignmentStart()
+            )));
+        }
+        values
+    } else {
+        &[]
+    };
     let negative = read.getReadNegativeStrandFlag();
     for block in read.getAlignmentBlocks()? {
         let query = block.getReadStart().wrapping_sub(1);

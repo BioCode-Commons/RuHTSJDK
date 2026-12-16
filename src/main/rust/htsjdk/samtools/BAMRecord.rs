@@ -74,7 +74,7 @@ impl BAMRecordError {
     }
     pub fn getMessage(&self) -> Option<String> {
         match self {
-            Self::Record(e) => Some(e.getMessage().into()),
+            Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
             Self::Tag(e) => e.getMessage(),
             Self::Io(e) => Some(e.to_string()),
             Self::Runtime(s) | Self::StringIndex(s) => Some(s.clone()),
@@ -173,17 +173,12 @@ impl BAMRecord {
         insertSize: i32,
         restOfData: Vec<u8>,
     ) -> Result<Self> {
-        let mut record = SAMRecord::new(header);
-        record.setReferenceIndex(referenceID)?;
+        let mut record = SAMRecord::for_bam(header.into(), referenceID, mateReferenceID)?;
         record.setAlignmentStart(coordinate);
         record.setMappingQuality(i32::from(mappingQuality));
         record.setFlags(flags);
-        record.setMateReferenceIndex(mateReferenceID)?;
         record.setMateAlignmentStart(mateCoordinate);
         record.setInferredInsertSize(insertSize);
-        record.setCigarString(None);
-        record.setReadBases(None);
-        record.setBaseQualities(None);
         Ok(Self {
             record,
             original: Some(restOfData),
@@ -241,6 +236,11 @@ impl BAMRecord {
     }
     pub fn setHeader(&mut self, header: impl Into<Option<Arc<SAMFileHeader>>>) -> Result<()> {
         Ok(self.record.setHeader(header)?)
+    }
+
+    /// Reader metadata is independent of the undecoded variable-length block.
+    pub(super) fn setFileSource(&mut self, source: Arc<super::SAMFileSource>) {
+        self.record.setFileSource(source);
     }
 
     pub fn getVariableBinaryRepresentation(&self) -> Option<&[u8]> {
@@ -431,9 +431,19 @@ impl BAMRecord {
         let Some(tag) = self.record.getAttribute(SAMTag::CG)? else {
             return Ok(());
         };
+        let decoded = Self::decodeCG(self.record.getCigar()?, tag)?;
+        // The logical CIGAR changes, but the original count still describes
+        // the two words on disk. Only an explicit setter resets that count.
+        self.record.setCigar(decoded);
+        self.setAttribute(SAMTag::CG, None)
+    }
+    pub(super) fn decodeCG(
+        sentinel: &Cigar,
+        tag: &SAMTagValue,
+    ) -> std::result::Result<Cigar, SAMRecordError> {
         let SAMTagValue::IntArray(words) = tag else {
             let name = tag.className();
-            return Err(SAMRecordError::ClassCast(format!("class {name} cannot be cast to class [I ({name} and [I are in module java.base of loader 'bootstrap')")).into());
+            return Err(SAMRecordError::ClassCast(format!("class {name} cannot be cast to class [I ({name} and [I are in module java.base of loader 'bootstrap')")));
         };
         let decoded = words
             .read(BinaryCigarCodec::decode)
@@ -441,9 +451,8 @@ impl BAMRecord {
         if decoded.numCigarElements() <= Self::MAX_CIGAR_OPERATORS {
             return Err(SAMRecordError::IllegalState(format!(
                 "Only Cigar with > {} operators should be placed in CG tag. Found {} operators. \n Here's the Cigar:\n{}",
-                Self::MAX_CIGAR_OPERATORS,decoded.numCigarElements(),decoded.toString())).into());
+                Self::MAX_CIGAR_OPERATORS,decoded.numCigarElements(),decoded.toString())));
         }
-        let sentinel = self.record.getCigar()?;
         for (what, expected, actual) in [
             (
                 "reference",
@@ -453,13 +462,10 @@ impl BAMRecord {
             ("read", sentinel.getReadLength(), decoded.getReadLength()),
         ] {
             if actual != expected {
-                return Err(SAMRecordError::IllegalState(format!("Sentinel cigar and CG cigar should have the same {what} length. Found {expected} and {actual}.\n Here's the Cigar:\n{}",decoded.toString())).into());
+                return Err(SAMRecordError::IllegalState(format!("Sentinel cigar and CG cigar should have the same {what} length. Found {expected} and {actual}.\n Here's the Cigar:\n{}",decoded.toString())));
             }
         }
-        // initializeCigar replaces the logical CIGAR, leaving the declared
-        // on-disk element count available to getCigarLength.
-        self.record.setCigar(decoded);
-        self.setAttribute(SAMTag::CG, None)
+        Ok(decoded)
     }
 
     fn decodeCigar(&mut self) -> Result<()> {
@@ -627,7 +633,56 @@ impl BAMRecord {
     }
     pub fn intoSAMRecord(mut self) -> Result<SAMRecord> {
         self.decodeAll()?;
-        Ok(self.record)
+        Ok(self.intoRetainedRecord())
+    }
+
+    /// Leave CIGAR and tags pending unless a filter or validation needed them.
+    /// A caller can replace the CIGAR before the first access to a CG tag.
+    pub(super) fn intoReaderRecord(mut self) -> Result<SAMRecord> {
+        self.getReadName()?;
+        if let Some(bytes) = self.original.as_deref().filter(|_| !self.cigar_decoded) {
+            bytes
+                .get(self.name_size as usize..self.basesOffset() as usize)
+                .ok_or(SAMTagCodecError::IndexOutOfBounds)?;
+        }
+        // A shallow copy made before the first base or quality getter must
+        // decode that field independently. Bounds failures still use the
+        // checked BAM accessors before conversion to the optional SAM APIs.
+        if let Some(data) = self.original.as_deref() {
+            let end = i64::from(self.basesOffset())
+                + (i64::from(self.read_length) + 1) / 2
+                + i64::from(self.read_length);
+            if self.read_length < 0 || self.basesOffset() < 0 || end > data.len() as i64 {
+                self.getReadBases()?;
+                self.getBaseQualities()?;
+            }
+        }
+        let offset = (!self.attributes_decoded).then(|| self.tagOffset());
+        let mut record = self.intoRetainedRecord();
+        if let Some(offset) = offset {
+            record.deferBAMAttributes(offset);
+        }
+        Ok(record)
+    }
+    fn intoRetainedRecord(mut self) -> SAMRecord {
+        // Materializing fields does not imply eagerDecode or a setter.
+        // Preserve byte-for-byte tag order and integer widths for writers.
+        let attributes_size = self.getAttributesBinarySize();
+        // Even a stale block can supply null fields through a later getter.
+        // Keep its original offsets independently of cached length validity.
+        let bases_offset = self.basesOffset();
+        self.record.retainBAM(
+            self.original,
+            attributes_size,
+            self.name_size,
+            bases_offset,
+            self.read_length,
+            self.read_length_valid,
+        );
+        if self.cigar_length_valid {
+            self.record.retainCigarCount(self.cigar_count);
+        }
+        self.record
     }
     pub(super) fn encodingFields(&self) -> &SAMRecord {
         &self.record
@@ -635,5 +690,31 @@ impl BAMRecord {
     pub(super) fn decodedForEncoding(&mut self) -> Result<&mut SAMRecord> {
         self.decodeAll()?;
         Ok(&mut self.record)
+    }
+}
+
+impl super::sam_record::ValidationInput for BAMRecord {
+    type Error = BAMRecordError;
+
+    fn fields(&self) -> &SAMRecord {
+        &self.record
+    }
+    fn diagnosticReadName(&mut self) -> Result<Option<&str>> {
+        self.getReadName()
+    }
+    fn cigarLength(&self) -> Result<i32> {
+        self.getCigarLength()
+    }
+    fn loadAttributes(&mut self) -> Result<()> {
+        self.decodeAttributes()
+    }
+    fn readLength(&self) -> i32 {
+        self.getReadLength()
+    }
+    fn qualities(&mut self) -> Result<Option<&[u8]>> {
+        self.getBaseQualities()
+    }
+    fn cigarReadLength(&mut self) -> Result<i32> {
+        Ok(self.getCigar()?.getReadLength())
     }
 }

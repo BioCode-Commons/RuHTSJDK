@@ -1,0 +1,737 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2016 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Factory for local SAM, gzip/BGZF SAM, BAM and CRAM readers.
+//!
+//! File and path inputs are classified by content. Explicit seekable and
+//! URL inputs follow HTSJDK's source-name rules. The factory consumes its
+//! input resource and the returned reader owns the corresponding streams.
+//! Remote transports require a caller-provided input stream.
+//! Async BAM supports files, local file URLs and explicit owned streams.
+//! Borrowed BAM data must use synchronous reading. An index may still
+//! borrow its source in either mode. SAM text and CRAM remain synchronous.
+#![allow(non_snake_case)]
+
+use super::{
+    cram::{
+        io::{CRAMByteReader, InputStreamUtils},
+        r#ref::{CRAMReferenceSource, ReferenceSource},
+    },
+    cram_iterator::{Reference, SharedReference},
+    seekablestream::{SeekableBufferedStream, SeekableStream},
+    util::{
+        zip::InflaterFactory, BlockCompressedInputStream, BlockCompressedStreamConstants as Bgzf,
+        BlockGunzipper,
+    },
+    BAMFileReader, BAMFileReaderError, BAMFileSpan, BAMIndex, BAMReaderIndex, CRAMFileReader,
+    DefaultSAMRecordFactory, Defaults, InputResource, InputResourceType, QueryInterval,
+    ReaderImplementation, SAMFileHeader, SAMRecordFactory, SAMTextReader, SamFiles,
+    SamInputResource, SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
+    SamStreams, ValidationStringency,
+};
+use flate2::read::MultiGzDecoder;
+use std::{
+    cell::OnceCell,
+    fmt,
+    fs::File,
+    io::{self, BufReader, Cursor, Read, Seek},
+    path::Path,
+    sync::{Arc, RwLock},
+};
+
+type Result<T> = std::result::Result<T, SamReaderFactoryError>;
+type ReadResult<T> = std::result::Result<T, SamReaderError>;
+type RecordFactory = Arc<dyn SAMRecordFactory + Send + Sync>;
+
+#[derive(Debug)]
+pub enum SamReaderFactoryError {
+    Reader(SamReaderError),
+    Runtime(&'static str),
+}
+impl SamReaderFactoryError {
+    pub fn className(&self) -> &'static str {
+        match self {
+            Self::Reader(e) => e.className(),
+            Self::Runtime(_) => "java.lang.RuntimeException",
+        }
+    }
+    pub fn getMessage(&self) -> Option<String> {
+        match self {
+            Self::Reader(e) => e.getMessage(),
+            Self::Runtime(message) => Some((*message).to_owned()),
+        }
+    }
+    fn unsupported(message: &'static str) -> Self {
+        Self::Reader(SamReaderError::Unsupported(Some(message)))
+    }
+}
+impl fmt::Display for SamReaderFactoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reader(e) => fmt::Display::fmt(e, f),
+            Self::Runtime(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for SamReaderFactoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Reader(e) => Some(e),
+            Self::Runtime(_) => None,
+        }
+    }
+}
+impl From<SamReaderError> for SamReaderFactoryError {
+    fn from(e: SamReaderError) -> Self {
+        Self::Reader(e)
+    }
+}
+impl From<BAMFileReaderError> for SamReaderFactoryError {
+    fn from(e: BAMFileReaderError) -> Self {
+        Self::Reader(e.into())
+    }
+}
+impl From<io::Error> for SamReaderFactoryError {
+    fn from(e: io::Error) -> Self {
+        Self::Reader(e.into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[allow(non_camel_case_types)] // Preserve the names exposed by HTSJDK.
+pub enum SamReaderFactoryOption {
+    INCLUDE_SOURCE_IN_RECORDS,
+    CACHE_FILE_BASED_INDEXES,
+    DONT_MEMORY_MAP_INDEX,
+    EAGERLY_DECODE,
+    VALIDATE_CRC_CHECKSUMS,
+}
+impl SamReaderFactoryOption {
+    pub const DEFAULTS: [Self; 0] = [];
+    pub const fn values() -> [Self; 5] {
+        [
+            Self::INCLUDE_SOURCE_IN_RECORDS,
+            Self::CACHE_FILE_BASED_INDEXES,
+            Self::DONT_MEMORY_MAP_INDEX,
+            Self::EAGERLY_DECODE,
+            Self::VALIDATE_CRC_CHECKSUMS,
+        ]
+    }
+    pub const fn ordinal(self) -> i32 {
+        self as i32
+    }
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::INCLUDE_SOURCE_IN_RECORDS => "INCLUDE_SOURCE_IN_RECORDS",
+            Self::CACHE_FILE_BASED_INDEXES => "CACHE_FILE_BASED_INDEXES",
+            Self::DONT_MEMORY_MAP_INDEX => "DONT_MEMORY_MAP_INDEX",
+            Self::EAGERLY_DECODE => "EAGERLY_DECODE",
+            Self::VALIDATE_CRC_CHECKSUMS => "VALIDATE_CRC_CHECKSUMS",
+        }
+    }
+    pub fn valueOf(name: &str) -> std::result::Result<Self, String> {
+        Self::values()
+            .into_iter()
+            .find(|v| v.name() == name)
+            .ok_or_else(|| {
+                format!("No enum constant htsjdk.samtools.SamReaderFactory.Option.{name}")
+            })
+    }
+    fn applyTo(self, reader: &mut FactorySamReader<'_>) -> Result<()> {
+        if self == Self::INCLUDE_SOURCE_IN_RECORDS {
+            let id = reader.identity.clone();
+            reader.inner_mut().enableFileSource(Some(id), true);
+        } else if let Reader::Bam(input) = &mut reader.input {
+            match self {
+                Self::CACHE_FILE_BASED_INDEXES => input.enableIndexCaching(true)?,
+                Self::DONT_MEMORY_MAP_INDEX => input.enableIndexMemoryMapping(false)?,
+                Self::EAGERLY_DECODE => input.setEagerDecode(true),
+                Self::VALIDATE_CRC_CHECKSUMS => input.enableCrcChecking(true),
+                Self::INCLUDE_SOURCE_IN_RECORDS => unreachable!(),
+            }
+        } else if let Reader::Cram(input) = &mut reader.input {
+            match self {
+                Self::CACHE_FILE_BASED_INDEXES => input.enableIndexCaching(true),
+                Self::DONT_MEMORY_MAP_INDEX => input.enableIndexMemoryMapping(false),
+                Self::EAGERLY_DECODE | Self::VALIDATE_CRC_CHECKSUMS => (),
+                Self::INCLUDE_SOURCE_IN_RECORDS => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+}
+impl fmt::Display for SamReaderFactoryOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+enum Reader<'a> {
+    Text(Box<SAMTextReader<'a>>),
+    Bam(Box<BAMFileReader<'a>>),
+    Cram(Box<CRAMFileReader<'a>>),
+}
+
+/// Common reader returned for all formats. Record provenance uses the
+/// reader's unique shared description handle to avoid a reference cycle.
+pub struct FactorySamReader<'a> {
+    input: Reader<'a>,
+    identity: Arc<String>,
+}
+impl<'a> FactorySamReader<'a> {
+    fn inner(&self) -> &dyn ReaderImplementation<'a> {
+        match &self.input {
+            Reader::Text(r) => r.as_ref(),
+            Reader::Bam(r) => r.as_ref(),
+            Reader::Cram(r) => r.as_ref(),
+        }
+    }
+    fn inner_mut(&mut self) -> &mut dyn ReaderImplementation<'a> {
+        match &mut self.input {
+            Reader::Text(r) => r.as_mut(),
+            Reader::Bam(r) => r.as_mut(),
+            Reader::Cram(r) => r.as_mut(),
+        }
+    }
+    pub fn underlyingReader(&mut self) -> &mut dyn ReaderImplementation<'a> {
+        self.inner_mut()
+    }
+    pub fn isAsynchronous(&self) -> bool {
+        match &self.input {
+            Reader::Bam(input) => input.isAsynchronous(),
+            Reader::Text(_) | Reader::Cram(_) => false,
+        }
+    }
+    pub fn readerIdentity(&self) -> &Arc<String> {
+        &self.identity
+    }
+}
+impl<'a> SamReaderIndexing<'a> for FactorySamReader<'a> {
+    fn getIndex(&mut self) -> ReadResult<&mut (dyn BAMIndex + 'a)> {
+        self.inner_mut().getIndex()
+    }
+    fn hasBrowseableIndex(&mut self) -> ReadResult<bool> {
+        self.inner_mut().hasBrowseableIndex()
+    }
+    fn getBrowseableIndex(&mut self) -> ReadResult<&mut (dyn BAMReaderIndex<'a> + 'a)> {
+        self.inner_mut().getBrowseableIndex()
+    }
+    fn iteratorForSpan(&mut self, span: &BAMFileSpan) -> ReadResult<SamReadIterator<'_>> {
+        self.inner_mut().getIteratorForSpan(span)
+    }
+    fn getFilePointerSpanningReads(&self) -> ReadResult<BAMFileSpan> {
+        self.inner().getFilePointerSpanningReads()
+    }
+}
+impl<'a> SamReader<'a> for FactorySamReader<'a> {
+    fn getFileHeader(&self) -> Option<&SAMFileHeader> {
+        self.inner().getFileHeader()
+    }
+    fn r#type(&mut self) -> ReadResult<SamReaderType> {
+        self.inner_mut().r#type()
+    }
+    fn getResourceDescription(&self) -> &str {
+        &self.identity
+    }
+    fn hasIndex(&self) -> bool {
+        self.inner().hasIndex()
+    }
+    fn indexing(&mut self) -> &mut dyn SamReaderIndexing<'a> {
+        self
+    }
+    fn iterator(&mut self) -> ReadResult<SamReadIterator<'_>> {
+        self.inner_mut().getIterator()
+    }
+    fn query(
+        &mut self,
+        intervals: &[QueryInterval],
+        contained: bool,
+    ) -> ReadResult<SamReadIterator<'_>> {
+        self.inner_mut().query(intervals, contained)
+    }
+    fn queryUnmapped(&mut self) -> ReadResult<SamReadIterator<'_>> {
+        self.inner_mut().queryUnmapped()
+    }
+    fn queryAlignmentStart(
+        &mut self,
+        sequence: &str,
+        start: i32,
+    ) -> ReadResult<SamReadIterator<'_>> {
+        self.inner_mut().queryAlignmentStart(sequence, start)
+    }
+    fn close(&mut self) -> ReadResult<()> {
+        self.inner_mut().close()
+    }
+}
+
+static DEFAULT_POLICY: RwLock<ValidationStringency> =
+    RwLock::new(ValidationStringency::DEFAULT_STRINGENCY);
+
+pub struct SamReaderFactory {
+    options: [bool; 5],
+    policy: ValidationStringency,
+    asynchronous: bool,
+    records: RecordFactory,
+    inflater: InflaterFactory,
+    reference: OnceCell<SharedReference>,
+}
+impl Default for SamReaderFactory {
+    fn default() -> Self {
+        Self::makeDefault()
+    }
+}
+impl SamReaderFactory {
+    pub fn make() -> Self {
+        Self {
+            options: [false; 5],
+            policy: ValidationStringency::DEFAULT_STRINGENCY,
+            asynchronous: Defaults::USE_ASYNC_IO_READ_FOR_SAMTOOLS,
+            records: Arc::new(DefaultSAMRecordFactory::new()),
+            inflater: BlockGunzipper::getDefaultInflaterFactory(),
+            reference: OnceCell::new(),
+        }
+    }
+    pub fn makeDefault() -> Self {
+        let policy = *DEFAULT_POLICY.read().unwrap_or_else(|e| e.into_inner());
+        Self {
+            policy,
+            ..Self::make()
+        }
+    }
+    /// Explicitly set the policy for future makeDefault calls only.
+    pub fn setDefaultValidationStringency(policy: ValidationStringency) {
+        *DEFAULT_POLICY.write().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+    pub fn validationStringency(&self) -> ValidationStringency {
+        self.policy
+    }
+    pub fn setValidationStringency(&mut self, policy: ValidationStringency) -> &mut Self {
+        self.policy = policy;
+        self
+    }
+    pub fn samRecordFactory(&mut self, factory: RecordFactory) -> &mut Self {
+        self.records = factory;
+        self
+    }
+    pub fn inflaterFactory(&mut self, factory: InflaterFactory) -> &mut Self {
+        self.inflater = factory;
+        self
+    }
+    /// Apply to subsequently opened BAM readers. Stream inputs must use
+    /// SamInputResource::ofOwnedInputStream or ofOwnedSeekableStream when
+    /// asynchronous input is enabled.
+    pub fn setUseAsyncIo(&mut self, asynchronous: bool) -> &mut Self {
+        self.asynchronous = asynchronous;
+        self
+    }
+    pub fn referenceSource(&self) -> Option<&dyn CRAMReferenceSource> {
+        self.reference.get().map(|r| r as &dyn CRAMReferenceSource)
+    }
+    pub fn referenceSequence(&mut self, path: impl AsRef<Path>) -> Result<&mut Self> {
+        self.referenceSequenceNullable(Some(path.as_ref()))
+    }
+    pub fn referenceSequenceNullable(&mut self, path: Option<&Path>) -> Result<&mut Self> {
+        let source = ReferenceSource::fromOptionalPath(path).map_err(SamReaderError::from)?;
+        Ok(self.setReferenceSource(Some(Box::new(source))))
+    }
+    pub fn setReferenceSource(
+        &mut self,
+        reference: Option<Box<dyn CRAMReferenceSource>>,
+    ) -> &mut Self {
+        self.reference =
+            reference.map_or_else(OnceCell::new, |r| OnceCell::from(SharedReference::new(r)));
+        self
+    }
+    fn cram_reference<'a>(&self) -> Reference<'a> {
+        // Install the lazy default only after identifying the first CRAM.
+        // A subsequent reader shares its cache but owns its own cursor.
+        let shared = self
+            .reference
+            .get_or_init(|| SharedReference::new(ReferenceSource::getDefaultCRAMReferenceSource()));
+        Reference::Owned(shared.clone())
+    }
+    pub fn enable(
+        &mut self,
+        options: impl IntoIterator<Item = SamReaderFactoryOption>,
+    ) -> &mut Self {
+        for option in options {
+            self.setOption(option, true);
+        }
+        self
+    }
+    pub fn disable(
+        &mut self,
+        options: impl IntoIterator<Item = SamReaderFactoryOption>,
+    ) -> &mut Self {
+        for option in options {
+            self.setOption(option, false);
+        }
+        self
+    }
+    pub fn setOption(&mut self, option: SamReaderFactoryOption, enabled: bool) -> &mut Self {
+        self.options[option as usize] = enabled;
+        self
+    }
+    /// Reapply enabled options in declaration order. Disabling an option
+    /// affects subsequently opened readers and does not undo a prior apply.
+    pub fn reapplyOptions(&self, reader: &mut FactorySamReader<'_>) -> Result<()> {
+        for option in SamReaderFactoryOption::values() {
+            if self.options[option as usize] {
+                option.applyTo(reader)?;
+            }
+        }
+        Ok(())
+    }
+    /// File overload. The index is attached before format detection.
+    pub fn open(&self, file: impl AsRef<Path>) -> Result<FactorySamReader<'static>> {
+        let file = file.as_ref();
+        let mut resource = SamInputResource::ofFile(file);
+        if let Some(index) = SamFiles::findIndex(file) {
+            resource.indexFile(index);
+        }
+        self.openResource(resource)
+    }
+    pub fn openPath(&self, path: impl AsRef<Path>) -> Result<FactorySamReader<'static>> {
+        let path = path.as_ref();
+        let mut resource = SamInputResource::ofPath(path);
+        if let Some(index) = SamFiles::findIndex(path) {
+            resource.indexPath(index);
+        }
+        self.openResource(resource)
+    }
+    pub fn openWithWrappers<'a, C, I>(
+        &self,
+        path: impl AsRef<Path>,
+        data_wrapper: Option<impl Fn(File) -> io::Result<C> + 'a>,
+        index_wrapper: Option<impl Fn(File) -> io::Result<I> + 'a>,
+    ) -> Result<FactorySamReader<'a>>
+    where
+        C: Read + Seek + Send + 'static,
+        I: Read + Seek + Send + 'static,
+    {
+        let path = path.as_ref();
+        let mut resource = match data_wrapper {
+            Some(wrapper) => SamInputResource::ofPathWithWrapper(path, wrapper),
+            None => SamInputResource::ofPath(path),
+        };
+        if let Some(index) = SamFiles::findIndex(path) {
+            match index_wrapper {
+                Some(wrapper) => resource.indexPathWithWrapper(index, wrapper),
+                None => resource.indexPath(index),
+            };
+        }
+        self.openResource(resource)
+    }
+    pub fn openResource<'a>(&self, resource: SamInputResource<'a>) -> Result<FactorySamReader<'a>> {
+        let identity = Arc::new(resource.to_string());
+        let (data, index) = resource.intoParts();
+        let input = match data.r#type() {
+            InputResourceType::HTSGET => {
+                return Err(SamReaderFactoryError::unsupported(
+                    "No local provider for htsget",
+                ))
+            }
+            InputResourceType::SEEKABLE_STREAM | InputResourceType::URL => {
+                self.named(data, index)?
+            }
+            _ => self.detect(data, index)?,
+        };
+        let mut reader = FactorySamReader { input, identity };
+        self.reapplyOptions(&mut reader)?;
+        Ok(reader)
+    }
+    fn named<'a>(
+        &self,
+        mut data: InputResource<'a>,
+        index: Option<InputResource<'a>>,
+    ) -> Result<Reader<'a>> {
+        let source = data
+            .asUnbufferedSeekableStream()?
+            .ok_or_else(|| SamReaderFactoryError::unsupported("A seekable stream is required"))?;
+        let bam = SamStreams::sourceLikeBam(source);
+        let cram = !bam && SamStreams::sourceLikeCram(source);
+        if !bam && !cram {
+            return self.text(data);
+        }
+        let reference = cram.then(|| self.cram_reference());
+        let index_defined = index.is_some();
+        let index = index
+            .map(InputResource::intoSeekable)
+            .transpose()?
+            .flatten()
+            .map(|stream| SeekableBufferedStream::withBufferSize(stream, Defaults::BUFFER_SIZE))
+            .transpose()?;
+        if let Some(reference) = reference {
+            let stream = data.intoSeekable()?.ok_or_else(|| {
+                SamReaderFactoryError::unsupported("A seekable stream is required")
+            })?;
+            let stream = SeekableBufferedStream::withBufferSize(stream, Defaults::BUFFER_SIZE)?;
+            let missing_stream = index_defined && index.is_none() && Defaults::BUFFER_SIZE > 0;
+            let index = index.map(|i| Box::new(i) as Box<dyn SeekableStream + 'a>);
+            let reader = CRAMFileReader::shared_seekable(stream, index, reference, self.policy)?;
+            // HTSJDK wraps even a null seekable index in a buffered stream
+            // for CRAM. Its first read fails after the data header is read.
+            if missing_stream {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "java.io.IOException: Stream closed",
+                )
+                .into());
+            }
+            return Ok(Reader::Cram(Box::new(reader)));
+        }
+        let reader = if self.asynchronous {
+            let stream = data.intoOwnedSeekable().map_err(|_| {
+                SamReaderFactoryError::unsupported(
+                    "Asynchronous BAM input requires ofOwnedSeekableStream",
+                )
+            })?;
+            let stream = SeekableBufferedStream::withBufferSize(stream, Defaults::BUFFER_SIZE)?;
+            if let Some(index) = index {
+                BAMFileReader::fromSeekableWithIndexAndAsyncIo(
+                    stream,
+                    index,
+                    false,
+                    true,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            } else {
+                BAMFileReader::fromSeekableWithAsyncIo(
+                    stream,
+                    None,
+                    false,
+                    true,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            }
+        } else {
+            let stream = data.intoSeekable()?.ok_or_else(|| {
+                SamReaderFactoryError::unsupported("A seekable stream is required")
+            })?;
+            let stream = SeekableBufferedStream::withBufferSize(stream, Defaults::BUFFER_SIZE)?;
+            if let Some(index) = index {
+                BAMFileReader::fromSeekableWithIndex(
+                    stream,
+                    index,
+                    false,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            } else {
+                BAMFileReader::fromSeekable(
+                    stream,
+                    None,
+                    false,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            }
+        };
+        Ok(Reader::Bam(Box::new(reader)))
+    }
+    fn text<'a>(&self, input: impl Read + 'a) -> Result<Reader<'a>> {
+        Ok(Reader::Text(Box::new(SAMTextReader::new(
+            input,
+            self.policy,
+            self.records.clone(),
+        )?)))
+    }
+    fn detect<'a>(
+        &self,
+        mut data: InputResource<'a>,
+        index: Option<InputResource<'a>>,
+    ) -> Result<Reader<'a>> {
+        let file = data.asFile().map(Path::to_owned);
+        let index_file = index.as_ref().and_then(InputResource::asFile);
+        let (format, prefix) = detect_prefix(&mut data)?;
+        if matches!(format, Format::Bam) {
+            let reader = if let Some(path) = file.filter(|p| p.is_file()) {
+                // The original local-file constructor reopens the file
+                // after the initial inspection, even with path wrappers.
+                drop(data);
+                BAMFileReader::withAsyncOptions(
+                    path,
+                    index_file,
+                    false,
+                    self.asynchronous,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            } else if self.asynchronous {
+                let stream = data.intoOwnedInput().map_err(|_| {
+                    SamReaderFactoryError::unsupported(
+                        "Asynchronous BAM input requires ofOwnedInputStream",
+                    )
+                })?;
+                BAMFileReader::fromInputStreamWithAsyncIo(
+                    Cursor::new(prefix).chain(stream),
+                    index_file,
+                    false,
+                    true,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            } else {
+                BAMFileReader::fromInputStream(
+                    Cursor::new(prefix).chain(data),
+                    index_file,
+                    false,
+                    self.policy,
+                    self.records.clone(),
+                    self.inflater,
+                )?
+            };
+            return Ok(Reader::Bam(Box::new(reader)));
+        }
+        if matches!(format, Format::Cram) {
+            let reference = self.cram_reference();
+            let reader = if let Some(path) = file.filter(|p| p.is_file()) {
+                drop(data);
+                CRAMFileReader::open(&path, index_file, reference, Some(self.policy))?
+            } else {
+                // The stream overload with a non-seekable data source uses
+                // only a file index. Replay all bytes consumed by detection.
+                let index = CRAMFileReader::open_index_stream(index_file)?;
+                let input = InputStreamUtils::fromReader(Cursor::new(prefix).chain(data));
+                CRAMFileReader::create(input, reference, Some(self.policy), index)?
+            };
+            return Ok(Reader::Cram(Box::new(reader)));
+        }
+        let input = Cursor::new(prefix).chain(data);
+        match format {
+            Format::Bam | Format::Cram => unreachable!(),
+            Format::Bgzf => self.text(BlockCompressedInputStream::new(input)),
+            Format::Gzip => self.text(MultiGzDecoder::new(input)),
+            Format::Text => {
+                if index.is_some() {
+                    return Err(SamReaderFactoryError::Runtime(
+                        "Cannot use index file with textual SAM file",
+                    ));
+                }
+                if let Some(path) = file {
+                    Ok(Reader::Text(Box::new(SAMTextReader::withFile(
+                        input,
+                        path,
+                        self.policy,
+                        self.records.clone(),
+                    )?)))
+                } else {
+                    self.text(input)
+                }
+            }
+        }
+    }
+    pub fn getFileHeader(&self, file: impl AsRef<Path>) -> Result<SAMFileHeader> {
+        copy_header(self.open(file)?)
+    }
+    pub fn getFileHeaderPath(&self, path: impl AsRef<Path>) -> Result<SAMFileHeader> {
+        copy_header(self.openPath(path)?)
+    }
+}
+
+enum Format {
+    Bam,
+    Bgzf,
+    Gzip,
+    Cram,
+    Text,
+}
+
+/// Replay the inspected prefix for nonseekable input. Only a candidate
+/// BGZF stream needs the full BAM detection window.
+fn detect_prefix(input: &mut impl Read) -> io::Result<(Format, Vec<u8>)> {
+    // The factory's initial buffered stream can read ahead beyond the
+    // format detection window. Keep that data on the calling thread,
+    // including for a stream wholly consumed before async dispatch.
+    let mut input = BufReader::with_capacity(
+        Bgzf::MAX_COMPRESSED_BLOCK_SIZE.max(Defaults::BUFFER_SIZE as usize),
+        input,
+    );
+    let mut prefix = Vec::with_capacity(Bgzf::BLOCK_HEADER_LENGTH);
+    input
+        .by_ref()
+        .take(Bgzf::BLOCK_HEADER_LENGTH as u64)
+        .read_to_end(&mut prefix)?;
+    let format = if BlockCompressedInputStream::isValidFile(&mut CRAMByteReader::new(&prefix))? {
+        let length = Bgzf::MAX_COMPRESSED_BLOCK_SIZE - prefix.len();
+        input
+            .by_ref()
+            .take(length as u64)
+            .read_to_end(&mut prefix)?;
+        if SamStreams::isBAMFile(&mut CRAMByteReader::new(&prefix))? {
+            Format::Bam
+        } else {
+            Format::Bgzf
+        }
+    } else if prefix.starts_with(&[Bgzf::GZIP_ID1, Bgzf::GZIP_ID2]) {
+        let length = 8000 - prefix.len();
+        input
+            .by_ref()
+            .take(length as u64)
+            .read_to_end(&mut prefix)?;
+        if SamStreams::isGzippedSAMFile(&mut CRAMByteReader::new(&prefix))? {
+            Format::Gzip
+        } else {
+            Format::Text
+        }
+    } else if SamStreams::isCRAMFile(&mut CRAMByteReader::new(&prefix))? {
+        Format::Cram
+    } else {
+        Format::Text
+    };
+    // Replay both the inspected data and any unread part of the buffer.
+    prefix.extend_from_slice(input.buffer());
+    Ok((format, prefix))
+}
+
+/// Preserve the original VN and validation diagnostics. HTSJDK's header
+/// clone serializes through a codec and can update the header version.
+fn copy_header(mut reader: FactorySamReader<'_>) -> Result<SAMFileHeader> {
+    let source = reader
+        .getFileHeader()
+        .ok_or_else(|| SamReaderError::illegal_state("File reader is closed"))?;
+    let mut header = SAMFileHeader::withSequenceDictionary(source.getSequenceDictionary().clone());
+    header
+        .setAttribute(SAMFileHeader::VERSION_TAG, None)
+        .map_err(SamReaderFactoryError::Runtime)?;
+    for (key, value) in source.getAttributes() {
+        header
+            .setAttribute(key, Some(value))
+            .map_err(SamReaderFactoryError::Runtime)?;
+    }
+    header.setReadGroups(source.getReadGroups().iter().cloned());
+    header.setProgramRecords(source.getProgramRecords().iter().cloned());
+    header.setComments(source.getComments());
+    header.setValidationErrors(source.getValidationErrors().iter().cloned());
+    reader.close()?;
+    Ok(header)
+}

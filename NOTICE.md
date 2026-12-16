@@ -23,3 +23,5 @@ The Tribble indexing, BED, Tabix, interval codec and SAM filter ports retain the
 The FASTA, Tribble, GFF3, metrics, utilities, and VCF ports retain their applicable upstream source notices.
 
 The CRAM and asynchronous BGZF ports retain the corresponding HTSJDK source notices. The external Rust dependencies and versions are listed in Cargo.lock.
+
+The alignment reader, writer, index and asynchronous I/O ports retain their applicable HTSJDK notices.

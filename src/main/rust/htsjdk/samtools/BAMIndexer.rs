@@ -346,16 +346,26 @@ impl<'a> BAMIndexer<'a> {
         output: impl AsRef<Path>,
         log: Option<&super::util::Log>,
     ) -> Result<(), SAMException> {
-        let mut writer = Self::fromFile(output, header)?;
-        for (index, record) in records.into_iter().enumerate() {
+        let writer = Self::fromFile(output, header)?;
+        writer.index_records(records.into_iter().map(Ok), log)
+    }
+
+    /// Consume a stream once, preserving the first record or index error.
+    pub(super) fn index_records<R: Borrow<SAMRecord>, E: From<SAMException>>(
+        mut self,
+        records: impl Iterator<Item = Result<R, E>>,
+        log: Option<&super::util::Log>,
+    ) -> Result<(), E> {
+        for (index, record) in records.enumerate() {
+            let record = record?;
             let count = index + 1;
             if count.is_multiple_of(1_000_000) {
                 if let Some(log) = log {
                     log.info([format!("{count} reads processed ...")]);
                 }
             }
-            writer.processAlignment(record.borrow())?;
+            self.processAlignment(record.borrow())?;
         }
-        writer.finish()
+        self.finish().map_err(E::from)
     }
 }
