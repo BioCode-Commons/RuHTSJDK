@@ -356,6 +356,11 @@ pub trait PrimitiveSamReader<'input>: SamReaderIndexing<'input> {
         self.hasIndex()
     }
     fn getFileHeader(&self) -> Option<&SAMFileHeader>;
+    /// Share the current header when the reader has an owned handle.
+    /// Custom readers can omit this and use header snapshots in mergers.
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        None
+    }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>>;
     fn getIteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>> {
         self.iteratorForSpan(span)
@@ -437,6 +442,9 @@ impl<'a> PrimitiveSamReader<'a> for BAMFileReader<'a> {
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         Self::getFileHeader(self)
     }
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        self.sharedFileHeader()
+    }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
         Ok(SamReadIterator::from_bam(Self::getIterator(self)?))
     }
@@ -492,6 +500,9 @@ impl<'a> PrimitiveSamReader<'a> for SAMTextReader<'a> {
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         Some(Self::getFileHeader(self))
     }
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        Some(self.sharedFileHeader())
+    }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
         Ok(SamReadIterator::new(Self::getIterator(self)?))
     }
@@ -525,6 +536,11 @@ impl<'a> PrimitiveSamReader<'a> for SAMTextReader<'a> {
 /// by the opener, allowing local paths and custom stream identifiers.
 pub trait SamReader<'input>: SamReaderIndexing<'input> {
     fn getFileHeader(&self) -> Option<&SAMFileHeader>;
+    /// Share the current header when the reader has an owned handle.
+    /// Custom readers can omit this and use header snapshots in mergers.
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        None
+    }
     fn r#type(&mut self) -> Result<SamReaderType>;
     fn getResourceDescription(&self) -> &str;
     fn isQueryable(&self) -> bool {
@@ -686,6 +702,9 @@ impl<'a, R: PrimitiveSamReader<'a>> SamReaderIndexing<'a>
 impl<'a, R: PrimitiveSamReader<'a>> SamReader<'a> for PrimitiveSamReaderToSamReaderAdapter<R> {
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         self.reader.getFileHeader()
+    }
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        self.reader.getSharedFileHeader()
     }
     fn r#type(&mut self) -> Result<SamReaderType> {
         self.reader.r#type()

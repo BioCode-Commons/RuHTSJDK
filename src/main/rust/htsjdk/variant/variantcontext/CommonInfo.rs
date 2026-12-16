@@ -145,6 +145,11 @@ impl CommonInfo {
     pub fn getFiltersMaybeNull(&self) -> Option<&HashSet<String>> {
         self.filters.as_ref()
     }
+    // A shared builder view may remove names as well as add them. Keep
+    // unapplied filters distinct from an applied, empty PASS set.
+    pub(super) fn replace_filters(&mut self, filters: Option<HashSet<String>>) {
+        self.filters = filters;
+    }
     pub fn getFilters(&self) -> &HashSet<String> {
         static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
         self.filters.as_ref().unwrap_or(&EMPTY)

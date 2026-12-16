@@ -10,6 +10,9 @@ description = "Incremental native Rust port of HTSJDK for RuGATK and RuPicard"
 path = "src/main/rust/lib.rs"
 
 [dependencies]
+ureq3 = { package = "ureq", version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+boa_engine = { version = "0.22.0", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 snap = { version = "1.1.2", optional = true }
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }

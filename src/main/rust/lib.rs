@@ -2,7 +2,19 @@
 #![forbid(unsafe_code)]
 
 pub mod htsjdk {
+    pub mod annotations {
+        #[path = "BetaAPI.rs"]
+        mod beta_api;
+        #[path = "InternalAPI.rs"]
+        mod internal_api;
+
+        pub use beta_api::BetaAPI;
+        pub use internal_api::InternalAPI;
+    }
+
+    #[doc = crate::beta_api_notice!()]
     pub mod beta {
+        #[doc = crate::beta_api_notice!()]
         pub mod codecs {
             pub mod hapref {
                 pub mod fasta {
@@ -20,6 +32,7 @@ pub mod htsjdk {
                 #[path = "ReadsCodecUtils.rs"]
                 mod reads_codec_utils;
 
+                #[doc = crate::internal_api_notice!()]
                 pub use reads_codec_utils::ReadsCodecUtils;
 
                 pub mod bam {
@@ -34,7 +47,9 @@ pub mod htsjdk {
                     #[path = "BAMEncoderOptions.rs"]
                     mod bam_encoder_options;
 
+                    #[doc = crate::internal_api_notice!()]
                     pub use bam_codec::BAMCodec;
+                    #[doc = crate::internal_api_notice!()]
                     pub use bam_decoder::BAMDecoder;
                     pub use bam_decoder_options::BAMDecoderOptions;
                     pub use bam_encoder::BAMEncoder;
@@ -56,15 +71,120 @@ pub mod htsjdk {
                 }
 
                 pub mod cram {
+                    #[path = "CRAMCodec.rs"]
+                    mod cram_codec;
+                    #[path = "CRAMDecoder.rs"]
+                    mod cram_decoder;
                     #[path = "CRAMDecoderOptions.rs"]
                     mod cram_decoder_options;
+                    #[path = "CRAMEncoder.rs"]
+                    mod cram_encoder;
                     #[path = "CRAMEncoderOptions.rs"]
                     mod cram_encoder_options;
 
+                    #[doc = crate::internal_api_notice!()]
+                    pub use cram_codec::CRAMCodec;
+                    #[doc = crate::internal_api_notice!()]
+                    pub use cram_decoder::{CRAMDecoder, CRAMIteratorMonitor};
                     pub use cram_decoder_options::{
                         CRAMDecoderOptions, CRAMOptionsError, PluginReferenceSource,
                     };
+                    #[doc = crate::internal_api_notice!()]
+                    pub use cram_encoder::CRAMEncoder;
                     pub use cram_encoder_options::CRAMEncoderOptions;
+
+                    #[allow(non_snake_case)]
+                    pub mod cramV2_1 {
+                        #[path = "CRAMCodecV2_1.rs"]
+                        mod cram_codec_v2_1;
+                        #[path = "CRAMDecoderV2_1.rs"]
+                        mod cram_decoder_v2_1;
+                        #[path = "CRAMEncoderV2_1.rs"]
+                        mod cram_encoder_v2_1;
+
+                        pub use cram_codec_v2_1::CRAMCodecV2_1;
+                        pub use cram_decoder_v2_1::CRAMDecoderV2_1;
+                        pub use cram_encoder_v2_1::CRAMEncoderV2_1;
+                    }
+
+                    #[allow(non_snake_case)]
+                    pub mod cramV3_0 {
+                        #[path = "CRAMCodecV3_0.rs"]
+                        mod cram_codec_v3_0;
+                        #[path = "CRAMDecoderV3_0.rs"]
+                        mod cram_decoder_v3_0;
+                        #[path = "CRAMEncoderV3_0.rs"]
+                        mod cram_encoder_v3_0;
+
+                        pub use cram_codec_v3_0::CRAMCodecV3_0;
+                        pub use cram_decoder_v3_0::CRAMDecoderV3_0;
+                        pub use cram_encoder_v3_0::CRAMEncoderV3_0;
+                    }
+
+                    #[allow(non_snake_case)]
+                    pub mod cramV3_1 {
+                        #[path = "CRAMCodecV3_1.rs"]
+                        mod cram_codec_v3_1;
+                        #[path = "CRAMDecoderV3_1.rs"]
+                        mod cram_decoder_v3_1;
+                        #[path = "CRAMEncoderV3_1.rs"]
+                        mod cram_encoder_v3_1;
+
+                        pub use cram_codec_v3_1::CRAMCodecV3_1;
+                        pub use cram_decoder_v3_1::CRAMDecoderV3_1;
+                        pub use cram_encoder_v3_1::CRAMEncoderV3_1;
+                    }
+                }
+
+                pub mod htsget {
+                    #[path = "HtsgetBAMCodec.rs"]
+                    mod htsget_bam_codec;
+                    #[path = "HtsgetBAMDecoder.rs"]
+                    mod htsget_bam_decoder;
+
+                    pub use htsget_bam_codec::HtsgetBAMCodec;
+                    pub use htsget_bam_decoder::HtsgetBAMDecoder;
+
+                    #[allow(non_snake_case)]
+                    pub mod htsgetBAMV1_2 {
+                        #[path = "HtsgetBAMCodecV1_2.rs"]
+                        mod htsget_bam_codec_v1_2;
+                        #[path = "HtsgetBAMDecoderV1_2.rs"]
+                        mod htsget_bam_decoder_v1_2;
+
+                        pub use htsget_bam_codec_v1_2::HtsgetBAMCodecV1_2;
+                        pub use htsget_bam_decoder_v1_2::HtsgetBAMDecoderV1_2;
+                    }
+                }
+
+                pub mod sam {
+                    #[path = "SAMCodec.rs"]
+                    mod sam_codec;
+                    #[path = "SAMDecoder.rs"]
+                    mod sam_decoder;
+                    #[path = "SAMEncoder.rs"]
+                    mod sam_encoder;
+
+                    #[doc = crate::internal_api_notice!()]
+                    pub use sam_codec::SAMCodec;
+                    #[doc = crate::internal_api_notice!()]
+                    pub use sam_decoder::SAMDecoder;
+                    pub use sam_encoder::SAMEncoder;
+
+                    #[allow(non_snake_case)]
+                    pub mod samV1_0 {
+                        #[path = "SAMCodecV1_0.rs"]
+                        mod sam_codec_v1_0;
+                        #[path = "SAMDecoderV1_0.rs"]
+                        mod sam_decoder_v1_0;
+                        #[path = "SAMEncoderV1_0.rs"]
+                        mod sam_encoder_v1_0;
+
+                        pub use sam_codec_v1_0::SAMCodecV1_0;
+                        pub use sam_decoder_v1_0::SAMDecoderV1_0;
+                        #[doc = crate::internal_api_notice!()]
+                        pub use sam_encoder_v1_0::SAMEncoderV1_0;
+                    }
                 }
             }
 
@@ -79,9 +199,13 @@ pub mod htsjdk {
                     #[path = "VCFEncoder.rs"]
                     mod vcf_encoder;
 
+                    #[doc = crate::internal_api_notice!()]
                     pub use variants_codec_utils::VariantsCodecUtils;
+                    #[doc = crate::internal_api_notice!()]
                     pub use vcf_codec::VCFCodec;
+                    #[doc = crate::internal_api_notice!()]
                     pub use vcf_decoder::VCFDecoder;
+                    #[doc = crate::internal_api_notice!()]
                     pub use vcf_encoder::VCFEncoder;
 
                     pub mod vcfv3_2 {
@@ -162,6 +286,7 @@ pub mod htsjdk {
             }
         }
 
+        #[doc = crate::beta_api_notice!()]
         pub mod exception {
             #[path = "HtsjdkException.rs"]
             mod htsjdk_exception;
@@ -178,6 +303,7 @@ pub mod htsjdk {
             pub use htsjdk_unsupported_operation_exception::HtsjdkUnsupportedOperationException;
         }
 
+        #[doc = crate::beta_api_notice!()]
         pub mod io {
             #[path = "IOPathUtils.rs"]
             mod io_path_utils;
@@ -222,6 +348,7 @@ pub mod htsjdk {
             }
         }
 
+        #[doc = crate::beta_api_notice!()]
         pub mod plugin {
             #[path = "HtsCodec.rs"]
             mod hts_codec;
@@ -261,6 +388,8 @@ pub mod htsjdk {
             pub mod hapref {
                 #[path = "HapRefDecoderOptions.rs"]
                 mod hap_ref_decoder_options;
+                #[path = "HaploidReferenceCodec.rs"]
+                mod haploid_reference_codec;
                 #[path = "HaploidReferenceDecoder.rs"]
                 mod haploid_reference_decoder;
                 #[path = "HaploidReferenceDecoderOptions.rs"]
@@ -273,6 +402,7 @@ pub mod htsjdk {
                 mod haploid_reference_formats;
 
                 pub use hap_ref_decoder_options::HapRefDecoderOptions;
+                pub use haploid_reference_codec::HaploidReferenceCodec;
                 pub use haploid_reference_decoder::HaploidReferenceDecoder;
                 pub use haploid_reference_decoder_options::HaploidReferenceDecoderOptions;
                 pub use haploid_reference_encoder::HaploidReferenceEncoder;
@@ -327,6 +457,28 @@ pub mod htsjdk {
                 pub use reads_encoder_options::ReadsEncoderOptions;
                 pub use reads_formats::ReadsFormats;
                 pub use reads_query::ReadsQuery;
+            }
+
+            pub mod registry {
+                #[path = "HaploidReferenceResolver.rs"]
+                mod haploid_reference_resolver;
+                #[path = "HtsCodecRegistry.rs"]
+                mod hts_codec_registry;
+                #[path = "HtsCodecResolver.rs"]
+                mod hts_codec_resolver;
+                #[path = "HtsDefaultRegistry.rs"]
+                mod hts_default_registry;
+                #[path = "ReadsResolver.rs"]
+                mod reads_resolver;
+                #[path = "VariantsResolver.rs"]
+                mod variants_resolver;
+
+                pub use haploid_reference_resolver::HaploidReferenceResolver;
+                pub use hts_codec_registry::{HtsCodecRegistry, RegisteredCodec};
+                pub use hts_codec_resolver::HtsCodecResolver;
+                pub use hts_default_registry::HtsDefaultRegistry;
+                pub use reads_resolver::ReadsResolver;
+                pub use variants_resolver::VariantsResolver;
             }
 
             pub mod variants {
@@ -515,6 +667,8 @@ pub mod htsjdk {
         mod linear_index;
         #[path = "MemoryMappedFileBuffer.rs"]
         mod memory_mapped_file_buffer;
+        #[path = "MergingSamRecordIterator.rs"]
+        mod merging_sam_record_iterator;
         #[path = "NotPrimarySkippingIterator.rs"]
         mod not_primary_skipping_iterator;
         #[path = "QueryInterval.rs"]
@@ -531,6 +685,8 @@ pub mod htsjdk {
         mod sam_exception;
         #[path = "SAMFileHeader.rs"]
         mod sam_file_header;
+        #[path = "SamFileHeaderMerger.rs"]
+        mod sam_file_header_merger;
         #[path = "SAMFileSource.rs"]
         mod sam_file_source;
         #[path = "SAMFileSpan.rs"]
@@ -712,6 +868,7 @@ pub mod htsjdk {
         };
         pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
+        pub(crate) use high_accuracy_downsampling_iterator::traversal_order as java_string_hash_order;
         pub use high_accuracy_downsampling_iterator::HighAccuracyDownsamplingIterator;
         pub use htsget_bam_file_reader::{
             HtsgetBAMFileReader, HtsgetBAMQueryMultipleIntervalsIteratorFilter,
@@ -722,6 +879,7 @@ pub mod htsjdk {
         pub use index_stream_buffer::IndexStreamBuffer;
         pub use linear_index::LinearIndex;
         pub use memory_mapped_file_buffer::MemoryMappedFileBuffer;
+        pub use merging_sam_record_iterator::MergingSamRecordIterator;
         pub use not_primary_skipping_iterator::NotPrimarySkippingIterator;
         pub use query_interval::QueryInterval;
         pub use random_access_file_buffer::RandomAccessFileBuffer;
@@ -730,6 +888,7 @@ pub mod htsjdk {
         pub use sam_binary_tag_and_value::{SAMBinaryTagAndValue, SAMTagArray, SAMTagValue};
         pub use sam_exception::SAMException;
         pub use sam_file_header::{GroupOrder, PgIdGenerator, SAMFileHeader, SortOrder};
+        pub use sam_file_header_merger::{SamFileHeaderMerger, SamMergeError};
         pub use sam_file_source::SAMFileSource;
         pub use sam_file_span::SAMFileSpan;
         pub use sam_file_validator::{
@@ -802,6 +961,16 @@ pub mod htsjdk {
         pub use text_tag_codec::{DecodedTag, TextTagCodec};
         pub use textual_bam_index_writer::TextualBAMIndexWriter;
         pub use validation_stringency::ValidationStringency;
+
+        pub mod apps {
+            #[path = "TimeChannel.rs"]
+            mod time_channel;
+            #[path = "TimeRandomAccessFile.rs"]
+            mod time_random_access_file;
+
+            pub use time_channel::TimeChannel;
+            pub use time_random_access_file::TimeRandomAccessFile;
+        }
 
         pub mod cram {
             #[path = "BAIEntry.rs"]
@@ -1445,6 +1614,16 @@ pub mod htsjdk {
             }
         }
 
+        pub mod example {
+            #[path = "ExampleSamUsage.rs"]
+            mod example_sam_usage;
+            #[path = "PrintReadsExample.rs"]
+            mod print_reads_example;
+
+            pub use example_sam_usage::ExampleSamUsage;
+            pub use print_reads_example::PrintReadsExample;
+        }
+
         pub mod fastq {
             #[path = "AsyncFastqWriter.rs"]
             mod async_fastq_writer;
@@ -1474,6 +1653,8 @@ pub mod htsjdk {
         }
 
         pub mod filter {
+            #[path = "AbstractJavascriptFilter.rs"]
+            mod abstract_javascript_filter;
             #[path = "AggregateFilter.rs"]
             mod aggregate_filter;
             #[path = "AlignedFilter.rs"]
@@ -1494,6 +1675,8 @@ pub mod htsjdk {
             mod interval_keep_pair_filter;
             #[path = "InvertFilter.rs"]
             mod invert_filter;
+            #[path = "JavascriptSamRecordFilter.rs"]
+            mod javascript_sam_record_filter;
             #[path = "MappingQualityFilter.rs"]
             mod mapping_quality_filter;
             #[path = "NotPrimaryAlignmentFilter.rs"]
@@ -1515,6 +1698,7 @@ pub mod htsjdk {
             #[path = "WholeReadClippedFilter.rs"]
             mod whole_read_clipped_filter;
 
+            pub use abstract_javascript_filter::AbstractJavascriptFilter;
             pub use aggregate_filter::AggregateFilter;
             pub use aligned_filter::AlignedFilter;
             pub use duplicate_read_filter::DuplicateReadFilter;
@@ -1526,6 +1710,7 @@ pub mod htsjdk {
             pub use interval_filter::IntervalFilter;
             pub use interval_keep_pair_filter::IntervalKeepPairFilter;
             pub use invert_filter::InvertFilter;
+            pub use javascript_sam_record_filter::JavascriptSamRecordFilter;
             pub use mapping_quality_filter::MappingQualityFilter;
             #[allow(deprecated)]
             pub use not_primary_alignment_filter::NotPrimaryAlignmentFilter;
@@ -1986,6 +2171,7 @@ pub mod htsjdk {
                 SequenceListsDifferException, SequenceUtil, SequenceUtilError,
             };
             pub use snappy_loader::SnappyLoader;
+            #[doc = crate::internal_api_notice!()]
             pub use snappy_loader_internal::{
                 SnappyInputStream, SnappyLoaderInternal, SnappyOutputStream,
             };
@@ -2156,6 +2342,25 @@ pub mod htsjdk {
             pub use bed_feature::BEDFeature;
             pub use full_bed_feature::{Exon, Exon2, FullBEDFeature};
             pub use simple_bed_feature::SimpleBEDFeature;
+        }
+
+        pub mod example {
+            #[path = "CountRecords.rs"]
+            mod count_records;
+            #[path = "ExampleBinaryCodec.rs"]
+            mod example_binary_codec;
+            #[path = "IndexToTable.rs"]
+            mod index_to_table;
+            #[path = "IndicesAreEqual.rs"]
+            mod indices_are_equal;
+            #[path = "ProfileIndexReading.rs"]
+            mod profile_index_reading;
+
+            pub use count_records::CountRecords;
+            pub use example_binary_codec::ExampleBinaryCodec;
+            pub use index_to_table::IndexToTable;
+            pub use indices_are_equal::IndicesAreEqual;
+            pub use profile_index_reading::ProfileIndexReading;
         }
 
         pub mod exception {
@@ -2371,9 +2576,12 @@ pub mod htsjdk {
     }
 
     pub mod utils {
+        #[path = "ClassFinder.rs"]
+        mod class_finder;
         #[path = "ValidationUtils.rs"]
         mod validation_utils;
 
+        pub use class_finder::{ClassFinder, ClassInfo};
         pub use validation_utils::{ValidationError, ValidationTarget, ValidationUtils};
     }
 
@@ -2493,9 +2701,13 @@ pub mod htsjdk {
             pub use simple_allele::SimpleAllele;
             pub use structural_variant_type::StructuralVariantType;
             pub use variant_context::{
-                VariantContext, VariantContextError, VariantType, VariantValidation,
+                VariantAttributeView, VariantBoxedArray, VariantContext, VariantContextError,
+                VariantContextWithBoxedArrays, VariantType, VariantValidation,
             };
-            pub use variant_context_builder::{SharedVariantContext, VariantContextBuilder};
+            pub use variant_context_builder::{
+                SharedVariantContext, VariantBuilderAttributes, VariantBuilderFilters,
+                VariantContextBuilder,
+            };
             pub use variant_context_comparator::VariantContextComparator;
             pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
             pub use variant_jexl_context::VariantJEXLContext;
@@ -2511,6 +2723,8 @@ pub mod htsjdk {
                 mod genotype_quality_filter;
                 #[path = "HeterozygosityFilter.rs"]
                 mod heterozygosity_filter;
+                #[path = "JavascriptVariantFilter.rs"]
+                mod javascript_variant_filter;
                 #[path = "PassingVariantFilter.rs"]
                 mod passing_variant_filter;
                 #[path = "SnpFilter.rs"]
@@ -2524,6 +2738,7 @@ pub mod htsjdk {
                 pub use filtering_variant_context_iterator::FilteringVariantContextIterator;
                 pub use genotype_quality_filter::GenotypeQualityFilter;
                 pub use heterozygosity_filter::HeterozygosityFilter;
+                pub use javascript_variant_filter::JavascriptVariantFilter;
                 pub use passing_variant_filter::PassingVariantFilter;
                 pub use snp_filter::SnpFilter;
                 pub use variant_context_filter::VariantContextFilter;
@@ -2684,3 +2899,1183 @@ pub mod htsjdk {
         }
     }
 }
+
+// Binary names, class flags and direct parents from HTSJDK 5.0.0 declarations.
+// Only declarations belonging to modules present in this build are included.
+const HTSJDK_TYPE_CATALOG: &str = "9729 htsjdk.annotations.BetaAPI java.lang.Object java.lang.annotation.Annotation
+9729 htsjdk.annotations.InternalAPI java.lang.Object java.lang.annotation.Annotation
+33 htsjdk.beta.codecs.hapref.fasta.FASTACodecV1_0 java.lang.Object htsjdk.beta.plugin.hapref.HaploidReferenceCodec
+32 htsjdk.beta.codecs.hapref.fasta.FASTADecoderV1_0$1 java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.beta.codecs.hapref.fasta.FASTADecoderV1_0 java.lang.Object htsjdk.beta.plugin.hapref.HaploidReferenceDecoder
+5632 htsjdk.beta.codecs.package-info java.lang.Object
+49 htsjdk.beta.codecs.reads.ReadsCodecUtils java.lang.Object
+1057 htsjdk.beta.codecs.reads.bam.BAMCodec java.lang.Object htsjdk.beta.plugin.reads.ReadsCodec
+1057 htsjdk.beta.codecs.reads.bam.BAMDecoder java.lang.Object htsjdk.beta.plugin.reads.ReadsDecoder
+33 htsjdk.beta.codecs.reads.bam.BAMDecoderOptions java.lang.Object
+1057 htsjdk.beta.codecs.reads.bam.BAMEncoder java.lang.Object htsjdk.beta.plugin.reads.ReadsEncoder
+33 htsjdk.beta.codecs.reads.bam.BAMEncoderOptions java.lang.Object
+33 htsjdk.beta.codecs.reads.bam.bamV1_0.BAMCodecV1_0 htsjdk.beta.codecs.reads.bam.BAMCodec
+33 htsjdk.beta.codecs.reads.bam.bamV1_0.BAMDecoderV1_0 htsjdk.beta.codecs.reads.bam.BAMDecoder
+33 htsjdk.beta.codecs.reads.bam.bamV1_0.BAMEncoderV1_0 htsjdk.beta.codecs.reads.bam.BAMEncoder
+1057 htsjdk.beta.codecs.reads.cram.CRAMCodec java.lang.Object htsjdk.beta.plugin.reads.ReadsCodec
+32 htsjdk.beta.codecs.reads.cram.CRAMDecoder$CloseableIteratorMonitor java.lang.Object htsjdk.samtools.util.CloseableIterator
+1057 htsjdk.beta.codecs.reads.cram.CRAMDecoder java.lang.Object htsjdk.beta.plugin.reads.ReadsDecoder
+33 htsjdk.beta.codecs.reads.cram.CRAMDecoderOptions java.lang.Object
+1057 htsjdk.beta.codecs.reads.cram.CRAMEncoder java.lang.Object htsjdk.beta.plugin.reads.ReadsEncoder
+33 htsjdk.beta.codecs.reads.cram.CRAMEncoderOptions java.lang.Object
+33 htsjdk.beta.codecs.reads.cram.cramV2_1.CRAMCodecV2_1 htsjdk.beta.codecs.reads.cram.CRAMCodec
+33 htsjdk.beta.codecs.reads.cram.cramV2_1.CRAMDecoderV2_1 htsjdk.beta.codecs.reads.cram.CRAMDecoder
+33 htsjdk.beta.codecs.reads.cram.cramV2_1.CRAMEncoderV2_1 htsjdk.beta.codecs.reads.cram.CRAMEncoder
+33 htsjdk.beta.codecs.reads.cram.cramV3_0.CRAMCodecV3_0 htsjdk.beta.codecs.reads.cram.CRAMCodec
+33 htsjdk.beta.codecs.reads.cram.cramV3_0.CRAMDecoderV3_0 htsjdk.beta.codecs.reads.cram.CRAMDecoder
+33 htsjdk.beta.codecs.reads.cram.cramV3_0.CRAMEncoderV3_0 htsjdk.beta.codecs.reads.cram.CRAMEncoder
+33 htsjdk.beta.codecs.reads.cram.cramV3_1.CRAMCodecV3_1 htsjdk.beta.codecs.reads.cram.CRAMCodec
+33 htsjdk.beta.codecs.reads.cram.cramV3_1.CRAMDecoderV3_1 htsjdk.beta.codecs.reads.cram.CRAMDecoder
+33 htsjdk.beta.codecs.reads.cram.cramV3_1.CRAMEncoderV3_1 htsjdk.beta.codecs.reads.cram.CRAMEncoder
+1057 htsjdk.beta.codecs.reads.htsget.HtsgetBAMCodec java.lang.Object htsjdk.beta.plugin.reads.ReadsCodec
+1057 htsjdk.beta.codecs.reads.htsget.HtsgetBAMDecoder java.lang.Object htsjdk.beta.plugin.reads.ReadsDecoder
+33 htsjdk.beta.codecs.reads.htsget.htsgetBAMV1_2.HtsgetBAMCodecV1_2 htsjdk.beta.codecs.reads.htsget.HtsgetBAMCodec
+33 htsjdk.beta.codecs.reads.htsget.htsgetBAMV1_2.HtsgetBAMDecoderV1_2 htsjdk.beta.codecs.reads.htsget.HtsgetBAMDecoder
+1057 htsjdk.beta.codecs.reads.sam.SAMCodec java.lang.Object htsjdk.beta.plugin.reads.ReadsCodec
+1057 htsjdk.beta.codecs.reads.sam.SAMDecoder java.lang.Object htsjdk.beta.plugin.reads.ReadsDecoder
+1057 htsjdk.beta.codecs.reads.sam.SAMEncoder java.lang.Object htsjdk.beta.plugin.reads.ReadsEncoder
+33 htsjdk.beta.codecs.reads.sam.samV1_0.SAMCodecV1_0 htsjdk.beta.codecs.reads.sam.SAMCodec
+33 htsjdk.beta.codecs.reads.sam.samV1_0.SAMDecoderV1_0 htsjdk.beta.codecs.reads.sam.SAMDecoder
+33 htsjdk.beta.codecs.reads.sam.samV1_0.SAMEncoderV1_0 htsjdk.beta.codecs.reads.sam.SAMEncoder
+32 htsjdk.beta.codecs.variants.vcf.VCFCodec$1 java.util.HashSet
+1057 htsjdk.beta.codecs.variants.vcf.VCFCodec java.lang.Object htsjdk.beta.plugin.variants.VariantsCodec
+1057 htsjdk.beta.codecs.variants.vcf.VCFDecoder java.lang.Object htsjdk.beta.plugin.variants.VariantsDecoder
+1057 htsjdk.beta.codecs.variants.vcf.VCFEncoder java.lang.Object htsjdk.beta.plugin.variants.VariantsEncoder
+33 htsjdk.beta.codecs.variants.vcf.VariantsCodecUtils java.lang.Object
+33 htsjdk.beta.codecs.variants.vcf.vcfv3_2.VCFCodecV3_2 htsjdk.beta.codecs.variants.vcf.VCFCodec
+33 htsjdk.beta.codecs.variants.vcf.vcfv3_2.VCFDecoderV3_2 htsjdk.beta.codecs.variants.vcf.VCFDecoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv3_2.VCFEncoderV3_2 htsjdk.beta.codecs.variants.vcf.VCFEncoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv3_3.VCFCodecV3_3 htsjdk.beta.codecs.variants.vcf.VCFCodec
+33 htsjdk.beta.codecs.variants.vcf.vcfv3_3.VCFDecoderV3_3 htsjdk.beta.codecs.variants.vcf.VCFDecoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv3_3.VCFEncoderV3_3 htsjdk.beta.codecs.variants.vcf.VCFEncoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_0.VCFCodecV4_0 htsjdk.beta.codecs.variants.vcf.VCFCodec
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_0.VCFDecoderV4_0 htsjdk.beta.codecs.variants.vcf.VCFDecoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_0.VCFEncoderV4_0 htsjdk.beta.codecs.variants.vcf.VCFEncoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_1.VCFCodecV4_1 htsjdk.beta.codecs.variants.vcf.VCFCodec
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_1.VCFDecoderV4_1 htsjdk.beta.codecs.variants.vcf.VCFDecoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_1.VCFEncoderV4_1 htsjdk.beta.codecs.variants.vcf.VCFEncoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_2.VCFCodecV4_2 htsjdk.beta.codecs.variants.vcf.VCFCodec
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_2.VCFDecoderV4_2 htsjdk.beta.codecs.variants.vcf.VCFDecoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_2.VCFEncoderV4_2 htsjdk.beta.codecs.variants.vcf.VCFEncoder
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_3.VCFCodecV4_3 htsjdk.beta.codecs.variants.vcf.VCFCodec
+33 htsjdk.beta.codecs.variants.vcf.vcfv4_3.VCFDecoderV4_3 htsjdk.beta.codecs.variants.vcf.VCFDecoder
+33 htsjdk.beta.exception.HtsjdkException java.lang.RuntimeException
+33 htsjdk.beta.exception.HtsjdkIOException htsjdk.beta.exception.HtsjdkException
+33 htsjdk.beta.exception.HtsjdkPluginException htsjdk.beta.exception.HtsjdkException
+33 htsjdk.beta.exception.HtsjdkUnsupportedOperationException htsjdk.beta.exception.HtsjdkPluginException
+5632 htsjdk.beta.exception.package-info java.lang.Object
+33 htsjdk.beta.io.IOPathUtils java.lang.Object
+33 htsjdk.beta.io.bundle.Bundle java.lang.Object java.lang.Iterable java.io.Serializable
+49 htsjdk.beta.io.bundle.BundleBuilder java.lang.Object
+33 htsjdk.beta.io.bundle.BundleJSON java.lang.Object
+1537 htsjdk.beta.io.bundle.BundleResource java.lang.Object
+1057 htsjdk.beta.io.bundle.BundleResourceBase java.lang.Object htsjdk.beta.io.bundle.BundleResource java.io.Serializable
+33 htsjdk.beta.io.bundle.BundleResourceType java.lang.Object
+33 htsjdk.beta.io.bundle.IOPathResource htsjdk.beta.io.bundle.BundleResourceBase java.io.Serializable
+33 htsjdk.beta.io.bundle.InputStreamResource htsjdk.beta.io.bundle.BundleResourceBase
+33 htsjdk.beta.io.bundle.OutputStreamResource htsjdk.beta.io.bundle.BundleResourceBase
+33 htsjdk.beta.io.bundle.SeekableStreamResource htsjdk.beta.io.bundle.InputStreamResource
+49 htsjdk.beta.io.bundle.SignatureStream java.io.ByteArrayInputStream
+5632 htsjdk.beta.io.package-info java.lang.Object
+5632 htsjdk.beta.package-info java.lang.Object
+1537 htsjdk.beta.plugin.HtsCodec java.lang.Object htsjdk.beta.plugin.Upgradeable
+16433 htsjdk.beta.plugin.HtsContentType java.lang.Enum
+1537 htsjdk.beta.plugin.HtsDecoder java.lang.Object htsjdk.beta.plugin.interval.HtsQuery java.io.Closeable
+1537 htsjdk.beta.plugin.HtsDecoderOptions java.lang.Object
+1537 htsjdk.beta.plugin.HtsEncoder java.lang.Object java.io.Closeable
+1537 htsjdk.beta.plugin.HtsEncoderOptions java.lang.Object
+1537 htsjdk.beta.plugin.HtsHeader java.lang.Object
+1537 htsjdk.beta.plugin.HtsRecord java.lang.Object
+33 htsjdk.beta.plugin.HtsVersion java.lang.Object java.lang.Comparable
+33 htsjdk.beta.plugin.IOUtils java.lang.Object
+1537 htsjdk.beta.plugin.Upgradeable java.lang.Object
+33 htsjdk.beta.plugin.hapref.HapRefDecoderOptions java.lang.Object htsjdk.beta.plugin.HtsDecoderOptions
+1537 htsjdk.beta.plugin.hapref.HaploidReferenceCodec java.lang.Object htsjdk.beta.plugin.HtsCodec
+1537 htsjdk.beta.plugin.hapref.HaploidReferenceDecoder java.lang.Object htsjdk.beta.plugin.HtsDecoder
+33 htsjdk.beta.plugin.hapref.HaploidReferenceDecoderOptions java.lang.Object htsjdk.beta.plugin.HtsDecoderOptions
+1537 htsjdk.beta.plugin.hapref.HaploidReferenceEncoder java.lang.Object htsjdk.beta.plugin.HtsEncoder
+33 htsjdk.beta.plugin.hapref.HaploidReferenceEncoderOptions java.lang.Object htsjdk.beta.plugin.HtsEncoderOptions
+33 htsjdk.beta.plugin.hapref.HaploidReferenceFormats java.lang.Object
+1537 htsjdk.beta.plugin.interval.HtsInterval java.lang.Object
+32 htsjdk.beta.plugin.interval.HtsIntervalUtils$1 java.lang.Object htsjdk.samtools.util.Locatable
+33 htsjdk.beta.plugin.interval.HtsIntervalUtils java.lang.Object
+1537 htsjdk.beta.plugin.interval.HtsQuery java.lang.Object java.lang.Iterable
+33 htsjdk.beta.plugin.interval.HtsQueryInterval java.lang.Object htsjdk.beta.plugin.interval.HtsInterval
+16433 htsjdk.beta.plugin.interval.HtsQueryRule java.lang.Enum
+5632 htsjdk.beta.plugin.package-info java.lang.Object
+33 htsjdk.beta.plugin.reads.ReadsBundle htsjdk.beta.io.bundle.Bundle java.io.Serializable
+1537 htsjdk.beta.plugin.reads.ReadsCodec java.lang.Object htsjdk.beta.plugin.HtsCodec
+1537 htsjdk.beta.plugin.reads.ReadsDecoder java.lang.Object htsjdk.beta.plugin.HtsDecoder htsjdk.beta.plugin.reads.ReadsQuery
+33 htsjdk.beta.plugin.reads.ReadsDecoderOptions java.lang.Object htsjdk.beta.plugin.HtsDecoderOptions
+1537 htsjdk.beta.plugin.reads.ReadsEncoder java.lang.Object htsjdk.beta.plugin.HtsEncoder
+33 htsjdk.beta.plugin.reads.ReadsEncoderOptions java.lang.Object htsjdk.beta.plugin.HtsEncoderOptions
+33 htsjdk.beta.plugin.reads.ReadsFormats java.lang.Object
+1537 htsjdk.beta.plugin.reads.ReadsQuery java.lang.Object
+33 htsjdk.beta.plugin.registry.HaploidReferenceResolver htsjdk.beta.plugin.registry.HtsCodecResolver
+4128 htsjdk.beta.plugin.registry.HtsCodecRegistry$1 java.lang.Object
+33 htsjdk.beta.plugin.registry.HtsCodecRegistry java.lang.Object
+33 htsjdk.beta.plugin.registry.HtsCodecResolver java.lang.Object
+33 htsjdk.beta.plugin.registry.HtsDefaultRegistry java.lang.Object
+33 htsjdk.beta.plugin.registry.ReadsResolver htsjdk.beta.plugin.registry.HtsCodecResolver
+33 htsjdk.beta.plugin.registry.VariantsResolver htsjdk.beta.plugin.registry.HtsCodecResolver
+33 htsjdk.beta.plugin.variants.VariantsBundle htsjdk.beta.io.bundle.Bundle java.io.Serializable
+1537 htsjdk.beta.plugin.variants.VariantsCodec java.lang.Object htsjdk.beta.plugin.HtsCodec
+1537 htsjdk.beta.plugin.variants.VariantsDecoder java.lang.Object htsjdk.beta.plugin.HtsDecoder
+33 htsjdk.beta.plugin.variants.VariantsDecoderOptions java.lang.Object htsjdk.beta.plugin.HtsDecoderOptions
+1537 htsjdk.beta.plugin.variants.VariantsEncoder java.lang.Object htsjdk.beta.plugin.HtsEncoder
+33 htsjdk.beta.plugin.variants.VariantsEncoderOptions java.lang.Object htsjdk.beta.plugin.HtsEncoderOptions
+33 htsjdk.beta.plugin.variants.VariantsFormats java.lang.Object
+32 htsjdk.io.AsyncWriterPool$PooledWriter java.lang.Object htsjdk.io.Writer
+33 htsjdk.io.AsyncWriterPool java.lang.Object java.io.Closeable
+33 htsjdk.io.HtsPath java.lang.Object htsjdk.io.IOPath java.io.Serializable
+1537 htsjdk.io.IOPath java.lang.Object
+1537 htsjdk.io.Writer java.lang.Object java.io.Closeable
+1057 htsjdk.samtools.AbstractBAMFileIndex java.lang.Object htsjdk.samtools.BAMIndex
+1057 htsjdk.samtools.AbstractSAMHeaderRecord java.lang.Object java.io.Serializable
+33 htsjdk.samtools.AlignmentBlock java.lang.Object java.io.Serializable
+32 htsjdk.samtools.AsyncSAMFileWriter htsjdk.samtools.util.AbstractAsyncWriter htsjdk.samtools.SAMFileWriter
+32 htsjdk.samtools.BAMFileConstants java.lang.Object
+4128 htsjdk.samtools.BAMFileReader$1 java.lang.Object
+1056 htsjdk.samtools.BAMFileReader$AbstractBamIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.BAMFileReader$BAMFileIndexIterator htsjdk.samtools.BAMFileReader$BAMFileIterator
+32 htsjdk.samtools.BAMFileReader$BAMFileIndexUnmappedIterator htsjdk.samtools.BAMFileReader$BAMFileIterator
+32 htsjdk.samtools.BAMFileReader$BAMFileIterator htsjdk.samtools.BAMFileReader$AbstractBamIterator
+33 htsjdk.samtools.BAMFileReader$BAMQueryFilteringIterator htsjdk.samtools.BAMFileReader$AbstractBamIterator
+32 htsjdk.samtools.BAMFileReader$EmptyBamIterator htsjdk.samtools.BAMFileReader$AbstractBamIterator
+33 htsjdk.samtools.BAMFileReader htsjdk.samtools.SamReader$ReaderImplementation
+33 htsjdk.samtools.BAMFileSpan java.lang.Object htsjdk.samtools.SAMFileSpan java.io.Serializable
+33 htsjdk.samtools.BAMFileWriter htsjdk.samtools.SAMFileWriterImpl
+1537 htsjdk.samtools.BAMIndex java.lang.Object java.io.Closeable
+32 htsjdk.samtools.BAMIndexContent htsjdk.samtools.BinningIndexContent
+49 htsjdk.samtools.BAMIndexMerger htsjdk.samtools.IndexMerger
+33 htsjdk.samtools.BAMIndexMetaData java.lang.Object
+1536 htsjdk.samtools.BAMIndexWriter java.lang.Object java.io.Closeable
+32 htsjdk.samtools.BAMIndexer$BAMIndexBuilder$1 java.lang.Object htsjdk.samtools.BinningIndexBuilder$FeatureToBeIndexed
+32 htsjdk.samtools.BAMIndexer$BAMIndexBuilder java.lang.Object
+33 htsjdk.samtools.BAMIndexer java.lang.Object
+16433 htsjdk.samtools.BAMIteratorFilter$FilteringIteratorState java.lang.Enum
+16433 htsjdk.samtools.BAMIteratorFilter$IntervalComparison java.lang.Enum
+1536 htsjdk.samtools.BAMIteratorFilter java.lang.Object
+4128 htsjdk.samtools.BAMQueryMultipleIntervalsIteratorFilter$1 java.lang.Object
+33 htsjdk.samtools.BAMQueryMultipleIntervalsIteratorFilter java.lang.Object htsjdk.samtools.BAMIteratorFilter
+33 htsjdk.samtools.BAMRecord htsjdk.samtools.SAMRecord
+33 htsjdk.samtools.BAMRecordCodec java.lang.Object htsjdk.samtools.util.SortingCollection$Codec
+49 htsjdk.samtools.BAMSBIIndexer java.lang.Object
+33 htsjdk.samtools.BAMStartingAtIteratorFilter java.lang.Object htsjdk.samtools.BAMIteratorFilter
+33 htsjdk.samtools.BAMStreamWriter java.lang.Object
+33 htsjdk.samtools.BamConverter java.lang.Object
+33 htsjdk.samtools.BamFileIoUtils java.lang.Object
+16433 htsjdk.samtools.BamIndexValidator$IndexValidationStringency java.lang.Enum
+33 htsjdk.samtools.BamIndexValidator java.lang.Object
+33 htsjdk.samtools.Bin java.lang.Object java.lang.Comparable
+32 htsjdk.samtools.BinList$BinIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.BinList java.lang.Object java.lang.Iterable
+33 htsjdk.samtools.BinWithOffset htsjdk.samtools.Bin
+32 htsjdk.samtools.BinaryBAMIndexWriter java.lang.Object htsjdk.samtools.BAMIndexWriter
+32 htsjdk.samtools.BinaryCigarCodec java.lang.Object
+33 htsjdk.samtools.BinaryTagCodec java.lang.Object
+1537 htsjdk.samtools.BinningIndexBuilder$FeatureToBeIndexed java.lang.Object
+33 htsjdk.samtools.BinningIndexBuilder java.lang.Object
+32 htsjdk.samtools.BinningIndexContent$BinList$BinIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.BinningIndexContent$BinList java.lang.Object java.lang.Iterable
+33 htsjdk.samtools.BinningIndexContent java.lang.Object
+1537 htsjdk.samtools.BrowseableBAMIndex java.lang.Object htsjdk.samtools.BAMIndex
+4128 htsjdk.samtools.CRAMBAIIndexer$1 java.lang.Object
+32 htsjdk.samtools.CRAMBAIIndexer$CRAMBAIIndexBuilder java.lang.Object
+33 htsjdk.samtools.CRAMBAIIndexer java.lang.Object htsjdk.samtools.CRAMIndexer
+33 htsjdk.samtools.CRAMCRAIIndexer java.lang.Object htsjdk.samtools.CRAMIndexer
+33 htsjdk.samtools.CRAMContainerStreamWriter java.lang.Object
+32 htsjdk.samtools.CRAMFileReader$1 java.lang.Object htsjdk.samtools.SAMRecordIterator
+4128 htsjdk.samtools.CRAMFileReader$2 java.lang.Object
+32 htsjdk.samtools.CRAMFileReader$CRAMAlignmentStartIterator htsjdk.samtools.CRAMFileReader$CRAMIntervalIteratorBase
+32 htsjdk.samtools.CRAMFileReader$CRAMIntervalIterator htsjdk.samtools.CRAMFileReader$CRAMIntervalIteratorBase
+1056 htsjdk.samtools.CRAMFileReader$CRAMIntervalIteratorBase htsjdk.samtools.BAMQueryMultipleIntervalsIteratorFilter htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.CRAMFileReader$DeferredCloseSeekableStream htsjdk.samtools.seekablestream.SeekableStream
+33 htsjdk.samtools.CRAMFileReader htsjdk.samtools.SamReader$ReaderImplementation htsjdk.samtools.SamReader$Indexing java.lang.AutoCloseable
+33 htsjdk.samtools.CRAMFileWriter htsjdk.samtools.SAMFileWriterImpl
+1537 htsjdk.samtools.CRAMIndexer java.lang.Object
+33 htsjdk.samtools.CRAMIterator java.lang.Object htsjdk.samtools.SAMRecordIterator java.io.Closeable
+33 htsjdk.samtools.CSIIndex htsjdk.samtools.AbstractBAMFileIndex htsjdk.samtools.BrowseableBAMIndex
+32 htsjdk.samtools.CachingBAMFileIndex htsjdk.samtools.AbstractBAMFileIndex htsjdk.samtools.BrowseableBAMIndex
+32 htsjdk.samtools.CachingBamFileIndexOptimizedForMerging htsjdk.samtools.CachingBAMFileIndex
+32 htsjdk.samtools.ChainedDownsamplingIterator htsjdk.samtools.HighAccuracyDownsamplingIterator
+33 htsjdk.samtools.Chunk java.lang.Object java.lang.Cloneable java.io.Serializable java.lang.Comparable
+4128 htsjdk.samtools.Cigar$1 java.lang.Object
+33 htsjdk.samtools.Cigar java.lang.Object java.io.Serializable java.lang.Iterable
+33 htsjdk.samtools.CigarElement java.lang.Object java.io.Serializable
+4128 htsjdk.samtools.CigarOperator$1 java.lang.Object
+16433 htsjdk.samtools.CigarOperator java.lang.Enum
+32 htsjdk.samtools.ComparableSamRecordIterator htsjdk.samtools.util.PeekableIterator java.lang.Comparable
+32 htsjdk.samtools.CompressedIndexFileBuffer java.lang.Object htsjdk.samtools.IndexFileBuffer
+32 htsjdk.samtools.ConstantMemoryDownsamplingIterator htsjdk.samtools.DownsamplingIterator
+1537 htsjdk.samtools.CoordinateSortedPairInfoMap$Codec java.lang.Object
+32 htsjdk.samtools.CoordinateSortedPairInfoMap$MapIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.CoordinateSortedPairInfoMap java.lang.Object java.lang.Iterable
+1537 htsjdk.samtools.CustomReaderFactory$ICustomReaderFactory java.lang.Object
+33 htsjdk.samtools.CustomReaderFactory java.lang.Object
+33 htsjdk.samtools.DefaultSAMRecordFactory java.lang.Object htsjdk.samtools.SAMRecordFactory
+33 htsjdk.samtools.Defaults java.lang.Object
+33 htsjdk.samtools.DiskBasedBAMFileIndex htsjdk.samtools.AbstractBAMFileIndex
+1057 htsjdk.samtools.DownsamplingIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+4128 htsjdk.samtools.DownsamplingIteratorFactory$1 java.lang.Object
+16433 htsjdk.samtools.DownsamplingIteratorFactory$Strategy java.lang.Enum
+33 htsjdk.samtools.DownsamplingIteratorFactory java.lang.Object
+4128 htsjdk.samtools.DuplicateScoringStrategy$1 java.lang.Object
+16432 htsjdk.samtools.DuplicateScoringStrategy$Attr java.lang.Enum
+16433 htsjdk.samtools.DuplicateScoringStrategy$ScoringStrategy java.lang.Enum
+33 htsjdk.samtools.DuplicateScoringStrategy java.lang.Object
+33 htsjdk.samtools.DuplicateSet java.lang.Object
+33 htsjdk.samtools.DuplicateSetIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.FileInputResource$1 java.lang.Object java.util.function.Supplier
+32 htsjdk.samtools.FileInputResource htsjdk.samtools.InputResource
+33 htsjdk.samtools.FileTruncatedException htsjdk.samtools.SAMException
+33 htsjdk.samtools.GenomicIndexUtil java.lang.Object
+32 htsjdk.samtools.HighAccuracyDownsamplingIterator htsjdk.samtools.DownsamplingIterator
+4128 htsjdk.samtools.HtsgetBAMFileReader$1 java.lang.Object
+32 htsjdk.samtools.HtsgetBAMFileReader$BAMQueryChainingIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.HtsgetBAMFileReader$BAMQueryFilteringIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.HtsgetBAMFileReader$BAMQueryMultipleIntervalsIteratorFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+32 htsjdk.samtools.HtsgetBAMFileReader$ConsecutiveDuplicateRecordFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+32 htsjdk.samtools.HtsgetBAMFileReader$EmptyBamIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.HtsgetBAMFileReader$HtsgetBAMFileIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.HtsgetBAMFileReader htsjdk.samtools.SamReader$ReaderImplementation
+32 htsjdk.samtools.HtsgetInputResource htsjdk.samtools.InputResource
+1536 htsjdk.samtools.IndexFileBuffer java.lang.Object java.io.Closeable
+32 htsjdk.samtools.IndexFileBufferFactory java.lang.Object
+1057 htsjdk.samtools.IndexMerger java.lang.Object
+32 htsjdk.samtools.IndexStreamBuffer java.lang.Object htsjdk.samtools.IndexFileBuffer
+32 htsjdk.samtools.Indexer java.lang.Object java.lang.Runnable
+4128 htsjdk.samtools.InputResource$1 java.lang.Object
+16432 htsjdk.samtools.InputResource$Type java.lang.Enum
+1056 htsjdk.samtools.InputResource java.lang.Object
+32 htsjdk.samtools.InputStreamInputResource htsjdk.samtools.InputResource
+33 htsjdk.samtools.LinearIndex java.lang.Object
+32 htsjdk.samtools.MemoryMappedFileBuffer java.lang.Object htsjdk.samtools.IndexFileBuffer
+32 htsjdk.samtools.MergingSamRecordIterator$1 java.lang.Object htsjdk.samtools.SAMRecordComparator
+32 htsjdk.samtools.MergingSamRecordIterator$MergedSequenceDictionaryCoordinateOrderComparator htsjdk.samtools.SAMRecordCoordinateComparator
+33 htsjdk.samtools.MergingSamRecordIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.NotPrimarySkippingIterator htsjdk.samtools.SecondaryAlignmentSkippingIterator
+32 htsjdk.samtools.PathInputResource$1 java.lang.Object java.util.function.Supplier
+32 htsjdk.samtools.PathInputResource htsjdk.samtools.InputResource
+33 htsjdk.samtools.QueryInterval java.lang.Object java.lang.Comparable
+32 htsjdk.samtools.RandomAccessFileBuffer java.lang.Object htsjdk.samtools.IndexFileBuffer
+33 htsjdk.samtools.ReservedTagConstants java.lang.Object
+33 htsjdk.samtools.SAMBinaryTagAndUnsignedArrayValue htsjdk.samtools.SAMBinaryTagAndValue
+33 htsjdk.samtools.SAMBinaryTagAndValue java.lang.Object java.io.Serializable
+33 htsjdk.samtools.SAMException java.lang.RuntimeException
+16433 htsjdk.samtools.SAMFileHeader$GroupOrder java.lang.Enum
+33 htsjdk.samtools.SAMFileHeader$PgIdGenerator java.lang.Object
+16433 htsjdk.samtools.SAMFileHeader$SortOrder java.lang.Enum
+33 htsjdk.samtools.SAMFileHeader htsjdk.samtools.AbstractSAMHeaderRecord htsjdk.beta.plugin.HtsHeader
+33 htsjdk.samtools.SAMFileSource java.lang.Object
+1537 htsjdk.samtools.SAMFileSpan java.lang.Object java.lang.Cloneable
+1537 htsjdk.samtools.SAMFileWriter java.lang.Object java.io.Closeable
+33 htsjdk.samtools.SAMFileWriterFactory java.lang.Object java.lang.Cloneable
+1057 htsjdk.samtools.SAMFileWriterImpl java.lang.Object htsjdk.samtools.SAMFileWriter
+16433 htsjdk.samtools.SAMFlag java.lang.Enum
+33 htsjdk.samtools.SAMFormatException htsjdk.samtools.SAMException
+33 htsjdk.samtools.SAMHeaderRecordComparator java.lang.Object java.util.Comparator java.io.Serializable
+33 htsjdk.samtools.SAMLineParser java.lang.Object
+33 htsjdk.samtools.SAMProgramRecord htsjdk.samtools.AbstractSAMHeaderRecord
+16433 htsjdk.samtools.SAMReadGroupRecord$PlatformValue java.lang.Enum
+33 htsjdk.samtools.SAMReadGroupRecord htsjdk.samtools.AbstractSAMHeaderRecord
+33 htsjdk.samtools.SAMRecord$SAMTagAndValue java.lang.Object
+33 htsjdk.samtools.SAMRecord java.lang.Object htsjdk.beta.plugin.HtsRecord java.lang.Cloneable htsjdk.samtools.util.Locatable java.io.Serializable
+1537 htsjdk.samtools.SAMRecordComparator java.lang.Object java.util.Comparator
+33 htsjdk.samtools.SAMRecordCoordinateComparator java.lang.Object htsjdk.samtools.SAMRecordComparator java.io.Serializable
+16432 htsjdk.samtools.SAMRecordDuplicateComparator$Attr java.lang.Enum
+33 htsjdk.samtools.SAMRecordDuplicateComparator java.lang.Object htsjdk.samtools.SAMRecordComparator java.io.Serializable
+1537 htsjdk.samtools.SAMRecordFactory java.lang.Object
+1537 htsjdk.samtools.SAMRecordIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.SAMRecordQueryHashComparator htsjdk.samtools.SAMRecordQueryNameComparator java.io.Serializable
+33 htsjdk.samtools.SAMRecordQueryNameComparator java.lang.Object htsjdk.samtools.SAMRecordComparator java.io.Serializable
+32 htsjdk.samtools.SAMRecordSetBuilder$1 java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.SAMRecordSetBuilder java.lang.Object java.lang.Iterable
+33 htsjdk.samtools.SAMSequenceDictionary java.lang.Object htsjdk.beta.plugin.HtsHeader java.io.Serializable
+33 htsjdk.samtools.SAMSequenceDictionaryCodec java.lang.Object
+33 htsjdk.samtools.SAMSequenceRecord htsjdk.samtools.AbstractSAMHeaderRecord java.lang.Cloneable htsjdk.samtools.util.Locatable
+4128 htsjdk.samtools.SAMSortOrderChecker$1 java.lang.Object
+33 htsjdk.samtools.SAMSortOrderChecker java.lang.Object
+16433 htsjdk.samtools.SAMTag java.lang.Enum
+33 htsjdk.samtools.SAMTagUtil java.lang.Object
+33 htsjdk.samtools.SAMTestUtil$SanityCheckFailedException java.lang.RuntimeException
+33 htsjdk.samtools.SAMTestUtil java.lang.Object
+4128 htsjdk.samtools.SAMTextHeaderCodec$1 java.lang.Object
+16432 htsjdk.samtools.SAMTextHeaderCodec$HeaderRecordType java.lang.Enum
+32 htsjdk.samtools.SAMTextHeaderCodec$ParsedHeaderLine java.lang.Object
+33 htsjdk.samtools.SAMTextHeaderCodec java.lang.Object
+32 htsjdk.samtools.SAMTextReader$RecordIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.SAMTextReader htsjdk.samtools.SamReader$ReaderImplementation
+33 htsjdk.samtools.SAMTextWriter htsjdk.samtools.SAMFileWriterImpl
+4128 htsjdk.samtools.SAMUtils$1 java.lang.Object
+49 htsjdk.samtools.SAMUtils java.lang.Object
+16433 htsjdk.samtools.SAMValidationError$Severity java.lang.Enum
+16433 htsjdk.samtools.SAMValidationError$Type java.lang.Enum
+33 htsjdk.samtools.SAMValidationError java.lang.Object java.io.Serializable
+33 htsjdk.samtools.SBIIndex$Header java.lang.Object java.io.Serializable
+49 htsjdk.samtools.SBIIndex java.lang.Object java.io.Serializable
+49 htsjdk.samtools.SBIIndexMerger htsjdk.samtools.IndexMerger
+49 htsjdk.samtools.SBIIndexWriter java.lang.Object
+16433 htsjdk.samtools.SQTagUtil$SQBase java.lang.Enum
+33 htsjdk.samtools.SQTagUtil java.lang.Object
+32 htsjdk.samtools.SamFileHeaderMerger$1 java.lang.Object htsjdk.samtools.SamFileHeaderMerger$HeaderRecordFactory
+32 htsjdk.samtools.SamFileHeaderMerger$2 java.lang.Object htsjdk.samtools.SamFileHeaderMerger$HeaderRecordFactory
+32 htsjdk.samtools.SamFileHeaderMerger$3 java.lang.Object java.util.Comparator
+32 htsjdk.samtools.SamFileHeaderMerger$HeaderRecordAndFileHeader java.lang.Object
+1536 htsjdk.samtools.SamFileHeaderMerger$HeaderRecordFactory java.lang.Object
+33 htsjdk.samtools.SamFileHeaderMerger java.lang.Object
+4128 htsjdk.samtools.SamFileValidator$1 java.lang.Object
+32 htsjdk.samtools.SamFileValidator$CoordinateSortedPairEndInfoMap$Codec java.lang.Object htsjdk.samtools.CoordinateSortedPairInfoMap$Codec
+32 htsjdk.samtools.SamFileValidator$CoordinateSortedPairEndInfoMap java.lang.Object htsjdk.samtools.SamFileValidator$PairEndInfoMap
+32 htsjdk.samtools.SamFileValidator$InMemoryPairEndInfoMap$1 java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.SamFileValidator$InMemoryPairEndInfoMap java.lang.Object htsjdk.samtools.SamFileValidator$PairEndInfoMap
+32 htsjdk.samtools.SamFileValidator$MaxOutputExceededException htsjdk.samtools.SAMException
+32 htsjdk.samtools.SamFileValidator$PairEndInfo java.lang.Object
+1536 htsjdk.samtools.SamFileValidator$PairEndInfoMap java.lang.Object java.lang.Iterable
+33 htsjdk.samtools.SamFileValidator$ValidationMetrics htsjdk.samtools.metrics.MetricBase
+33 htsjdk.samtools.SamFileValidator java.lang.Object
+33 htsjdk.samtools.SamFiles java.lang.Object
+16432 htsjdk.samtools.SamFlagField$1 htsjdk.samtools.SamFlagField
+16432 htsjdk.samtools.SamFlagField$2 htsjdk.samtools.SamFlagField
+16432 htsjdk.samtools.SamFlagField$3 htsjdk.samtools.SamFlagField
+16432 htsjdk.samtools.SamFlagField$4 htsjdk.samtools.SamFlagField
+16432 htsjdk.samtools.SamFlagField$5 htsjdk.samtools.SamFlagField
+17441 htsjdk.samtools.SamFlagField java.lang.Enum
+16433 htsjdk.samtools.SamIndexes java.lang.Enum
+33 htsjdk.samtools.SamInputResource java.lang.Object
+16433 htsjdk.samtools.SamPairUtil$PairOrientation java.lang.Enum
+33 htsjdk.samtools.SamPairUtil$SetMateInfoIterator htsjdk.samtools.util.PeekableIterator
+33 htsjdk.samtools.SamPairUtil java.lang.Object
+33 htsjdk.samtools.SamReader$AssertingIterator java.lang.Object htsjdk.samtools.SAMRecordIterator
+1537 htsjdk.samtools.SamReader$Indexing java.lang.Object
+1537 htsjdk.samtools.SamReader$PrimitiveSamReader java.lang.Object
+33 htsjdk.samtools.SamReader$PrimitiveSamReaderToSamReaderAdapter java.lang.Object htsjdk.samtools.SamReader htsjdk.samtools.SamReader$Indexing
+1057 htsjdk.samtools.SamReader$ReaderImplementation java.lang.Object htsjdk.samtools.SamReader$PrimitiveSamReader
+32 htsjdk.samtools.SamReader$Type$TypeImpl htsjdk.samtools.SamReader$Type
+1057 htsjdk.samtools.SamReader$Type java.lang.Object
+1537 htsjdk.samtools.SamReader java.lang.Object java.lang.Iterable java.io.Closeable
+16432 htsjdk.samtools.SamReaderFactory$Option$1 htsjdk.samtools.SamReaderFactory$Option
+16432 htsjdk.samtools.SamReaderFactory$Option$2 htsjdk.samtools.SamReaderFactory$Option
+16432 htsjdk.samtools.SamReaderFactory$Option$3 htsjdk.samtools.SamReaderFactory$Option
+16432 htsjdk.samtools.SamReaderFactory$Option$4 htsjdk.samtools.SamReaderFactory$Option
+16432 htsjdk.samtools.SamReaderFactory$Option$5 htsjdk.samtools.SamReaderFactory$Option
+17441 htsjdk.samtools.SamReaderFactory$Option java.lang.Enum
+32 htsjdk.samtools.SamReaderFactory$SamReaderFactoryImpl htsjdk.samtools.SamReaderFactory
+1057 htsjdk.samtools.SamReaderFactory java.lang.Object
+33 htsjdk.samtools.SamStreams java.lang.Object
+33 htsjdk.samtools.SecondaryAlignmentSkippingIterator java.lang.Object
+33 htsjdk.samtools.SecondaryOrSupplementarySkippingIterator java.lang.Object
+32 htsjdk.samtools.SeekableStreamInputResource htsjdk.samtools.InputResource
+32 htsjdk.samtools.StreamInflatingIndexingOutputStream java.io.OutputStream
+33 htsjdk.samtools.TagValueAndUnsignedArrayFlag java.lang.Object
+33 htsjdk.samtools.TextCigarCodec java.lang.Object
+32 htsjdk.samtools.TextTagCodec$1 java.lang.Object java.util.Map$Entry
+33 htsjdk.samtools.TextTagCodec java.lang.Object
+32 htsjdk.samtools.TextualBAMIndexWriter java.lang.Object htsjdk.samtools.BAMIndexWriter
+32 htsjdk.samtools.UrlInputResource$1 java.lang.Object java.util.function.Supplier
+32 htsjdk.samtools.UrlInputResource htsjdk.samtools.InputResource
+16433 htsjdk.samtools.ValidationStringency java.lang.Enum
+33 htsjdk.samtools.apps.TimeChannel java.lang.Object
+33 htsjdk.samtools.apps.TimeRandomAccessFile java.lang.Object
+33 htsjdk.samtools.cram.BAIEntry java.lang.Object java.lang.Comparable
+33 htsjdk.samtools.cram.CRAIEntry java.lang.Object java.lang.Comparable
+33 htsjdk.samtools.cram.CRAIIndex java.lang.Object
+49 htsjdk.samtools.cram.CRAIIndexMerger htsjdk.samtools.IndexMerger
+33 htsjdk.samtools.cram.CRAMException htsjdk.samtools.SAMException
+33 htsjdk.samtools.cram.CramComparison java.lang.Object
+33 htsjdk.samtools.cram.CramConverter java.lang.Object
+33 htsjdk.samtools.cram.CramStats java.lang.Object
+33 htsjdk.samtools.cram.build.CRAMReferenceRegion java.lang.Object
+32 htsjdk.samtools.cram.build.CompressionHeaderFactory$1 java.lang.Object java.util.Comparator
+32 htsjdk.samtools.cram.build.CompressionHeaderFactory$2 java.lang.Object java.util.Comparator
+32 htsjdk.samtools.cram.build.CompressionHeaderFactory$ByteSizeRange java.lang.Object
+32 htsjdk.samtools.cram.build.CompressionHeaderFactory$EncodingDetails java.lang.Object
+49 htsjdk.samtools.cram.build.CompressionHeaderFactory java.lang.Object
+49 htsjdk.samtools.cram.build.ContainerFactory java.lang.Object
+49 htsjdk.samtools.cram.build.CramContainerHeaderIterator htsjdk.samtools.cram.build.CramContainerIterator
+33 htsjdk.samtools.cram.build.CramContainerIterator java.lang.Object java.util.Iterator java.io.Closeable
+49 htsjdk.samtools.cram.build.CramIO java.lang.Object
+32 htsjdk.samtools.cram.build.CramSpanContainerIterator$Boundary java.lang.Object java.util.Iterator
+49 htsjdk.samtools.cram.build.CramSpanContainerIterator htsjdk.samtools.cram.build.CramContainerIterator
+32 htsjdk.samtools.cram.build.SliceFactory$SliceStagingEntry java.lang.Object
+49 htsjdk.samtools.cram.build.SliceFactory java.lang.Object
+49 htsjdk.samtools.cram.build.Utils java.lang.Object
+49 htsjdk.samtools.cram.common.CRAMVersion java.lang.Object java.lang.Comparable
+32 htsjdk.samtools.cram.common.CramVersions$1 java.util.HashSet
+49 htsjdk.samtools.cram.common.CramVersions java.lang.Object
+49 htsjdk.samtools.cram.common.MutableInt java.lang.Object
+49 htsjdk.samtools.cram.compression.BZIP2ExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+33 htsjdk.samtools.cram.compression.CompressionUtils java.lang.Object
+4128 htsjdk.samtools.cram.compression.ExternalCompressor$1 java.lang.Object
+1057 htsjdk.samtools.cram.compression.ExternalCompressor java.lang.Object
+49 htsjdk.samtools.cram.compression.GZIPExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+49 htsjdk.samtools.cram.compression.LZMAExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+49 htsjdk.samtools.cram.compression.RANS4x8ExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+49 htsjdk.samtools.cram.compression.RANSNx16ExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+49 htsjdk.samtools.cram.compression.RAWExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+33 htsjdk.samtools.cram.compression.TrialCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZCompDecode java.lang.Object
+32 htsjdk.samtools.cram.compression.fqzcomp.FQZCompEncode$EncoderParams java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZCompEncode java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZCompExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZGlobalFlags java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZModels java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZParam java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZParams java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZState java.lang.Object
+33 htsjdk.samtools.cram.compression.fqzcomp.FQZUtils java.lang.Object
+33 htsjdk.samtools.cram.compression.nametokenisation.NameTokenisationDecode java.lang.Object
+32 htsjdk.samtools.cram.compression.nametokenisation.NameTokenisationEncode$CompressedStream java.lang.Object
+33 htsjdk.samtools.cram.compression.nametokenisation.NameTokenisationEncode java.lang.Object
+33 htsjdk.samtools.cram.compression.nametokenisation.NameTokeniserExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+33 htsjdk.samtools.cram.compression.nametokenisation.TokenStreams java.lang.Object
+33 htsjdk.samtools.cram.compression.nametokenisation.tokens.EncodeToken$DupOrDiffToken htsjdk.samtools.cram.compression.nametokenisation.tokens.EncodeToken
+33 htsjdk.samtools.cram.compression.nametokenisation.tokens.EncodeToken$EndToken htsjdk.samtools.cram.compression.nametokenisation.tokens.EncodeToken
+33 htsjdk.samtools.cram.compression.nametokenisation.tokens.EncodeToken java.lang.Object
+33 htsjdk.samtools.cram.compression.range.ByteModel java.lang.Object
+49 htsjdk.samtools.cram.compression.range.Constants java.lang.Object
+33 htsjdk.samtools.cram.compression.range.RangeCoder java.lang.Object
+4128 htsjdk.samtools.cram.compression.range.RangeDecode$1 java.lang.Object
+33 htsjdk.samtools.cram.compression.range.RangeDecode java.lang.Object
+4128 htsjdk.samtools.cram.compression.range.RangeEncode$1 java.lang.Object
+33 htsjdk.samtools.cram.compression.range.RangeEncode java.lang.Object
+33 htsjdk.samtools.cram.compression.range.RangeExternalCompressor htsjdk.samtools.cram.compression.ExternalCompressor
+16433 htsjdk.samtools.cram.compression.range.RangeParams$ORDER java.lang.Enum
+33 htsjdk.samtools.cram.compression.range.RangeParams java.lang.Object
+49 htsjdk.samtools.cram.compression.rans.Constants java.lang.Object
+4128 htsjdk.samtools.cram.compression.rans.RANS4x8Decode$1 java.lang.Object
+33 htsjdk.samtools.cram.compression.rans.RANS4x8Decode htsjdk.samtools.cram.compression.rans.RANSDecode
+4128 htsjdk.samtools.cram.compression.rans.RANS4x8Encode$1 java.lang.Object
+33 htsjdk.samtools.cram.compression.rans.RANS4x8Encode htsjdk.samtools.cram.compression.rans.RANSEncode
+49 htsjdk.samtools.cram.compression.rans.RANS4x8Params java.lang.Object htsjdk.samtools.cram.compression.rans.RANSParams
+1057 htsjdk.samtools.cram.compression.rans.RANSDecode java.lang.Object
+49 htsjdk.samtools.cram.compression.rans.RANSDecodingSymbol java.lang.Object
+1057 htsjdk.samtools.cram.compression.rans.RANSEncode java.lang.Object
+49 htsjdk.samtools.cram.compression.rans.RANSEncodingSymbol java.lang.Object
+4128 htsjdk.samtools.cram.compression.rans.RANSNx16Decode$1 java.lang.Object
+33 htsjdk.samtools.cram.compression.rans.RANSNx16Decode htsjdk.samtools.cram.compression.rans.RANSDecode
+4128 htsjdk.samtools.cram.compression.rans.RANSNx16Encode$1 java.lang.Object
+33 htsjdk.samtools.cram.compression.rans.RANSNx16Encode htsjdk.samtools.cram.compression.rans.RANSEncode
+49 htsjdk.samtools.cram.compression.rans.RANSNx16Params java.lang.Object htsjdk.samtools.cram.compression.rans.RANSParams
+16433 htsjdk.samtools.cram.compression.rans.RANSParams$ORDER java.lang.Enum
+1537 htsjdk.samtools.cram.compression.rans.RANSParams java.lang.Object
+49 htsjdk.samtools.cram.compression.rans.Utils java.lang.Object
+1056 htsjdk.samtools.cram.digest.AbstractSerialDigest java.lang.Object
+48 htsjdk.samtools.cram.digest.ByteSumCombine java.lang.Object htsjdk.samtools.cram.digest.Combine
+1536 htsjdk.samtools.cram.digest.Combine java.lang.Object
+32 htsjdk.samtools.cram.digest.ContentDigests$Digester java.lang.Object
+16432 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS$1 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS
+16432 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS$2 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS
+16432 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS$3 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS
+16432 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS$4 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS
+16432 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS$5 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS
+16432 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS$6 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS
+17441 htsjdk.samtools.cram.digest.ContentDigests$KNOWN_DIGESTS java.lang.Enum
+49 htsjdk.samtools.cram.digest.ContentDigests java.lang.Object
+48 htsjdk.samtools.cram.digest.Crc32Hasher htsjdk.samtools.cram.digest.AbstractSerialDigest
+48 htsjdk.samtools.cram.digest.IntegerSumCombine java.lang.Object htsjdk.samtools.cram.digest.Combine
+48 htsjdk.samtools.cram.digest.MessageDigestHasher htsjdk.samtools.cram.digest.AbstractSerialDigest
+16432 htsjdk.samtools.cram.digest.SERIES$1 htsjdk.samtools.cram.digest.SERIES
+16432 htsjdk.samtools.cram.digest.SERIES$2 htsjdk.samtools.cram.digest.SERIES
+17440 htsjdk.samtools.cram.digest.SERIES java.lang.Enum
+32 htsjdk.samtools.cram.encoding.ByteArrayLenCodec java.lang.Object htsjdk.samtools.cram.encoding.CRAMCodec
+33 htsjdk.samtools.cram.encoding.ByteArrayLenEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+1537 htsjdk.samtools.cram.encoding.CRAMCodec java.lang.Object
+1057 htsjdk.samtools.cram.encoding.CRAMEncoding java.lang.Object
+4128 htsjdk.samtools.cram.encoding.EncodingFactory$1 java.lang.Object
+33 htsjdk.samtools.cram.encoding.EncodingFactory java.lang.Object
+49 htsjdk.samtools.cram.encoding.core.BetaIntegerCodec htsjdk.samtools.cram.encoding.core.CoreCodec
+49 htsjdk.samtools.cram.encoding.core.BetaIntegerEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+48 htsjdk.samtools.cram.encoding.core.CanonicalHuffmanByteCodec htsjdk.samtools.cram.encoding.core.CoreCodec
+49 htsjdk.samtools.cram.encoding.core.CanonicalHuffmanByteEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+48 htsjdk.samtools.cram.encoding.core.CanonicalHuffmanIntegerCodec htsjdk.samtools.cram.encoding.core.CoreCodec
+49 htsjdk.samtools.cram.encoding.core.CanonicalHuffmanIntegerEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+1057 htsjdk.samtools.cram.encoding.core.CoreCodec java.lang.Object htsjdk.samtools.cram.encoding.CRAMCodec
+48 htsjdk.samtools.cram.encoding.core.GammaIntegerCodec htsjdk.samtools.cram.encoding.core.CoreCodec
+49 htsjdk.samtools.cram.encoding.core.GammaIntegerEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+48 htsjdk.samtools.cram.encoding.core.SubexponentialIntegerCodec htsjdk.samtools.cram.encoding.core.CoreCodec
+49 htsjdk.samtools.cram.encoding.core.SubexponentialIntegerEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+1056 htsjdk.samtools.cram.encoding.core.experimental.ExperimentalCodec htsjdk.samtools.cram.encoding.core.CoreCodec
+1056 htsjdk.samtools.cram.encoding.core.experimental.ExperimentalEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+32 htsjdk.samtools.cram.encoding.core.experimental.GolombIntegerCodec htsjdk.samtools.cram.encoding.core.experimental.ExperimentalCodec
+49 htsjdk.samtools.cram.encoding.core.experimental.GolombIntegerEncoding htsjdk.samtools.cram.encoding.core.experimental.ExperimentalEncoding
+32 htsjdk.samtools.cram.encoding.core.experimental.GolombLongCodec htsjdk.samtools.cram.encoding.core.experimental.ExperimentalCodec
+49 htsjdk.samtools.cram.encoding.core.experimental.GolombLongEncoding htsjdk.samtools.cram.encoding.core.experimental.ExperimentalEncoding
+32 htsjdk.samtools.cram.encoding.core.experimental.GolombRiceIntegerCodec htsjdk.samtools.cram.encoding.core.experimental.ExperimentalCodec
+49 htsjdk.samtools.cram.encoding.core.experimental.GolombRiceIntegerEncoding htsjdk.samtools.cram.encoding.core.experimental.ExperimentalEncoding
+49 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanBitCode java.lang.Object
+49 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanCanoncialCodeGenerator java.lang.Object
+48 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanLeaf htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanTree
+32 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanNode htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanTree
+49 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanParams java.lang.Object
+33 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanParamsCalculator java.lang.Object
+1056 htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanTree java.lang.Object java.lang.Comparable
+48 htsjdk.samtools.cram.encoding.external.ByteArrayStopCodec htsjdk.samtools.cram.encoding.external.ExternalCodec
+49 htsjdk.samtools.cram.encoding.external.ByteArrayStopEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+49 htsjdk.samtools.cram.encoding.external.ExternalByteArrayCodec htsjdk.samtools.cram.encoding.external.ExternalCodec
+49 htsjdk.samtools.cram.encoding.external.ExternalByteArrayEncoding htsjdk.samtools.cram.encoding.external.ExternalEncoding
+48 htsjdk.samtools.cram.encoding.external.ExternalByteCodec htsjdk.samtools.cram.encoding.external.ExternalCodec
+49 htsjdk.samtools.cram.encoding.external.ExternalByteEncoding htsjdk.samtools.cram.encoding.external.ExternalEncoding
+1056 htsjdk.samtools.cram.encoding.external.ExternalCodec java.lang.Object htsjdk.samtools.cram.encoding.CRAMCodec
+1057 htsjdk.samtools.cram.encoding.external.ExternalEncoding htsjdk.samtools.cram.encoding.CRAMEncoding
+48 htsjdk.samtools.cram.encoding.external.ExternalIntegerCodec htsjdk.samtools.cram.encoding.external.ExternalCodec
+49 htsjdk.samtools.cram.encoding.external.ExternalIntegerEncoding htsjdk.samtools.cram.encoding.external.ExternalEncoding
+48 htsjdk.samtools.cram.encoding.external.ExternalLongCodec htsjdk.samtools.cram.encoding.external.ExternalCodec
+49 htsjdk.samtools.cram.encoding.external.ExternalLongEncoding htsjdk.samtools.cram.encoding.external.ExternalEncoding
+49 htsjdk.samtools.cram.encoding.reader.CramRecordReader java.lang.Object
+49 htsjdk.samtools.cram.encoding.reader.DataSeriesReader java.lang.Object
+49 htsjdk.samtools.cram.encoding.readfeatures.BaseQualityScore java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+49 htsjdk.samtools.cram.encoding.readfeatures.Bases java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+49 htsjdk.samtools.cram.encoding.readfeatures.Deletion java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.HardClip java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.InsertBase java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.Insertion java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.Padding java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.ReadBase java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+1537 htsjdk.samtools.cram.encoding.readfeatures.ReadFeature java.lang.Object
+33 htsjdk.samtools.cram.encoding.readfeatures.RefSkip java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.Scores java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.SoftClip java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.readfeatures.Substitution java.lang.Object java.io.Serializable htsjdk.samtools.cram.encoding.readfeatures.ReadFeature
+33 htsjdk.samtools.cram.encoding.writer.CramRecordWriter java.lang.Object
+33 htsjdk.samtools.cram.encoding.writer.DataSeriesWriter java.lang.Object
+1537 htsjdk.samtools.cram.io.BitInputStream java.lang.Object java.io.Closeable
+1537 htsjdk.samtools.cram.io.BitOutputStream java.lang.Object java.io.Closeable java.io.Flushable
+49 htsjdk.samtools.cram.io.CRAMByteReader java.lang.Object
+49 htsjdk.samtools.cram.io.CRAMByteWriter java.lang.Object
+33 htsjdk.samtools.cram.io.CRC32InputStream java.io.InputStream
+33 htsjdk.samtools.cram.io.CRC32OutputStream java.io.FilterOutputStream
+33 htsjdk.samtools.cram.io.CountingInputStream java.io.InputStream
+33 htsjdk.samtools.cram.io.CramInt java.lang.Object
+33 htsjdk.samtools.cram.io.CramIntArray java.lang.Object
+33 htsjdk.samtools.cram.io.DefaultBitInputStream java.io.DataInputStream htsjdk.samtools.cram.io.BitInputStream
+33 htsjdk.samtools.cram.io.DefaultBitOutputStream java.io.OutputStream htsjdk.samtools.cram.io.BitOutputStream
+33 htsjdk.samtools.cram.io.ITF8 java.lang.Object
+33 htsjdk.samtools.cram.io.InputStreamUtils java.lang.Object
+33 htsjdk.samtools.cram.io.LTF8 java.lang.Object
+33 htsjdk.samtools.cram.ref.CRAMLazyReferenceSource java.lang.Object htsjdk.samtools.cram.ref.CRAMReferenceSource
+1537 htsjdk.samtools.cram.ref.CRAMReferenceSource java.lang.Object
+33 htsjdk.samtools.cram.ref.EnaRefService java.lang.Object
+33 htsjdk.samtools.cram.ref.GaveUpException java.lang.RuntimeException
+33 htsjdk.samtools.cram.ref.ReferenceContext java.lang.Object java.lang.Comparable
+16433 htsjdk.samtools.cram.ref.ReferenceContextType java.lang.Enum
+33 htsjdk.samtools.cram.ref.ReferenceSource java.lang.Object htsjdk.samtools.cram.ref.CRAMReferenceSource
+4128 htsjdk.samtools.cram.structure.AlignmentContext$1 java.lang.Object
+33 htsjdk.samtools.cram.structure.AlignmentContext java.lang.Object
+33 htsjdk.samtools.cram.structure.AlignmentSpan java.lang.Object
+33 htsjdk.samtools.cram.structure.CRAMCodecModelContext java.lang.Object
+4128 htsjdk.samtools.cram.structure.CRAMCompressionProfile$1 java.lang.Object
+16433 htsjdk.samtools.cram.structure.CRAMCompressionProfile java.lang.Enum
+33 htsjdk.samtools.cram.structure.CRAMCompressionRecord java.lang.Object
+33 htsjdk.samtools.cram.structure.CRAMEncodingStrategy java.lang.Object
+4128 htsjdk.samtools.cram.structure.CRAMRecordReadFeatures$1 java.lang.Object
+49 htsjdk.samtools.cram.structure.CRAMRecordReadFeatures$DecodeResult java.lang.Object
+33 htsjdk.samtools.cram.structure.CRAMRecordReadFeatures java.lang.Object
+33 htsjdk.samtools.cram.structure.CompressionHeader java.lang.Object
+32 htsjdk.samtools.cram.structure.CompressionHeaderEncodingMap$1 java.util.LinkedHashSet
+4128 htsjdk.samtools.cram.structure.CompressionHeaderEncodingMap$2 java.lang.Object
+33 htsjdk.samtools.cram.structure.CompressionHeaderEncodingMap java.lang.Object
+4128 htsjdk.samtools.cram.structure.CompressorCache$1 java.lang.Object
+48 htsjdk.samtools.cram.structure.CompressorCache$CompressorCacheRecord java.lang.Record
+33 htsjdk.samtools.cram.structure.CompressorCache java.lang.Object
+49 htsjdk.samtools.cram.structure.CompressorDescriptor java.lang.Record
+33 htsjdk.samtools.cram.structure.Container java.lang.Object
+33 htsjdk.samtools.cram.structure.ContainerHeader java.lang.Object
+49 htsjdk.samtools.cram.structure.CramHeader java.lang.Object
+16433 htsjdk.samtools.cram.structure.DataSeries java.lang.Enum
+16433 htsjdk.samtools.cram.structure.DataSeriesType java.lang.Enum
+33 htsjdk.samtools.cram.structure.EncodingDescriptor java.lang.Object
+16433 htsjdk.samtools.cram.structure.EncodingID java.lang.Enum
+32 htsjdk.samtools.cram.structure.ReadTag$1 java.lang.ThreadLocal
+33 htsjdk.samtools.cram.structure.ReadTag java.lang.Object java.lang.Comparable
+4128 htsjdk.samtools.cram.structure.Slice$1 java.lang.Object
+33 htsjdk.samtools.cram.structure.Slice java.lang.Object
+4128 htsjdk.samtools.cram.structure.SliceBlocks$1 java.lang.Object
+33 htsjdk.samtools.cram.structure.SliceBlocks java.lang.Object
+33 htsjdk.samtools.cram.structure.SliceBlocksReadStreams java.lang.Object
+33 htsjdk.samtools.cram.structure.SliceBlocksWriteStreams java.lang.Object
+16432 htsjdk.samtools.cram.structure.SubstitutionBase java.lang.Enum
+32 htsjdk.samtools.cram.structure.SubstitutionMatrix$SubstitutionFrequency java.lang.Object
+33 htsjdk.samtools.cram.structure.SubstitutionMatrix java.lang.Object
+49 htsjdk.samtools.cram.structure.TagKeyCache$TagKeyInfo java.lang.Object
+49 htsjdk.samtools.cram.structure.TagKeyCache java.lang.Object
+33 htsjdk.samtools.cram.structure.block.Block java.lang.Object
+16433 htsjdk.samtools.cram.structure.block.BlockCompressionMethod java.lang.Enum
+16433 htsjdk.samtools.cram.structure.block.BlockContentType java.lang.Enum
+33 htsjdk.samtools.example.ExampleSamUsage java.lang.Object
+49 htsjdk.samtools.example.PrintReadsExample java.lang.Object
+33 htsjdk.samtools.fastq.AsyncFastqWriter htsjdk.samtools.util.AbstractAsyncWriter htsjdk.samtools.fastq.FastqWriter
+33 htsjdk.samtools.fastq.BasicFastqWriter java.lang.Object htsjdk.samtools.fastq.FastqWriter java.io.Flushable
+16433 htsjdk.samtools.fastq.FastqConstants$FastqExtensions java.lang.Enum
+33 htsjdk.samtools.fastq.FastqConstants java.lang.Object
+49 htsjdk.samtools.fastq.FastqEncoder java.lang.Object
+16433 htsjdk.samtools.fastq.FastqReader$LineType java.lang.Enum
+33 htsjdk.samtools.fastq.FastqReader java.lang.Object java.util.Iterator java.lang.Iterable java.io.Closeable
+33 htsjdk.samtools.fastq.FastqRecord java.lang.Object java.io.Serializable
+1537 htsjdk.samtools.fastq.FastqWriter java.lang.Object java.io.Closeable htsjdk.io.Writer
+33 htsjdk.samtools.fastq.FastqWriterFactory java.lang.Object
+1057 htsjdk.samtools.filter.AbstractJavascriptFilter java.lang.Object
+33 htsjdk.samtools.filter.AggregateFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.AlignedFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.DuplicateReadFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.FailsVendorReadQualityFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.FilteringIterator htsjdk.samtools.filter.FilteringSamIterator
+33 htsjdk.samtools.filter.FilteringSamIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.filter.InsertSizeFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.IntervalFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.IntervalKeepPairFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.InvertFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.JavascriptSamRecordFilter htsjdk.samtools.filter.AbstractJavascriptFilter htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.MappingQualityFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.NotPrimaryAlignmentFilter htsjdk.samtools.filter.SecondaryAlignmentFilter
+33 htsjdk.samtools.filter.OverclippedReadFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.ReadNameFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+1537 htsjdk.samtools.filter.SamRecordFilter java.lang.Object
+33 htsjdk.samtools.filter.SecondaryAlignmentFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.SecondaryOrSupplementaryFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.SolexaNoiseFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.TagFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+33 htsjdk.samtools.filter.WholeReadClippedFilter java.lang.Object htsjdk.samtools.filter.SamRecordFilter
+32 htsjdk.samtools.liftover.Chain$ContinuousBlock java.lang.Object
+32 htsjdk.samtools.liftover.Chain java.lang.Object
+33 htsjdk.samtools.liftover.LiftOver$PartialLiftover java.lang.Object
+32 htsjdk.samtools.liftover.LiftOver$TargetIntersection java.lang.Object
+33 htsjdk.samtools.liftover.LiftOver java.lang.Object
+1537 htsjdk.samtools.metrics.Header java.lang.Object java.io.Serializable
+33 htsjdk.samtools.metrics.MetricBase java.lang.Object
+33 htsjdk.samtools.metrics.MetricsFile java.lang.Object java.io.Serializable
+33 htsjdk.samtools.metrics.StringHeader java.lang.Object htsjdk.samtools.metrics.Header
+33 htsjdk.samtools.metrics.VersionHeader java.lang.Object htsjdk.samtools.metrics.Header
+1056 htsjdk.samtools.reference.AbstractFastaSequenceFile java.lang.Object htsjdk.samtools.reference.ReferenceSequenceFile
+1056 htsjdk.samtools.reference.AbstractIndexedFastaSequenceFile htsjdk.samtools.reference.AbstractFastaSequenceFile
+33 htsjdk.samtools.reference.BlockCompressedIndexedFastaSequenceFile htsjdk.samtools.reference.AbstractIndexedFastaSequenceFile
+32 htsjdk.samtools.reference.FastaReferenceWriter$NullWriter java.io.Writer
+49 htsjdk.samtools.reference.FastaReferenceWriter java.lang.Object java.lang.AutoCloseable
+33 htsjdk.samtools.reference.FastaReferenceWriterBuilder java.lang.Object
+33 htsjdk.samtools.reference.FastaSequenceFile htsjdk.samtools.reference.AbstractFastaSequenceFile
+33 htsjdk.samtools.reference.FastaSequenceIndex java.lang.Object java.lang.Iterable
+32 htsjdk.samtools.reference.FastaSequenceIndexCreator$FaiEntryBuilder java.lang.Object
+49 htsjdk.samtools.reference.FastaSequenceIndexCreator java.lang.Object
+33 htsjdk.samtools.reference.FastaSequenceIndexEntry java.lang.Object
+33 htsjdk.samtools.reference.IndexedFastaSequenceFile htsjdk.samtools.reference.AbstractIndexedFastaSequenceFile
+33 htsjdk.samtools.reference.ReferenceSequence java.lang.Object htsjdk.beta.plugin.HtsRecord
+1537 htsjdk.samtools.reference.ReferenceSequenceFile java.lang.Object java.io.Closeable
+33 htsjdk.samtools.reference.ReferenceSequenceFileFactory java.lang.Object
+33 htsjdk.samtools.reference.ReferenceSequenceFileWalker java.lang.Object java.io.Closeable
+33 htsjdk.samtools.reference.SamLocusAndReferenceIterator$SAMLocusAndReference java.lang.Object
+33 htsjdk.samtools.reference.SamLocusAndReferenceIterator htsjdk.samtools.util.IterableOnceIterator
+33 htsjdk.samtools.seekablestream.ByteArraySeekableStream htsjdk.samtools.seekablestream.SeekableStream
+1537 htsjdk.samtools.seekablestream.ISeekableStreamFactory java.lang.Object
+33 htsjdk.samtools.seekablestream.ReadableSeekableStreamByteChannel java.lang.Object java.nio.channels.SeekableByteChannel
+32 htsjdk.samtools.seekablestream.SeekableBufferedStream$ExtBufferedInputStream java.io.BufferedInputStream
+33 htsjdk.samtools.seekablestream.SeekableBufferedStream htsjdk.samtools.seekablestream.SeekableStream
+33 htsjdk.samtools.seekablestream.SeekableFTPStream htsjdk.samtools.seekablestream.SeekableStream
+33 htsjdk.samtools.seekablestream.SeekableFTPStreamHelper java.lang.Object
+33 htsjdk.samtools.seekablestream.SeekableFileStream htsjdk.samtools.seekablestream.SeekableStream
+33 htsjdk.samtools.seekablestream.SeekableHTTPStream htsjdk.samtools.seekablestream.SeekableStream
+33 htsjdk.samtools.seekablestream.SeekableMemoryStream htsjdk.samtools.seekablestream.SeekableStream
+33 htsjdk.samtools.seekablestream.SeekablePathStream htsjdk.samtools.seekablestream.SeekableStream
+1057 htsjdk.samtools.seekablestream.SeekableStream java.io.InputStream
+32 htsjdk.samtools.seekablestream.SeekableStreamFactory$DefaultSeekableStreamFactory java.lang.Object htsjdk.samtools.seekablestream.ISeekableStreamFactory
+33 htsjdk.samtools.seekablestream.SeekableStreamFactory java.lang.Object
+1537 htsjdk.samtools.seekablestream.UserPasswordInput java.lang.Object
+32 htsjdk.samtools.util.AbstractAsyncWriter$WriterRunnable java.lang.Object java.lang.Runnable
+1057 htsjdk.samtools.util.AbstractAsyncWriter java.lang.Object java.io.Closeable
+1057 htsjdk.samtools.util.AbstractIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.AbstractLocusInfo java.lang.Object htsjdk.samtools.util.Locus htsjdk.samtools.util.Locatable
+1057 htsjdk.samtools.util.AbstractLocusIterator java.lang.Object java.lang.Iterable htsjdk.samtools.util.CloseableIterator
+1057 htsjdk.samtools.util.AbstractProgressLogger java.lang.Object htsjdk.samtools.util.ProgressLoggerInterface
+16433 htsjdk.samtools.util.AbstractRecordAndOffset$AlignmentType java.lang.Enum
+33 htsjdk.samtools.util.AbstractRecordAndOffset java.lang.Object
+33 htsjdk.samtools.util.AsciiWriter java.io.Writer
+32 htsjdk.samtools.util.AsyncBlockCompressedInputStream$1 java.lang.Object java.util.concurrent.ThreadFactory
+32 htsjdk.samtools.util.AsyncBlockCompressedInputStream$AsyncBlockCompressedInputStreamRunnable java.lang.Object java.lang.Runnable
+33 htsjdk.samtools.util.AsyncBlockCompressedInputStream htsjdk.samtools.util.BlockCompressedInputStream
+32 htsjdk.samtools.util.AsyncBufferedIterator$1 java.lang.Object java.lang.Runnable
+32 htsjdk.samtools.util.AsyncBufferedIterator$IteratorBuffer java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.AsyncBufferedIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.util.BinaryCodec java.lang.Object java.io.Closeable
+33 htsjdk.samtools.util.BlockCompressedFilePointerUtil java.lang.Object
+33 htsjdk.samtools.util.BlockCompressedInputStream$DecompressedBlock java.lang.Object
+16433 htsjdk.samtools.util.BlockCompressedInputStream$FileTermination java.lang.Enum
+33 htsjdk.samtools.util.BlockCompressedInputStream java.io.InputStream htsjdk.samtools.util.LocationAware
+33 htsjdk.samtools.util.BlockCompressedOutputStream java.io.OutputStream htsjdk.samtools.util.LocationAware
+33 htsjdk.samtools.util.BlockCompressedStreamConstants java.lang.Object
+33 htsjdk.samtools.util.BlockGunzipper java.lang.Object
+32 htsjdk.samtools.util.BufferedLineReader$StringBackedInputStream java.io.InputStream
+33 htsjdk.samtools.util.BufferedLineReader java.io.LineNumberReader htsjdk.samtools.util.LineReader
+33 htsjdk.samtools.util.CigarUtil java.lang.Object
+1537 htsjdk.samtools.util.CloseableIterator java.lang.Object java.util.Iterator java.io.Closeable
+33 htsjdk.samtools.util.CloserUtil java.lang.Object
+33 htsjdk.samtools.util.CodeUtil java.lang.Object
+1537 htsjdk.samtools.util.CollectionUtil$DefaultingMap$Factory java.lang.Object
+33 htsjdk.samtools.util.CollectionUtil$DefaultingMap java.util.HashMap
+33 htsjdk.samtools.util.CollectionUtil$MultiMap java.util.HashMap
+1057 htsjdk.samtools.util.CollectionUtil$Partitioner java.lang.Object
+33 htsjdk.samtools.util.CollectionUtil java.lang.Object
+33 htsjdk.samtools.util.ComparableTuple htsjdk.samtools.util.Tuple java.lang.Comparable
+33 htsjdk.samtools.util.CoordMath java.lang.Object
+33 htsjdk.samtools.util.CoordSpanInputSteam java.io.InputStream
+33 htsjdk.samtools.util.CustomGzipOutputStream java.util.zip.GZIPOutputStream
+33 htsjdk.samtools.util.DateParser$InvalidDateException htsjdk.samtools.SAMException
+33 htsjdk.samtools.util.DateParser java.lang.Object
+33 htsjdk.samtools.util.DelegatingIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.util.DiskBackedQueue java.lang.Object java.util.Queue
+33 htsjdk.samtools.util.EdgeReadIterator htsjdk.samtools.util.AbstractLocusIterator
+32 htsjdk.samtools.util.EdgingRecordAndOffset$EndEdgingRecordAndOffset htsjdk.samtools.util.EdgingRecordAndOffset
+32 htsjdk.samtools.util.EdgingRecordAndOffset$StartEdgingRecordAndOffset htsjdk.samtools.util.EdgingRecordAndOffset
+16433 htsjdk.samtools.util.EdgingRecordAndOffset$Type java.lang.Enum
+1057 htsjdk.samtools.util.EdgingRecordAndOffset htsjdk.samtools.util.AbstractRecordAndOffset
+33 htsjdk.samtools.util.FastLineReader java.lang.Object java.io.Closeable
+16433 htsjdk.samtools.util.FastqQualityFormat java.lang.Enum
+32 htsjdk.samtools.util.FileAppendStreamLRUCache$Functor java.lang.Object htsjdk.samtools.util.ResourceLimitedMapFunctor
+33 htsjdk.samtools.util.FileAppendStreamLRUCache htsjdk.samtools.util.ResourceLimitedMap
+49 htsjdk.samtools.util.FileExtensions java.lang.Object
+33 htsjdk.samtools.util.FormatUtil java.lang.Object
+49 htsjdk.samtools.util.GZIIndex$GZIIndexer java.lang.Object java.io.Closeable
+49 htsjdk.samtools.util.GZIIndex$IndexEntry java.lang.Object
+49 htsjdk.samtools.util.GZIIndex java.lang.Object
+16433 htsjdk.samtools.util.GzipCodec$Format java.lang.Enum
+33 htsjdk.samtools.util.GzipCodec java.lang.Object
+33 htsjdk.samtools.util.Histogram$Bin java.lang.Object java.io.Serializable
+49 htsjdk.samtools.util.Histogram java.lang.Object java.io.Serializable
+33 htsjdk.samtools.util.HttpUtils java.lang.Object
+32 htsjdk.samtools.util.IOUtil$1 java.lang.Object java.io.FilenameFilter
+32 htsjdk.samtools.util.IOUtil$2 htsjdk.samtools.util.IterableOnceIterator
+32 htsjdk.samtools.util.IOUtil$3 java.nio.file.SimpleFileVisitor
+33 htsjdk.samtools.util.IOUtil java.lang.Object
+33 htsjdk.samtools.util.Interval java.lang.Object java.lang.Comparable java.lang.Cloneable htsjdk.tribble.NamedFeature
+33 htsjdk.samtools.util.IntervalCodec java.lang.Object htsjdk.samtools.util.SortingCollection$Codec
+33 htsjdk.samtools.util.IntervalCoordinateComparator java.lang.Object java.util.Comparator java.io.Serializable
+33 htsjdk.samtools.util.IntervalList$IntervalMergerIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.IntervalList java.lang.Object java.lang.Iterable
+33 htsjdk.samtools.util.IntervalListReferenceSequenceMask java.lang.Object htsjdk.samtools.util.ReferenceSequenceMask
+33 htsjdk.samtools.util.IntervalListWriter java.lang.Object java.io.Closeable
+33 htsjdk.samtools.util.IntervalTree$FwdIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.IntervalTree$Node java.lang.Object
+33 htsjdk.samtools.util.IntervalTree$OverlapIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.IntervalTree$RevIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.IntervalTree$ValuesIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.IntervalTree java.lang.Object java.lang.Iterable
+32 htsjdk.samtools.util.IntervalTreeMap$EntryIterator java.lang.Object java.util.Iterator
+32 htsjdk.samtools.util.IntervalTreeMap$EntrySet java.util.AbstractSet
+32 htsjdk.samtools.util.IntervalTreeMap$MapEntry java.lang.Object java.util.Map$Entry
+33 htsjdk.samtools.util.IntervalTreeMap java.util.AbstractMap
+33 htsjdk.samtools.util.IntervalUtil$IntervalCombiner java.lang.Object
+33 htsjdk.samtools.util.IntervalUtil java.lang.Object
+32 htsjdk.samtools.util.Iso8601Date$1 java.lang.ThreadLocal
+33 htsjdk.samtools.util.Iso8601Date java.util.Date
+33 htsjdk.samtools.util.IterableAdapter java.lang.Object java.lang.Iterable
+1057 htsjdk.samtools.util.IterableOnceIterator java.lang.Object java.lang.Iterable java.util.Iterator java.io.Closeable
+33 htsjdk.samtools.util.Iterables java.lang.Object
+1537 htsjdk.samtools.util.Lazy$LazyInitializer java.lang.Object java.util.function.Supplier
+33 htsjdk.samtools.util.Lazy java.lang.Object
+1537 htsjdk.samtools.util.LineReader java.lang.Object java.io.Closeable
+33 htsjdk.samtools.util.ListMap java.util.HashMap
+1537 htsjdk.samtools.util.Locatable java.lang.Object
+1537 htsjdk.samtools.util.LocationAware java.lang.Object
+1537 htsjdk.samtools.util.Locus java.lang.Object
+33 htsjdk.samtools.util.LocusComparator java.lang.Object java.util.Comparator java.io.Serializable
+33 htsjdk.samtools.util.LocusImpl java.lang.Object htsjdk.samtools.util.Locus
+16433 htsjdk.samtools.util.Log$LogLevel java.lang.Enum
+49 htsjdk.samtools.util.Log java.lang.Object
+33 htsjdk.samtools.util.Md5CalculatingInputStream java.io.InputStream
+33 htsjdk.samtools.util.Md5CalculatingOutputStream java.io.OutputStream
+32 htsjdk.samtools.util.MergingIterator$ComparableIterator htsjdk.samtools.util.PeekableIterator java.lang.Comparable
+33 htsjdk.samtools.util.MergingIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+49 htsjdk.samtools.util.Murmur3 java.lang.Object java.io.Serializable
+33 htsjdk.samtools.util.OverlapDetector java.lang.Object
+33 htsjdk.samtools.util.PeekIterator java.lang.Object java.util.Iterator
+33 htsjdk.samtools.util.PeekableIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+49 htsjdk.samtools.util.PositionalOutputStream java.io.OutputStream htsjdk.samtools.util.LocationAware
+32 htsjdk.samtools.util.ProcessExecutor$1 java.lang.Object java.util.concurrent.ThreadFactory
+33 htsjdk.samtools.util.ProcessExecutor$ExitStatusAndOutput java.lang.Object
+32 htsjdk.samtools.util.ProcessExecutor$LogErrorProcessOutputReader htsjdk.samtools.util.ProcessExecutor$ProcessOutputReader
+32 htsjdk.samtools.util.ProcessExecutor$LogInfoProcessOutputReader htsjdk.samtools.util.ProcessExecutor$ProcessOutputReader
+1056 htsjdk.samtools.util.ProcessExecutor$ProcessOutputReader java.lang.Object java.lang.Runnable
+32 htsjdk.samtools.util.ProcessExecutor$StringBuilderProcessOutputReader htsjdk.samtools.util.ProcessExecutor$ProcessOutputReader
+33 htsjdk.samtools.util.ProcessExecutor java.lang.Object
+33 htsjdk.samtools.util.ProgressLogger htsjdk.samtools.util.AbstractProgressLogger
+1537 htsjdk.samtools.util.ProgressLoggerInterface java.lang.Object
+32 htsjdk.samtools.util.QualityEncodingDetector$1 java.lang.Object java.util.Iterator
+4128 htsjdk.samtools.util.QualityEncodingDetector$2 java.lang.Object
+16433 htsjdk.samtools.util.QualityEncodingDetector$FileContext java.lang.Enum
+32 htsjdk.samtools.util.QualityEncodingDetector$QualityRecordAggregator java.lang.Object
+16432 htsjdk.samtools.util.QualityEncodingDetector$QualityScheme java.lang.Enum
+32 htsjdk.samtools.util.QualityEncodingDetector$Range java.lang.Object
+33 htsjdk.samtools.util.QualityEncodingDetector java.lang.Object
+49 htsjdk.samtools.util.QualityUtil java.lang.Object
+1537 htsjdk.samtools.util.ReferenceSequenceMask java.lang.Object
+33 htsjdk.samtools.util.RelativeIso8601Date htsjdk.samtools.util.Iso8601Date
+32 htsjdk.samtools.util.ResourceLimitedMap$1 java.util.LinkedHashMap
+33 htsjdk.samtools.util.ResourceLimitedMap java.lang.Object
+1537 htsjdk.samtools.util.ResourceLimitedMapFunctor java.lang.Object
+33 htsjdk.samtools.util.RuntimeEOFException htsjdk.samtools.SAMException
+33 htsjdk.samtools.util.RuntimeIOException htsjdk.samtools.SAMException
+33 htsjdk.samtools.util.RuntimeScriptException java.lang.RuntimeException
+32 htsjdk.samtools.util.SAMRecordPrefetchingIterator$Either java.lang.Object
+33 htsjdk.samtools.util.SAMRecordPrefetchingIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+49 htsjdk.samtools.util.SamConstants java.lang.Object
+49 htsjdk.samtools.util.SamLocusIterator$LocusInfo htsjdk.samtools.util.AbstractLocusInfo
+33 htsjdk.samtools.util.SamLocusIterator$RecordAndOffset htsjdk.samtools.util.AbstractRecordAndOffset
+33 htsjdk.samtools.util.SamLocusIterator htsjdk.samtools.util.AbstractLocusIterator
+32 htsjdk.samtools.util.SamRecordIntervalIteratorFactory$StopAfterFilteringIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+33 htsjdk.samtools.util.SamRecordIntervalIteratorFactory java.lang.Object
+32 htsjdk.samtools.util.SamRecordTrackingBuffer$BufferBlock java.lang.Object
+33 htsjdk.samtools.util.SamRecordTrackingBuffer java.lang.Object
+1057 htsjdk.samtools.util.SamRecordWithOrdinal java.lang.Object
+33 htsjdk.samtools.util.SequenceUtil$SequenceListsDifferException htsjdk.samtools.SAMException
+33 htsjdk.samtools.util.SequenceUtil java.lang.Object
+1536 htsjdk.samtools.util.SnappyLoader$IOFunction java.lang.Object
+33 htsjdk.samtools.util.SnappyLoader java.lang.Object
+32 htsjdk.samtools.util.SnappyLoaderInternal java.lang.Object
+33 htsjdk.samtools.util.SolexaQualityConverter java.lang.Object
+1537 htsjdk.samtools.util.SortingCollection$Codec java.lang.Object java.lang.Cloneable
+32 htsjdk.samtools.util.SortingCollection$FileRecordIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.util.SortingCollection$InMemoryIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.util.SortingCollection$MergingIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.samtools.util.SortingCollection$PeekFileRecordIterator htsjdk.samtools.util.PeekIterator
+32 htsjdk.samtools.util.SortingCollection$PeekFileRecordIteratorComparator java.lang.Object java.util.Comparator
+33 htsjdk.samtools.util.SortingCollection java.lang.Object java.lang.Iterable
+32 htsjdk.samtools.util.SortingLongCollection$FileValueIterator java.lang.Object
+32 htsjdk.samtools.util.SortingLongCollection$PeekFileValueIterator java.lang.Object
+32 htsjdk.samtools.util.SortingLongCollection$PeekFileValueIteratorComparator java.lang.Object java.util.Comparator java.io.Serializable
+33 htsjdk.samtools.util.SortingLongCollection java.lang.Object
+33 htsjdk.samtools.util.StopWatch java.lang.Object
+33 htsjdk.samtools.util.StringLineReader htsjdk.samtools.util.BufferedLineReader
+33 htsjdk.samtools.util.StringUtil java.lang.Object
+33 htsjdk.samtools.util.TempStreamFactory java.lang.Object
+33 htsjdk.samtools.util.TerminatorlessBlockCompressedOutputStream htsjdk.samtools.util.BlockCompressedOutputStream
+33 htsjdk.samtools.util.TestUtil java.lang.Object
+33 htsjdk.samtools.util.TrimmingUtil java.lang.Object
+33 htsjdk.samtools.util.Tuple java.lang.Object
+33 htsjdk.samtools.util.WholeGenomeReferenceSequenceMask java.lang.Object htsjdk.samtools.util.ReferenceSequenceMask
+32 htsjdk.samtools.util.ftp.FTPClient$SocketInputStream java.io.FilterInputStream
+33 htsjdk.samtools.util.ftp.FTPClient java.lang.Object
+33 htsjdk.samtools.util.ftp.FTPReply java.lang.Object
+33 htsjdk.samtools.util.ftp.FTPStream java.io.FilterInputStream
+33 htsjdk.samtools.util.ftp.FTPUtils java.lang.Object
+16433 htsjdk.samtools.util.htsget.HtsgetClass java.lang.Enum
+33 htsjdk.samtools.util.htsget.HtsgetErrorResponse java.lang.Object
+16433 htsjdk.samtools.util.htsget.HtsgetFormat java.lang.Enum
+33 htsjdk.samtools.util.htsget.HtsgetMalformedResponseException java.lang.RuntimeException
+33 htsjdk.samtools.util.htsget.HtsgetPOSTRequest htsjdk.samtools.util.htsget.HtsgetRequest
+33 htsjdk.samtools.util.htsget.HtsgetRequest java.lang.Object
+16433 htsjdk.samtools.util.htsget.HtsgetRequestField java.lang.Enum
+32 htsjdk.samtools.util.htsget.HtsgetResponse$1 java.lang.Object java.util.Enumeration
+33 htsjdk.samtools.util.htsget.HtsgetResponse$Block java.lang.Object
+33 htsjdk.samtools.util.htsget.HtsgetResponse java.lang.Object
+33 htsjdk.samtools.util.nio.DeleteOnExitPathHook java.lang.Object
+33 htsjdk.samtools.util.zip.DeflaterFactory java.lang.Object
+33 htsjdk.samtools.util.zip.InflaterFactory java.lang.Object
+32 htsjdk.samtools.util.zip.LibdeflateDeflater java.util.zip.Deflater
+32 htsjdk.samtools.util.zip.LibdeflateInflater java.util.zip.Inflater
+1057 htsjdk.tribble.AbstractFeatureCodec java.lang.Object htsjdk.tribble.FeatureCodec
+33 htsjdk.tribble.AbstractFeatureReader$ComponentMethods java.lang.Object
+32 htsjdk.tribble.AbstractFeatureReader$EmptyIterator java.lang.Object htsjdk.tribble.CloseableTribbleIterator
+1057 htsjdk.tribble.AbstractFeatureReader java.lang.Object htsjdk.tribble.FeatureReader
+1057 htsjdk.tribble.AsciiFeatureCodec htsjdk.tribble.AbstractFeatureCodec
+1057 htsjdk.tribble.BinaryFeatureCodec java.lang.Object htsjdk.tribble.FeatureCodec
+1537 htsjdk.tribble.CloseableTribbleIterator java.lang.Object htsjdk.samtools.util.CloseableIterator java.lang.Iterable
+1537 htsjdk.tribble.Feature java.lang.Object htsjdk.samtools.util.Locatable
+1537 htsjdk.tribble.FeatureCodec java.lang.Object
+33 htsjdk.tribble.FeatureCodecHeader java.lang.Object
+1537 htsjdk.tribble.FeatureReader java.lang.Object java.io.Closeable
+32 htsjdk.tribble.IntervalList.IntervalListCodec$1 java.lang.Object htsjdk.samtools.util.LineReader
+33 htsjdk.tribble.IntervalList.IntervalListCodec htsjdk.tribble.AsciiFeatureCodec
+33 htsjdk.tribble.MutableFeature java.lang.Object htsjdk.tribble.Feature
+1537 htsjdk.tribble.NameAwareCodec java.lang.Object
+1537 htsjdk.tribble.NamedFeature java.lang.Object htsjdk.tribble.Feature
+33 htsjdk.tribble.SimpleFeature java.lang.Object htsjdk.tribble.Feature
+32 htsjdk.tribble.TabixFeatureReader$FeatureIterator java.lang.Object htsjdk.tribble.CloseableTribbleIterator
+33 htsjdk.tribble.TabixFeatureReader htsjdk.tribble.AbstractFeatureReader
+33 htsjdk.tribble.Tribble java.lang.Object
+33 htsjdk.tribble.TribbleException$CorruptedIndexFile htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$FeatureFileDoesntExist htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$InternalCodecException htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$InvalidDecodeLine htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$InvalidHeader htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$MalformedFeatureFile htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$TabixReaderFailure htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$UnableToCreateCorrectIndexType htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException$UnableToReadIndexFile htsjdk.tribble.TribbleException
+33 htsjdk.tribble.TribbleException java.lang.RuntimeException
+32 htsjdk.tribble.TribbleIndexedFeatureReader$BlockStreamWrapper java.io.InputStream
+32 htsjdk.tribble.TribbleIndexedFeatureReader$QueryIterator java.lang.Object htsjdk.tribble.CloseableTribbleIterator
+32 htsjdk.tribble.TribbleIndexedFeatureReader$WFIterator java.lang.Object htsjdk.tribble.CloseableTribbleIterator
+33 htsjdk.tribble.TribbleIndexedFeatureReader htsjdk.tribble.AbstractFeatureReader
+16433 htsjdk.tribble.annotation.Strand java.lang.Enum
+16433 htsjdk.tribble.bed.BEDCodec$StartOffset java.lang.Enum
+33 htsjdk.tribble.bed.BEDCodec htsjdk.tribble.AsciiFeatureCodec
+1537 htsjdk.tribble.bed.BEDFeature java.lang.Object htsjdk.tribble.NamedFeature
+33 htsjdk.tribble.bed.FullBEDFeature$Exon java.lang.Object
+33 htsjdk.tribble.bed.FullBEDFeature$Exon2 java.lang.Object
+33 htsjdk.tribble.bed.FullBEDFeature htsjdk.tribble.bed.SimpleBEDFeature htsjdk.tribble.bed.BEDFeature
+33 htsjdk.tribble.bed.SimpleBEDFeature java.lang.Object htsjdk.tribble.bed.BEDFeature
+33 htsjdk.tribble.example.CountRecords java.lang.Object
+33 htsjdk.tribble.example.ExampleBinaryCodec htsjdk.tribble.BinaryFeatureCodec
+33 htsjdk.tribble.example.IndexToTable java.lang.Object
+33 htsjdk.tribble.example.IndicesAreEqual java.lang.Object
+33 htsjdk.tribble.example.ProfileIndexReading java.lang.Object
+33 htsjdk.tribble.exception.CodecLineParsingException java.lang.RuntimeException
+33 htsjdk.tribble.exception.UnsortedFileException java.lang.RuntimeException
+33 htsjdk.tribble.gff.Gff3BaseData java.lang.Object htsjdk.samtools.util.Locatable
+4128 htsjdk.tribble.gff.Gff3Codec$1 java.lang.Object
+16433 htsjdk.tribble.gff.Gff3Codec$DecodeDepth java.lang.Enum
+16432 htsjdk.tribble.gff.Gff3Codec$Gff3Directive$1 htsjdk.tribble.gff.Gff3Codec$Gff3Directive
+16432 htsjdk.tribble.gff.Gff3Codec$Gff3Directive$2 htsjdk.tribble.gff.Gff3Codec$Gff3Directive
+16432 htsjdk.tribble.gff.Gff3Codec$Gff3Directive$3 htsjdk.tribble.gff.Gff3Codec$Gff3Directive
+16432 htsjdk.tribble.gff.Gff3Codec$Gff3Directive$4 htsjdk.tribble.gff.Gff3Codec$Gff3Directive
+17441 htsjdk.tribble.gff.Gff3Codec$Gff3Directive java.lang.Enum
+33 htsjdk.tribble.gff.Gff3Codec htsjdk.tribble.AbstractFeatureCodec
+33 htsjdk.tribble.gff.Gff3Constants java.lang.Object
+1537 htsjdk.tribble.gff.Gff3Feature java.lang.Object htsjdk.tribble.Feature
+32 htsjdk.tribble.gff.Gff3FeatureImpl$Gff3Graph java.lang.Object
+33 htsjdk.tribble.gff.Gff3FeatureImpl java.lang.Object htsjdk.tribble.gff.Gff3Feature
+33 htsjdk.tribble.gff.Gff3Writer java.lang.Object java.io.Closeable
+33 htsjdk.tribble.gff.SequenceRegion java.lang.Object htsjdk.samtools.util.Locatable
+33 htsjdk.tribble.index.AbstractIndex$BlockStats java.lang.Object
+16433 htsjdk.tribble.index.AbstractIndex$IndexType java.lang.Enum
+1057 htsjdk.tribble.index.AbstractIndex java.lang.Object htsjdk.tribble.index.MutableIndex
+33 htsjdk.tribble.index.Block java.lang.Object
+1537 htsjdk.tribble.index.ChrIndex java.lang.Object
+33 htsjdk.tribble.index.DynamicIndexCreator htsjdk.tribble.index.TribbleIndexCreator
+1537 htsjdk.tribble.index.Index java.lang.Object
+1537 htsjdk.tribble.index.IndexCreator java.lang.Object
+4128 htsjdk.tribble.index.IndexFactory$1 java.lang.Object
+32 htsjdk.tribble.index.IndexFactory$FeatureIterator java.lang.Object htsjdk.tribble.CloseableTribbleIterator
+16433 htsjdk.tribble.index.IndexFactory$IndexBalanceApproach java.lang.Enum
+1536 htsjdk.tribble.index.IndexFactory$IndexType$IndexFromStreamFunction java.lang.Object
+16433 htsjdk.tribble.index.IndexFactory$IndexType java.lang.Enum
+33 htsjdk.tribble.index.IndexFactory java.lang.Object
+1537 htsjdk.tribble.index.MutableIndex java.lang.Object htsjdk.tribble.index.Index
+1057 htsjdk.tribble.index.TribbleIndexCreator java.lang.Object htsjdk.tribble.index.IndexCreator
+33 htsjdk.tribble.index.interval.Interval java.lang.Object java.lang.Comparable
+33 htsjdk.tribble.index.interval.IntervalIndexCreator htsjdk.tribble.index.TribbleIndexCreator
+32 htsjdk.tribble.index.interval.IntervalTree$Node java.lang.Object
+33 htsjdk.tribble.index.interval.IntervalTree java.lang.Object
+32 htsjdk.tribble.index.interval.IntervalTreeIndex$ChrIndex$1 java.lang.Object java.util.Comparator
+33 htsjdk.tribble.index.interval.IntervalTreeIndex$ChrIndex java.lang.Object htsjdk.tribble.index.ChrIndex
+33 htsjdk.tribble.index.interval.IntervalTreeIndex htsjdk.tribble.index.AbstractIndex
+32 htsjdk.tribble.index.interval.MutableInterval java.lang.Object
+33 htsjdk.tribble.index.linear.LinearIndex$ChrIndex java.lang.Object htsjdk.tribble.index.ChrIndex
+33 htsjdk.tribble.index.linear.LinearIndex htsjdk.tribble.index.AbstractIndex
+33 htsjdk.tribble.index.linear.LinearIndexCreator htsjdk.tribble.index.TribbleIndexCreator
+32 htsjdk.tribble.index.tabix.AllRefsTabixIndexCreator$TabixFeature java.lang.Object htsjdk.samtools.BinningIndexBuilder$FeatureToBeIndexed java.lang.Comparable
+33 htsjdk.tribble.index.tabix.AllRefsTabixIndexCreator java.lang.Object htsjdk.tribble.index.IndexCreator
+32 htsjdk.tribble.index.tabix.StreamBasedTabixIndexCreator$StreamBasedTabixIndex htsjdk.tribble.index.tabix.TabixIndex
+33 htsjdk.tribble.index.tabix.StreamBasedTabixIndexCreator htsjdk.tribble.index.tabix.AllRefsTabixIndexCreator
+33 htsjdk.tribble.index.tabix.TabixFormat java.lang.Object java.lang.Cloneable
+33 htsjdk.tribble.index.tabix.TabixIndex java.lang.Object htsjdk.tribble.index.Index
+32 htsjdk.tribble.index.tabix.TabixIndexCreator$TabixFeature java.lang.Object htsjdk.samtools.BinningIndexBuilder$FeatureToBeIndexed java.lang.Comparable
+33 htsjdk.tribble.index.tabix.TabixIndexCreator java.lang.Object htsjdk.tribble.index.IndexCreator
+33 htsjdk.tribble.index.tabix.TabixIndexMerger htsjdk.samtools.IndexMerger
+33 htsjdk.tribble.readers.AsciiLineReader java.lang.Object htsjdk.tribble.readers.LineReader htsjdk.samtools.util.LocationAware
+32 htsjdk.tribble.readers.AsciiLineReaderIterator$TupleIterator htsjdk.samtools.util.AbstractIterator htsjdk.samtools.util.LocationAware
+33 htsjdk.tribble.readers.AsciiLineReaderIterator java.lang.Object htsjdk.samtools.util.LocationAware htsjdk.tribble.readers.LineIterator java.io.Closeable
+32 htsjdk.tribble.readers.BlockCompressedAsciiLineReader htsjdk.tribble.readers.AsciiLineReader
+1537 htsjdk.tribble.readers.LineIterator java.lang.Object java.util.Iterator
+33 htsjdk.tribble.readers.LineIteratorImpl htsjdk.samtools.util.AbstractIterator htsjdk.tribble.readers.LineIterator java.io.Closeable
+1537 htsjdk.tribble.readers.LineReader java.lang.Object java.io.Closeable
+33 htsjdk.tribble.readers.LongLineBufferedReader java.io.Reader
+1537 htsjdk.tribble.readers.Positional java.lang.Object htsjdk.samtools.util.LocationAware
+49 htsjdk.tribble.readers.PositionalBufferedStream java.io.InputStream htsjdk.tribble.readers.Positional
+49 htsjdk.tribble.readers.SynchronousLineReader java.lang.Object htsjdk.tribble.readers.LineReader
+33 htsjdk.tribble.readers.TabixIteratorLineReader java.lang.Object htsjdk.tribble.readers.LineReader
+32 htsjdk.tribble.readers.TabixReader$1 java.lang.Object htsjdk.tribble.readers.TabixReader$Iterator
+1537 htsjdk.tribble.readers.TabixReader$Iterator java.lang.Object
+32 htsjdk.tribble.readers.TabixReader$IteratorImpl java.lang.Object htsjdk.tribble.readers.TabixReader$Iterator
+33 htsjdk.tribble.readers.TabixReader$TIndex java.lang.Object
+32 htsjdk.tribble.readers.TabixReader$TIntv java.lang.Object
+33 htsjdk.tribble.readers.TabixReader$TPair64 java.lang.Object java.lang.Comparable
+33 htsjdk.tribble.readers.TabixReader java.lang.Object java.lang.AutoCloseable
+33 htsjdk.tribble.util.FTPHelper java.lang.Object htsjdk.tribble.util.URLHelper
+32 htsjdk.tribble.util.HTTPHelper$WrapperInputStream java.io.FilterInputStream
+33 htsjdk.tribble.util.HTTPHelper java.lang.Object htsjdk.tribble.util.URLHelper
+33 htsjdk.tribble.util.LittleEndianInputStream java.io.FilterInputStream
+49 htsjdk.tribble.util.LittleEndianOutputStream java.io.FilterOutputStream
+33 htsjdk.tribble.util.MathUtils$RunningStat java.lang.Object
+33 htsjdk.tribble.util.MathUtils java.lang.Object
+33 htsjdk.tribble.util.ParsingUtils java.lang.Object
+33 htsjdk.tribble.util.RemoteURLHelper java.lang.Object htsjdk.tribble.util.URLHelper
+33 htsjdk.tribble.util.TabixUtils$TIndex java.lang.Object
+33 htsjdk.tribble.util.TabixUtils$TIntv java.lang.Object
+33 htsjdk.tribble.util.TabixUtils$TPair64 java.lang.Object java.lang.Comparable
+33 htsjdk.tribble.util.TabixUtils java.lang.Object
+1537 htsjdk.tribble.util.URLHelper java.lang.Object
+1537 htsjdk.tribble.util.URLHelperFactory java.lang.Object
+49 htsjdk.tribble.util.popgen.HardyWeinbergCalculation java.lang.Object
+33 htsjdk.utils.ClassFinder java.lang.Object
+33 htsjdk.utils.ValidationUtils java.lang.Object
+33 htsjdk.variant.bcf2.BCF2Codec$LazyData java.lang.Object
+49 htsjdk.variant.bcf2.BCF2Codec$SitesInfoForDecoding java.lang.Object
+33 htsjdk.variant.bcf2.BCF2Codec htsjdk.tribble.BinaryFeatureCodec
+4128 htsjdk.variant.bcf2.BCF2Decoder$1 java.lang.Object
+49 htsjdk.variant.bcf2.BCF2Decoder java.lang.Object
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$ADDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$DPDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+1537 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder java.lang.Object
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$FTDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$GQDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$GTDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$GenericDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+32 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$PLDecoder java.lang.Object htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders$Decoder
+33 htsjdk.variant.bcf2.BCF2GenotypeFieldDecoders java.lang.Object
+33 htsjdk.variant.bcf2.BCF2LazyGenotypesDecoder java.lang.Object htsjdk.variant.variantcontext.LazyGenotypesContext$LazyParser
+16432 htsjdk.variant.bcf2.BCF2Type$1 htsjdk.variant.bcf2.BCF2Type
+16432 htsjdk.variant.bcf2.BCF2Type$2 htsjdk.variant.bcf2.BCF2Type
+16432 htsjdk.variant.bcf2.BCF2Type$3 htsjdk.variant.bcf2.BCF2Type
+16432 htsjdk.variant.bcf2.BCF2Type$4 htsjdk.variant.bcf2.BCF2Type
+16432 htsjdk.variant.bcf2.BCF2Type$5 htsjdk.variant.bcf2.BCF2Type
+16432 htsjdk.variant.bcf2.BCF2Type$6 htsjdk.variant.bcf2.BCF2Type
+16417 htsjdk.variant.bcf2.BCF2Type java.lang.Enum
+4128 htsjdk.variant.bcf2.BCF2Utils$1 java.lang.Object
+49 htsjdk.variant.bcf2.BCF2Utils java.lang.Object
+49 htsjdk.variant.bcf2.BCFVersion java.lang.Object
+49 htsjdk.variant.example.PrintVariantsExample java.lang.Object
+33 htsjdk.variant.utils.BinomialCoefficientUtil java.lang.Object
+33 htsjdk.variant.utils.GeneralUtils java.lang.Object
+16432 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE$1 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE
+16432 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE$2 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE
+16432 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE$3 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE
+16432 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE$4 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE
+16432 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE$5 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE
+16432 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE$6 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE
+17440 htsjdk.variant.utils.SAMSequenceDictionaryExtractor$TYPE java.lang.Enum
+33 htsjdk.variant.utils.SAMSequenceDictionaryExtractor java.lang.Object
+49 htsjdk.variant.utils.VCFHeaderReader java.lang.Object
+1537 htsjdk.variant.variantcontext.Allele java.lang.Object java.lang.Comparable java.io.Serializable
+49 htsjdk.variant.variantcontext.CommonInfo java.lang.Object java.io.Serializable
+49 htsjdk.variant.variantcontext.FastGenotype htsjdk.variant.variantcontext.Genotype
+1057 htsjdk.variant.variantcontext.Genotype java.lang.Object java.lang.Comparable java.io.Serializable
+49 htsjdk.variant.variantcontext.GenotypeBuilder java.lang.Object
+1536 htsjdk.variant.variantcontext.GenotypeJEXLContext$AttributeGetter java.lang.Object
+33 htsjdk.variant.variantcontext.GenotypeJEXLContext htsjdk.variant.variantcontext.VariantJEXLContext
+33 htsjdk.variant.variantcontext.GenotypeLikelihoods$GenotypeLikelihoodsAllelePair java.lang.Object
+32 htsjdk.variant.variantcontext.GenotypeLikelihoods$PLIndexAllelesList java.lang.Object
+49 htsjdk.variant.variantcontext.GenotypeLikelihoods java.lang.Object
+32 htsjdk.variant.variantcontext.GenotypeNumLikelihoodsCache$CacheKey java.lang.Object
+32 htsjdk.variant.variantcontext.GenotypeNumLikelihoodsCache java.lang.Object
+16433 htsjdk.variant.variantcontext.GenotypeType java.lang.Enum
+32 htsjdk.variant.variantcontext.GenotypesContext$1 java.lang.Object java.lang.Iterable
+48 htsjdk.variant.variantcontext.GenotypesContext$InOrderIterator java.lang.Object java.util.Iterator
+33 htsjdk.variant.variantcontext.GenotypesContext java.lang.Object java.util.List java.io.Serializable
+32 htsjdk.variant.variantcontext.JEXLMap java.lang.Object java.util.Map
+16433 htsjdk.variant.variantcontext.JexlMissingValueTreatment java.lang.Enum
+33 htsjdk.variant.variantcontext.LazyGenotypesContext$LazyData java.lang.Object
+1537 htsjdk.variant.variantcontext.LazyGenotypesContext$LazyParser java.lang.Object
+33 htsjdk.variant.variantcontext.LazyGenotypesContext htsjdk.variant.variantcontext.GenotypesContext
+33 htsjdk.variant.variantcontext.SimpleAllele java.lang.Object htsjdk.variant.variantcontext.Allele
+16433 htsjdk.variant.variantcontext.StructuralVariantType java.lang.Enum
+4128 htsjdk.variant.variantcontext.VariantContext$1 java.lang.Object
+16433 htsjdk.variant.variantcontext.VariantContext$Type java.lang.Enum
+16432 htsjdk.variant.variantcontext.VariantContext$Validation$1 htsjdk.variant.variantcontext.VariantContext$Validation
+16432 htsjdk.variant.variantcontext.VariantContext$Validation$2 htsjdk.variant.variantcontext.VariantContext$Validation
+16432 htsjdk.variant.variantcontext.VariantContext$Validation$3 htsjdk.variant.variantcontext.VariantContext$Validation
+17441 htsjdk.variant.variantcontext.VariantContext$Validation java.lang.Enum
+33 htsjdk.variant.variantcontext.VariantContext java.lang.Object htsjdk.beta.plugin.HtsRecord htsjdk.tribble.Feature java.io.Serializable
+33 htsjdk.variant.variantcontext.VariantContextBuilder java.lang.Object
+33 htsjdk.variant.variantcontext.VariantContextComparator java.lang.Object java.util.Comparator java.io.Serializable
+33 htsjdk.variant.variantcontext.VariantContextUtils$JexlVCMatchExp java.lang.Object
+33 htsjdk.variant.variantcontext.VariantContextUtils java.lang.Object
+1536 htsjdk.variant.variantcontext.VariantJEXLContext$AttributeGetter java.lang.Object
+32 htsjdk.variant.variantcontext.VariantJEXLContext java.lang.Object org.apache.commons.jexl2.JexlContext
+33 htsjdk.variant.variantcontext.filter.CompoundFilter java.util.ArrayList htsjdk.variant.variantcontext.filter.VariantContextFilter
+33 htsjdk.variant.variantcontext.filter.FilteringIterator htsjdk.variant.variantcontext.filter.FilteringVariantContextIterator
+33 htsjdk.variant.variantcontext.filter.FilteringVariantContextIterator java.lang.Object htsjdk.samtools.util.CloseableIterator java.lang.Iterable
+33 htsjdk.variant.variantcontext.filter.GenotypeQualityFilter java.lang.Object htsjdk.variant.variantcontext.filter.VariantContextFilter
+33 htsjdk.variant.variantcontext.filter.HeterozygosityFilter java.lang.Object htsjdk.variant.variantcontext.filter.VariantContextFilter
+33 htsjdk.variant.variantcontext.filter.JavascriptVariantFilter htsjdk.samtools.filter.AbstractJavascriptFilter htsjdk.variant.variantcontext.filter.VariantContextFilter
+33 htsjdk.variant.variantcontext.filter.PassingVariantFilter java.lang.Object htsjdk.variant.variantcontext.filter.VariantContextFilter
+33 htsjdk.variant.variantcontext.filter.SnpFilter java.lang.Object htsjdk.variant.variantcontext.filter.VariantContextFilter
+1537 htsjdk.variant.variantcontext.filter.VariantContextFilter java.lang.Object java.util.function.Predicate
+33 htsjdk.variant.variantcontext.writer.AsyncVariantContextWriter htsjdk.samtools.util.AbstractAsyncWriter htsjdk.variant.variantcontext.writer.VariantContextWriter
+4128 htsjdk.variant.variantcontext.writer.BCF2Encoder$1 java.lang.Object
+49 htsjdk.variant.variantcontext.writer.BCF2Encoder java.lang.Object
+33 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$AtomicInt htsjdk.variant.variantcontext.writer.BCF2FieldEncoder
+33 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$Flag htsjdk.variant.variantcontext.writer.BCF2FieldEncoder
+33 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$Float htsjdk.variant.variantcontext.writer.BCF2FieldEncoder
+33 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$GenericInts htsjdk.variant.variantcontext.writer.BCF2FieldEncoder
+33 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$IntArray htsjdk.variant.variantcontext.writer.BCF2FieldEncoder
+33 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$StringOrCharacter htsjdk.variant.variantcontext.writer.BCF2FieldEncoder
+1057 htsjdk.variant.variantcontext.writer.BCF2FieldEncoder java.lang.Object
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$FTGenotypesWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter$StaticallyTypeGenotypesWriter
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GTWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GenotypesWriter
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GenericSiteWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter$SiteWriter
+1057 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GenotypesWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$IGFGenotypesWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GenotypesWriter
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$IntegerTypeGenotypesWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GenotypesWriter
+1057 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$SiteWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriter$StaticallyTypeGenotypesWriter htsjdk.variant.variantcontext.writer.BCF2FieldWriter$GenotypesWriter
+1057 htsjdk.variant.variantcontext.writer.BCF2FieldWriter java.lang.Object
+4128 htsjdk.variant.variantcontext.writer.BCF2FieldWriterManager$1 java.lang.Object
+33 htsjdk.variant.variantcontext.writer.BCF2FieldWriterManager java.lang.Object
+32 htsjdk.variant.variantcontext.writer.BCF2Writer htsjdk.variant.variantcontext.writer.IndexingVariantContextWriter
+1056 htsjdk.variant.variantcontext.writer.IndexingVariantContextWriter java.lang.Object htsjdk.variant.variantcontext.writer.VariantContextWriter
+33 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$ADAccessor htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$Accessor
+1057 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$Accessor java.lang.Object
+1056 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$AtomicAccessor htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$Accessor
+33 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$DPAccessor htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$AtomicAccessor
+33 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$GQAccessor htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$AtomicAccessor
+33 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$PLAccessor htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors$Accessor
+33 htsjdk.variant.variantcontext.writer.IntGenotypeFieldAccessors java.lang.Object
+16433 htsjdk.variant.variantcontext.writer.Options java.lang.Enum
+33 htsjdk.variant.variantcontext.writer.SortingVariantContextWriter htsjdk.variant.variantcontext.writer.SortingVariantContextWriterBase
+32 htsjdk.variant.variantcontext.writer.SortingVariantContextWriterBase$VCFRecord java.lang.Object
+32 htsjdk.variant.variantcontext.writer.SortingVariantContextWriterBase$VariantContextComparator java.lang.Object java.util.Comparator java.io.Serializable
+1056 htsjdk.variant.variantcontext.writer.SortingVariantContextWriterBase java.lang.Object htsjdk.variant.variantcontext.writer.VariantContextWriter
+32 htsjdk.variant.variantcontext.writer.VCFWriter htsjdk.variant.variantcontext.writer.IndexingVariantContextWriter
+1537 htsjdk.variant.variantcontext.writer.VariantContextWriter java.lang.Object java.io.Closeable
+4128 htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder$1 java.lang.Object
+16433 htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder$OutputType java.lang.Enum
+33 htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder java.lang.Object
+32 htsjdk.variant.vcf.AbstractVCFCodec$LazyVCFGenotypesParser java.lang.Object htsjdk.variant.variantcontext.LazyGenotypesContext$LazyParser
+1057 htsjdk.variant.vcf.AbstractVCFCodec htsjdk.tribble.AsciiFeatureCodec htsjdk.tribble.NameAwareCodec
+33 htsjdk.variant.vcf.VCF3Codec htsjdk.variant.vcf.AbstractVCFCodec
+32 htsjdk.variant.vcf.VCF3Parser java.lang.Object htsjdk.variant.vcf.VCFLineParser
+32 htsjdk.variant.vcf.VCF4Parser java.lang.Object htsjdk.variant.vcf.VCFLineParser
+32 htsjdk.variant.vcf.VCFAltHeaderLine$1 java.util.ArrayList
+33 htsjdk.variant.vcf.VCFAltHeaderLine htsjdk.variant.vcf.VCFSimpleHeaderLine
+33 htsjdk.variant.vcf.VCFCodec htsjdk.variant.vcf.AbstractVCFCodec
+4128 htsjdk.variant.vcf.VCFCompoundHeaderLine$1 java.lang.Object
+16433 htsjdk.variant.vcf.VCFCompoundHeaderLine$SupportedHeaderLineType java.lang.Enum
+1057 htsjdk.variant.vcf.VCFCompoundHeaderLine htsjdk.variant.vcf.VCFHeaderLine htsjdk.variant.vcf.VCFIDHeaderLine
+49 htsjdk.variant.vcf.VCFConstants java.lang.Object
+32 htsjdk.variant.vcf.VCFContigHeaderLine$1 java.util.LinkedHashMap
+33 htsjdk.variant.vcf.VCFContigHeaderLine htsjdk.variant.vcf.VCFSimpleHeaderLine
+33 htsjdk.variant.vcf.VCFEncoder java.lang.Object
+33 htsjdk.variant.vcf.VCFFileReader java.lang.Object htsjdk.variant.vcf.VCFReader
+33 htsjdk.variant.vcf.VCFFilterHeaderLine htsjdk.variant.vcf.VCFSimpleHeaderLine
+33 htsjdk.variant.vcf.VCFFormatHeaderLine htsjdk.variant.vcf.VCFCompoundHeaderLine
+16433 htsjdk.variant.vcf.VCFHeader$HEADER_FIELDS java.lang.Enum
+33 htsjdk.variant.vcf.VCFHeader java.lang.Object htsjdk.beta.plugin.HtsHeader java.io.Serializable
+33 htsjdk.variant.vcf.VCFHeaderLine java.lang.Object java.lang.Comparable java.io.Serializable
+16433 htsjdk.variant.vcf.VCFHeaderLineCount java.lang.Enum
+33 htsjdk.variant.vcf.VCFHeaderLineTranslator java.lang.Object
+16433 htsjdk.variant.vcf.VCFHeaderLineType java.lang.Enum
+16433 htsjdk.variant.vcf.VCFHeaderVersion java.lang.Enum
+1537 htsjdk.variant.vcf.VCFIDHeaderLine java.lang.Object
+33 htsjdk.variant.vcf.VCFInfoHeaderLine htsjdk.variant.vcf.VCFCompoundHeaderLine
+1537 htsjdk.variant.vcf.VCFIterator java.lang.Object htsjdk.samtools.util.CloseableIterator
+32 htsjdk.variant.vcf.VCFIteratorBuilder$BCFInputStreamIterator htsjdk.samtools.util.AbstractIterator htsjdk.variant.vcf.VCFIterator
+32 htsjdk.variant.vcf.VCFIteratorBuilder$VCFReaderIterator htsjdk.samtools.util.AbstractIterator htsjdk.variant.vcf.VCFIterator
+33 htsjdk.variant.vcf.VCFIteratorBuilder java.lang.Object
+1536 htsjdk.variant.vcf.VCFLineParser java.lang.Object
+33 htsjdk.variant.vcf.VCFMetaHeaderLine htsjdk.variant.vcf.VCFSimpleHeaderLine
+33 htsjdk.variant.vcf.VCFPassThruTextTransformer java.lang.Object htsjdk.variant.vcf.VCFTextTransformer
+33 htsjdk.variant.vcf.VCFPedigreeHeaderLine htsjdk.variant.vcf.VCFSimpleHeaderLine
+33 htsjdk.variant.vcf.VCFPercentEncodedTextTransformer java.lang.Object htsjdk.variant.vcf.VCFTextTransformer
+1537 htsjdk.variant.vcf.VCFReader java.lang.Object java.io.Closeable java.lang.Iterable
+33 htsjdk.variant.vcf.VCFRecordCodec java.lang.Object htsjdk.samtools.util.SortingCollection$Codec
+33 htsjdk.variant.vcf.VCFSampleHeaderLine htsjdk.variant.vcf.VCFSimpleHeaderLine
+33 htsjdk.variant.vcf.VCFSimpleHeaderLine htsjdk.variant.vcf.VCFHeaderLine htsjdk.variant.vcf.VCFIDHeaderLine
+32 htsjdk.variant.vcf.VCFStandardHeaderLines$Standards java.lang.Object
+33 htsjdk.variant.vcf.VCFStandardHeaderLines java.lang.Object
+1537 htsjdk.variant.vcf.VCFTextTransformer java.lang.Object
+48 htsjdk.variant.vcf.VCFUtils$HeaderConflictWarner java.lang.Object
+33 htsjdk.variant.vcf.VCFUtils java.lang.Object";

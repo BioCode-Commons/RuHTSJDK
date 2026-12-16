@@ -1,4 +1,5 @@
-//! Local paths and UTF-8 text used by HTS plugins. Compressed output is BGZF.
+//! Local paths and provider-backed UTF-8 text used by HTS plugins.
+//! Compressed output is BGZF.
 //! Temporary paths share the native DeleteOnExitPathHook registry.
 #![allow(non_snake_case)]
 
@@ -32,6 +33,23 @@ impl IOUtils {
 
     pub fn toHtsPath(path: Option<&Path>) -> Result<Option<HtsPath>> {
         path.map(|path| {
+            // An HTTP filesystem Path is an external URI, not a filename
+            // relative to the local directory. Do not enable I/O on copy.
+            if let Some(raw) = path.to_str() {
+                if let Some((scheme, rest)) = raw.split_once("://") {
+                    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                        let uri = if rest
+                            .split_once('/')
+                            .is_some_and(|(_, tail)| tail.is_empty())
+                        {
+                            &raw[..raw.len() - 1]
+                        } else {
+                            raw
+                        };
+                        return Ok(HtsPath::withHttpPathProvider(uri)?);
+                    }
+                }
+            }
             let absolute = std::path::absolute(path)
                 .map_err(|e| Error::io("Could not resolve local path", e))?;
             let local = HtsPath::new(&absolute.to_string_lossy())?;
@@ -41,26 +59,20 @@ impl IOUtils {
     }
 
     pub fn getStringFromPath(path: &dyn IOPath) -> Result<String> {
-        IOPathUtils::getStringFromPath(path).map_err(|error| {
-            match error
-                .getCause()
-                .and_then(|cause| cause.downcast_ref::<io::Error>())
-            {
-                Some(io_error)
-                    if error.className() == "htsjdk.beta.exception.HtsjdkIOException" =>
-                {
-                    Self::failure(path, io::Error::new(io_error.kind(), io_error.to_string()))
-                }
-                _ => error,
-            }
-        })
+        IOPathUtils::read_text(path, "Failed to load reads bundle json from")
     }
 
     pub fn writeStringToPath(path: &dyn IOPath, contents: &str, gzipOutput: bool) -> Result<()> {
         let mut stream = BufWriter::new(path.getOutputStream()?);
         let result = if gzipOutput {
-            let file = path.toPath()?;
-            BlockCompressedOutputStream::new(stream, Some(file)).and_then(|mut bgzf| {
+            // Only a native file may be reopened for the BGZF terminator
+            // check. A stream obtained from a URL is never a local path.
+            let file = if path.getScheme().eq_ignore_ascii_case("file") {
+                Some(path.toPath()?)
+            } else {
+                None
+            };
+            BlockCompressedOutputStream::new(stream, file).and_then(|mut bgzf| {
                 bgzf.write(contents.as_bytes())?;
                 bgzf.close()
             })

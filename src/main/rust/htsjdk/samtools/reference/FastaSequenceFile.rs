@@ -30,6 +30,10 @@ use super::super::{
     SAMSequenceDictionary, SAMSequenceRecord,
 };
 use super::{AbstractFastaSequenceFile as Metadata, ReferenceSequence, ReferenceSequenceFile};
+use crate::htsjdk::{
+    beta::io::bundle::{BundleResource, BundleResourceError, BundleResourceType, IOPathResource},
+    io::IOPath,
+};
 use flate2::read::MultiGzDecoder;
 use std::{
     cell::RefCell,
@@ -37,6 +41,7 @@ use std::{
     io::{self, Read},
     path::Path,
     rc::Rc,
+    sync::Arc,
 };
 
 type Shared<'a> = Rc<RefCell<dyn SeekableStream + 'a>>;
@@ -51,6 +56,7 @@ pub struct FastaSequenceFile<'a> {
     metadata: Metadata,
     truncate: bool,
     stream: Option<Shared<'a>>,
+    provider: Option<Arc<dyn BundleResource>>,
     lines: Lines<'a>,
     ordinal: i32,
     closed: bool,
@@ -69,6 +75,76 @@ fn open(path: &Path) -> Result<Lines<'static>, SAMException> {
 }
 
 impl FastaSequenceFile<'static> {
+    /// Open a sequential reader with an explicitly supplied dictionary, if
+    /// any. Like the IOPath overload, preserve the original identifier in
+    /// diagnostics even when it is a relative path or a file URI.
+    pub fn fromIOPath(
+        path: impl IOPath + Send + Sync + 'static,
+        dictionary: Option<&dyn IOPath>,
+        truncateNamesAtWhitespace: bool,
+    ) -> Result<Self, BundleResourceError> {
+        Self::fromSharedIOPath(Arc::new(path), dictionary, truncateNamesAtWhitespace)
+    }
+
+    /// Retain the path's configured provider so reset can reopen the source.
+    pub fn fromSharedIOPath(
+        path: Arc<dyn IOPath + Send + Sync>,
+        dictionary: Option<&dyn IOPath>,
+        truncateNamesAtWhitespace: bool,
+    ) -> Result<Self, BundleResourceError> {
+        let source = path.getRawInputString().to_owned();
+        let resource =
+            IOPathResource::fromShared(path, BundleResourceType::CT_HAPLOID_REFERENCE, None)?;
+        let dictionary = super::ReferenceSequenceFileFactory::path_dictionary(dictionary)?;
+        Self::from_provider(
+            &source,
+            Arc::new(resource),
+            dictionary,
+            truncateNamesAtWhitespace,
+        )
+        .map_err(|e| BundleResourceError::new(e.getClassName(), e.to_string()))
+    }
+
+    // Path-backed providers reopen the stream on reset, including for gzip
+    // input. The separate seekable-stream API retains the caller's cursor.
+    pub(super) fn from_provider(
+        source: &str,
+        provider: Arc<dyn BundleResource>,
+        dictionary: Option<SAMSequenceDictionary>,
+        truncate: bool,
+    ) -> Result<Self, SAMException> {
+        let lines = Self::provider_lines(provider.as_ref())?;
+        Ok(Self {
+            metadata: Metadata::fromSource(source, dictionary),
+            truncate,
+            stream: None,
+            provider: Some(provider),
+            lines,
+            ordinal: -1,
+            closed: false,
+        })
+    }
+
+    fn provider_lines(resource: &dyn BundleResource) -> Result<Lines<'static>, SAMException> {
+        let failure = || {
+            SAMException::withMessage(format!("Cannot open file: {}", resource.getDisplayName()))
+        };
+        let input = resource
+            .getInputStream()
+            .map_err(|_| failure())?
+            .ok_or_else(failure)?;
+        let gzip = resource
+            .getIOPath()
+            .and_then(|p| p.getURIPath())
+            .is_some_and(|p| p.ends_with(".gz"));
+        let reader: Box<dyn Read> = if gzip {
+            Box::new(MultiGzDecoder::new(input))
+        } else {
+            input
+        };
+        FastLineReader::new(reader).map_err(SAMException::withCause)
+    }
+
     pub fn new(
         path: impl AsRef<Path>,
         truncateNamesAtWhitespace: bool,
@@ -79,6 +155,7 @@ impl FastaSequenceFile<'static> {
             lines: open(path)?,
             truncate: truncateNamesAtWhitespace,
             stream: None,
+            provider: None,
             ordinal: -1,
             closed: false,
         })
@@ -94,6 +171,7 @@ impl FastaSequenceFile<'static> {
             lines: open(path)?,
             truncate: truncateNamesAtWhitespace,
             stream: None,
+            provider: None,
             ordinal: -1,
             closed: false,
         })
@@ -113,6 +191,7 @@ impl<'a> FastaSequenceFile<'a> {
             metadata: Metadata::fromSource(source, dictionary),
             truncate: truncateNamesAtWhitespace,
             stream: Some(stream),
+            provider: None,
             lines,
             ordinal: -1,
             closed: false,
@@ -233,6 +312,9 @@ impl ReferenceSequenceFile for FastaSequenceFile<'_> {
                 )
             })?;
             self.lines = Self::stream_lines(stream)?;
+        } else if let Some(provider) = &self.provider {
+            self.lines.close();
+            self.lines = FastaSequenceFile::provider_lines(provider.as_ref())?;
         } else if let Some(path) = self.metadata.getPath() {
             self.lines.close();
             self.lines = open(path)?;

@@ -309,7 +309,7 @@ impl Name<'_> {
         }
     }
 }
-fn traversal_order(keys: &[Option<&str>]) -> Vec<usize> {
+pub(crate) fn traversal_order(keys: &[Option<&str>]) -> Vec<usize> {
     if keys.len() <= 1 {
         return (0..keys.len()).collect();
     }

@@ -80,6 +80,17 @@ pub trait IOPath {
             .iter()
             .any(|ext| self.hasExtension(ext).unwrap_or(false))
     }
+    /// Look up existence through the selected provider. None means the
+    /// identifier does not expose a metadata transport.
+    fn providerExists(&self) -> Option<bool> {
+        None
+    }
+
+    /// Construct a related path without conferring remote access by default.
+    fn providerSibling(&self, uri: &str) -> Result<super::HtsPath, HtsPathError> {
+        super::HtsPath::new(uri)
+    }
+
     /// A provider can supply its own seekable transport. None delegates to
     /// the standard file and legacy URL handling paths.
     fn openProviderStream(

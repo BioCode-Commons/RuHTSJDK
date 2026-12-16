@@ -2,6 +2,8 @@
 
 RuHTSJDK is an incremental Rust port of [HTSJDK 5.0.0](https://github.com/samtools/htsjdk/tree/fb578787cd8aa2f5b3900b0f3150993d5841e013) for [RuGATK](https://github.com/BioCode-Commons/RuGATK) and other Rust consumers. The reference version matches [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/build.gradle). The library builds and runs without Java, JNI or a JVM.
 
+The source tree now contains native counterparts for all 796 upstream production files. This is a development snapshot. Some APIs and edge cases still differ from HTSJDK. Review the expression syntax, JavaScript bindings and CRAM indexing limitations below before migrating a caller.
+
 ## Available components
 
 The first three source batches include coordinate arithmetic and interval queries, SAM flags and tags, BGZF virtual pointers, in-memory index ranges, Tribble feature types, line I/O, quality conversions, hashing and iterators. Additional components include local seekable streams, binary and little-endian I/O, CRAM integer encodings, interval trees, reference index parsing, and format version types. The third batch adds CIGAR validation and codecs, BGZF I/O, GZI and SBI indexes, index buffers, CRAM bit and CRC streams, data series identifiers and Tribble text readers.
@@ -19,7 +21,7 @@ The ninth batch adds local FASTA sources, indexed feature readers, GFF3 codecs, 
 
 The tenth batch includes CRAM block compression, read features, encoding selection, compression headers, data series, content digests and record I/O. Native BZIP2 and XZ streams use Rust codecs. GZIP members use libdeflate by default. Compare decoded output when independent encoders produce different compressed representations. The asynchronous BGZF reader uses a bounded queue and accepts owned input. The numeric parser preserves the JDK diagnostic for a repeated decimal point in the significand.
 
-The eleventh batch adds native local SAM, BAM and CRAM readers, interval and locus iterators, index readers, stream writers and bounded asynchronous writer queues. Reader and reference adapters use local files or caller-supplied resources. These APIs do not provide automatic network access. The asynchronous pool releases blocked writers after an error.
+The eleventh batch adds native local SAM, BAM and CRAM readers, interval and locus iterators, index readers, stream writers and bounded asynchronous writer queues. The default CRAM reference source uses local or caller-supplied resources. Use `ReferenceSource::withNativeDownload` to enable reference downloads. The asynchronous pool releases blocked writers after an error.
 
 The twelfth batch adds VCF headers and metadata, variant and genotype builders, numeric expression helpers, local format conversion and htsget metadata types. HTTP transport is outside the metadata API. Numeric normalization uses pxfm and a separate path for subnormal results. The numeric comparison rules below apply to calculated probabilities.
 
@@ -38,6 +40,12 @@ Use `VariantContextBuilder::makeShared(true)` when changes to a mutable INFO map
 `VariantContextUtils::matchRecord` resolves numeric predicates directly against the site and optional sample. It checks genotype fields and filter labels before falling back to the site. `JEXLMap::forRecord` caches results by compiled expression identity and enumerates entries in registration order. Full JEXL syntax remains outside this numeric profile.
 
 Formatting a lazy BCF record keeps its genotypes encoded. Its diagnostic text uses a process-local identity suffix that can differ between runs.
+
+The final source batch adds the default codec registry, versioned SAM and CRAM plugins, htsget, header merging, examples, type discovery and JavaScript filters. The registry accepts explicit native plugins. The type catalog contains declaration names, access flags and parent relationships. Scanning a directory or JAR reads metadata without executing any bytecode.
+
+The SAM and variant JavaScript filters use Boa to evaluate trusted ECMAScript expressions in a separate realm per filter. The bindings expose read-only data. Java host classes, mutations of the underlying record and Nashorn-specific extensions require migration. A script can keep state between records. Create a separate filter per worker. The engine has a loop limit. It does not provide isolation for untrusted scripts.
+
+See the numeric JEXL contract for direct evaluation against a variant and optional genotype. Both filter implementations operate without Java or a JVM.
 
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 

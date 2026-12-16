@@ -68,7 +68,7 @@ impl TextualBAMIndexWriter {
         content: Option<&BAMIndexContent>,
     ) -> Result<(), SAMException> {
         let index =
-            content.ok_or_else(|| SAMException::withMessage("BAMIndexContent cannot be null"))?;
+            content.ok_or_else(|| SAMException::nullPointer("BAMIndexContent cannot be null"))?;
         let reference = index.getReferenceSequence();
         if self.count != reference {
             return Err(SAMException::withMessage(format!(

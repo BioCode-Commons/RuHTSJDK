@@ -292,6 +292,20 @@ impl SAMRecordAttributes {
         }
     }
 
+    /// Script adapters must not initialize this record's tag cache when a
+    /// predicate reads only fixed fields. A later shallow clone shares array
+    /// storage only if the tags were already decoded at the time of cloning.
+    pub(super) fn hasPendingBinaryAttributes(&self) -> bool {
+        let Some(tags) = &self.deferred else {
+            return false;
+        };
+        match tags.decoded.get() {
+            None => true,
+            Some(Err(_)) => tags.reported.get().is_none(),
+            Some(Ok(_)) => false,
+        }
+    }
+
     /// Checked form of the protected BAM getter. HTSJDK marks the attributes
     /// decoded before parsing them. After the first failure, later access
     /// observes the previously empty attribute list.

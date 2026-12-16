@@ -24,20 +24,27 @@
  */
 
 //! VCF header reconciliation, dictionary replacement, numeric parsing,
-//! and temporary output paths. Re-encoding an existing VCF with an on-the-fly
-//! index (createTemporaryIndexedVcfFromInput) requires a VCF reader and writer
-//! and is not implemented here.
+//! and temporary indexed VCF output. Temporary files and their sidecars
+//! are removed when the owning guard is dropped.
 #![allow(non_snake_case)]
 use super::{
-    VCFCompoundHeaderLine, VCFContigHeaderLine, VCFHeader, VCFHeaderLine, VCFHeaderLineError,
-    VCFHeaderLineType as Type, VCFHeaderVersion as Version, VCFMetadataLine as Line,
+    VCFCodecError, VCFCompoundHeaderLine, VCFContigHeaderLine, VCFEncoderError, VCFFileReader,
+    VCFHeader, VCFHeaderLine, VCFHeaderLineError, VCFHeaderLineType as Type,
+    VCFHeaderVersion as Version, VCFMetadataLine as Line, VCFReader,
 };
 use crate::htsjdk::{
     samtools::{
         util::{FileExtensions, FormatUtil},
         SAMSequenceDictionary,
     },
-    variant::utils::GeneralUtils,
+    tribble::TribbleException,
+    variant::{
+        utils::GeneralUtils,
+        variantcontext::{
+            writer::{Options, VariantContextWriterBuilder},
+            VariantContextError,
+        },
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -65,9 +72,54 @@ impl Error {
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
             Self::NumberFormat(_) => "java.lang.NumberFormatException",
-            Self::Io(_) => "java.io.IOException",
+            Self::Io(e) => Self::io_class(e),
         }
     }
+    // Reader and writer traits carry their native error payloads through
+    // io::Error. Retain the upstream distinction between format, argument
+    // and physical I/O failures without discarding the original cause.
+    fn io_class(e: &io::Error) -> &'static str {
+        let Some(source) = e.get_ref() else {
+            return "java.io.IOException";
+        };
+        if let Some(error) = source.downcast_ref::<TribbleException>() {
+            return error.getClassName();
+        }
+        if let Some(error) = source.downcast_ref::<VCFHeaderLineError>() {
+            return error.className();
+        }
+        if source.is::<crate::htsjdk::samtools::util::RuntimeIOException>() {
+            return "htsjdk.samtools.util.RuntimeIOException";
+        }
+        let class = source
+            .downcast_ref::<VariantContextError>()
+            .map(VariantContextError::className)
+            .or_else(|| {
+                source
+                    .downcast_ref::<VCFEncoderError>()
+                    .map(VCFEncoderError::className)
+            })
+            .or_else(|| {
+                source
+                    .downcast_ref::<VCFCodecError>()
+                    .map(VCFCodecError::className)
+            });
+        match class {
+            Some("java.lang.IllegalArgumentException") => "java.lang.IllegalArgumentException",
+            Some("java.lang.IllegalStateException") => "java.lang.IllegalStateException",
+            Some("java.lang.NumberFormatException") => "java.lang.NumberFormatException",
+            Some("java.lang.NullPointerException") => "java.lang.NullPointerException",
+            Some("htsjdk.tribble.TribbleException") => "htsjdk.tribble.TribbleException",
+            Some("htsjdk.tribble.TribbleException$InvalidHeader") => {
+                "htsjdk.tribble.TribbleException$InvalidHeader"
+            }
+            Some("htsjdk.tribble.TribbleException$MalformedFeatureFile") => {
+                "htsjdk.tribble.TribbleException$MalformedFeatureFile"
+            }
+            _ => "java.io.IOException",
+        }
+    }
+
     pub fn getMessage(&self) -> String {
         self.to_string()
     }
@@ -104,9 +156,9 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Owns the new empty file and the path of its optional sidecar. As in
-/// File.deleteOnExit, the sidecar is scheduled for cleanup without being
-/// created. Rust runs cleanup on drop, so keep the guard while writing.
+/// Owns a temporary data file and the path of its optional sidecar. Cleanup
+/// is registered before indexing, so even partially written output is removed
+/// on failure. Keep this guard alive while accessing either file.
 #[derive(Debug)]
 pub struct TemporaryIndexedVcf {
     path: PathBuf,
@@ -433,5 +485,68 @@ impl VCFUtils {
             "Unable to create temporary file",
         )
         .into())
+    }
+}
+
+impl VCFUtils {
+    /// Re-encode a .vcf or .vcf.gz input and build the corresponding index
+    /// during the write. The input does not need an existing index.
+    pub fn createTemporaryIndexedVcfFromInput(
+        input: impl AsRef<Path>,
+        tempFilePrefix: &str,
+    ) -> Result<TemporaryIndexedVcf, Error> {
+        Self::createTemporaryIndexedVcfFromInputIn(&std::env::temp_dir(), input, tempFilePrefix)
+    }
+
+    /// The explicit-directory overload keeps the data and index together
+    /// without changing the process-wide temporary directory.
+    pub fn createTemporaryIndexedVcfFromInputIn(
+        directory: &Path,
+        input: impl AsRef<Path>,
+        tempFilePrefix: &str,
+    ) -> Result<TemporaryIndexedVcf, Error> {
+        let input = input.as_ref();
+        let absolute = if input.is_absolute() {
+            input.to_owned()
+        } else {
+            std::env::current_dir()?.join(input)
+        };
+        let name = absolute.to_string_lossy();
+        let extension = if name.ends_with(FileExtensions::VCF) {
+            FileExtensions::VCF
+        } else if name.ends_with(FileExtensions::COMPRESSED_VCF) {
+            FileExtensions::COMPRESSED_VCF
+        } else {
+            return Err(Error::IllegalArgument(format!(
+                "couldn't find a {} or {} ending for input file {name}",
+                FileExtensions::VCF,
+                FileExtensions::COMPRESSED_VCF,
+            )));
+        };
+
+        let output = Self::createTemporaryIndexedVcfIn(directory, tempFilePrefix, extension)?;
+        let mut reader = VCFFileReader::withRequirement(input, false)?;
+        let result = (|| -> Result<(), Error> {
+            let mut writer = VariantContextWriterBuilder::new()
+                .setReferenceDictionary(reader.getFileHeader().getSequenceDictionary()?)
+                .setOptions([Options::INDEX_ON_THE_FLY])
+                .setOutputFile(output.path())?
+                .build()?;
+            let write = (|| -> io::Result<()> {
+                writer.writeHeader(reader.getFileHeader())?;
+                for record in reader.iterator()? {
+                    writer.add(record?)?;
+                }
+                Ok(())
+            })();
+            // Preserve the first failure and still close both resources in
+            // the same order as the Java try-with-resources declaration.
+            write.and(writer.close())?;
+            Ok(())
+        })();
+        let closed = reader.close();
+        result?;
+        closed?;
+        Ok(output)
     }
 }

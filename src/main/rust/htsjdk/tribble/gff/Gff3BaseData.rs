@@ -1,5 +1,6 @@
-//! Immutable GFF3 record data. Attribute iteration preserves input order,
-//! while equality follows Java Map equality and ignores key order.
+//! GFF3 record data. Attribute iteration preserves input order, while equality
+//! follows Java Map equality and ignores key order. The optional mutable alias
+//! view leaves the original attributes and construction-time hash unchanged.
 #![allow(non_snake_case)]
 
 use super::Gff3Constants as Keys;
@@ -20,6 +21,7 @@ pub struct Gff3BaseData {
     strand: Strand,
     phase: i32,
     attributes: Vec<(String, Vec<String>)>,
+    alias_override: Option<Vec<String>>,
     hash: i32,
 }
 
@@ -60,6 +62,7 @@ impl Gff3BaseData {
             strand,
             phase,
             attributes: Vec::new(),
+            alias_override: None,
             hash: 0,
         };
         for (key, values) in attributes {
@@ -128,7 +131,25 @@ impl Gff3BaseData {
             .map(String::as_str)
     }
     pub fn getAliases(&self) -> &[String] {
-        self.getAttribute(Keys::ALIAS_ATTRIBUTE_KEY)
+        self.alias_override
+            .as_deref()
+            .unwrap_or_else(|| self.getAttribute(Keys::ALIAS_ATTRIBUTE_KEY))
+    }
+    /// Model mutation through Java's getAliases() when the supplied Alias
+    /// list is mutable. No Alias key yields None. The attribute snapshot and
+    /// hash stay fixed, and equality also considers the live alias values.
+    ///
+    /// Rust takes ownership of the constructor data. An external list and
+    /// other records do not share this mutable view.
+    pub fn getAliasesMut(&mut self) -> Option<&mut Vec<String>> {
+        if self.alias_override.is_none() {
+            let (_, aliases) = self
+                .attributes
+                .iter()
+                .find(|(key, _)| key == Keys::ALIAS_ATTRIBUTE_KEY)?;
+            self.alias_override = Some(aliases.clone());
+        }
+        self.alias_override.as_mut()
     }
     pub fn equals(&self, other: &Self) -> bool {
         self == other
@@ -161,7 +182,7 @@ impl Gff3BaseData {
             h = h.wrapping_mul(31).wrapping_add(v.javaHashCode());
         }
         h.wrapping_mul(31)
-            .wrapping_add(list_hash(self.getAliases()))
+            .wrapping_add(list_hash(self.getAttribute(Keys::ALIAS_ATTRIBUTE_KEY)))
     }
 }
 impl Locatable for Gff3BaseData {
@@ -186,6 +207,8 @@ impl PartialEq for Gff3BaseData {
             && score_bits(self.score) == score_bits(other.score)
             && self.strand == other.strand
             && self.phase == other.phase
+            && ((self.alias_override.is_none() && other.alias_override.is_none())
+                || self.getAliases() == other.getAliases())
             && self.attributes.len() == other.attributes.len()
             && self
                 .attributes

@@ -15,17 +15,22 @@ use crate::htsjdk::{
     samtools::{FactorySamReader, SAMFileHeader, SAMRecord, SamReader, SamReaderFactory},
     utils::ValidationUtils,
 };
-use std::ops::Deref;
+use std::{ops::Deref, sync::Arc};
 
 pub struct BAMDecoderV1_0 {
     base: BAMDecoder,
+    header: Option<Arc<SAMFileHeader>>,
     reader: FactorySamReader<'static>,
 }
 impl BAMDecoderV1_0 {
     pub fn new(bundle: &Bundle, options: &ReadsDecoderOptions) -> Result<Self, Error> {
         let base = BAMDecoder::new(bundle, options)?;
         let reader = Utils::getSamReader(bundle, options, &mut SamReaderFactory::makeDefault())?;
-        Ok(Self { base, reader })
+        Ok(Self {
+            base,
+            header: reader.retainedFileHeader(),
+            reader,
+        })
     }
     pub fn queryNullable(
         &mut self,
@@ -36,8 +41,7 @@ impl BAMDecoderV1_0 {
         let rule = ValidationUtils::nonNullNamed(rule, "queryRule")?;
         Utils::assertBundleContainsIndex(self.getInputBundle())?;
         let dictionary = self
-            .reader
-            .getFileHeader()
+            .getHeader()
             .map(|header| header.getSequenceDictionary());
         let intervals = HtsIntervalUtils::toQueryIntervalArrayNullable(Some(intervals), dictionary)
             .map_err(|e| Error::new(e.className(), e.getMessage()))?;
@@ -72,7 +76,9 @@ impl HtsDecoder<SAMFileHeader, SAMRecord> for BAMDecoderV1_0 {
         self.base.getDisplayName()
     }
     fn getHeader(&self) -> Option<&SAMFileHeader> {
-        self.reader.getFileHeader()
+        self.header
+            .as_deref()
+            .or_else(|| self.reader.getFileHeader())
     }
     fn close(&mut self) -> Result<(), Error> {
         Utils::closeReader(&mut self.reader, self.base.getInputBundle())

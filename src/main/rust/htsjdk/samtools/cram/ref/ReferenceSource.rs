@@ -16,15 +16,19 @@
  * ****************************************************************************
  */
 
-//! Indexed CRAM reference lookup with a caller-owned source. An optional
-//! transport callback supplies bytes for checksum-keyed lookups. This
-//! module neither reads JVM properties nor accesses a remote service by
-//! itself. Use DefaultSettings and a local file factory for overrides.
+//! Indexed CRAM reference lookup. Native HTTP access is opt-in, with
+//! application-scoped settings equivalent to Java's samjdk properties.
+//! Construction never contacts the checksum service. Indexed local
+//! references and live cache entries take precedence over downloads.
 #![allow(non_snake_case)]
 use super::{CRAMLazyReferenceSource, CRAMReferenceSource, GaveUpException};
 use crate::htsjdk::samtools::{
+    cram::io::InputStreamUtils,
     reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory},
-    util::{Log, SequenceUtil, StringUtil},
+    util::{
+        HttpError, HttpMethod, HttpRequest, HttpTransport, Log, NativeHttpTransport, SequenceUtil,
+        StringUtil,
+    },
     DefaultSettings, Defaults, SAMException, SAMSequenceRecord,
 };
 use std::{
@@ -38,6 +42,42 @@ use std::{
 type FileSource<'a> = Box<dyn ReferenceSequenceFile + 'a>;
 type Fetch<'a> = Box<dyn FnMut(&str) -> io::Result<Option<Vec<u8>>> + 'a>;
 type SharedBases = Rc<RefCell<Box<[u8]>>>;
+
+// Java's URL.openStream wraps an opening IOException in RuntimeException.
+// Retain its class and message as well as the underlying transport error.
+#[derive(Debug)]
+struct DownloadError(HttpError);
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.className())?;
+        if let Some(message) = self.0.getMessageOrNull() {
+            write!(f, ": {message}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DownloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn download(transport: &dyn HttpTransport, url: &str) -> io::Result<Option<Vec<u8>>> {
+    let body = transport
+        .executeForInputStream(HttpRequest::new(HttpMethod::Get, url))
+        .map_err(|error| io::Error::other(DownloadError(error)))?;
+    let mut input = InputStreamUtils::fromReader(body);
+    InputStreamUtils::readFully(&mut input)
+        .map(Some)
+        .map_err(|error| {
+            io::Error::other(SAMException::withMessageAndCause(
+                "Exception copying stream",
+                error,
+            ))
+        })
+}
 
 pub struct ReferenceSource<'a> {
     file: Option<FileSource<'a>>,
@@ -95,9 +135,52 @@ impl<'a> ReferenceSource<'a> {
         source.fetch = Some(Box::new(fetch));
         source
     }
+    /// Enable checksum lookup on a miss with an explicitly selected HTTP
+    /// transport. This uses the same two checksum attempts as the local source.
+    pub fn withHttpTransport(
+        file: Option<FileSource<'a>>,
+        transport: &'a dyn HttpTransport,
+    ) -> Self {
+        Self::withOpener(file, move |url| download(transport, url))
+    }
+    /// Enable the native HTTP transport for checksum lookup after a local miss.
+    pub fn withNativeDownload(file: Option<FileSource<'a>>) -> Self {
+        Self::withHttpTransport(file, &NativeHttpTransport)
+    }
     /// The built-in default has no reference FASTA and downloads disabled.
     pub fn getDefaultCRAMReferenceSource() -> Box<dyn CRAMReferenceSource> {
         Box::new(CRAMLazyReferenceSource::new())
+    }
+    /// Resolve a local FASTA first. A checksum download is attempted only
+    /// when explicitly enabled, and only after a lookup misses both caches
+    /// and the indexed local source.
+    pub fn getDefaultCRAMReferenceSourceWithTransport(
+        settings: &DefaultSettings,
+        transport: &'a dyn HttpTransport,
+    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
+        Self::getDefaultCRAMReferenceSourceWithSettings(
+            settings,
+            |path| {
+                let file: FileSource<'a> =
+                    ReferenceSequenceFileFactory::getReferenceSequenceFile(path)?;
+                Ok(file)
+            },
+            move |url| download(transport, url),
+        )
+    }
+    /// Apply the supplied settings using the native FASTA and HTTP providers.
+    pub fn getDefaultCRAMReferenceSourceWithNativeSettings(
+        settings: &DefaultSettings,
+    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
+        Self::getDefaultCRAMReferenceSourceWithTransport(settings, &NativeHttpTransport)
+    }
+    /// Parse a snapshot of Java system properties, including the samjdk.
+    /// prefix. HTSJDK does not read similarly named environment variables.
+    pub fn getDefaultCRAMReferenceSourceFromProperties<K: AsRef<str>, V: AsRef<str>>(
+        properties: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
+        let settings = Defaults::fromProperties(properties)?;
+        Self::getDefaultCRAMReferenceSourceWithNativeSettings(&settings)
     }
     /// Resolve the same file, transport and lazy-source precedence using
     /// application-scoped settings and explicitly supplied openers.

@@ -125,6 +125,9 @@ impl<'a> SAMTextReader<'a> {
             input.close();
         }
     }
+    pub(crate) fn sharedFileHeader(&self) -> Arc<SAMFileHeader> {
+        self.header.clone()
+    }
     pub fn getFileHeader(&self) -> &SAMFileHeader {
         &self.header
     }

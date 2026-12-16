@@ -1,6 +1,8 @@
 //! A sequential input supports a single signature probe. Once the probe is
 //! requested, subsequent handles read through the same buffered cursor. An
-//! older raw handle remains a handle to the underlying stream.
+//! older raw handle remains a handle to the underlying stream. Closing a reads
+//! decoder invalidates the installed signature buffer, including its aliases.
+//! The caller's original Read has no general Java-style close operation.
 #![allow(non_snake_case)]
 use super::{
     bundle_resource::{prefix, resource_traits, Result, StreamInfo},
@@ -11,16 +13,46 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type Stream = Box<dyn Read + Send>;
+
 #[derive(Clone)]
-struct Input(Arc<Mutex<Box<dyn Read + Send>>>);
+struct Input(Arc<Mutex<Option<Stream>>>);
 impl Input {
     fn new(input: impl Read + Send + 'static) -> Self {
-        Self(Arc::new(Mutex::new(Box::new(input))))
+        Self(Arc::new(Mutex::new(Some(Box::new(input)))))
+    }
+    fn close(&self) {
+        let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 impl Read for Input {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).read(b)
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?
+            .read(b)
+    }
+}
+
+// The factory probes the stream before handing it to a reader. Discarding
+// a SamInputResource before it was ever opened must leave its cursor usable.
+struct DecoderInput {
+    buffer: Input,
+    opened: bool,
+}
+impl Read for DecoderInput {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.opened = true;
+        self.buffer.read(b)
+    }
+}
+impl Drop for DecoderInput {
+    fn drop(&mut self) {
+        if self.opened {
+            self.buffer.close();
+        }
     }
 }
 
@@ -82,6 +114,17 @@ impl BundleResource for InputStreamResource {
         let guard = self.buffered.lock().unwrap_or_else(|e| e.into_inner());
         let reader = guard.as_ref().map_or(&self.raw, |(input, _)| input);
         Ok(Some(Box::new(reader.clone())))
+    }
+    fn getDecoderInputStream(&self) -> Result<Option<Box<dyn Read + Send>>> {
+        let guard = self.buffered.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, _)) = guard.as_ref() {
+            Ok(Some(Box::new(DecoderInput {
+                buffer: buffer.clone(),
+                opened: false,
+            })))
+        } else {
+            Ok(Some(Box::new(self.raw.clone())))
+        }
     }
     fn getSignatureStream(&self, len: i32) -> Result<SignatureStream> {
         if len <= 0 {

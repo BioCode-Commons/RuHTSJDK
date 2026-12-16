@@ -1,0 +1,2 @@
+# Add full RuHTSJDK commit IDs here for mechanical formatting changes only.
+# To use this file locally, run git config blame.ignoreRevsFile .git-blame-ignore-revs

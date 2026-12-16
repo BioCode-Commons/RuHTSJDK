@@ -404,6 +404,9 @@ impl<'a> CRAMFileReader<'a> {
     pub fn getBrowseableIndex(&mut self) -> Option<&mut (dyn BAMReaderIndex<'a> + 'a)> {
         None
     }
+    pub(crate) fn sharedFileHeader(&self) -> Arc<SAMFileHeader> {
+        self.iterator.sharedSAMFileHeader()
+    }
     pub fn getFileHeader(&self) -> &SAMFileHeader {
         self.iterator.getSAMFileHeader()
     }
@@ -698,6 +701,9 @@ impl<'a> PrimitiveSamReader<'a> for CRAMFileReader<'a> {
     }
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         Some(Self::getFileHeader(self))
+    }
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        Some(self.sharedFileHeader())
     }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
         Ok(SamReadIterator::new(Self::getIterator(self)?))

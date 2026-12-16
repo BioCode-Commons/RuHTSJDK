@@ -109,12 +109,23 @@ impl SeekableFTPStreamHelper {
     }
     pub fn readNullable(&mut self, buf: Option<&mut [u8]>, offset: i32, len: i32) -> Result<i32> {
         self.connect()?;
-        let buffer =
-            buf.ok_or_else(|| HttpError::new("java.lang.NullPointerException", "Null buffer"))?;
+        // Reconnect even when validation fails. The negative argument checks
+        // short-circuit before the Java code dereferences the buffer.
+        if offset < 0 || len < 0 {
+            return Err(HttpError::withoutMessage(
+                "java.lang.IndexOutOfBoundsException",
+            ));
+        }
+        let buffer = buf.ok_or_else(|| {
+            HttpError::new(
+                "java.lang.NullPointerException",
+                "Cannot read the array length because \"buffer\" is null",
+            )
+        })?;
         let target = buffer
             .get_mut(offset as usize..)
             .and_then(|s| s.get_mut(..len as usize))
-            .ok_or_else(|| HttpError::new("java.lang.IndexOutOfBoundsException", ""))?;
+            .ok_or_else(|| HttpError::withoutMessage("java.lang.IndexOutOfBoundsException"))?;
         if len == 0 {
             return Ok(0);
         }

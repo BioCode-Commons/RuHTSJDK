@@ -33,3 +33,5 @@ The path, HTTP, htsget, variant, BCF and plugin modules retain their applicable 
 The stream, variant, bundle, query and mapping modules retain their applicable HTSJDK notices. The snap crate provides raw Snappy blocks.
 
 The VCF readers, variant writer builder, dictionary utilities, examples and beta BAM, FASTA and VCF codecs retain their applicable HTSJDK notices. Their dependency versions are recorded in Cargo.lock.
+
+The type catalog is derived from HTSJDK 5.0.0 declaration metadata. The zip crate reads archive entries and Boa provides the native JavaScript interpreter. Applicable upstream notices are retained in the source files.

@@ -111,7 +111,6 @@ struct State {
     items: Vec<Arc<Genotype>>,
     offsets: OnceLock<Offsets>,
     ordered: OnceLock<Vec<Option<String>>>,
-    max_ploidy: OnceLock<i32>,
 }
 impl State {
     fn resolved(data: LazyData) -> Self {
@@ -123,7 +122,6 @@ impl State {
                 unnamed: None,
             }),
             ordered: OnceLock::from(names),
-            max_ploidy: OnceLock::new(),
         }
     }
     fn offsets(&self) -> &Offsets {
@@ -156,8 +154,28 @@ struct Pending {
 pub struct GenotypesContext {
     state: OnceLock<State>,
     pending: Mutex<Option<Pending>>,
+    max_ploidy: OnceLock<i32>,
     count: i32,
     immutable: bool,
+}
+
+// HTSJDK initializes both the maximum ploidy and the genotype-type counters
+// to zero *before* iterating the calls. If a lazy parser fails, only the
+// initiating getter reports that exception. Its zero cache survives even a
+// successful later decode. Keep the parser itself available for other reads.
+pub(super) fn cache_before_decode<T: Default>(
+    cache: &OnceLock<T>,
+    compute: impl FnOnce() -> Result<T, Error>,
+) -> Result<&T, Error> {
+    let mut failure = None;
+    let value = cache.get_or_init(|| match compute() {
+        Ok(value) => value,
+        Err(error) => {
+            failure = Some(error);
+            T::default()
+        }
+    });
+    failure.map_or(Ok(value), Err)
 }
 impl fmt::Debug for GenotypesContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -176,6 +194,7 @@ impl Default for GenotypesContext {
 static EMPTY: GenotypesContext = GenotypesContext {
     state: OnceLock::new(),
     pending: Mutex::new(None),
+    max_ploidy: OnceLock::new(),
     count: 0,
     immutable: true,
 };
@@ -187,6 +206,7 @@ impl GenotypesContext {
             count: state.items.len() as i32,
             state: OnceLock::from(state),
             pending: Mutex::new(None),
+            max_ploidy: OnceLock::new(),
             immutable: false,
         }
     }
@@ -197,6 +217,7 @@ impl GenotypesContext {
     ) -> Self {
         Self {
             state: OnceLock::new(),
+            max_ploidy: OnceLock::new(),
             pending: Mutex::new(Some(Pending {
                 data,
                 parse: Box::new(parse),
@@ -371,13 +392,12 @@ impl GenotypesContext {
                 "defaultPloidy must be greater than or equal to 0".into(),
             ));
         }
-        let state = self.resolved()?;
-        Ok(*state.max_ploidy.get_or_init(|| {
-            match state.items.iter().map(|g| g.getPloidy()).max() {
+        Ok(*cache_before_decode(&self.max_ploidy, || {
+            Ok(match self.iterator()?.map(|g| g.getPloidy()).max() {
                 None | Some(0) => defaultPloidy,
                 Some(n) => n,
-            }
-        }))
+            })
+        })?)
     }
     pub fn getBySample<'a>(
         &self,
@@ -507,27 +527,22 @@ impl GenotypesContext {
     }
 
     /// An absent sample name is represented by None. A single unnamed
-    /// record requires no comparisons during sorting.
+    /// record requires no comparisons during sorting. Java installs the
+    /// list before sorting, so a failed sort leaves the partially ordered
+    /// list available until a genotype edit invalidates it.
     pub fn getSampleNamesOrderedByName(&self) -> Result<&[Option<String>], Error> {
         let state = self.resolved()?;
-        if let Some(names) = state.ordered.get() {
-            return Ok(names);
-        }
-        let mut names: Vec<_> = state
-            .items
-            .iter()
-            .map(|g| g.getSampleName().map(str::to_owned))
-            .collect();
-        if names.len() > 1 && names.iter().any(Option::is_none) {
-            return Err(Error::NullPointer("Cannot sort a null sample name".into()));
-        }
-        names.sort_by(|l, r| {
-            l.as_deref()
-                .unwrap_or_default()
-                .javaCompareTo(r.as_deref().unwrap_or_default())
-                .cmp(&0)
+        let mut failure = None;
+        let names = state.ordered.get_or_init(|| {
+            let mut names: Vec<_> = state
+                .items
+                .iter()
+                .map(|g| g.getSampleName().map(str::to_owned))
+                .collect();
+            failure = order_sample_names(&mut names).err();
+            names
         });
-        Ok(state.ordered.get_or_init(|| names))
+        failure.map_or(Ok(names.as_slice()), Err)
     }
     pub fn getSampleNames(&self) -> Result<HashSet<Option<&str>>, Error> {
         let index = self.resolved()?.offsets();
@@ -548,6 +563,14 @@ impl GenotypesContext {
         Ok(samples
             .into_iter()
             .all(|s| index.named.contains_key(s.as_ref())))
+    }
+    /// The containsSamples overload for collections that include a null name.
+    pub fn containsOptionalSamples<'a>(
+        &self,
+        samples: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Result<bool, Error> {
+        let index = self.resolved()?.offsets();
+        Ok(samples.into_iter().all(|name| index.get(name).is_some()))
     }
     pub fn iterateInSampleNameOrder(
         &self,
@@ -576,6 +599,18 @@ impl GenotypesContext {
             .map(|s| state.by_name(Some(s.as_ref())))
             .collect()
     }
+    /// An input None selects the unnamed sample. An output None indicates
+    /// that the requested sample did not occur in this collection.
+    pub fn iterateInExplicitOptionalOrder<'a>(
+        &self,
+        samples: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Result<Vec<Option<&Arc<Genotype>>>, Error> {
+        let state = self.resolved()?;
+        samples
+            .into_iter()
+            .map(|name| state.by_name(name))
+            .collect()
+    }
     /// Keep the iteration order of the supplied sample set.
     pub fn subsetToSamples<S: AsRef<str>>(
         &self,
@@ -595,11 +630,117 @@ impl GenotypesContext {
             (!seen.is_empty()).then_some(result),
         ))
     }
+    /// Preserve the iteration order of a nullable sample set.
+    pub fn subsetToOptionalSamples<'a>(
+        &self,
+        samples: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Result<Self, Error> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for name in samples {
+            if !seen.insert(name) {
+                continue;
+            }
+            if let Some(g) = self.getBySample(name)? {
+                result.push(g.clone());
+            }
+        }
+        Ok(Self::fromOptionalGenotypes(
+            (!seen.is_empty()).then_some(result),
+        ))
+    }
     pub fn toString(&self) -> Result<String, Error> {
         let records: Vec<_> = self
             .iterateInSampleNameOrder()?
             .map(|g| g.toString())
             .collect();
         Ok(format!("[{}]", records.join(",")))
+    }
+}
+
+// The normal path only needs UTF-16 ordering. When a name is null the
+// partially sorted prefix is observable on the second call. Reconstruct
+// the boundaries of completed runs in OpenJDK 17's natural-order sort.
+// Each completed range can use Rust's stable sort, since it contains no
+// nulls. The unfinished suffix keeps its original order.
+fn order_sample_names(names: &mut [Option<String>]) -> Result<(), Error> {
+    fn compare(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
+        a.as_deref()
+            .unwrap_or_default()
+            .javaCompareTo(b.as_deref().unwrap_or_default())
+            .cmp(&0)
+    }
+    fn null_comparable(site: &str) -> Error {
+        Error::NullPointer(format!(
+            "Cannot invoke \"java.lang.Comparable.compareTo(Object)\" because \"{site}\" is null"
+        ))
+    }
+    if names.len() < 2 {
+        return Ok(());
+    }
+    let Some(first_null) = names.iter().position(Option::is_none) else {
+        names.sort_by(compare);
+        return Ok(());
+    };
+
+    // For a natural run shorter than the minimum, binary insertion extends
+    // it. The minimum is the top five bits rounded up for any remainder.
+    let mut minimum = names.len();
+    let mut remainder = 0;
+    while minimum >= 32 {
+        remainder |= minimum & 1;
+        minimum >>= 1;
+    }
+    minimum += remainder;
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < first_null {
+        if start + 1 == first_null {
+            return Err(null_comparable("a[runHi]"));
+        }
+        let descending = compare(&names[start + 1], &names[start]).is_lt();
+        let mut end = start + 2;
+        while end < first_null && compare(&names[end], &names[end - 1]).is_lt() == descending {
+            end += 1;
+        }
+        if end == first_null {
+            // The failing comparison precedes any descending-run reversal.
+            return Err(null_comparable("a[runHi]"));
+        }
+        end = end.max((start + minimum).min(names.len()));
+        names[start..end.min(first_null)].sort_by(compare);
+        if end > first_null {
+            return Err(null_comparable("pivot"));
+        }
+        runs.push((start, end));
+        while let Some(i) = next_run_merge(&runs) {
+            let left = runs[i].0;
+            let right = runs.remove(i + 1).1;
+            names[left..right].sort_by(compare);
+            runs[i].1 = right;
+        }
+        start = end;
+    }
+    match names.get(first_null + 1) {
+        // A singleton final run fails the initial comparison of its merge.
+        None => Err(null_comparable("key")),
+        Some(None) => Err(null_comparable("a[runHi]")),
+        Some(Some(_)) => Err(Error::NullPointer(
+            "Cannot read field \"value\" because \"anotherString\" is null".into(),
+        )),
+    }
+}
+
+// Collapse completed runs according to the natural-order sort's stack
+// invariant. No forced final collapse is needed before a null comparison.
+fn next_run_merge(runs: &[(usize, usize)]) -> Option<usize> {
+    let i = runs.len().checked_sub(2)?;
+    let size = |j: usize| runs[j].1 - runs[j].0;
+    if (i >= 1 && size(i - 1) <= size(i) + size(i + 1))
+        || (i >= 2 && size(i - 2) <= size(i - 1) + size(i))
+    {
+        Some(if size(i - 1) < size(i + 1) { i - 1 } else { i })
+    } else {
+        (size(i) <= size(i + 1)).then_some(i)
     }
 }

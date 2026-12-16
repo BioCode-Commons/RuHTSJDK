@@ -1,11 +1,14 @@
-//! ENA response handling with a caller-provided transport. The transport
-//! receives the formatted URL and read timeout. This module opens no network
-//! connections and does not configure redirects, proxies or TLS.
+//! ENA lookups with native HTTP or a caller-provided transport. Constructing
+//! the service is lazy. Only getSequence requests a response, after validating
+//! the checksum syntax.
 #![allow(non_snake_case)]
 use super::GaveUpException;
 use crate::htsjdk::samtools::{
     cram::io::{CramInput, InputStreamUtils},
-    util::Log,
+    util::{
+        HttpMethod, HttpRequest, HttpResponse, HttpTransport, Log, NativeHttpTransport,
+        TupleElement,
+    },
     SAMException,
 };
 use std::{
@@ -36,7 +39,79 @@ fn now() -> i64 {
     }
 }
 
+// HttpURLConnection groups repeated header names in reverse order and
+// includes a null status-line key. Only the 301 diagnostic uses this text.
+// Header case and field order can vary between HTTP implementations.
+fn header_fields(response: &HttpResponse) -> String {
+    let mut keys = Vec::new();
+    for (name, _) in response.headers.iter().rev() {
+        if !keys.contains(&Some(name.as_str())) {
+            keys.push(Some(name.as_str()));
+        }
+    }
+    keys.push(None);
+    let mut size = 16;
+    while keys.len() > size * 3 / 4 {
+        size *= 2;
+    }
+    keys.sort_by_key(|key| {
+        let code = key.javaHashCode() as u32;
+        (code ^ (code >> 16)) as usize & (size - 1)
+    });
+    let fields = keys
+        .into_iter()
+        .map(|key| {
+            if let Some(name) = key {
+                let values = response
+                    .headers
+                    .iter()
+                    .rev()
+                    .filter(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>();
+                format!("{name}=[{}]", values.join(", "))
+            } else {
+                format!("null=[{}]", response.statusLine())
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("{{{}}}", fields.join(", "))
+}
+
 impl<'a> EnaRefService<'a> {
+    /// Use native HTTP, retaining the original service URL and redirect policy.
+    pub fn native() -> Self {
+        Self::withHttpTransport(&NativeHttpTransport)
+    }
+
+    /// Use a shared HTTP transport. Distinguish a failed connection, a
+    /// returned HTTP error status and a failure reading an opened body.
+    pub fn withHttpTransport(transport: &'a dyn HttpTransport) -> Self {
+        Self::new(move |url, read_timeout| {
+            let mut request = HttpRequest::new(HttpMethod::Get, url);
+            if read_timeout > 0 {
+                request.read_timeout = Some(Duration::from_millis(read_timeout as u64));
+            }
+            let response = transport.execute(request).map_err(|e| e.intoIOError())?;
+            let status = i32::from(response.status);
+            let headers = if status == 301 {
+                header_fields(&response)
+            } else {
+                String::new()
+            };
+            let input = if status == 200 {
+                Some(Box::new(InputStreamUtils::fromReader(response.body)) as Box<dyn CramInput>)
+            } else {
+                None
+            };
+            Ok(EnaResponse {
+                status,
+                input,
+                headers,
+            })
+        })
+    }
+
     /// Return an I/O error for a failed connection or input-stream open.
     /// Reading an opened response body has distinct, non-retryable errors.
     pub fn new(transport: impl FnMut(&str, i32) -> io::Result<EnaResponse<'a>> + 'a) -> Self {

@@ -22,26 +22,55 @@
  * THE SOFTWARE.
  */
 
-//! FASTA source selection for local paths and seekable streams.
+//! FASTA source selection for local paths, provider bundles and seekable streams.
 //! Companion .dict, .fai and .gzi files are discovered using HTSJDK names.
-//! Bundles specify their own local paths and do not infer missing indexes.
+//! Explicit bundles specify their own paths and do not infer missing indexes.
 #![allow(non_snake_case)]
 use super::super::{
     cram::io::CRAMByteReader,
-    seekablestream::SeekableStream,
+    seekablestream::{SeekableFileStream, SeekableStream},
     util::{BlockCompressedInputStream, BufferedLineReader, FileExtensions, GZIIndex},
     SAMException, SAMSequenceDictionary, SAMTextHeaderCodec,
 };
 use super::{
-    BlockCompressedIndexedFastaSequenceFile, FastaSequenceFile, FastaSequenceIndex,
-    IndexedFastaSequenceFile, ReferenceSequenceFile,
+    AbstractIndexedFastaSequenceFile, BlockCompressedIndexedFastaSequenceFile, FastaSequenceFile,
+    FastaSequenceIndex, IndexedFastaSequenceFile, ReferenceSequenceFile,
 };
-use crate::htsjdk::beta::io::bundle::{Bundle, BundleResourceError, BundleResourceType};
+use crate::htsjdk::{
+    beta::io::bundle::{Bundle, BundleResource, BundleResourceError, BundleResourceType},
+    io::IOPath,
+};
 use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+// Match channel-backed text input, which asks for the remaining size on
+// a short read. The channel caches the successful size lookup.
+struct CompanionReader(Box<dyn SeekableStream + Send>);
+impl Read for CompanionReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut used = 0;
+        while used < buffer.len() {
+            let n = self.0.readBuffer(&mut buffer[used..])?;
+            if n <= 0 {
+                break;
+            }
+            used += n as usize;
+            if used == buffer.len() || self.0.available()? == 0 {
+                break;
+            }
+        }
+        Ok(used)
+    }
+}
+impl Drop for CompanionReader {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
 
 pub struct ReferenceSequenceFileFactory;
 impl ReferenceSequenceFileFactory {
@@ -86,7 +115,7 @@ impl ReferenceSequenceFileFactory {
             )?))
         }
     }
-    /// Open only those local companion resources explicitly supplied in the bundle.
+    /// Open only those companion resources explicitly supplied in the bundle.
     /// A secondary stream without a path is ignored, as in HTSJDK.
     pub fn getReferenceSequenceFileFromBundle(
         referenceBundle: &Bundle,
@@ -98,32 +127,30 @@ impl ReferenceSequenceFileFactory {
         use BundleResourceType as Kind;
         let runtime = |message: String| Error::new("java.lang.RuntimeException", message);
         let sam = |error: SAMException| Error::new(error.getClassName(), error.to_string());
-        let fasta = referenceBundle.getOrThrow(Kind::CT_HAPLOID_REFERENCE)?
-            .getIOPath().ok_or_else(|| runtime(
+        let resource = referenceBundle.getOrThrow(Kind::CT_HAPLOID_REFERENCE)?;
+        let fasta = resource.getIOPath().ok_or_else(|| runtime(
                 "The fasta bundle resource must contain a fasta resource that is backed by an IOPath.".into()
             ))?;
-        let path = fasta.toPath()?;
-        if !path.exists() {
+        if !Self::exists(fasta)? {
             return Err(runtime(format!(
                 "FASTA file {} does not exist",
                 fasta.getRawInputString()
             )));
         }
-        let secondary = |kind: &str, description: &str| -> Result<Option<&Path>, Error> {
+        let secondary = |kind: &str, description: &str| -> Result<Option<&dyn IOPath>, Error> {
             let Some(resource) = referenceBundle
                 .get(kind)
                 .and_then(|entry| entry.getIOPath())
             else {
                 return Ok(None);
             };
-            let path = resource.toPath()?;
-            if !path.exists() {
+            if !Self::exists(resource)? {
                 return Err(runtime(format!(
                     "{description} file {} does not exist",
                     resource.getRawInputString()
                 )));
             }
-            Ok(Some(path))
+            Ok(Some(resource))
         };
         let dictionary = secondary(Kind::CT_REFERENCE_DICTIONARY, "Sequence dictionary")?;
         let (index, gzi) = if preferIndexed {
@@ -139,6 +166,24 @@ impl ReferenceSequenceFileFactory {
         } else {
             (None, None)
         };
+        if [Some(fasta), dictionary, index, gzi]
+            .into_iter()
+            .flatten()
+            .any(|p| !p.getScheme().eq_ignore_ascii_case("file"))
+        {
+            return Self::provider_bundle(
+                resource,
+                fasta,
+                dictionary,
+                index,
+                gzi,
+                truncateNamesAtWhitespace,
+            );
+        }
+        let path = fasta.toPath()?;
+        let dictionary = dictionary.map(IOPath::toPath).transpose()?;
+        let index = index.map(IOPath::toPath).transpose()?;
+        let gzi = gzi.map(IOPath::toPath).transpose()?;
         let opening = || {
             Error::new(
                 "htsjdk.samtools.SAMException",
@@ -162,11 +207,187 @@ impl ReferenceSequenceFileFactory {
                 IndexedFastaSequenceFile::fromPaths(path, dictionary, index).map_err(sam)?,
             ));
         }
+        let dictionary =
+            super::AbstractFastaSequenceFile::loadSequenceDictionary(dictionary).map_err(sam)?;
         Ok(Box::new(
-            FastaSequenceFile::fromPaths(path, dictionary, truncateNamesAtWhitespace)
-                .map_err(sam)?,
+            FastaSequenceFile::from_provider(
+                fasta.getRawInputString(),
+                Arc::clone(resource),
+                dictionary,
+                truncateNamesAtWhitespace,
+            )
+            .map_err(sam)?,
         ))
     }
+    pub(crate) fn exists(path: &dyn IOPath) -> Result<bool, BundleResourceError> {
+        let location = path.toPath()?;
+        if path.getScheme().eq_ignore_ascii_case("file") {
+            return Ok(location.exists());
+        }
+        path.providerExists().ok_or_else(|| {
+            BundleResourceError::new(
+                "java.lang.UnsupportedOperationException",
+                format!("No metadata transport installed for {}", path.getScheme()),
+            )
+        })
+    }
+
+    pub(crate) fn provider_block_compressed(path: &dyn IOPath) -> io::Result<bool> {
+        use super::super::util::IOUtil;
+        if !IOUtil::hasBlockCompressedExtensionURI(path) {
+            return Ok(false);
+        }
+        let mut bytes = Vec::with_capacity(18);
+        path.getInputStream()
+            .map_err(io::Error::other)?
+            .take(18)
+            .read_to_end(&mut bytes)?;
+        BlockCompressedInputStream::isValidFile(&mut CRAMByteReader::new(bytes))
+    }
+
+    // The Java path constructors perform separate existence and read-access
+    // checks. Each may observe a different reply from an HTTP server.
+    fn assert_readable(path: &dyn IOPath) -> Result<(), BundleResourceError> {
+        let problem = |message: &str| {
+            BundleResourceError::new(
+                "htsjdk.samtools.SAMException",
+                format!("{message}: {}", path.getURIString()),
+            )
+        };
+        if !Self::exists(path)? {
+            return Err(problem("Cannot read non-existent file"));
+        }
+        if path.getScheme().eq_ignore_ascii_case("file") {
+            if path.toPath()?.is_dir() {
+                return Err(problem("Cannot read file because it is a directory"));
+            }
+        } else if !Self::exists(path)? {
+            return Err(problem("File exists but is not readable"));
+        }
+        Ok(())
+    }
+
+    fn channel(path: &dyn IOPath) -> io::Result<Box<dyn SeekableStream + Send>> {
+        if path.getScheme().eq_ignore_ascii_case("file") {
+            return Ok(Box::new(SeekableFileStream::new(
+                path.toPath().map_err(io::Error::other)?,
+            )?));
+        }
+        path.openProviderStream().unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "No seekable provider installed",
+            ))
+        })
+    }
+
+    pub(super) fn path_dictionary(
+        dictionary: Option<&dyn IOPath>,
+    ) -> Result<Option<SAMSequenceDictionary>, BundleResourceError> {
+        let Some(path) = dictionary else {
+            return Ok(None);
+        };
+        Self::assert_readable(path)?;
+        let input = Self::channel(path).map_err(|e| {
+            BundleResourceError::io(
+                format!(
+                    "Could not open sequence dictionary file: {}",
+                    path.getRawInputString()
+                ),
+                e,
+            )
+        })?;
+        Self::loadDictionary(CompanionReader(input))
+            .map_err(|e| BundleResourceError::new(e.getClassName(), e.to_string()))
+    }
+
+    fn provider_bundle(
+        resource: &Arc<dyn BundleResource>,
+        fasta: &dyn IOPath,
+        dictionary: Option<&dyn IOPath>,
+        index: Option<&dyn IOPath>,
+        gzi: Option<&dyn IOPath>,
+        truncate: bool,
+    ) -> Result<Box<dyn ReferenceSequenceFile>, BundleResourceError> {
+        use BundleResourceError as Error;
+        let source = fasta.getRawInputString();
+        let sam = |e: SAMException| Error::new(e.getClassName(), e.to_string());
+        let failure = |e: io::Error| {
+            sam(SAMException::withMessageAndCause(
+                format!("Error opening FASTA: {source}"),
+                e,
+            ))
+        };
+        let compressed = Self::provider_block_compressed(fasta).map_err(failure)?;
+        let index = index
+            .map(|path| {
+                Self::assert_readable(path)?;
+                Self::channel(path)
+                    .and_then(|stream| FastaSequenceIndex::fromReader(CompanionReader(stream)))
+                    .map_err(failure)
+            })
+            .transpose()?;
+        let gzi = gzi
+            .filter(|_| compressed && index.is_some())
+            .map(|path| {
+                let input = path
+                    .getInputStream()
+                    .map_err(|e| failure(io::Error::other(e)))?;
+                GZIIndex::loadIndexFrom(Some(path.getURIString()), input).map_err(failure)
+            })
+            .transpose()?;
+        let dictionary = Self::path_dictionary(dictionary)?;
+        let Some(index) = index else {
+            return Ok(Box::new(
+                FastaSequenceFile::from_provider(
+                    source,
+                    Arc::clone(resource),
+                    dictionary,
+                    truncate,
+                )
+                .map_err(sam)?,
+            ));
+        };
+        Self::assert_readable(fasta)?;
+        if let Some(dict) = &dictionary {
+            AbstractIndexedFastaSequenceFile::sanityCheckDictionaryAgainstIndex(
+                source, dict, &index,
+            )
+            .map_err(sam)?;
+        }
+        // The indexed reader performs its own compression check at open.
+        let block_file = Self::provider_block_compressed(fasta).map_err(failure)?;
+        if let Some(gzi) = gzi {
+            if !block_file {
+                return Err(sam(SAMException::withMessage(format!(
+                    "Invalid block-compressed Fasta file: {source}"
+                ))));
+            }
+            let stream = Self::channel(fasta).map_err(failure)?;
+            return Ok(Box::new(
+                BlockCompressedIndexedFastaSequenceFile::fromStream(
+                    fasta.getURIString(),
+                    stream,
+                    index,
+                    dictionary,
+                    gzi,
+                ),
+            ));
+        }
+        if block_file {
+            return Err(sam(SAMException::withMessage(format!(
+                "Indexed block-compressed FASTA file cannot be handled: {source}"
+            ))));
+        }
+        let stream = Self::channel(fasta).map_err(failure)?;
+        Ok(Box::new(IndexedFastaSequenceFile::fromStream(
+            fasta.getURIString(),
+            stream,
+            index,
+            dictionary,
+        )))
+    }
+
     pub fn canCreateIndexedFastaReader(path: impl AsRef<Path>) -> Result<bool, SAMException> {
         let path = path.as_ref();
         Self::getFastaExtension(path)?;

@@ -850,6 +850,9 @@ impl<'a> PrimitiveSamReader<'a> for HtsgetBAMFileReader {
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         Some(Self::getFileHeader(self))
     }
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        Some(self.settings.header.clone())
+    }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
         Self::getIterator(self)
     }

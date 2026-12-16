@@ -234,6 +234,10 @@ impl<'a> FactorySamReader<'a> {
             Reader::Text(_) | Reader::Cram(_) => false,
         }
     }
+    // A beta decoder retains the initial header across close and iterator changes.
+    pub(crate) fn retainedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        self.inner().getSharedFileHeader()
+    }
     pub fn readerIdentity(&self) -> &Arc<String> {
         &self.identity
     }
@@ -258,6 +262,9 @@ impl<'a> SamReaderIndexing<'a> for FactorySamReader<'a> {
 impl<'a> SamReader<'a> for FactorySamReader<'a> {
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         self.inner().getFileHeader()
+    }
+    fn getSharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        self.retainedFileHeader()
     }
     fn r#type(&mut self) -> ReadResult<SamReaderType> {
         self.inner_mut().r#type()

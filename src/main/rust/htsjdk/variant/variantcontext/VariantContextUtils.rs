@@ -32,8 +32,9 @@ use super::{
     Allele, Genotype, VariantAttribute as Value, VariantAttributes, VariantContext,
     VariantContextBuilder, VariantContextError as Error,
 };
-use super::{GenotypeJEXLContext, JexlMissingValueTreatment, VariantJEXLContext};
+use super::{GenotypeJEXLContext, JEXLMap, JexlMissingValueTreatment, VariantJEXLContext};
 use crate::htsjdk::{
+    samtools::java_string_hash_order,
     tribble::TribbleException,
     variant::vcf::{VCFCompoundHeaderLine, VCFConstants as C, VCFHeader},
 };
@@ -55,6 +56,10 @@ pub enum ExpressionError {
     MissingValue,
     NonFiniteQual,
     NullKey,
+    /// Null arrays, entries or constructor arguments rejected by HTSJDK.
+    InvalidArgument(String),
+    /// Java list and map overloads dereference their arguments directly.
+    NullPointer(&'static str),
     UnsupportedMapOperation(&'static str),
     /// A reached record attribute is outside the signed integer profile.
     UnsupportedValue {
@@ -71,6 +76,8 @@ impl fmt::Display for ExpressionError {
             Self::UnsupportedExpression { name, offset } =>
                 write!(f, "Unsupported or invalid expression for {name} at byte {offset}"),
             Self::NullKey => f.write_str("Query key is null"),
+            Self::InvalidArgument(message) => f.write_str(message),
+            Self::NullPointer(message) => f.write_str(message),
             Self::UnsupportedMapOperation(op) => write!(f, "{op}() not supported on a JEXLMap"),
             Self::MissingValue => f.write_str(
                 "Jexl Expression couldn't be evaluated because there was a missing value."),
@@ -91,6 +98,34 @@ pub struct JexlVCMatchExp {
 }
 
 impl JexlVCMatchExp {
+    /// Construct a named expression, compiling its source with the same
+    /// bounded grammar as the collection overloads.
+    pub fn new<'a>(
+        name: impl Into<Option<&'a str>>,
+        expression: impl Into<Option<&'a str>>,
+    ) -> Result<Self, ExpressionError> {
+        let name = name.into().ok_or_else(|| {
+            ExpressionError::InvalidArgument("Cannot create JexlVCMatchExp with null name.".into())
+        })?;
+        let source = expression.into().ok_or_else(|| {
+            ExpressionError::InvalidArgument(
+                "Cannot create JexlVCMatchExp with null expression.".into(),
+            )
+        })?;
+        let mut parser = Parser { rest: source };
+        let predicate = parser
+            .disjunction(0)
+            .filter(|_| parser.rest.is_empty())
+            .ok_or_else(|| ExpressionError::UnsupportedExpression {
+                name: name.to_owned(),
+                offset: source.len() - parser.rest.len(),
+            })?;
+        Ok(Self {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            predicate,
+        })
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -102,8 +137,9 @@ impl JexlVCMatchExp {
 pub struct VariantContextUtils;
 
 impl VariantContextUtils {
-    /// Java initializeMatchExps(String[], String[]). Resolve duplicates before parsing.
-    /// Use names as identities. This profile preserves order of first appearance.
+    /// Resolve duplicates before parsing and preserve the first position
+    /// of each name. Use [Self::initializeMatchExpsFromArrays] for Java's
+    /// HashMap iteration order, including hash collisions and table growth.
     pub fn initializeMatchExps(
         names: &[&str],
         expressions: &[&str],
@@ -123,24 +159,177 @@ impl VariantContextUtils {
             });
             entries[index].1 = source;
         }
+        Self::initializeMatchExpsFromMap(entries)
+    }
+
+    /// Array overload with JDK String hash iteration order. A repeated
+    /// name keeps its first slot and its last expression.
+    pub fn initializeMatchExpsFromArrays(
+        names: &[impl AsRef<str>],
+        expressions: &[impl AsRef<str>],
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        let names: Vec<_> = names.iter().map(|s| Some(s.as_ref())).collect();
+        let expressions: Vec<_> = expressions.iter().map(|s| Some(s.as_ref())).collect();
+        Self::initializeMatchExpsFromOptionalArrays(Some(&names), Some(&expressions))
+    }
+
+    /// The Java List overload converts to arrays and uses the same ordering.
+    pub fn initializeMatchExpsFromLists(
+        names: &[impl AsRef<str>],
+        expressions: &[impl AsRef<str>],
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        Self::initializeMatchExpsFromArrays(names, expressions)
+    }
+
+    pub fn initializeMatchExpsFromOptionalLists(
+        names: Option<&[Option<&str>]>,
+        expressions: Option<&[Option<&str>]>,
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        if names.is_none() {
+            return Err(ExpressionError::NullPointer(
+                r#"Cannot invoke "java.util.List.size()" because "names" is null"#,
+            ));
+        }
+        if expressions.is_none() {
+            return Err(ExpressionError::NullPointer(
+                r#"Cannot invoke "java.util.List.size()" because "exps" is null"#,
+            ));
+        }
+        Self::initializeMatchExpsFromOptionalArrays(names, expressions)
+    }
+
+    pub fn initializeMatchExpsFromOptionalArrays(
+        names: Option<&[Option<&str>]>,
+        expressions: Option<&[Option<&str>]>,
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        fn strings(items: &[Option<&str>]) -> Vec<String> {
+            items
+                .iter()
+                .map(|v| v.unwrap_or("null").to_owned())
+                .collect()
+        }
+        fn display(items: Option<&[Option<&str>]>) -> String {
+            items.map_or_else(|| "null".into(), |v| format!("[{}]", strings(v).join(", ")))
+        }
+        let (Some(names), Some(expressions)) = (names, expressions) else {
+            return Err(ExpressionError::InvalidArgument(format!(
+                "BUG: neither names nor exps can be null: names {} exps={}",
+                display(names),
+                display(expressions)
+            )));
+        };
+        if names.len() != expressions.len() {
+            return Err(ExpressionError::LengthMismatch {
+                names: strings(names),
+                expressions: strings(expressions),
+            });
+        }
+        let mut slots = HashMap::new();
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for (&name, &source) in names.iter().zip(expressions) {
+            let i = *slots.entry(name).or_insert_with(|| {
+                keys.push(name);
+                values.push(source);
+                keys.len() - 1
+            });
+            values[i] = source;
+        }
+        java_string_hash_order(&keys)
+            .into_iter()
+            .map(|i| Self::compile_entry(keys[i], values[i]))
+            .collect()
+    }
+
+    /// Map overload. Supply the map's entries in the reference iteration
+    /// order. In particular, ordered input maps retain their own order.
+    pub fn initializeMatchExpsFromMap<N: AsRef<str>, S: AsRef<str>>(
+        entries: impl IntoIterator<Item = (N, S)>,
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
         entries
             .into_iter()
-            .map(|(name, source)| {
-                let mut parser = Parser { rest: source };
-                let predicate = parser
-                    .disjunction(0)
-                    .filter(|_| parser.rest.is_empty())
-                    .ok_or_else(|| ExpressionError::UnsupportedExpression {
-                        name: name.to_owned(),
-                        offset: source.len() - parser.rest.len(),
-                    })?;
-                Ok(JexlVCMatchExp {
-                    name: name.to_owned(),
-                    source: source.to_owned(),
-                    predicate,
-                })
-            })
+            .map(|(name, source)| JexlVCMatchExp::new(name.as_ref(), source.as_ref()))
             .collect()
+    }
+
+    pub fn initializeMatchExpsFromOptionalMap(
+        entries: Option<&[(Option<&str>, Option<&str>)]>,
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        let entries = entries.ok_or(ExpressionError::NullPointer(
+            r#"Cannot invoke "java.util.Map.entrySet()" because "names_and_exps" is null"#,
+        ))?;
+        entries
+            .iter()
+            .map(|&(name, source)| Self::compile_entry(name, source))
+            .collect()
+    }
+
+    fn compile_entry(
+        name: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<JexlVCMatchExp, ExpressionError> {
+        if name.is_none() || source.is_none() {
+            return Err(ExpressionError::InvalidArgument(format!(
+                "Cannot create null expressions : {} {}",
+                name.unwrap_or("null"),
+                source.unwrap_or("null"),
+            )));
+        }
+        JexlVCMatchExp::new(name, source)
+    }
+
+    /// Java match(vc, expression), with the default missing-value policy.
+    pub fn matchSite<'a>(
+        site: impl Into<Option<&'a VariantContext>>,
+        expression: &JexlVCMatchExp,
+    ) -> Result<bool, ExpressionError> {
+        Self::matchGenotype(site, None, expression)
+    }
+
+    /// Java match(vc, genotype, expression).
+    pub fn matchGenotype<'a>(
+        site: impl Into<Option<&'a VariantContext>>,
+        genotype: impl Into<Option<&'a Genotype>>,
+        expression: &JexlVCMatchExp,
+    ) -> Result<bool, ExpressionError> {
+        let policy = JEXLMap::DEFAULT_MISSING_VALUE_TREATMENT;
+        match site.into() {
+            Some(record) => Self::matchRecord(record, genotype.into(), expression, policy),
+            None => policy.getMissingValueOrExplode(),
+        }
+    }
+
+    /// Java match(vc, expressions). The result borrows its compiled keys.
+    pub fn matchSiteExpressions<'a>(
+        site: impl Into<Option<&'a VariantContext>>,
+        expressions: &'a [JexlVCMatchExp],
+    ) -> JEXLMap<'a> {
+        Self::matchGenotypeExpressions(site, None, expressions)
+    }
+
+    /// Java match(vc, genotype, expressions).
+    pub fn matchGenotypeExpressions<'a>(
+        site: impl Into<Option<&'a VariantContext>>,
+        genotype: impl Into<Option<&'a Genotype>>,
+        expressions: &'a [JexlVCMatchExp],
+    ) -> JEXLMap<'a> {
+        Self::matchRecordExpressions(
+            site,
+            genotype,
+            expressions,
+            JEXLMap::DEFAULT_MISSING_VALUE_TREATMENT,
+        )
+    }
+
+    /// The explicit-policy collection overload returns a lazy map. Only a
+    /// reached missing field uses the supplied policy, even during values().
+    pub fn matchRecordExpressions<'a>(
+        site: impl Into<Option<&'a VariantContext>>,
+        genotype: impl Into<Option<&'a Genotype>>,
+        expressions: &'a [JexlVCMatchExp],
+        policy: JexlMissingValueTreatment,
+    ) -> JEXLMap<'a> {
+        JEXLMap::forRecord(expressions, site, genotype.into(), policy)
     }
 
     /// Java match(VariantContext, Genotype, JexlVCMatchExp, JexlMissingValueTreatment).
@@ -518,6 +707,16 @@ impl VariantContextUtils {
         Ok(())
     }
     pub fn isTransition(vc: &VariantContext) -> Result<bool, Error> {
+        // The reference byte is read before type checks in HTSJDK.
+        let first = |allele: &Allele| {
+            allele.getBases().first().copied().ok_or_else(|| {
+                Error::new(
+                    "java.lang.ArrayIndexOutOfBoundsException",
+                    "Index 0 out of bounds for length 0",
+                )
+            })
+        };
+        let reference = first(vc.getReference())?;
         if !vc.isVariant() {
             return Err(Error::argument(format!(
                 "Variant context is monomorphic: {}",
@@ -536,8 +735,7 @@ impl VariantContextUtils {
                 vc.getAlternateAlleles().len()
             )));
         }
-        let reference = vc.getReference().getBases()[0];
-        let alt = vc.getAlternateAlleles()[0].getBases()[0];
+        let alt = first(&vc.getAlternateAlleles()[0])?;
         Ok(matches!(
             (reference, alt),
             (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C')

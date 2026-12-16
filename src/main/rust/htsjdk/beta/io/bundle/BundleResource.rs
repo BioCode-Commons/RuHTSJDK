@@ -48,6 +48,18 @@ impl BundleResourceError {
     pub(super) fn argument(message: impl Into<String>) -> Self {
         Self::new("java.lang.IllegalArgumentException", message)
     }
+    /// BufferedReader.lines wraps failures raised during iteration in
+    /// UncheckedIOException, including the original exception as its cause.
+    pub(crate) fn unchecked_io(
+        cause_class: &'static str,
+        cause: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            class: "java.io.UncheckedIOException",
+            message: Some(format!("{cause_class}: {cause}")),
+            cause: Some(Box::new(cause)),
+        }
+    }
     pub(crate) fn io(message: impl Into<String>, cause: io::Error) -> Self {
         Self {
             class: "htsjdk.beta.exception.HtsjdkIOException",
@@ -105,6 +117,12 @@ pub trait BundleResource: Send + Sync + fmt::Debug + fmt::Display {
     }
     fn getInputStream(&self) -> Result<Option<Box<dyn Read + Send>>> {
         Ok(None)
+    }
+    /// Stream transferred to a reads decoder. Ordinary handles returned by
+    /// getInputStream are aliases and do not own the shared cursor's lifetime.
+    #[doc(hidden)]
+    fn getDecoderInputStream(&self) -> Result<Option<Box<dyn Read + Send>>> {
+        self.getInputStream()
     }
     fn getOutputStream(&self) -> Result<Option<Box<dyn Write + Send>>> {
         Ok(None)

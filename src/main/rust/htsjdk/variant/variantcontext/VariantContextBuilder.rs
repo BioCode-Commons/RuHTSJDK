@@ -59,6 +59,7 @@ pub struct VariantContextBuilder {
     filters_modifiable: bool,
     immutable_pass: bool,
     attributes_modifiable: bool,
+    immutable_attributes: bool,
     attribute_link: Weak<Mutex<InfoMap>>,
     filter_link: Weak<Mutex<FilterSet>>,
 }
@@ -88,6 +89,7 @@ impl VariantContextBuilder {
             filters_modifiable: false,
             immutable_pass: false,
             attributes_modifiable: false,
+            immutable_attributes: false,
             attribute_link: Weak::new(),
             filter_link: Weak::new(),
         }
@@ -105,6 +107,10 @@ impl VariantContextBuilder {
         b.start = start;
         b.stop = stop;
         b.alleles(alleles);
+        // The location constructor installs Collections.emptyMap(). The
+        // no-argument constructor leaves the field null.
+        b.attributes = Some(VariantAttributes::new());
+        b.immutable_attributes = true;
         b
     }
     pub fn fromVariant(parent: &VariantContext) -> Self {
@@ -188,6 +194,21 @@ impl VariantContextBuilder {
     pub fn getAttributes(&self) -> Option<&VariantAttributes> {
         self.attributes.as_ref()
     }
+    /// Java's raw getAttributes() view. A direct write bypasses the
+    /// copy-on-write step of attribute(), even after makeShared(false).
+    pub fn getAttributesMut(&mut self) -> Option<VariantBuilderAttributes<'_>> {
+        self.attributes.as_ref()?;
+        Some(VariantBuilderAttributes { builder: self })
+    }
+    /// Java's raw getFilters() view. A missing set means filters were not
+    /// applied. A PASS set from passFilters() rejects direct additions.
+    pub fn getFiltersMut(&mut self) -> Option<VariantBuilderFilters<'_>> {
+        self.filters.as_ref()?;
+        Some(VariantBuilderFilters {
+            builder: self,
+            record: None,
+        })
+    }
     pub fn alleles(&mut self, alleles: impl Into<Vec<Allele>>) -> &mut Self {
         self.allelesOptional(Some(alleles.into()))
     }
@@ -236,6 +257,7 @@ impl VariantContextBuilder {
         };
         self.attribute_link = Weak::new();
         self.attributes_modifiable = true;
+        self.immutable_attributes = false;
         self.attributes = Some(map);
         self.info_keys = keys;
         self
@@ -276,6 +298,8 @@ impl VariantContextBuilder {
             self.info_capacity *= 2;
         }
     }
+    /// Use tryPutAttributes to detect attempts to write directly into the
+    /// immutable empty map supplied by the location constructor.
     pub fn putAttributes<'a>(
         &mut self,
         attributes: impl Into<Option<&'a VariantAttributes>>,
@@ -284,7 +308,7 @@ impl VariantContextBuilder {
         // after make(false). The original map can still be visible to a record.
         self.attributes_modifiable = true;
         self.attributes.get_or_insert_with(VariantAttributes::new);
-        if let Some(map) = attributes.into() {
+        if let Some(map) = attributes.into().filter(|map| !map.is_empty()) {
             let keys = Self::unordered_keys(map);
             if self.info_capacity == 0 {
                 return self.set_attributes(map.clone(), keys);
@@ -295,23 +319,52 @@ impl VariantContextBuilder {
         }
         self
     }
+    pub fn tryPutAttributes<'a>(
+        &mut self,
+        attributes: impl Into<Option<&'a VariantAttributes>>,
+    ) -> Result<&mut Self, Error> {
+        let attributes = attributes.into();
+        if self.immutable_attributes && attributes.is_some_and(|map| !map.is_empty()) {
+            return Err(Error::without_message(
+                "java.lang.UnsupportedOperationException",
+            ));
+        }
+        Ok(self.putAttributes(attributes))
+    }
+    /// A null or empty putAttributes call can mark the constructor's
+    /// immutable map as modifiable without actually replacing it.
+    pub fn tryAttribute(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<VariantAttribute>,
+    ) -> Result<&mut Self, Error> {
+        if self.immutable_attributes && self.attributes_modifiable {
+            return Err(Error::without_message(
+                "java.lang.UnsupportedOperationException",
+            ));
+        }
+        Ok(self.attribute(key, value))
+    }
     pub fn attribute(
         &mut self,
         key: impl Into<String>,
         value: impl Into<VariantAttribute>,
     ) -> &mut Self {
         self.prepare_attributes();
-        let key = key.into();
-        if self
+        self.immutable_attributes = false;
+        self.put_raw(key.into(), value.into());
+        self
+    }
+    fn put_raw(&mut self, key: String, value: VariantAttribute) -> Option<VariantAttribute> {
+        let previous = self
             .attributes
             .get_or_insert_with(VariantAttributes::new)
-            .insert(key.clone(), value.into())
-            .is_none()
-        {
+            .insert(key.clone(), value);
+        if previous.is_none() {
             self.append_key(key);
         }
         self.publish_attributes();
-        self
+        previous
     }
     pub fn rmAttribute(&mut self, key: &str) -> &mut Self {
         self.prepare_attributes();
@@ -528,6 +581,15 @@ impl VariantContextBuilder {
         if !self.attributes_modifiable {
             self.attribute_link = Weak::new();
             self.attributes_modifiable = true;
+            self.immutable_attributes = false;
+            // HashMap's copy constructor uses the current iteration order
+            // and sizes its buckets from the remaining entries.
+            self.info_keys = self.info_order();
+            self.info_capacity = if self.info_keys.is_empty() {
+                0
+            } else {
+                (self.info_keys.len() * 4 / 3 + 1).next_power_of_two()
+            };
         }
     }
 
@@ -608,18 +670,30 @@ impl SharedVariantContext {
         if !record.info_order.is_empty() {
             VariantContextBuilder::order_buckets(&mut record.info_order, info.capacity);
         }
-        if let Some(filters) = &*locked(&self.filters) {
-            for name in filters.iter().map(|f| f.as_deref().unwrap_or("null")) {
-                if !record.getFilters().contains(name) {
-                    record
-                        .mutable_common_info()
-                        .addFilter(name)
-                        .expect("new non-null filter");
-                    record.filter_order.push(name.to_owned());
-                }
-            }
-        }
+        let filters = locked(&self.filters);
+        record.filter_order = filters
+            .iter()
+            .flatten()
+            .map(|f| f.as_deref().unwrap_or("null").to_owned())
+            .collect();
+        let names = filters
+            .as_ref()
+            .map(|_| record.filter_order.iter().cloned().collect());
+        record.mutable_common_info().replace_filters(names);
         record
+    }
+
+    /// The mutable set returned by getFiltersMaybeNull(). Unlike addFilter,
+    /// direct Set.add returns false when a filter is already present.
+    pub fn getFiltersMaybeNullMut<'a>(
+        &'a mut self,
+        builder: &'a mut VariantContextBuilder,
+    ) -> Option<VariantBuilderFilters<'a>> {
+        locked(&self.filters).as_ref()?;
+        Some(VariantBuilderFilters {
+            builder,
+            record: Some(self),
+        })
     }
 
     fn refresh_builder(&self, builder: &mut VariantContextBuilder, info: &InfoMap) {
@@ -706,5 +780,116 @@ impl SharedVariantContext {
             builder.filters.clone_from(&filters);
         }
         Ok(())
+    }
+}
+
+/// A short-lived mutable view of a builder's INFO map. Use the borrowed
+/// getAttributes() for reads. Changes here publish the updated map to every
+/// record that still shares it, with the builder's modifier flags unchanged.
+pub struct VariantBuilderAttributes<'a> {
+    builder: &'a mut VariantContextBuilder,
+}
+
+impl VariantBuilderAttributes<'_> {
+    /// Return the previous value or None for an absent entry. A stored
+    /// VariantAttribute::Null remains distinguishable from an absent entry.
+    pub fn put(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<VariantAttribute>,
+    ) -> Result<Option<VariantAttribute>, Error> {
+        if self.builder.immutable_attributes {
+            return Err(Error::without_message(
+                "java.lang.UnsupportedOperationException",
+            ));
+        }
+        Ok(self.builder.put_raw(key.into(), value.into()))
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<VariantAttribute> {
+        let previous = self.builder.attributes.as_mut()?.remove(key)?;
+        self.builder.info_keys.retain(|k| k != key);
+        self.builder.publish_attributes();
+        Some(previous)
+    }
+
+    /// Clear in place. CommonInfo.clearAttributes replaces its map and
+    /// therefore has a different effect on aliases.
+    pub fn clear(&mut self) {
+        if let Some(map) = self.builder.attributes.as_mut() {
+            map.clear();
+        }
+        self.builder.info_keys.clear();
+        self.builder.publish_attributes();
+    }
+}
+
+/// A mutable view of a builder's ordered filter set or a shared record's
+/// getFiltersMaybeNull() set. No lock is held between method calls.
+pub struct VariantBuilderFilters<'a> {
+    builder: &'a mut VariantContextBuilder,
+    record: Option<&'a SharedVariantContext>,
+}
+
+impl VariantBuilderFilters<'_> {
+    fn update<T>(&mut self, f: impl FnOnce(&mut Vec<Option<String>>) -> T) -> T {
+        if let Some(record) = self.record {
+            let mut filters = locked(&record.filters);
+            let result = f(filters
+                .as_mut()
+                .expect("filter view requires an applied set"));
+            if self
+                .builder
+                .filter_link
+                .ptr_eq(&Arc::downgrade(&record.filters))
+            {
+                self.builder.filters.clone_from(&filters);
+            }
+            result
+        } else {
+            let result = f(self
+                .builder
+                .filters
+                .as_mut()
+                .expect("filter view requires an applied set"));
+            if let Some(link) = self.builder.filter_link.upgrade() {
+                locked(&link).clone_from(&self.builder.filters);
+            }
+            result
+        }
+    }
+
+    pub fn add<'a>(&mut self, name: impl Into<Option<&'a str>>) -> Result<bool, Error> {
+        if self
+            .record
+            .map_or(self.builder.immutable_pass, |record| record.immutable_pass)
+        {
+            return Err(Error::without_message(
+                "java.lang.UnsupportedOperationException",
+            ));
+        }
+        let value = name.into().map(str::to_owned);
+        Ok(self.update(|names| {
+            if names.contains(&value) {
+                return false;
+            }
+            names.push(value);
+            true
+        }))
+    }
+
+    pub fn remove<'a>(&mut self, name: impl Into<Option<&'a str>>) -> bool {
+        let name = name.into();
+        self.update(|names| {
+            let Some(index) = names.iter().position(|v| v.as_deref() == name) else {
+                return false;
+            };
+            names.remove(index);
+            true
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.update(Vec::clear);
     }
 }

@@ -44,10 +44,10 @@ use crate::htsjdk::{
     },
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     ops::Deref,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,16 +740,15 @@ impl VariantContext {
         Ok(!self.isMonomorphicInSamples()?)
     }
     fn genotype_count(&self, kind: GenotypeType) -> Result<i32, Error> {
-        let index = kind as usize;
-        if let Some(counts) = self.genotype_counts.get() {
-            return Ok(counts[index]);
-        }
-        let mut counts = [0i32; 6];
-        for g in self.getGenotypes().iterator()? {
-            let value = &mut counts[g.getType() as usize];
-            *value = value.wrapping_add(1);
-        }
-        Ok(self.genotype_counts.get_or_init(|| counts)[index])
+        let counts = super::genotypes_context::cache_before_decode(&self.genotype_counts, || {
+            let mut counts = [0i32; 6];
+            for g in self.getGenotypes().iterator()? {
+                let value = &mut counts[g.getType() as usize];
+                *value = value.wrapping_add(1);
+            }
+            Ok(counts)
+        })?;
+        Ok(counts[kind as usize])
     }
     pub fn getNoCallCount(&self) -> Result<i32, Error> {
         self.genotype_count(GenotypeType::NO_CALL)
@@ -893,11 +892,19 @@ impl VariantContext {
     /// relaxes INFO cardinalities. Genotype attributes always use lenient
     /// cardinality checks, and FT is handled separately from extended fields.
     pub fn fullyDecode(&self, header: &VCFHeader, lenientDecoding: bool) -> Result<Self, Error> {
+        self.fully_decode(header, lenientDecoding, None)
+    }
+    fn fully_decode(
+        &self,
+        header: &VCFHeader,
+        lenient: bool,
+        arrays: Option<&HashMap<String, VariantBoxedArray>>,
+    ) -> Result<Self, Error> {
         if self.isFullyDecoded() {
             return Ok(self.clone());
         }
         let mut builder = Builder::fromVariant(self);
-        let info = self.decode_attributes(self.getAttributes(), header, lenientDecoding)?;
+        let info = self.decode_attributes(self.getAttributes(), header, lenient, arrays)?;
         let keys = self
             .info_order
             .iter()
@@ -907,7 +914,7 @@ impl VariantContext {
         builder.decoded_attributes(info, keys, 10);
         let mut genotypes = GenotypesContext::create();
         for g in self.getGenotypes().iterator()? {
-            let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true)?;
+            let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
             genotypes.add(
                 GenotypeBuilder::fromGenotype(g)
                     .attributes(&decoded)?
@@ -924,6 +931,7 @@ impl VariantContext {
         attributes: &VariantAttributes,
         header: &VCFHeader,
         lenient: bool,
+        arrays: Option<&HashMap<String, VariantBoxedArray>>,
     ) -> Result<VariantAttributes, Error> {
         let mut result = VariantAttributes::with_capacity(attributes.len());
         // INFO has a retained source order. Genotype maps without ordering
@@ -954,16 +962,25 @@ impl VariantContext {
                 continue;
             }
             let format = VariantContextUtils::getMetaDataForField(header, field)?;
-            let decoded = self.decode_value(field, value, format)?;
+            let array = arrays.and_then(|fields| fields.get(field));
+            // Object arrays pass through unchanged, including String[].
+            // The separate view retains identity. Its private record keeps
+            // only the element projection required by the ordinary builder.
+            let decoded = if let Some(array) = array {
+                Value::List(array.toList())
+            } else {
+                self.decode_value(field, value, format)?
+            };
             if !matches!(decoded, Value::Null)
                 && !lenient
                 && format.getCountType() != Count::UNBOUNDED
                 && format.getType() != FieldType::Flag
             {
+                // HTSJDK only measures a decoded List. Primitive arrays remain
+                // one INFO value even though getAttributeAsList boxes their
+                // elements. Do this check before forcing any lazy genotypes.
                 let observed = match &decoded {
-                    Value::List(xs) => xs.len(),
-                    Value::Integers(xs) => xs.len(),
-                    Value::Doubles(xs) => xs.len(),
+                    Value::List(xs) if array.is_none() => xs.len(),
                     Value::Alleles(xs) => xs.len(),
                     _ => 1,
                 };
@@ -1180,5 +1197,216 @@ impl VCFCompoundHeaderLine {
             return Ok(GenotypeLikelihoods::numLikelihoods(n, vc.getMaxPloidy(2)?)?);
         }
         Ok(self.getCountForSite(n, 0)?)
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+enum ArrayComponent {
+    Integer,
+    Double,
+    String,
+    Object,
+}
+
+/// A fixed-size reference array for INFO fields. Cloning a handle preserves
+/// both null elements and the identity of its storage. The storage is shared
+/// across successful fullyDecode calls, just like the original Java array.
+#[derive(Debug, Clone)]
+pub struct VariantBoxedArray {
+    component: ArrayComponent,
+    values: Arc<RwLock<Box<[Value]>>>,
+}
+
+impl VariantBoxedArray {
+    fn new(component: ArrayComponent, values: Vec<Value>) -> Self {
+        Self {
+            component,
+            values: Arc::new(RwLock::new(values.into_boxed_slice())),
+        }
+    }
+
+    fn typed<T: Into<Value>>(
+        component: ArrayComponent,
+        values: impl IntoIterator<Item = Option<T>>,
+    ) -> Self {
+        Self::new(
+            component,
+            values
+                .into_iter()
+                .map(|v| v.map_or(Value::Null, Into::into))
+                .collect(),
+        )
+    }
+
+    pub fn integers(values: impl IntoIterator<Item = Option<i32>>) -> Self {
+        Self::typed(ArrayComponent::Integer, values)
+    }
+    pub fn doubles(values: impl IntoIterator<Item = Option<f64>>) -> Self {
+        Self::typed(ArrayComponent::Double, values)
+    }
+    pub fn strings(values: impl IntoIterator<Item = Option<String>>) -> Self {
+        Self::typed(ArrayComponent::String, values)
+    }
+    pub fn objects(values: impl Into<Vec<Value>>) -> Self {
+        Self::new(ArrayComponent::Object, values.into())
+    }
+
+    pub fn getClassName(&self) -> &'static str {
+        match self.component {
+            ArrayComponent::Integer => "[Ljava.lang.Integer;",
+            ArrayComponent::Double => "[Ljava.lang.Double;",
+            ArrayComponent::String => "[Ljava.lang.String;",
+            ArrayComponent::Object => "[Ljava.lang.Object;",
+        }
+    }
+    pub fn sameArray(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
+    }
+    pub fn length(&self) -> usize {
+        self.values.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+    /// Return an owned snapshot. Use set() to update the array itself.
+    pub fn toList(&self) -> Vec<Value> {
+        self.values
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_vec()
+    }
+    fn bounds(index: i32, length: usize) -> Error {
+        Error::new(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            format!("Index {index} out of bounds for length {length}"),
+        )
+    }
+    pub fn get(&self, index: i32) -> Result<Value, Error> {
+        let items = self.values.read().unwrap_or_else(|e| e.into_inner());
+        items
+            .get(index as usize)
+            .cloned()
+            .ok_or_else(|| Self::bounds(index, items.len()))
+    }
+
+    pub fn set(&self, index: i32, value: impl Into<Value>) -> Result<(), Error> {
+        let value = value.into();
+        let mut items = self.values.write().unwrap_or_else(|e| e.into_inner());
+        let length = items.len();
+        let slot = items
+            .get_mut(index as usize)
+            .ok_or_else(|| Self::bounds(index, length))?;
+        match (self.component, &value) {
+            (_, Value::Null)
+            | (ArrayComponent::Object, _)
+            | (ArrayComponent::Integer, Value::Integer(_))
+            | (ArrayComponent::Double, Value::Double(_))
+            | (ArrayComponent::String, Value::String(_) | Value::Missing) => {
+                *slot = value;
+                Ok(())
+            }
+            _ => Err(Error::new(
+                "java.lang.ArrayStoreException",
+                match &value {
+                    Value::Integers(_) => "[I",
+                    Value::Doubles(_) => "[D",
+                    _ => value.java_class(),
+                },
+            )),
+        }
+    }
+}
+
+/// A borrowed INFO value. The ordinary VariantAttribute enum stays exhaustive
+/// for existing users. Boxed Java arrays are explicit in this separate view.
+#[derive(Debug, Copy, Clone)]
+pub enum VariantAttributeView<'a> {
+    Value(&'a Value),
+    Array(&'a VariantBoxedArray),
+}
+
+/// A typed view for Object[], Integer[], Double[] and String[] INFO fields.
+/// It does not change genotype fields, primitive arrays or the public
+/// VariantAttribute enum. The private record is never exposed as an
+/// ordinary VariantContext, since that would lose array identity.
+#[derive(Debug, Clone)]
+pub struct VariantContextWithBoxedArrays {
+    record: VariantContext,
+    arrays: HashMap<String, VariantBoxedArray>,
+}
+
+impl VariantContext {
+    /// Apply boxed INFO fields using the semantics of a builder copy.
+    /// Existing keys are replaced in the order supplied by the caller.
+    pub fn withBoxedArrays(
+        &self,
+        fields: impl IntoIterator<Item = (impl Into<String>, VariantBoxedArray)>,
+    ) -> Result<VariantContextWithBoxedArrays, Error> {
+        let mut builder = Builder::fromVariant(self);
+        let mut arrays = HashMap::new();
+        for (key, array) in fields {
+            let key = key.into();
+            builder.attribute(&key, Value::List(array.toList()));
+            arrays.insert(key, array);
+        }
+        // An applied filter set enables stop validation on a builder copy.
+        // In that case CommonInfo casts an array-valued END to String before
+        // parsing the coordinate, which fails even when the array is empty.
+        if let Some(end) = arrays.get(C::END_KEY).filter(|_| self.filtersWereApplied()) {
+            let class = end.getClassName();
+            return Err(Error::new("java.lang.ClassCastException", format!(
+                "class {class} cannot be cast to class java.lang.String ({class} and java.lang.String are in module java.base of loader 'bootstrap')"
+            )));
+        }
+        Ok(VariantContextWithBoxedArrays {
+            record: builder.make()?,
+            arrays,
+        })
+    }
+}
+
+impl VariantContextWithBoxedArrays {
+    pub fn isFullyDecoded(&self) -> bool {
+        self.record.isFullyDecoded()
+    }
+    pub fn getGenotypes(&self) -> &GenotypesContext {
+        self.record.getGenotypes()
+    }
+    pub fn getNSamples(&self) -> i32 {
+        self.record.getNSamples()
+    }
+    pub fn hasAttribute(&self, key: &str) -> bool {
+        self.record.hasAttribute(key)
+    }
+    pub fn getAttribute(&self, key: &str) -> Option<VariantAttributeView<'_>> {
+        if let Some(array) = self.arrays.get(key) {
+            Some(VariantAttributeView::Array(array))
+        } else {
+            self.record
+                .getAttribute(key)
+                .map(VariantAttributeView::Value)
+        }
+    }
+    pub fn getAttributes(&self) -> impl Iterator<Item = (&str, VariantAttributeView<'_>)> {
+        self.record
+            .info_order
+            .iter()
+            .filter_map(move |key| self.getAttribute(key).map(|v| (key.as_str(), v)))
+    }
+    pub fn getBoxedAttribute(&self, key: &str) -> Option<&VariantBoxedArray> {
+        self.arrays.get(key)
+    }
+    /// Like the ordinary Rust getter this returns a snapshot. Retain the
+    /// array handle for write-through access equivalent to Arrays.asList.
+    pub fn getAttributeAsList(&self, key: &str) -> Vec<Value> {
+        self.arrays.get(key).map_or_else(
+            || self.record.getAttributeAsList(key),
+            VariantBoxedArray::toList,
+        )
+    }
+    pub fn fullyDecode(&self, header: &VCFHeader, lenient: bool) -> Result<Self, Error> {
+        let record = self
+            .record
+            .fully_decode(header, lenient, Some(&self.arrays))?;
+        let mut arrays = self.arrays.clone();
+        arrays.retain(|k, _| record.hasAttribute(k));
+        Ok(Self { record, arrays })
     }
 }

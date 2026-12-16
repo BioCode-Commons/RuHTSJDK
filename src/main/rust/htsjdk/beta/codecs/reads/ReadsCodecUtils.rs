@@ -195,7 +195,7 @@ impl ReadsCodecUtils {
             }
         }
         Ok(SamInputResource::ofOwnedInputStream(
-            input.getInputStream()?.ok_or_else(no_value)?,
+            input.getDecoderInputStream()?.ok_or_else(no_value)?,
         ))
     }
     fn index(

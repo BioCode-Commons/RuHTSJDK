@@ -5,13 +5,15 @@
 //! The default provider resolves local files. Opt into the HTTP(S) path
 //! syntax of GATK with withHttpPathProvider. It supplies path metadata
 //! only. Use withNativeHttpProvider or withHttpTransport to enable read-only
-//! HTTP(S) access. Native provider requests reject dot-segment paths that
-//! the HTTP library would normalize. Ordinary local paths remain local.
+//! HTTP(S) access. The native provider preserves escaped path components,
+//! dot segments and query spelling, collapsing repeated path separators.
+//! Ordinary local paths
+//! remain local.
 #![allow(non_snake_case)]
 use super::IOPath;
 use crate::htsjdk::samtools::{
     seekablestream::{SeekableHTTPStream, SeekableStream},
-    util::{HttpTransport, NativeHttpTransport},
+    util::{HttpMethod, HttpRequest, HttpTransport, HttpUtils, NativeHttpTransport},
 };
 use std::{
     fmt,
@@ -467,8 +469,22 @@ impl HtsPath {
                 Body::Hierarchical {
                     authority: Some(_), ..
                 } => {
-                    let mut name = path.uri.clone();
-                    name[..path.key.scheme.len()].make_ascii_lowercase();
+                    // The filesystem collapses repeated path separators,
+                    // independently of the original URI and its query.
+                    let start = path.key.scheme.len() + 3;
+                    let rest = &path.uri[start..];
+                    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+                    let mut name = String::with_capacity(path.uri.len());
+                    name.push_str(&path.key.scheme);
+                    name.push_str("://");
+                    let mut slash = false;
+                    for ch in rest[..end].chars() {
+                        if ch != '/' || !slash {
+                            name.push(ch);
+                        }
+                        slash = ch == '/';
+                    }
+                    name.push_str(&rest[end..]);
                     Ok(PathBuf::from(name))
                 }
                 _ => Err(HtsPathError::argument("HTTP path requires an authority")),
@@ -519,6 +535,13 @@ impl HtsPath {
     }
     pub fn equals(&self, other: &Self) -> bool {
         self == other
+    }
+    fn provider_uri(&self) -> &str {
+        self.provider_path
+            .as_ref()
+            .ok()
+            .and_then(|path| path.to_str())
+            .unwrap_or(&self.uri)
     }
     fn access(&self) -> Result<&Path> {
         if self.http_provider {
@@ -590,16 +613,43 @@ impl IOPath for HtsPath {
             }
         }
     }
+    fn providerExists(&self) -> Option<bool> {
+        let transport = self.transport.as_ref()?;
+        let request = HttpRequest::new(HttpMethod::Head, self.provider_uri());
+        Some(
+            HttpUtils::providerRequest(transport.0.as_ref(), request)
+                .is_ok_and(|r| r.status == 200),
+        )
+    }
+
+    fn providerSibling(&self, uri: &str) -> Result<Self> {
+        if !self.http_provider {
+            return Self::new(uri);
+        }
+        let mut sibling = Self::withHttpPathProvider(uri)?;
+        // A caller-selected transport belongs only to this origin.
+        let same_authority = matches!((&self.key.body, &sibling.key.body),
+            (Body::Hierarchical { authority: Some(first), .. },
+             Body::Hierarchical { authority: Some(second), .. }) if first == second);
+        if !same_authority || self.key.scheme != sibling.key.scheme {
+            return Err(HtsPathError::argument(
+                "A provider sibling must have the same origin",
+            ));
+        }
+        sibling.transport = self.transport.clone();
+        Ok(sibling)
+    }
+
     fn openProviderStream(&self) -> Option<io::Result<Box<dyn SeekableStream + Send>>> {
-        self.transport
-            .as_ref()
-            .map(|transport| SeekableHTTPStream::openProvider(&self.uri, transport.0.clone()))
+        self.transport.as_ref().map(|transport| {
+            SeekableHTTPStream::openProvider(self.provider_uri(), transport.0.clone())
+        })
     }
 
     fn getInputStream(&self) -> Result<Box<dyn Read + Send>> {
         if let Some(transport) = &self.transport {
-            return SeekableHTTPStream::openProviderInput(&self.uri, transport.0.as_ref()).map_err(
-                |error| {
+            return SeekableHTTPStream::openProviderInput(self.provider_uri(), &transport.0)
+                .map_err(|error| {
                     HtsPathError::io(
                         format!(
                             "Could not create open input stream for {} (as URI {})",
@@ -607,8 +657,7 @@ impl IOPath for HtsPath {
                         ),
                         error,
                     )
-                },
-            );
+                });
         }
         let file = File::open(self.access()?).map_err(|e| {
             HtsPathError::io(

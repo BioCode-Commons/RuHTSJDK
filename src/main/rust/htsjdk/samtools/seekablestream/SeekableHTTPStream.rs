@@ -86,7 +86,7 @@ impl SeekableHTTPStream {
         request.range = Some((self.position, end));
         request.proxy = self.proxy.as_ref();
         // This overload accepts a full response from servers ignoring Range.
-        self.transport.execute(request)?.intoInputStream(&self.url)
+        self.transport.executeForInputStream(request)
     }
 }
 impl SeekableStream for SeekableHTTPStream {
@@ -129,7 +129,11 @@ impl SeekableStream for SeekableHTTPStream {
         len: i32,
     ) -> io::Result<i32> {
         let buffer = buffer.ok_or_else(|| {
-            HttpError::new("java.lang.NullPointerException", "Null buffer").intoIOError()
+            HttpError::new(
+                "java.lang.NullPointerException",
+                "Cannot read the array length because \"buffer\" is null",
+            )
+            .intoIOError()
         })?;
         let n = buffer.len();
         let target = buffer
@@ -198,19 +202,82 @@ struct ProviderChannel {
     mark: Option<i64>,
 }
 
+// A truncated body can be reopened at the absolute position after the
+// last byte already delivered. Retry limits apply per stalled read.
+struct ProviderBody {
+    url: String,
+    position: i64,
+    transport: Arc<dyn HttpTransport>,
+    input: Box<dyn Read + Send>,
+}
+impl ProviderBody {
+    fn open(
+        url: &str,
+        transport: &Arc<dyn HttpTransport>,
+        position: i64,
+    ) -> io::Result<Box<dyn Read + Send>> {
+        let input = ProviderChannel::get(url, transport.as_ref(), position)?;
+        Ok(Box::new(Self {
+            url: url.to_owned(),
+            position,
+            transport: Arc::clone(transport),
+            input,
+        }))
+    }
+}
+impl Read for ProviderBody {
+    fn read(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+        if dest.is_empty() {
+            return Ok(0);
+        }
+        let mut attempts = 0;
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match self.input.read(dest) {
+                Ok(n) => {
+                    self.position = self.position.wrapping_add(n as i64);
+                    return Ok(n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    attempts += 1;
+                    // A read has already failed before the retry handler
+                    // resumes the channel. The first reopen is immediate.
+                    if attempts > 1 {
+                        waited += HttpUtils::provider_wait(attempts);
+                    }
+                    if attempts == 4 {
+                        return Err(HttpError::out_of_retries(e, waited).intoIOError());
+                    }
+                    self.input =
+                        ProviderChannel::get(&self.url, self.transport.as_ref(), self.position)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl SeekableHTTPStream {
     pub(crate) fn openProviderInput(
         url: &str,
-        transport: &dyn HttpTransport,
+        transport: &Arc<dyn HttpTransport>,
     ) -> io::Result<Box<dyn Read + Send>> {
-        ProviderChannel::get(url, transport, 0)
+        ProviderBody::open(url, transport, 0)
     }
 
     pub(crate) fn openProvider(
         url: &str,
         transport: Arc<dyn HttpTransport>,
     ) -> io::Result<Box<dyn SeekableStream + Send>> {
-        let input = Self::openProviderInput(url, transport.as_ref())?;
+        let input = Self::openProviderInput(url, &transport)?;
         Ok(Box::new(ProviderChannel {
             url: url.to_owned(),
             transport,
@@ -234,9 +301,8 @@ impl ProviderChannel {
                 .headers
                 .push(("Range".into(), format!("bytes={start}-")));
         }
-        let response = transport
-            .executeForPath(request)
-            .map_err(HttpError::intoIOError)?;
+        let response =
+            HttpUtils::providerRequest(transport, request).map_err(HttpError::intoIOError)?;
         match response.status {
             200 if start != 0 => Err(HttpError::new(
                 "org.broadinstitute.http.nio.IncompatibleResponseToRangeQueryException",
@@ -244,13 +310,29 @@ impl ProviderChannel {
             )
             .intoIOError()),
             200 | 206 => Ok(response.body),
-            404 => Err(HttpError::new("java.io.FileNotFoundException", url).intoIOError()),
+            404 => Err(HttpError::new(
+                "java.io.FileNotFoundException",
+                format!("File not found at {url} got http 404 response."),
+            )
+            .intoIOError()),
             status => Err(HttpError::new(
                 "org.broadinstitute.http.nio.UnexpectedHttpResponseException",
                 format!("Unexpected http response code: {status} when requesting {url}"),
             )
             .intoIOError()),
         }
+    }
+
+    fn read_into(&mut self, dest: &mut [u8], full: bool) -> io::Result<i32> {
+        if dest.is_empty() {
+            return Ok(0);
+        }
+        let input = self.input.as_mut().ok_or_else(Self::closed)?;
+        let n = super::seekable_stream::read_file(input, dest, full)?;
+        if n > 0 {
+            self.position = self.position.wrapping_add(i64::from(n));
+        }
+        Ok(n)
     }
 
     fn closed() -> io::Error {
@@ -269,7 +351,7 @@ impl SeekableStream for ProviderChannel {
         let request = HttpRequest::new(HttpMethod::Head, &self.url);
         // SeekablePathStream.length returns zero on an I/O failure. A failed
         // size lookup does not poison subsequent attempts to obtain the length.
-        if let Ok(response) = self.transport.executeForPath(request) {
+        if let Ok(response) = HttpUtils::providerRequest(self.transport.as_ref(), request) {
             if response.status == 200 {
                 if let Some(length) = response
                     .getHeaderField("Content-Length")
@@ -310,7 +392,7 @@ impl SeekableStream for ProviderChannel {
                 return Ok(());
             }
         }
-        let replacement = Self::get(&self.url, self.transport.as_ref(), position)?;
+        let replacement = ProviderBody::open(&self.url, &self.transport, position)?;
         self.input = Some(replacement);
         self.position = position;
         Ok(())
@@ -340,14 +422,10 @@ impl SeekableStream for ProviderChannel {
         length: i32,
     ) -> io::Result<i32> {
         let dest = super::seekable_stream::range(buffer, offset, length)?;
-        if dest.is_empty() {
-            return Ok(0);
-        }
-        let input = self.input.as_mut().ok_or_else(Self::closed)?;
-        let n = super::seekable_stream::read_file(input, dest, true)?;
-        if n > 0 {
-            self.position = self.position.wrapping_add(i64::from(n));
-        }
-        Ok(n)
+        self.read_into(dest, true)
+    }
+    fn readChannel(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
+        super::seekable_stream::array_len(buffer)?;
+        self.read_into(buffer, false)
     }
 }

@@ -60,6 +60,13 @@ pub trait SeekableStream {
         self.readRange(buffer, 0, n)
     }
 
+    /// Read once from the underlying byte channel when the provider exposes
+    /// short reads. This models Files.newInputStream separately from
+    /// SeekablePathStream, whose array overload fills the requested range.
+    fn readChannel(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
+        self.readBuffer(buffer)
+    }
+
     fn read(&mut self) -> io::Result<i32> {
         let mut byte = [0];
         match self.readRange(&mut byte, 0, 1)? {
@@ -164,6 +171,9 @@ macro_rules! forward_seekable {
             }
             fn readBuffer(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
                 (**self).readBuffer(buffer)
+            }
+            fn readChannel(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
+                (**self).readChannel(buffer)
             }
             fn skip(&mut self, count: i64) -> io::Result<i64> {
                 (**self).skip(count)

@@ -86,8 +86,11 @@ impl URLHelper for HTTPHelper {
         self.getContentLengthTo(io::stdout())
     }
     fn openInputStream(&self) -> Result<URLInputStream, HttpError> {
-        self.request(HttpMethod::Get, None)?
-            .intoInputStream(&self.url)
+        let proxy = PROXY.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut request = HttpRequest::new(HttpMethod::Get, &self.url);
+        request.proxy = proxy.as_ref();
+        self.transport
+            .executeForInputStream(request)
             .map(URLInputStream::fromBoxed)
     }
     fn openInputStreamForRange(&self, start: i64, end: i64) -> Result<URLInputStream, HttpError> {

@@ -902,6 +902,9 @@ impl<'a> BAMFileReader<'a> {
         self.index = None;
         Ok(())
     }
+    pub(crate) fn sharedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
+        self.header.clone()
+    }
     pub fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         self.header.as_deref()
     }

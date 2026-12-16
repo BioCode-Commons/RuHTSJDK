@@ -65,8 +65,12 @@ impl SeekableFactoryError {
         Self::new("java.lang.UnsupportedOperationException", message)
     }
     pub(super) fn io(error: io::Error) -> Self {
+        let class = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<HttpError>())
+            .map_or("java.io.IOException", HttpError::className);
         Self {
-            class: "java.io.IOException",
+            class,
             message: error.to_string(),
             cause: Some(Box::new(error)),
         }
@@ -161,8 +165,8 @@ impl SeekableStreamFactory {
             && Self::canBeHandledByLegacyUrlSupport(path.getRawInputString())
     }
     /// The upstream default factory skips the wrapper for scheme "file".
-    /// A caller-provided IOPath can opt into pathname-based wrapping by
-    /// supplying a non-file scheme with a native file-system provider.
+    /// Use SeekableWrapper::forStream for channels supplied by a provider.
+    /// A legacy URL has no provider and bypasses the wrapper.
     pub fn getStreamForIOPath(
         path: &dyn IOPath,
         wrapper: Option<SeekableWrapper<'_>>,
@@ -193,22 +197,20 @@ impl SeekableStreamFactory {
                 "ftp" => return Ok(Box::new(SeekableFTPStream::withEndpoint(url, None, ftp)?)),
                 _ => {}
             }
-        } else if ["http", "https", "ftp"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
-        {
-            if wrapper.is_none() {
-                if let Some(provider) = path.openProviderStream() {
-                    return provider.map_err(SeekableFactoryError::io);
-                }
-            }
-            return Err(SeekableFactoryError::unsupported(format!(
-                "No native seekable transport installed for {scheme}"
-            )));
         }
         if path.hasFileSystemProvider() {
+            let network = ["http", "https", "ftp"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s));
+            // File-only transformations cannot consume a remote channel.
+            // Reject them before opening the network resource.
+            if network && wrapper.as_ref().is_some_and(|w| !w.wraps_stream()) {
+                return Err(SeekableFactoryError::unsupported(format!(
+                    "No native seekable transport installed for {scheme}"
+                )));
+            }
             let local = path.toPath()?;
-            if path.getScheme() == Self::FILE_SCHEME {
+            if scheme == Self::FILE_SCHEME {
                 if local.is_dir() {
                     return Err(SeekableFactoryError::file(
                         local,
@@ -220,7 +222,34 @@ impl SeekableStreamFactory {
                         .map_err(|e| SeekableFactoryError::file(local, e))?,
                 ));
             }
+            if let Some(provider) = path.openProviderStream() {
+                let stream = provider?;
+                let stream = match wrapper {
+                    Some(w) if w.wraps_stream() => w.applyToStream(stream)?,
+                    Some(_) => {
+                        return Err(SeekableFactoryError::unsupported(
+                            "A file wrapper requires a local file",
+                        ))
+                    }
+                    None => stream,
+                };
+                return Ok(Box::new(SeekablePathStream::fromProviderStream(
+                    local.to_string_lossy(),
+                    stream,
+                )));
+            }
+            if network {
+                return Err(SeekableFactoryError::unsupported(format!(
+                    "No native seekable transport installed for {scheme}"
+                )));
+            }
             let stream = match wrapper {
+                Some(w) if w.wraps_stream() => {
+                    let initial = SeekablePathStream::new(local)?;
+                    let source = initial.getSource().unwrap_or_default().to_owned();
+                    let wrapped = w.applyToStream(Box::new(initial))?;
+                    SeekablePathStream::fromProviderStream(source, wrapped)
+                }
                 Some(w) => SeekablePathStream::withWrapper(local, move |f| w.apply(f))?,
                 None => SeekablePathStream::new(local)?,
             };

@@ -115,6 +115,13 @@ impl SAMException {
             ..Self::default()
         }
     }
+    pub(crate) fn nullPointer(message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some("java.lang.NullPointerException"),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
     pub fn getClassName(&self) -> &'static str {
         self.class_name.unwrap_or("htsjdk.samtools.SAMException")
     }
