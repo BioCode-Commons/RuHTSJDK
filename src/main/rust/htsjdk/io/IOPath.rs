@@ -80,6 +80,15 @@ pub trait IOPath {
             .iter()
             .any(|ext| self.hasExtension(ext).unwrap_or(false))
     }
+    /// A provider can supply its own seekable transport. None delegates to
+    /// the standard file and legacy URL handling paths.
+    fn openProviderStream(
+        &self,
+    ) -> Option<
+        std::io::Result<Box<dyn crate::htsjdk::samtools::seekablestream::SeekableStream + Send>>,
+    > {
+        None
+    }
     fn getInputStream(&self) -> Result<Box<dyn Read + Send>, HtsPathError>;
     fn getOutputStream(&self) -> Result<Box<dyn Write + Send>, HtsPathError>;
 }

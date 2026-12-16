@@ -354,6 +354,10 @@ impl VariantContext {
     pub fn getCommonInfo(&self) -> &CommonInfo {
         &self.common
     }
+    // Only the shared builder adapter mutates a private snapshot.
+    pub(super) fn mutable_common_info(&mut self) -> &mut CommonInfo {
+        &mut self.common
+    }
     pub fn getSource(&self) -> Option<&str> {
         self.common.getName()
     }
@@ -1074,8 +1078,9 @@ impl VariantContext {
             self.filter_order.join(",")
         )
     }
-    /// String-backed lazy genotypes are displayed directly, without running
-    /// the parser. Other lazy payloads have no generic Java Object.toString.
+    /// String-backed lazy genotypes are displayed directly. A BCF payload
+    /// retains its class name and an opaque process-local identity as in Java
+    /// Object.toString. Neither representation forces genotype decoding.
     pub fn toString(&self) -> Result<String, Error> {
         if self.getGenotypes().isLazyWithData() {
             if let Some(raw) = self.getGenotypes().getUnparsedGenotypeData::<String>() {
@@ -1086,6 +1091,22 @@ impl VariantContext {
                 .getUnparsedGenotypeData::<&'static str>()
             {
                 return Ok(self.describe(Some(&raw)));
+            }
+            if let Some(raw) = self
+                .getGenotypes()
+                .getUnparsedGenotypeData::<crate::htsjdk::variant::bcf2::BCF2LazyData>()
+            {
+                use std::{collections::hash_map::RandomState, hash::BuildHasher};
+
+                // Hash the shared allocation with a process-private key. Two
+                // views of the same payload keep the same suffix, and log
+                // messages do not expose the allocation's address.
+                static KEY: OnceLock<RandomState> = OnceLock::new();
+                let identity = KEY
+                    .get_or_init(RandomState::new)
+                    .hash_one(Arc::as_ptr(&raw)) as u32;
+                let label = format!("htsjdk.variant.bcf2.BCF2Codec$LazyData@{identity:x}");
+                return Ok(self.describe(Some(&label)));
             }
             return Err(Error::state(
                 "Cannot format a non-text lazy genotype payload without decoding",

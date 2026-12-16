@@ -31,3 +31,5 @@ The variant data types, VCF helpers and conversion utilities retain the applicab
 The path, HTTP, htsget, variant, BCF and plugin modules retain their applicable HTSJDK notices.
 
 The stream, variant, bundle, query and mapping modules retain their applicable HTSJDK notices. The snap crate provides raw Snappy blocks.
+
+The VCF readers, variant writer builder, dictionary utilities, examples and beta BAM, FASTA and VCF codecs retain their applicable HTSJDK notices. Their dependency versions are recorded in Cargo.lock.

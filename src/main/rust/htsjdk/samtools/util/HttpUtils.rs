@@ -220,6 +220,12 @@ impl HttpResponse {
 }
 pub trait HttpTransport: Send + Sync {
     fn execute(&self, request: HttpRequest<'_>) -> Result<HttpResponse>;
+
+    /// GATK's optional HTTP filesystem uses the JDK HTTP client's redirect
+    /// policy. Injected transports may implement it or return a final response.
+    fn executeForPath(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
+        self.execute(request)
+    }
 }
 impl<F> HttpTransport for F
 where
@@ -255,6 +261,34 @@ fn restricted_header(name: &str, value: &str) -> bool {
 pub struct NativeHttpTransport;
 impl HttpTransport for NativeHttpTransport {
     fn execute(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
+        Self::send(request, false)
+    }
+    fn executeForPath(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
+        Self::send(request, true)
+    }
+}
+impl NativeHttpTransport {
+    fn send(request: HttpRequest<'_>, provider: bool) -> Result<HttpResponse> {
+        // The URL parser used by the native transport removes dot segments.
+        // A path provider must not silently request a different resource.
+        if provider
+            && request.url.split_once("://").is_some_and(|(_, rest)| {
+                rest.split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .split('/')
+                    .skip(1)
+                    .any(|part| {
+                        let part = part.replace("%2e", ".").replace("%2E", ".");
+                        matches!(part.as_str(), "." | "..")
+                    })
+            })
+        {
+            return Err(HttpError::new(
+                "java.lang.UnsupportedOperationException",
+                "The native HTTP path provider cannot preserve dot segments",
+            ));
+        }
         let mut builder = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0);
@@ -275,7 +309,8 @@ impl HttpTransport for NativeHttpTransport {
         let mut url = request.url.to_owned();
         let mut forward_headers = true;
         let mut forward_range = true;
-        for _ in 0..20 {
+        let attempts = if provider { 5 } else { 20 };
+        for attempt in 0..attempts {
             let mut query = agent.request(method.as_str(), &url);
             let current = query.request_url().map_err(|_| {
                 HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL")
@@ -342,11 +377,19 @@ impl HttpTransport for NativeHttpTransport {
                 Err(ureq::Error::Transport(e)) => return Err(HttpError::transport(e)),
             };
             let status = response.status();
-            if matches!(status, 300 | 301 | 302 | 303 | 307) {
+            let follow = if provider {
+                attempt + 1 < attempts && matches!(status, 301 | 302 | 303 | 307 | 308)
+            } else {
+                matches!(status, 300 | 301 | 302 | 303 | 307)
+            };
+            if follow {
                 if let Some(location) = response.header("Location") {
                     if let Ok(next) = current.as_url().join(location) {
                         if next.scheme() == current.scheme() {
                             let same_origin = current.as_url().origin() == next.origin();
+                            if provider && status == 303 && method == HttpMethod::Head {
+                                method = HttpMethod::Get;
+                            }
                             if method == HttpMethod::Post {
                                 if status != 307 {
                                     // HttpURLConnection changes POST to a fresh GET.

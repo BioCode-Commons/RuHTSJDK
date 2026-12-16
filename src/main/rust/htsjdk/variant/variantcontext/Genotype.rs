@@ -182,6 +182,26 @@ impl VariantAttribute {
     }
 }
 
+// Determine exactly whether the binary value lies halfway between two
+// decimal values at the chosen scale. Promoting f32 to f64 is lossless.
+// For x = odd * 2^power, x * 10^scale has fractional part 1/2 precisely
+// when power + scale == -1 and any negative powers of five cancel.
+fn decimal_halfway(value: f64, scale: i32) -> bool {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let significand = (bits & ((1u64 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+    let zeros = significand.trailing_zeros();
+    let power = exponent.max(1) - 1023 - 52 + zeros as i32;
+    if power + scale != -1 {
+        return false;
+    }
+    if scale >= 0 {
+        return true;
+    }
+    5u64.checked_pow(scale.unsigned_abs())
+        .is_some_and(|divisor| (significand >> zeros).is_multiple_of(divisor))
+}
+
 fn real_text<T>(x: T) -> String
 where
     T: Into<f64> + Copy + fmt::Debug + fmt::LowerExp,
@@ -196,11 +216,30 @@ where
     if value == f64::NEG_INFINITY {
         return "-Infinity".into();
     }
-    if value == 0.0 || (1e-3..1e7).contains(&value.abs()) {
+    if value == 0.0 {
         return format!("{x:?}");
     }
+    // Shortest Rust conversion may select the upper candidate on a tie.
+    // Keep its precision and explicitly round the original binary value
+    // to nearest even at exactly that precision, as Java does.
+    if (1e-3..1e7).contains(&value.abs()) {
+        let text = format!("{x:?}");
+        if let Some((_, fraction)) = text.split_once('.') {
+            let precision = fraction.len();
+            if decimal_halfway(value, precision as i32) {
+                return format!("{value:.precision$}");
+            }
+        }
+        return text;
+    }
     let text = format!("{x:e}");
-    if text.contains('.') {
+    let (mantissa, exponent) = text.split_once('e').expect("finite scientific number");
+    if let Some((_, fraction)) = mantissa.split_once('.') {
+        let precision = fraction.len();
+        let scale = precision as i32 - exponent.parse::<i32>().expect("decimal exponent");
+        if decimal_halfway(value, scale) {
+            return format!("{value:.precision$E}");
+        }
         text.replace('e', "E")
     } else {
         format!("{x:.1e}").replace('e', "E")

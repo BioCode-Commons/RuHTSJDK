@@ -79,7 +79,15 @@ impl BundleResource for IOPathResource {
         if !self.hasSeekableStream() {
             return Err(BundleResourceError::argument(format!("A SeekableStream cannot be obtained for a URI ({}) for which no file system provider is installed",self.path.getURI())));
         }
-        if matches!(self.path.getScheme(), "http" | "https" | "ftp") {
+        if let Some(provider) = self.path.openProviderStream() {
+            return provider
+                .map(Some)
+                .map_err(|e| BundleResourceError::io(self.toString(), e));
+        }
+        if ["http", "https", "ftp"]
+            .iter()
+            .any(|scheme| self.path.getScheme().eq_ignore_ascii_case(scheme))
+        {
             return Err(BundleResourceError::new(
                 "java.lang.UnsupportedOperationException",
                 "Metadata-only URL providers cannot open native seekable files",

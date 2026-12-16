@@ -29,11 +29,19 @@ The fourteenth batch adds bundle paths and JSON, read and variant options, binar
 
 For a variant file with both a Tribble index and a Tabix index, the reference lookup order can vary across JVM launches. The default Rust lookup checks the Tribble index first. Use `resolveIndexWithOrder` to select a specific order. Path extension replacement is intended for ordinary HTS file suffixes. Nested resources and third-party filesystem providers require separate integration tests.
 
+The fifteenth batch adds VCF and BCF readers, variant writer selection and sequence dictionary extraction. The beta plugin interfaces include BAM 1.0, FASTA and VCF codecs. Instantiate the versioned codecs directly. The VCF 4.3 provider supports decoding only.
+
+Local BAM readers can defer auxiliary field decoding until the first tag access. Use `tryGetBinaryAttributes` to distinguish absent tags from malformed data. Materialized records can retain the original bytes, including tag order and integer widths. Before eager decoding, setting a field to null can restore a value from those bytes. Changing a field prevents writers from reusing the original block. Compare BAM output after BGZF decompression.
+
+Use `VariantContextBuilder::makeShared(true)` when changes to a mutable INFO map or filter set must remain visible to previously emitted records. Use `snapshot()` to read the current state. The ordinary `make()` API returns an owned record.
+
+`VariantContextUtils::matchRecord` resolves numeric predicates directly against the site and optional sample. It checks genotype fields and filter labels before falling back to the site. `JEXLMap::forRecord` caches results by compiled expression identity and enumerates entries in registration order. Full JEXL syntax remains outside this numeric profile.
+
+Formatting a lazy BCF record keeps its genotypes encoded. Its diagnostic text uses a process-local identity suffix that can differ between runs.
+
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 
 When rebuilding a multi-reference index, HTSJDK 5.0.0 and RuHTSJDK calculate a mapped span as `end - start`. A query at the last aligned base can miss a read when that base falls in the next index bin. Keep a verified CRAI with its matching CRAM and compare boundary queries against a sequential scan after rebuilding the index.
-
-Local BAM readers can defer auxiliary field decoding until the first tag access. Use `tryGetBinaryAttributes` to distinguish absent tags from malformed data. Materialized records can retain the original bytes, including tag order and integer widths. Before eager decoding, setting a field to null can restore a value from those bytes. Changing a field prevents writers from reusing the original block. Compare BAM output after BGZF decompression.
 
 Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to `SAMLineParser`. Date and numeric conversion default to English number symbols and UTC. Set a fixed time zone offset when rendering dates for a different locale. Header parsing accepts ISO-8601 and common legacy English date formats.
 

@@ -24,8 +24,10 @@
  */
 
 //! Reusable VariantContext construction with independent validation switches
-//! for alleles, genotypes, and filters. Emitted records own their attributes
+//! for alleles, genotypes, and filters. Ordinary records own their attributes
 //! and share immutable genotype collections without forcing lazy decoding.
+//! Use `makeShared(true)` for Java's mutable builder semantics, including
+//! changes observable through earlier records.
 #![allow(non_snake_case)]
 use super::{
     Allele, Genotype, GenotypesContext, VariantAttribute, VariantAttributes, VariantContext,
@@ -35,7 +37,7 @@ use crate::htsjdk::{
     samtools::util::{JavaComparable, TupleElement},
     variant::vcf::VCFConstants,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 #[derive(Debug)]
 pub struct VariantContextBuilder {
@@ -56,6 +58,9 @@ pub struct VariantContextBuilder {
     pub(super) checks: [bool; 3],
     filters_modifiable: bool,
     immutable_pass: bool,
+    attributes_modifiable: bool,
+    attribute_link: Weak<Mutex<InfoMap>>,
+    filter_link: Weak<Mutex<FilterSet>>,
 }
 impl Default for VariantContextBuilder {
     fn default() -> Self {
@@ -82,6 +87,9 @@ impl VariantContextBuilder {
             checks: [false; 3],
             filters_modifiable: false,
             immutable_pass: false,
+            attributes_modifiable: false,
+            attribute_link: Weak::new(),
+            filter_link: Weak::new(),
         }
     }
     pub fn withLocation(
@@ -226,6 +234,8 @@ impl VariantContextBuilder {
         } else {
             (keys.len() * 4 / 3 + 1).next_power_of_two()
         };
+        self.attribute_link = Weak::new();
+        self.attributes_modifiable = true;
         self.attributes = Some(map);
         self.info_keys = keys;
         self
@@ -270,6 +280,9 @@ impl VariantContextBuilder {
         &mut self,
         attributes: impl Into<Option<&'a VariantAttributes>>,
     ) -> &mut Self {
+        // Unlike attribute(), putAttributes calls putAll directly, including
+        // after make(false). The original map can still be visible to a record.
+        self.attributes_modifiable = true;
         self.attributes.get_or_insert_with(VariantAttributes::new);
         if let Some(map) = attributes.into() {
             let keys = Self::unordered_keys(map);
@@ -287,6 +300,7 @@ impl VariantContextBuilder {
         key: impl Into<String>,
         value: impl Into<VariantAttribute>,
     ) -> &mut Self {
+        self.prepare_attributes();
         let key = key.into();
         if self
             .attributes
@@ -296,24 +310,30 @@ impl VariantContextBuilder {
         {
             self.append_key(key);
         }
+        self.publish_attributes();
         self
     }
     pub fn rmAttribute(&mut self, key: &str) -> &mut Self {
+        self.prepare_attributes();
         self.attributes
             .get_or_insert_with(VariantAttributes::new)
             .remove(key);
         self.info_keys.retain(|k| k != key);
+        self.publish_attributes();
         self
     }
     pub fn rmAttributes(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
+        self.prepare_attributes();
         let values = self.attributes.get_or_insert_with(VariantAttributes::new);
         for key in keys {
             values.remove(key.as_ref());
         }
         self.info_keys.retain(|k| values.contains_key(k));
+        self.publish_attributes();
         self
     }
     fn set_filters(&mut self, filters: Vec<Option<String>>) -> &mut Self {
+        self.filter_link = Weak::new();
         self.filters = Some(filters);
         self.filters_modifiable = true;
         self.immutable_pass = false;
@@ -347,22 +367,30 @@ impl VariantContextBuilder {
                 "java.lang.UnsupportedOperationException",
             ));
         }
+        if !self.filters_modifiable {
+            self.filter_link = Weak::new();
+        }
         self.filters_modifiable = true;
         self.immutable_pass = false;
         let value = filter.into().map(str::to_owned);
         let values = self.filters.get_or_insert_with(Vec::new);
         if !values.contains(&value) {
             values.push(value);
+            if let Some(link) = self.filter_link.upgrade() {
+                locked(&link).clone_from(&self.filters);
+            }
         }
         Ok(self)
     }
     pub fn passFilters(&mut self) -> &mut Self {
+        self.filter_link = Weak::new();
         self.filters = Some(Vec::new());
         self.immutable_pass = true;
         self.checks[Check::FILTERS as usize] = true;
         self
     }
     pub fn unfiltered(&mut self) -> &mut Self {
+        self.filter_link = Weak::new();
         self.filters = None;
         self.filters_modifiable = false;
         self.immutable_pass = false;
@@ -460,8 +488,10 @@ impl VariantContextBuilder {
     /// The boolean overload preserves the builder's modifier state. Rust
     /// snapshots filters and attributes even when true, so later builder
     /// edits cannot mutate previously emitted records through shared maps.
+    /// Use `makeShared(true)` to observe those edits.
     pub fn makeWithOptions(&mut self, leaveModifyableAsIs: bool) -> Result<VariantContext, Error> {
         if !leaveModifyableAsIs {
+            self.attributes_modifiable = false;
             self.filters_modifiable = false;
         }
         if let Some(g) = self.genotypes.as_mut().filter(|g| g.isMutable()) {
@@ -474,5 +504,207 @@ impl VariantContextBuilder {
             }
         }
         VariantContext::build(self)
+    }
+}
+
+// A builder owns its maps so its borrowed getters remain valid. A live
+// view is allocated only on request. Weak links let ordinary builders
+// release all view state as soon as the last shared record goes away.
+type FilterSet = Option<Vec<Option<String>>>;
+
+#[derive(Debug, Default)]
+struct InfoMap {
+    values: VariantAttributes,
+    keys: Vec<String>,
+    capacity: usize,
+}
+
+fn locked<T>(source: &Mutex<T>) -> MutexGuard<'_, T> {
+    source.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl VariantContextBuilder {
+    fn prepare_attributes(&mut self) {
+        if !self.attributes_modifiable {
+            self.attribute_link = Weak::new();
+            self.attributes_modifiable = true;
+        }
+    }
+
+    fn current_attributes(&self) -> InfoMap {
+        InfoMap {
+            values: self.attributes.clone().unwrap_or_default(),
+            keys: self.info_keys.clone(),
+            capacity: self.info_capacity,
+        }
+    }
+
+    fn publish_attributes(&self) {
+        if let Some(link) = self.attribute_link.upgrade() {
+            *locked(&link) = self.current_attributes();
+        }
+    }
+
+    /// Java's `make(true)` shares nonempty INFO maps and mutable filter sets.
+    /// Use `makeShared(true)` when subsequent edits must remain visible to
+    /// previously created variants. Use `makeShared(false)` for a record
+    /// whose builder will copy the collections before ordinary edits.
+    /// The `putAttributes` bulk overload bypasses that copy in both modes.
+    ///
+    /// The shared view owns all fixed fields. Replacing a collection on one
+    /// side leaves the other side attached to its original collection.
+    pub fn makeShared(&mut self, leaveModifyableAsIs: bool) -> Result<SharedVariantContext, Error> {
+        let record = self.makeWithOptions(leaveModifyableAsIs)?;
+        // CommonInfo substitutes its own empty map when given no entries.
+        let attributes = if record.getAttributes().is_empty() {
+            Arc::new(Mutex::new(InfoMap::default()))
+        } else if let Some(link) = self.attribute_link.upgrade() {
+            link
+        } else {
+            let link = Arc::new(Mutex::new(self.current_attributes()));
+            self.attribute_link = Arc::downgrade(&link);
+            link
+        };
+        let filters = if let Some(link) = self.filter_link.upgrade() {
+            link
+        } else {
+            let link = Arc::new(Mutex::new(self.filters.clone()));
+            if self.filters.is_some() && !self.immutable_pass {
+                self.filter_link = Arc::downgrade(&link);
+            }
+            link
+        };
+        Ok(SharedVariantContext {
+            record,
+            attributes,
+            filters,
+            immutable_pass: self.immutable_pass,
+        })
+    }
+}
+
+/// A variant with Java-style sharing of the builder's live collections.
+///
+/// Read a coherent owned record with [Self::snapshot]. Pass the originating
+/// builder to record-side mutations so its borrowed getters stay up to date.
+/// A collection that has been detached no longer affects the builder, but
+/// still updates any other records that share that particular collection.
+#[derive(Debug)]
+pub struct SharedVariantContext {
+    record: VariantContext,
+    attributes: Arc<Mutex<InfoMap>>,
+    filters: Arc<Mutex<FilterSet>>,
+    immutable_pass: bool,
+}
+
+impl SharedVariantContext {
+    pub fn snapshot(&self) -> VariantContext {
+        let mut record = self.record.clone();
+        let info = locked(&self.attributes);
+        record
+            .mutable_common_info()
+            .setAttributes(Some(&info.values));
+        record.info_order.clone_from(&info.keys);
+        if !record.info_order.is_empty() {
+            VariantContextBuilder::order_buckets(&mut record.info_order, info.capacity);
+        }
+        if let Some(filters) = &*locked(&self.filters) {
+            for name in filters.iter().map(|f| f.as_deref().unwrap_or("null")) {
+                if !record.getFilters().contains(name) {
+                    record
+                        .mutable_common_info()
+                        .addFilter(name)
+                        .expect("new non-null filter");
+                    record.filter_order.push(name.to_owned());
+                }
+            }
+        }
+        record
+    }
+
+    fn refresh_builder(&self, builder: &mut VariantContextBuilder, info: &InfoMap) {
+        if builder
+            .attribute_link
+            .ptr_eq(&Arc::downgrade(&self.attributes))
+        {
+            builder.attributes = Some(info.values.clone());
+            builder.info_keys.clone_from(&info.keys);
+            builder.info_capacity = info.capacity;
+        }
+    }
+
+    /// The three-argument CommonInfo.putAttribute overload. Set
+    /// `allowOverwrites` to false for the two-argument overload.
+    pub fn putAttribute(
+        &mut self,
+        builder: &mut VariantContextBuilder,
+        key: impl Into<String>,
+        value: impl Into<VariantAttribute>,
+        allowOverwrites: bool,
+    ) -> Result<(), Error> {
+        let key = key.into();
+        let value = value.into();
+        let mut info = locked(&self.attributes);
+        if !allowOverwrites && info.values.contains_key(&key) {
+            return Err(Error::state(format!(
+                "Attempting to overwrite key->value binding: key = {key} this = {}",
+                self.record.getCommonInfo()
+            )));
+        }
+        if info.values.insert(key.clone(), value).is_none() {
+            info.keys.push(key);
+            if info.capacity == 0 {
+                info.capacity = 16;
+            }
+            if info.keys.len() * 4 > info.capacity * 3 {
+                info.capacity *= 2;
+            }
+        }
+        self.refresh_builder(builder, &info);
+        Ok(())
+    }
+
+    pub fn removeAttribute(&mut self, builder: &mut VariantContextBuilder, key: &str) {
+        let mut info = locked(&self.attributes);
+        info.values.remove(key);
+        info.keys.retain(|k| k != key);
+        self.refresh_builder(builder, &info);
+    }
+
+    /// CommonInfo.clearAttributes replaces the map rather than clearing
+    /// the object that the originating builder still holds.
+    pub fn clearAttributes(&mut self) {
+        self.attributes = Arc::new(Mutex::new(InfoMap::default()));
+    }
+
+    pub fn setAttributes(&mut self, values: Option<&VariantAttributes>) {
+        let mut temp = VariantContextBuilder::new();
+        temp.attributes(values);
+        self.attributes = Arc::new(Mutex::new(temp.current_attributes()));
+    }
+
+    pub fn addFilter(
+        &mut self,
+        builder: &mut VariantContextBuilder,
+        name: &str,
+    ) -> Result<(), Error> {
+        let mut filters = locked(&self.filters);
+        let names = filters.get_or_insert_with(Vec::new);
+        if names.iter().any(|n| n.as_deref() == Some(name)) {
+            return Err(Error::argument(format!(
+                "BUG: Attempting to add duplicate filter {name} at {}",
+                self.record.getCommonInfo()
+            )));
+        }
+        if self.immutable_pass {
+            return Err(Error::without_message(
+                "java.lang.UnsupportedOperationException",
+            ));
+        }
+        names.push(Some(name.to_owned()));
+        if builder.filter_link.ptr_eq(&Arc::downgrade(&self.filters)) {
+            builder.filters.clone_from(&filters);
+        }
+        Ok(())
     }
 }

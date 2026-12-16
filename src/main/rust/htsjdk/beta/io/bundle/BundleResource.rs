@@ -18,14 +18,17 @@ use std::{
 #[derive(Debug)]
 pub struct BundleResourceError {
     class: &'static str,
-    message: String,
+    message: Option<String>,
     cause: Option<Box<dyn Error + Send + Sync>>,
 }
 impl BundleResourceError {
     pub fn new(class: &'static str, message: impl Into<String>) -> Self {
+        Self::withOptionalMessage(class, Some(message.into()))
+    }
+    pub(crate) fn withOptionalMessage(class: &'static str, message: Option<String>) -> Self {
         Self {
             class,
-            message: message.into(),
+            message,
             cause: None,
         }
     }
@@ -33,7 +36,11 @@ impl BundleResourceError {
         self.class
     }
     pub fn getMessage(&self) -> &str {
-        &self.message
+        self.getMessageOrNull().unwrap_or_default()
+    }
+    /// Preserve the distinction between a missing Java message and an empty string.
+    pub fn getMessageOrNull(&self) -> Option<&str> {
+        self.message.as_deref()
     }
     pub fn getCause(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|e| e as &(dyn Error + 'static))
@@ -44,14 +51,14 @@ impl BundleResourceError {
     pub(crate) fn io(message: impl Into<String>, cause: io::Error) -> Self {
         Self {
             class: "htsjdk.beta.exception.HtsjdkIOException",
-            message: message.into(),
+            message: Some(message.into()),
             cause: Some(Box::new(cause)),
         }
     }
 }
 impl fmt::Display for BundleResourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(self.getMessage())
     }
 }
 impl Error for BundleResourceError {
@@ -68,7 +75,7 @@ impl From<HtsPathError> for BundleResourceError {
     fn from(e: HtsPathError) -> Self {
         Self {
             class: e.className(),
-            message: e.to_string(),
+            message: Some(e.to_string()),
             cause: e
                 .source()
                 .and_then(|c| c.downcast_ref::<io::Error>())

@@ -25,7 +25,10 @@
 
 //! Projection of the numeric site fields used by the initial expression profile.
 
-use super::{variant_context_utils::Field, ExpressionError, GenotypeJEXLContext};
+use super::{
+    variant_context_utils::Field, ExpressionError, Genotype, GenotypeJEXLContext, VariantAttribute,
+    VariantContext,
+};
 
 /// Read fields from the input variant at the point the caller evaluates filters.
 /// Resolve header types before projecting INFO values. Only absent values use None.
@@ -59,5 +62,59 @@ impl VariantJEXLContext {
             Field::DP => self.dp.map(f64::from).ok_or(ExpressionError::MissingValue),
             Field::GQ => self.gq.map(f64::from).ok_or(ExpressionError::MissingValue),
         }
+    }
+}
+
+impl VariantJEXLContext {
+    pub(super) fn record_value(
+        site: &VariantContext,
+        genotype: Option<&Genotype>,
+        field: Field,
+    ) -> Result<f64, ExpressionError> {
+        if let Some(value) = genotype.and_then(|g| GenotypeJEXLContext::record_value(g, field)) {
+            return value;
+        }
+        match field {
+            Field::Pos => Ok(f64::from(site.getStart())),
+            Field::Qual => {
+                let value = -10.0 * site.getLog10PError();
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err(ExpressionError::NonFiniteQual)
+                }
+            }
+            Field::NAlleles => Ok(f64::from(site.getNAlleles())),
+            Field::DP | Field::GQ => {
+                let key = field.name();
+                if let Some(value) = site.getAttribute(key) {
+                    Self::numeric_attribute(field, value)
+                } else if site.getFilters().contains(key) {
+                    // VariantJEXLContext.true_string is the numeric string "1".
+                    Ok(1.0)
+                } else {
+                    Err(ExpressionError::MissingValue)
+                }
+            }
+        }
+    }
+
+    pub(super) fn numeric_attribute(
+        field: Field,
+        value: &VariantAttribute,
+    ) -> Result<f64, ExpressionError> {
+        let number = match value {
+            VariantAttribute::Integer(n) => Some(*n),
+            // Text VCF INFO fields can remain undecoded until a later pass.
+            VariantAttribute::String(s) => s.parse::<i32>().ok(),
+            // JexlContext.has(key) tests get(key) != null.
+            VariantAttribute::Null => return Err(ExpressionError::MissingValue),
+            _ => None,
+        };
+        number
+            .map(f64::from)
+            .ok_or(ExpressionError::UnsupportedValue {
+                field: field.name(),
+            })
     }
 }

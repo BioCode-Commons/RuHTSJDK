@@ -54,6 +54,12 @@ pub enum ExpressionError {
     },
     MissingValue,
     NonFiniteQual,
+    NullKey,
+    UnsupportedMapOperation(&'static str),
+    /// A reached record attribute is outside the signed integer profile.
+    UnsupportedValue {
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for ExpressionError {
@@ -64,9 +70,12 @@ impl fmt::Display for ExpressionError {
                 names.join(", "), expressions.join(", ")),
             Self::UnsupportedExpression { name, offset } =>
                 write!(f, "Unsupported or invalid expression for {name} at byte {offset}"),
+            Self::NullKey => f.write_str("Query key is null"),
+            Self::UnsupportedMapOperation(op) => write!(f, "{op}() not supported on a JEXLMap"),
             Self::MissingValue => f.write_str(
                 "Jexl Expression couldn't be evaluated because there was a missing value."),
             Self::NonFiniteQual => f.write_str("Non-finite QUAL is outside the numeric profile"),
+            Self::UnsupportedValue { field } => write!(f, "Unsupported numeric value for {field}"),
         }
     }
 }
@@ -142,7 +151,33 @@ impl VariantContextUtils {
         expression: &JexlVCMatchExp,
         policy: JexlMissingValueTreatment,
     ) -> Result<bool, ExpressionError> {
-        match expression.predicate.evaluate(site, genotype) {
+        Self::evaluate(expression, policy, |field| site.get(genotype, field))
+    }
+
+    /// Evaluate directly on the current variant and optional sample, including
+    /// the upstream attribute and filter precedence. Unlike a precomputed
+    /// projection, this reads values only in branches that are reached.
+    ///
+    /// INFO and extended FORMAT values must be signed 32-bit integers or
+    /// decimal strings in that range. Missing variables use the supplied
+    /// policy. Incompatible values and non-finite site QUAL are errors.
+    pub fn matchRecord(
+        site: &VariantContext,
+        genotype: Option<&Genotype>,
+        expression: &JexlVCMatchExp,
+        policy: JexlMissingValueTreatment,
+    ) -> Result<bool, ExpressionError> {
+        Self::evaluate(expression, policy, |field| {
+            VariantJEXLContext::record_value(site, genotype, field)
+        })
+    }
+
+    fn evaluate(
+        expression: &JexlVCMatchExp,
+        policy: JexlMissingValueTreatment,
+        lookup: impl Fn(Field) -> Result<f64, ExpressionError>,
+    ) -> Result<bool, ExpressionError> {
+        match expression.predicate.evaluate(&lookup) {
             Err(ExpressionError::MissingValue) => policy.getMissingValueOrExplode(),
             result => result,
         }
@@ -156,6 +191,18 @@ pub(super) enum Field {
     NAlleles,
     DP,
     GQ,
+}
+
+impl Field {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Pos => "POS",
+            Self::Qual => "QUAL",
+            Self::NAlleles => "N_ALLELES",
+            Self::DP => "DP",
+            Self::GQ => "GQ",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -179,12 +226,11 @@ enum Predicate {
 impl Predicate {
     fn evaluate(
         &self,
-        site: &VariantJEXLContext,
-        genotype: Option<&GenotypeJEXLContext>,
+        lookup: &impl Fn(Field) -> Result<f64, ExpressionError>,
     ) -> Result<bool, ExpressionError> {
         match self {
             Self::Compare(field, op, bound) => {
-                let left = site.get(genotype, *field)?;
+                let left = lookup(*field)?;
                 let right = f64::from(*bound);
                 Ok(match op {
                     Comparison::Eq => left == right,
@@ -195,10 +241,10 @@ impl Predicate {
                     Comparison::Lt => left < right,
                 })
             }
-            Self::Not(pred) => Ok(!pred.evaluate(site, genotype)?),
+            Self::Not(pred) => Ok(!pred.evaluate(lookup)?),
             Self::All(terms) => {
                 for term in terms {
-                    if !term.evaluate(site, genotype)? {
+                    if !term.evaluate(lookup)? {
                         return Ok(false);
                     }
                 }
@@ -206,7 +252,7 @@ impl Predicate {
             }
             Self::Any(terms) => {
                 for term in terms {
-                    if term.evaluate(site, genotype)? {
+                    if term.evaluate(lookup)? {
                         return Ok(true);
                     }
                 }

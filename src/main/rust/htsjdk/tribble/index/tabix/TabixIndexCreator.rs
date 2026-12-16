@@ -33,7 +33,7 @@ use crate::htsjdk::{
     },
     tribble::{index::IndexCreator, Feature},
 };
-use std::{collections::HashSet, fmt, io};
+use std::{borrow::Cow, collections::HashSet, fmt, io};
 
 pub(super) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -160,7 +160,7 @@ impl PendingFeatures {
 
 pub struct TabixIndexCreator<'a> {
     format: TabixFormat,
-    dictionary: Option<&'a SAMSequenceDictionary>,
+    dictionary: Option<Cow<'a, SAMSequenceDictionary>>,
     names: Vec<String>,
     seen: HashSet<String>,
     pending: PendingFeatures,
@@ -168,6 +168,18 @@ pub struct TabixIndexCreator<'a> {
 impl<'a> TabixIndexCreator<'a> {
     pub fn new(format: TabixFormat) -> Self {
         Self::withDictionary(None, format)
+    }
+
+    /// Owned equivalent for writers that outlive the builder or move to a
+    /// worker thread. The borrowed constructor remains allocation-free.
+    pub fn withOwnedDictionary(
+        dictionary: Option<SAMSequenceDictionary>,
+        format: TabixFormat,
+    ) -> Self {
+        Self {
+            dictionary: dictionary.map(Cow::Owned),
+            ..Self::new(format)
+        }
     }
 
     /// The dictionary supplies lengths only. References absent from the
@@ -178,7 +190,7 @@ impl<'a> TabixIndexCreator<'a> {
     ) -> Self {
         Self {
             format,
-            dictionary: dictionary.into(),
+            dictionary: dictionary.into().map(Cow::Borrowed),
             names: Vec::new(),
             seen: HashSet::new(),
             pending: PendingFeatures::default(),
@@ -200,7 +212,7 @@ impl IndexCreator for TabixIndexCreator<'_> {
         let reference = self.names.len() as i32 - i32::from(!advance);
         self.pending.add(reference, feature, file_position)?;
         if advance {
-            let length = if let Some(dict) = self.dictionary {
+            let length = if let Some(dict) = self.dictionary.as_deref() {
                 dict.getSequence(name).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(String)\" is null"))?.getSequenceLength()
             } else {
                 0

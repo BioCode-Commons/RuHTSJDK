@@ -197,6 +197,11 @@ impl SeekableStreamFactory {
             .iter()
             .any(|s| scheme.eq_ignore_ascii_case(s))
         {
+            if wrapper.is_none() {
+                if let Some(provider) = path.openProviderStream() {
+                    return provider.map_err(SeekableFactoryError::io);
+                }
+            }
             return Err(SeekableFactoryError::unsupported(format!(
                 "No native seekable transport installed for {scheme}"
             )));

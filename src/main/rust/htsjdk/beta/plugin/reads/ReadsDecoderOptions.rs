@@ -21,6 +21,9 @@ pub type ChannelTransformer = Arc<
     dyn Fn(Box<dyn SeekableByteChannel>) -> io::Result<Box<dyn SeekableByteChannel>> + Send + Sync,
 >;
 
+/// Cloning captures the reader settings and shares the format-specific
+/// options and channel transformers with the original.
+#[derive(Clone)]
 pub struct ReadsDecoderOptions {
     validation: ValidationStringency,
     eager: bool,

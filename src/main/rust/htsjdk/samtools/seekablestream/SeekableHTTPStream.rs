@@ -185,3 +185,169 @@ impl SeekableStream for SeekableHTTPStream {
     }
 }
 impl_seekable_io!(SeekableHTTPStream,);
+
+// The optional GATK NIO provider has different semantics from the legacy
+// SeekableHTTPStream above. It keeps the GET body open, caches a successful
+// HEAD length, and reopens the original URL on non-local seeks.
+struct ProviderChannel {
+    url: String,
+    transport: Arc<dyn HttpTransport>,
+    input: Option<Box<dyn Read + Send>>,
+    length: std::sync::OnceLock<i64>,
+    position: i64,
+    mark: Option<i64>,
+}
+
+impl SeekableHTTPStream {
+    pub(crate) fn openProviderInput(
+        url: &str,
+        transport: &dyn HttpTransport,
+    ) -> io::Result<Box<dyn Read + Send>> {
+        ProviderChannel::get(url, transport, 0)
+    }
+
+    pub(crate) fn openProvider(
+        url: &str,
+        transport: Arc<dyn HttpTransport>,
+    ) -> io::Result<Box<dyn SeekableStream + Send>> {
+        let input = Self::openProviderInput(url, transport.as_ref())?;
+        Ok(Box::new(ProviderChannel {
+            url: url.to_owned(),
+            transport,
+            input: Some(input),
+            length: std::sync::OnceLock::new(),
+            position: 0,
+            mark: None,
+        }))
+    }
+}
+
+impl ProviderChannel {
+    fn get(
+        url: &str,
+        transport: &dyn HttpTransport,
+        start: i64,
+    ) -> io::Result<Box<dyn Read + Send>> {
+        let mut request = HttpRequest::new(HttpMethod::Get, url);
+        if start != 0 {
+            request
+                .headers
+                .push(("Range".into(), format!("bytes={start}-")));
+        }
+        let response = transport
+            .executeForPath(request)
+            .map_err(HttpError::intoIOError)?;
+        match response.status {
+            200 if start != 0 => Err(HttpError::new(
+                "org.broadinstitute.http.nio.IncompatibleResponseToRangeQueryException",
+                format!("Server returned entire file instead of subrange for {url}"),
+            )
+            .intoIOError()),
+            200 | 206 => Ok(response.body),
+            404 => Err(HttpError::new("java.io.FileNotFoundException", url).intoIOError()),
+            status => Err(HttpError::new(
+                "org.broadinstitute.http.nio.UnexpectedHttpResponseException",
+                format!("Unexpected http response code: {status} when requesting {url}"),
+            )
+            .intoIOError()),
+        }
+    }
+
+    fn closed() -> io::Error {
+        HttpError::new("java.nio.channels.ClosedChannelException", "").intoIOError()
+    }
+}
+
+impl SeekableStream for ProviderChannel {
+    fn length(&self) -> io::Result<i64> {
+        if self.input.is_none() {
+            return Ok(0);
+        }
+        if let Some(length) = self.length.get() {
+            return Ok(*length);
+        }
+        let request = HttpRequest::new(HttpMethod::Head, &self.url);
+        // SeekablePathStream.length returns zero on an I/O failure. A failed
+        // size lookup does not poison subsequent attempts to obtain the length.
+        if let Ok(response) = self.transport.executeForPath(request) {
+            if response.status == 200 {
+                if let Some(length) = response
+                    .getHeaderField("Content-Length")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|&n| n >= 0)
+                {
+                    let _ = self.length.set(length);
+                    return Ok(length);
+                }
+            }
+        }
+        Ok(0)
+    }
+    fn position(&self) -> io::Result<i64> {
+        self.input
+            .as_ref()
+            .map(|_| self.position)
+            .ok_or_else(Self::closed)
+    }
+    fn seek(&mut self, position: i64) -> io::Result<()> {
+        let current = self.position()?;
+        if position < 0 {
+            return Err(HttpError::new(
+                "java.lang.IllegalArgumentException",
+                format!("Cannot seek to a negative position (from {current} to {position} )."),
+            )
+            .intoIOError());
+        }
+        let gap = position - current;
+        if gap == 0 {
+            return Ok(());
+        }
+        if (1..8192).contains(&gap) {
+            let reader = self.input.as_mut().ok_or_else(Self::closed)?;
+            let skipped = io::copy(&mut reader.take(gap as u64), &mut io::sink())?;
+            self.position += skipped as i64;
+            if self.position == position {
+                return Ok(());
+            }
+        }
+        let replacement = Self::get(&self.url, self.transport.as_ref(), position)?;
+        self.input = Some(replacement);
+        self.position = position;
+        Ok(())
+    }
+    fn skip(&mut self, count: i64) -> io::Result<i64> {
+        let current = self.position()?;
+        self.seek(current.wrapping_add(count))?;
+        Ok(self.position.wrapping_sub(current))
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.input = None;
+        Ok(())
+    }
+    fn eof(&self) -> io::Result<bool> {
+        Ok(self.length()? == self.position()?)
+    }
+    fn getSource(&self) -> Option<&str> {
+        Some(&self.url)
+    }
+    fn mark_slot(&mut self) -> &mut Option<i64> {
+        &mut self.mark
+    }
+    fn readNullable(
+        &mut self,
+        buffer: Option<&mut [u8]>,
+        offset: i32,
+        length: i32,
+    ) -> io::Result<i32> {
+        let dest = super::seekable_stream::range(buffer, offset, length)?;
+        if dest.is_empty() {
+            return Ok(0);
+        }
+        let input = self.input.as_mut().ok_or_else(Self::closed)?;
+        let n = super::seekable_stream::read_file(input, dest, true)?;
+        if n > 0 {
+            self.position = self.position.wrapping_add(i64::from(n));
+        }
+        Ok(n)
+    }
+}

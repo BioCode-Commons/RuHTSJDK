@@ -8,8 +8,12 @@ use crate::htsjdk::{
     utils::{ValidationError, ValidationUtils},
 };
 
+use std::{cell::Cell, rc::Rc};
+
+/// The retained handle observes presorting changes made before setHeader.
+#[derive(Clone)]
 pub struct ReadsEncoderOptions {
-    pre_sorted: bool,
+    pre_sorted: Rc<Cell<bool>>,
     bam: BAMEncoderOptions,
     cram: CRAMEncoderOptions,
 }
@@ -17,16 +21,16 @@ impl HtsEncoderOptions for ReadsEncoderOptions {}
 impl ReadsEncoderOptions {
     pub fn new() -> Result<Self, HtsPathError> {
         Ok(Self {
-            pre_sorted: false,
+            pre_sorted: Rc::new(Cell::new(false)),
             bam: BAMEncoderOptions::new()?,
             cram: CRAMEncoderOptions::new(),
         })
     }
     pub fn isPreSorted(&self) -> bool {
-        self.pre_sorted
+        self.pre_sorted.get()
     }
     pub fn setPreSorted(&mut self, pre_sorted: bool) -> &mut Self {
-        self.pre_sorted = pre_sorted;
+        self.pre_sorted.set(pre_sorted);
         self
     }
     pub fn getBAMEncoderOptions(&self) -> &BAMEncoderOptions {

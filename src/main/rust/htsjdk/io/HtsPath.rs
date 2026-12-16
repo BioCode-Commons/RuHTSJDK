@@ -4,9 +4,15 @@
 //! escaped. Explicit URIs are kept verbatim, including query and fragment.
 //! The default provider resolves local files. Opt into the HTTP(S) path
 //! syntax of GATK with withHttpPathProvider. It supplies path metadata
-//! only. All HTTP(S) stream operations remain unsupported.
+//! only. Use withNativeHttpProvider or withHttpTransport to enable read-only
+//! HTTP(S) access. Native provider requests reject dot-segment paths that
+//! the HTTP library would normalize. Ordinary local paths remain local.
 #![allow(non_snake_case)]
 use super::IOPath;
+use crate::htsjdk::samtools::{
+    seekablestream::{SeekableHTTPStream, SeekableStream},
+    util::{HttpTransport, NativeHttpTransport},
+};
 use std::{
     fmt,
     fs::File,
@@ -361,6 +367,14 @@ fn resolve(key: &UriKey, scheme: &str) -> Result<PathBuf> {
     Ok(clean_path(&bytes))
 }
 
+#[derive(Clone)]
+struct ProviderTransport(Arc<dyn HttpTransport>);
+impl fmt::Debug for ProviderTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HttpTransport(..)")
+    }
+}
+
 #[derive(Debug)]
 pub struct HtsPath {
     raw: String,
@@ -369,6 +383,7 @@ pub struct HtsPath {
     decoded: Option<String>,
     provider_path: Result<PathBuf>,
     http_provider: bool,
+    transport: Option<ProviderTransport>,
     reported: AtomicBool,
 }
 impl HtsPath {
@@ -389,6 +404,7 @@ impl HtsPath {
                     decoded,
                     provider_path: local,
                     http_provider: false,
+                    transport: None,
                     reported: AtomicBool::new(false),
                 });
             }
@@ -435,6 +451,7 @@ impl HtsPath {
             decoded: Some(decoded),
             provider_path: Ok(path),
             http_provider: false,
+            transport: None,
             reported: AtomicBool::new(false),
         })
     }
@@ -459,6 +476,23 @@ impl HtsPath {
         }
         Ok(path)
     }
+    /// Opt into HTTP(S) input with the native read-only filesystem client.
+    /// Construction never connects. Non-HTTP paths keep the ordinary behavior.
+    pub fn withNativeHttpProvider(raw: &str) -> Result<Self> {
+        Self::withHttpTransport(raw, Arc::new(NativeHttpTransport))
+    }
+
+    /// Use a caller-selected HTTP(S) filesystem transport for this identifier.
+    /// Path copies retain the transport. Metadata-only identifiers are unchanged.
+    pub fn withHttpTransport(raw: &str, transport: Arc<dyn HttpTransport>) -> Result<Self> {
+        let mut path = Self::withHttpPathProvider(raw)?;
+        if path.http_provider {
+            path.toPath()?;
+            path.transport = Some(ProviderTransport(transport));
+        }
+        Ok(path)
+    }
+
     pub fn fromNullable(raw: Option<&str>) -> Result<Self> {
         Self::new(raw.ok_or_else(|| HtsPathError::argument("object cannot be null."))?)
     }
@@ -476,6 +510,7 @@ impl HtsPath {
                 resolve(&original.key, original.getScheme())
             },
             http_provider: original.http_provider,
+            transport: original.transport.clone(),
             reported: AtomicBool::new(false),
         }
     }
@@ -555,7 +590,26 @@ impl IOPath for HtsPath {
             }
         }
     }
+    fn openProviderStream(&self) -> Option<io::Result<Box<dyn SeekableStream + Send>>> {
+        self.transport
+            .as_ref()
+            .map(|transport| SeekableHTTPStream::openProvider(&self.uri, transport.0.clone()))
+    }
+
     fn getInputStream(&self) -> Result<Box<dyn Read + Send>> {
+        if let Some(transport) = &self.transport {
+            return SeekableHTTPStream::openProviderInput(&self.uri, transport.0.as_ref()).map_err(
+                |error| {
+                    HtsPathError::io(
+                        format!(
+                            "Could not create open input stream for {} (as URI {})",
+                            self.raw, self.uri
+                        ),
+                        error,
+                    )
+                },
+            );
+        }
         let file = File::open(self.access()?).map_err(|e| {
             HtsPathError::io(
                 format!(
@@ -568,6 +622,11 @@ impl IOPath for HtsPath {
         Ok(Box::new(file))
     }
     fn getOutputStream(&self) -> Result<Box<dyn Write + Send>> {
+        if self.transport.is_some() {
+            // The Java provider lists these options in unspecified Set order.
+            return Err(HtsPathError::new("java.lang.UnsupportedOperationException",
+                "Only READ is supported for HttpFileSystemProvider, but [WRITE, CREATE, TRUNCATE_EXISTING] options(s) are provided"));
+        }
         let file = File::create(self.access()?).map_err(|e| {
             HtsPathError::io(
                 format!(

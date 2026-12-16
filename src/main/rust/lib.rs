@@ -4,15 +4,55 @@
 pub mod htsjdk {
     pub mod beta {
         pub mod codecs {
+            pub mod hapref {
+                pub mod fasta {
+                    #[path = "FASTACodecV1_0.rs"]
+                    mod fasta_codec_v1_0;
+                    #[path = "FASTADecoderV1_0.rs"]
+                    mod fasta_decoder_v1_0;
+
+                    pub use fasta_codec_v1_0::FASTACodecV1_0;
+                    pub use fasta_decoder_v1_0::FASTADecoderV1_0;
+                }
+            }
+
             pub mod reads {
+                #[path = "ReadsCodecUtils.rs"]
+                mod reads_codec_utils;
+
+                pub use reads_codec_utils::ReadsCodecUtils;
+
                 pub mod bam {
+                    #[path = "BAMCodec.rs"]
+                    mod bam_codec;
+                    #[path = "BAMDecoder.rs"]
+                    mod bam_decoder;
                     #[path = "BAMDecoderOptions.rs"]
                     mod bam_decoder_options;
+                    #[path = "BAMEncoder.rs"]
+                    mod bam_encoder;
                     #[path = "BAMEncoderOptions.rs"]
                     mod bam_encoder_options;
 
+                    pub use bam_codec::BAMCodec;
+                    pub use bam_decoder::BAMDecoder;
                     pub use bam_decoder_options::BAMDecoderOptions;
+                    pub use bam_encoder::BAMEncoder;
                     pub use bam_encoder_options::BAMEncoderOptions;
+
+                    #[allow(non_snake_case)]
+                    pub mod bamV1_0 {
+                        #[path = "BAMCodecV1_0.rs"]
+                        mod bam_codec_v1_0;
+                        #[path = "BAMDecoderV1_0.rs"]
+                        mod bam_decoder_v1_0;
+                        #[path = "BAMEncoderV1_0.rs"]
+                        mod bam_encoder_v1_0;
+
+                        pub use bam_codec_v1_0::BAMCodecV1_0;
+                        pub use bam_decoder_v1_0::BAMDecoderV1_0;
+                        pub use bam_encoder_v1_0::BAMEncoderV1_0;
+                    }
                 }
 
                 pub mod cram {
@@ -25,6 +65,99 @@ pub mod htsjdk {
                         CRAMDecoderOptions, CRAMOptionsError, PluginReferenceSource,
                     };
                     pub use cram_encoder_options::CRAMEncoderOptions;
+                }
+            }
+
+            pub mod variants {
+                pub mod vcf {
+                    #[path = "VariantsCodecUtils.rs"]
+                    mod variants_codec_utils;
+                    #[path = "VCFCodec.rs"]
+                    mod vcf_codec;
+                    #[path = "VCFDecoder.rs"]
+                    mod vcf_decoder;
+                    #[path = "VCFEncoder.rs"]
+                    mod vcf_encoder;
+
+                    pub use variants_codec_utils::VariantsCodecUtils;
+                    pub use vcf_codec::VCFCodec;
+                    pub use vcf_decoder::VCFDecoder;
+                    pub use vcf_encoder::VCFEncoder;
+
+                    pub mod vcfv3_2 {
+                        #[path = "VCFCodecV3_2.rs"]
+                        mod vcf_codec_v3_2;
+                        #[path = "VCFDecoderV3_2.rs"]
+                        mod vcf_decoder_v3_2;
+                        #[path = "VCFEncoderV3_2.rs"]
+                        mod vcf_encoder_v3_2;
+
+                        pub use vcf_codec_v3_2::VCFCodecV3_2;
+                        pub use vcf_decoder_v3_2::VCFDecoderV3_2;
+                        pub use vcf_encoder_v3_2::VCFEncoderV3_2;
+                    }
+
+                    pub mod vcfv3_3 {
+                        #[path = "VCFCodecV3_3.rs"]
+                        mod vcf_codec_v3_3;
+                        #[path = "VCFDecoderV3_3.rs"]
+                        mod vcf_decoder_v3_3;
+                        #[path = "VCFEncoderV3_3.rs"]
+                        mod vcf_encoder_v3_3;
+
+                        pub use vcf_codec_v3_3::VCFCodecV3_3;
+                        pub use vcf_decoder_v3_3::VCFDecoderV3_3;
+                        pub use vcf_encoder_v3_3::VCFEncoderV3_3;
+                    }
+
+                    pub mod vcfv4_0 {
+                        #[path = "VCFCodecV4_0.rs"]
+                        mod vcf_codec_v4_0;
+                        #[path = "VCFDecoderV4_0.rs"]
+                        mod vcf_decoder_v4_0;
+                        #[path = "VCFEncoderV4_0.rs"]
+                        mod vcf_encoder_v4_0;
+
+                        pub use vcf_codec_v4_0::VCFCodecV4_0;
+                        pub use vcf_decoder_v4_0::VCFDecoderV4_0;
+                        pub use vcf_encoder_v4_0::VCFEncoderV4_0;
+                    }
+
+                    pub mod vcfv4_1 {
+                        #[path = "VCFCodecV4_1.rs"]
+                        mod vcf_codec_v4_1;
+                        #[path = "VCFDecoderV4_1.rs"]
+                        mod vcf_decoder_v4_1;
+                        #[path = "VCFEncoderV4_1.rs"]
+                        mod vcf_encoder_v4_1;
+
+                        pub use vcf_codec_v4_1::VCFCodecV4_1;
+                        pub use vcf_decoder_v4_1::VCFDecoderV4_1;
+                        pub use vcf_encoder_v4_1::VCFEncoderV4_1;
+                    }
+
+                    pub mod vcfv4_2 {
+                        #[path = "VCFCodecV4_2.rs"]
+                        mod vcf_codec_v4_2;
+                        #[path = "VCFDecoderV4_2.rs"]
+                        mod vcf_decoder_v4_2;
+                        #[path = "VCFEncoderV4_2.rs"]
+                        mod vcf_encoder_v4_2;
+
+                        pub use vcf_codec_v4_2::VCFCodecV4_2;
+                        pub use vcf_decoder_v4_2::VCFDecoderV4_2;
+                        pub use vcf_encoder_v4_2::VCFEncoderV4_2;
+                    }
+
+                    pub mod vcfv4_3 {
+                        #[path = "VCFCodecV4_3.rs"]
+                        mod vcf_codec_v4_3;
+                        #[path = "VCFDecoderV4_3.rs"]
+                        mod vcf_decoder_v4_3;
+
+                        pub use vcf_codec_v4_3::VCFCodecV4_3;
+                        pub use vcf_decoder_v4_3::VCFDecoderV4_3;
+                    }
                 }
             }
         }
@@ -90,10 +223,16 @@ pub mod htsjdk {
         }
 
         pub mod plugin {
+            #[path = "HtsCodec.rs"]
+            mod hts_codec;
             #[path = "HtsContentType.rs"]
             mod hts_content_type;
+            #[path = "HtsDecoder.rs"]
+            mod hts_decoder;
             #[path = "HtsDecoderOptions.rs"]
             mod hts_decoder_options;
+            #[path = "HtsEncoder.rs"]
+            mod hts_encoder;
             #[path = "HtsEncoderOptions.rs"]
             mod hts_encoder_options;
             #[path = "HtsHeader.rs"]
@@ -102,29 +241,41 @@ pub mod htsjdk {
             mod hts_record;
             #[path = "HtsVersion.rs"]
             mod hts_version;
+            #[path = "IOUtils.rs"]
+            mod io_utils;
             #[path = "Upgradeable.rs"]
             mod upgradeable;
 
+            pub use hts_codec::HtsCodec;
             pub use hts_content_type::HtsContentType;
+            pub use hts_decoder::HtsDecoder;
             pub use hts_decoder_options::HtsDecoderOptions;
+            pub use hts_encoder::HtsEncoder;
             pub use hts_encoder_options::HtsEncoderOptions;
             pub use hts_header::HtsHeader;
             pub use hts_record::HtsRecord;
             pub use hts_version::HtsVersion;
+            pub use io_utils::IOUtils;
             pub use upgradeable::Upgradeable;
 
             pub mod hapref {
                 #[path = "HapRefDecoderOptions.rs"]
                 mod hap_ref_decoder_options;
+                #[path = "HaploidReferenceDecoder.rs"]
+                mod haploid_reference_decoder;
                 #[path = "HaploidReferenceDecoderOptions.rs"]
                 mod haploid_reference_decoder_options;
+                #[path = "HaploidReferenceEncoder.rs"]
+                mod haploid_reference_encoder;
                 #[path = "HaploidReferenceEncoderOptions.rs"]
                 mod haploid_reference_encoder_options;
                 #[path = "HaploidReferenceFormats.rs"]
                 mod haploid_reference_formats;
 
                 pub use hap_ref_decoder_options::HapRefDecoderOptions;
+                pub use haploid_reference_decoder::HaploidReferenceDecoder;
                 pub use haploid_reference_decoder_options::HaploidReferenceDecoderOptions;
+                pub use haploid_reference_encoder::HaploidReferenceEncoder;
                 pub use haploid_reference_encoder_options::HaploidReferenceEncoderOptions;
                 pub use haploid_reference_formats::HaploidReferenceFormats;
             }
@@ -151,8 +302,14 @@ pub mod htsjdk {
             pub mod reads {
                 #[path = "ReadsBundle.rs"]
                 mod reads_bundle;
+                #[path = "ReadsCodec.rs"]
+                mod reads_codec;
+                #[path = "ReadsDecoder.rs"]
+                mod reads_decoder;
                 #[path = "ReadsDecoderOptions.rs"]
                 mod reads_decoder_options;
+                #[path = "ReadsEncoder.rs"]
+                mod reads_encoder;
                 #[path = "ReadsEncoderOptions.rs"]
                 mod reads_encoder_options;
                 #[path = "ReadsFormats.rs"]
@@ -161,9 +318,12 @@ pub mod htsjdk {
                 mod reads_query;
 
                 pub use reads_bundle::ReadsBundle;
+                pub use reads_codec::ReadsCodec;
+                pub use reads_decoder::ReadsDecoder;
                 pub use reads_decoder_options::{
                     ChannelTransformer, ReadsDecoderOptions, SeekableByteChannel,
                 };
+                pub use reads_encoder::ReadsEncoder;
                 pub use reads_encoder_options::ReadsEncoderOptions;
                 pub use reads_formats::ReadsFormats;
                 pub use reads_query::ReadsQuery;
@@ -172,15 +332,24 @@ pub mod htsjdk {
             pub mod variants {
                 #[path = "VariantsBundle.rs"]
                 mod variants_bundle;
+                #[path = "VariantsCodec.rs"]
+                mod variants_codec;
+                #[path = "VariantsDecoder.rs"]
+                mod variants_decoder;
                 #[path = "VariantsDecoderOptions.rs"]
                 mod variants_decoder_options;
+                #[path = "VariantsEncoder.rs"]
+                mod variants_encoder;
                 #[path = "VariantsEncoderOptions.rs"]
                 mod variants_encoder_options;
                 #[path = "VariantsFormats.rs"]
                 mod variants_formats;
 
                 pub use variants_bundle::VariantsBundle;
+                pub use variants_codec::VariantsCodec;
+                pub use variants_decoder::VariantsDecoder;
                 pub use variants_decoder_options::VariantsDecoderOptions;
+                pub use variants_encoder::VariantsEncoder;
                 pub use variants_encoder_options::VariantsEncoderOptions;
                 pub use variants_formats::VariantsFormats;
             }
@@ -2234,16 +2403,31 @@ pub mod htsjdk {
             pub use bcf_version::BCFVersion;
         }
 
+        pub mod example {
+            #[path = "PrintVariantsExample.rs"]
+            mod print_variants_example;
+
+            pub use print_variants_example::PrintVariantsExample;
+        }
+
         pub mod utils {
             #[path = "BinomialCoefficientUtil.rs"]
             mod binomial_coefficient_util;
             #[path = "GeneralUtils.rs"]
             mod general_utils;
+            #[path = "SAMSequenceDictionaryExtractor.rs"]
+            mod sam_sequence_dictionary_extractor;
+            #[path = "VCFHeaderReader.rs"]
+            mod vcf_header_reader;
 
             pub use binomial_coefficient_util::{
                 BinomialCoefficientError, BinomialCoefficientUtil,
             };
             pub use general_utils::{GeneralUtils, GeneralUtilsError};
+            pub use sam_sequence_dictionary_extractor::{
+                DictionaryType, SAMSequenceDictionaryExtractor,
+            };
+            pub use vcf_header_reader::VCFHeaderReader;
         }
 
         /// Variant data types and numeric expressions for downstream filters.
@@ -2311,7 +2495,7 @@ pub mod htsjdk {
             pub use variant_context::{
                 VariantContext, VariantContextError, VariantType, VariantValidation,
             };
-            pub use variant_context_builder::VariantContextBuilder;
+            pub use variant_context_builder::{SharedVariantContext, VariantContextBuilder};
             pub use variant_context_comparator::VariantContextComparator;
             pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
             pub use variant_jexl_context::VariantJEXLContext;
@@ -2370,6 +2554,8 @@ pub mod htsjdk {
                 mod sorting_variant_context_writer_base;
                 #[path = "VariantContextWriter.rs"]
                 mod variant_context_writer;
+                #[path = "VariantContextWriterBuilder.rs"]
+                mod variant_context_writer_builder;
                 #[path = "VCFWriter.rs"]
                 mod vcf_writer;
 
@@ -2388,6 +2574,7 @@ pub mod htsjdk {
                 pub use sorting_variant_context_writer::SortingVariantContextWriter;
                 pub use sorting_variant_context_writer_base::SortingVariantContextWriterBase;
                 pub use variant_context_writer::VariantContextWriter;
+                pub use variant_context_writer_builder::{OutputType, VariantContextWriterBuilder};
                 pub use vcf_writer::VCFWriter;
             }
         }
@@ -2409,6 +2596,8 @@ pub mod htsjdk {
             mod vcf_contig_header_line;
             #[path = "VCFEncoder.rs"]
             mod vcf_encoder;
+            #[path = "VCFFileReader.rs"]
+            mod vcf_file_reader;
             #[path = "VCFFilterHeaderLine.rs"]
             mod vcf_filter_header_line;
             #[path = "VCFFormatHeaderLine.rs"]
@@ -2427,6 +2616,10 @@ pub mod htsjdk {
             mod vcf_header_version;
             #[path = "VCFInfoHeaderLine.rs"]
             mod vcf_info_header_line;
+            #[path = "VCFIterator.rs"]
+            mod vcf_iterator;
+            #[path = "VCFIteratorBuilder.rs"]
+            mod vcf_iterator_builder;
             #[path = "VCFMetaHeaderLine.rs"]
             mod vcf_meta_header_line;
             #[path = "VCFPassThruTextTransformer.rs"]
@@ -2435,6 +2628,8 @@ pub mod htsjdk {
             mod vcf_pedigree_header_line;
             #[path = "VCFPercentEncodedTextTransformer.rs"]
             mod vcf_percent_encoded_text_transformer;
+            #[path = "VCFReader.rs"]
+            mod vcf_reader;
             #[path = "VCFRecordCodec.rs"]
             mod vcf_record_codec;
             #[path = "VCFSampleHeaderLine.rs"]
@@ -2460,6 +2655,7 @@ pub mod htsjdk {
             pub use vcf_constants::VCFConstants;
             pub use vcf_contig_header_line::VCFContigHeaderLine;
             pub use vcf_encoder::{VCFEncoder, VCFEncoderError};
+            pub use vcf_file_reader::VCFFileReader;
             pub use vcf_filter_header_line::VCFFilterHeaderLine;
             pub use vcf_format_header_line::VCFFormatHeaderLine;
             pub use vcf_header::{VCFHeader, VCFMetadataLine, HEADER_FIELDS};
@@ -2471,10 +2667,13 @@ pub mod htsjdk {
             pub use vcf_header_line_type::VCFHeaderLineType;
             pub use vcf_header_version::{VCFHeaderVersion, VCFHeaderVersionError};
             pub use vcf_info_header_line::VCFInfoHeaderLine;
+            pub use vcf_iterator::VCFIterator;
+            pub use vcf_iterator_builder::VCFIteratorBuilder;
             pub use vcf_meta_header_line::VCFMetaHeaderLine;
             pub use vcf_pass_thru_text_transformer::VCFPassThruTextTransformer;
             pub use vcf_pedigree_header_line::VCFPedigreeHeaderLine;
             pub use vcf_percent_encoded_text_transformer::VCFPercentEncodedTextTransformer;
+            pub use vcf_reader::VCFReader;
             pub use vcf_record_codec::VCFRecordCodec;
             pub use vcf_sample_header_line::VCFSampleHeaderLine;
             pub use vcf_simple_header_line::VCFSimpleHeaderLine;
