@@ -1,0 +1,1141 @@
+/*
+ * Copyright (c) 2012 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person
+ * obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following
+ * conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+ * OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+ * HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+ * THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+//! Immutable variant sites with reference-first alleles and sample genotypes.
+//! CommonInfo supplies the filter, quality, and attribute accessors via Deref.
+//! Raw coordinates are retained as i64 for diagnostics. The Locatable interface
+//! narrows them to Java int values, including positions at telomeres.
+#![allow(non_snake_case, non_upper_case_globals)]
+use super::{
+    genotype::VariantLikelihoods, Allele, AlleleError, CommonInfo, CommonInfoError, Genotype,
+    GenotypeBuilder, GenotypeError, GenotypeLikelihoods, GenotypeLikelihoodsError, GenotypeType,
+    GenotypesContext, GenotypesContextError, StructuralVariantType, VariantAttribute as Value,
+    VariantAttributes, VariantContextBuilder as Builder, VariantContextUtils,
+};
+use crate::htsjdk::{
+    beta::plugin::HtsRecord,
+    samtools::util::{FormatUtil, JavaComparable, Locatable, TupleElement},
+    tribble::{util::ParsingUtils, Feature, TribbleException},
+    variant::vcf::{
+        VCFCompoundHeaderLine, VCFConstants as C, VCFHeader, VCFHeaderLineCount as Count,
+        VCFHeaderLineType as FieldType, VCFUtils,
+    },
+};
+use std::{
+    collections::HashSet,
+    fmt,
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantContextError {
+    class: String,
+    message: Option<String>,
+}
+use VariantContextError as Error;
+impl Error {
+    pub(super) fn new(class: &str, msg: impl Into<String>) -> Self {
+        Self {
+            class: class.to_owned(),
+            message: Some(msg.into()),
+        }
+    }
+    pub(super) fn without_message(class: &str) -> Self {
+        Self {
+            class: class.to_owned(),
+            message: None,
+        }
+    }
+    pub(super) fn argument(msg: impl Into<String>) -> Self {
+        Self::new("java.lang.IllegalArgumentException", msg)
+    }
+    pub(super) fn state(msg: impl Into<String>) -> Self {
+        Self::new("java.lang.IllegalStateException", msg)
+    }
+    pub(super) fn null(msg: impl Into<String>) -> Self {
+        Self::new("java.lang.NullPointerException", msg)
+    }
+    pub(super) fn bounds(i: i32, n: usize) -> Self {
+        Self::new(
+            "java.lang.IndexOutOfBoundsException",
+            format!("Index {i} out of bounds for length {n}"),
+        )
+    }
+    fn internal(message: String) -> Self {
+        TribbleException::internalCodecException(message).into()
+    }
+    pub fn className(&self) -> &str {
+        &self.class
+    }
+    pub fn getMessage(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.getMessage().unwrap_or(self.className()))
+    }
+}
+impl std::error::Error for Error {}
+impl From<TribbleException> for Error {
+    fn from(e: TribbleException) -> Self {
+        Self {
+            class: e.getClassName().into(),
+            message: e.getMessageOption(),
+        }
+    }
+}
+impl From<GenotypesContextError> for Error {
+    fn from(e: GenotypesContextError) -> Self {
+        Self {
+            class: e.className().into(),
+            message: e.getMessage().map(str::to_owned),
+        }
+    }
+}
+impl From<GenotypeLikelihoodsError> for Error {
+    fn from(e: GenotypeLikelihoodsError) -> Self {
+        Self {
+            class: e.className().into(),
+            message: e.getMessage(),
+        }
+    }
+}
+macro_rules! lift_error {
+    ($ty:ty) => {
+        impl From<$ty> for Error {
+            fn from(e: $ty) -> Self {
+                Self::new(e.className(), e.getMessage())
+            }
+        }
+    };
+}
+lift_error!(GenotypeError);
+lift_error!(AlleleError);
+lift_error!(CommonInfoError);
+
+macro_rules! variant_enum {
+    ($name:ident, $java:literal, $n:literal, $($kind:ident),+)=>{
+        #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash)]
+        #[allow(non_camel_case_types)]
+        pub enum $name {$($kind),+}
+        impl $name {
+            pub const fn values()->[Self;$n]{[$(Self::$kind),+]}
+            pub const fn name(self)->&'static str {match self{$(Self::$kind=>stringify!($kind)),+}}
+            pub const fn ordinal(self)->i32{self as i32}
+            pub fn valueOf(name:&str)->Result<Self,Error>{
+                Self::values().into_iter().find(|v|v.name()==name).ok_or_else(||Error::argument(
+                    format!("No enum constant htsjdk.variant.variantcontext.VariantContext.{}.{name}",$java)))
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str(self.name())}
+        }
+    }
+}
+variant_enum!(
+    VariantType,
+    "Type",
+    6,
+    NO_VARIATION,
+    SNP,
+    MNP,
+    INDEL,
+    SYMBOLIC,
+    MIXED
+);
+variant_enum!(
+    VariantValidation,
+    "Validation",
+    3,
+    ALLELES,
+    GENOTYPES,
+    FILTERS
+);
+use VariantType as Type;
+use VariantValidation as Check;
+
+#[derive(Debug, Clone)]
+pub struct VariantContext {
+    common: CommonInfo,
+    contig: String,
+    start: i64,
+    stop: i64,
+    id: String,
+    alleles: Arc<[Allele]>,
+    pub(super) genotypes: Option<Arc<GenotypesContext>>,
+    pub(super) filter_order: Vec<String>,
+    fully_decoded: bool,
+    types: [OnceLock<Type>; 2],
+    genotype_counts: OnceLock<[i32; 6]>,
+    monomorphic: OnceLock<bool>,
+}
+impl Deref for VariantContext {
+    type Target = CommonInfo;
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
+}
+impl Locatable for VariantContext {
+    fn getContig(&self) -> Option<&str> {
+        Some(&self.contig)
+    }
+    fn getStart(&self) -> i32 {
+        self.start as i32
+    }
+    fn getEnd(&self) -> i32 {
+        self.stop as i32
+    }
+}
+impl Feature for VariantContext {}
+impl HtsRecord for VariantContext {}
+fn list(alleles: &[Allele]) -> String {
+    format!("[{}]", ParsingUtils::join(", ", alleles))
+}
+
+impl VariantContext {
+    pub const serialVersionUID: i64 = 1;
+    pub const NO_LOG10_PERROR: f64 = CommonInfo::NO_LOG10_PERROR;
+    pub const NO_GENOTYPES: &'static GenotypesContext = GenotypesContext::NO_GENOTYPES;
+    pub const PASSES_FILTERS: &'static [&'static str] = &[];
+    pub const VALID_FILTER: &'static str = "^[!-:<-~]+$";
+    const MAX_ALLELE_SIZE_FOR_NON_SV: i32 = 150;
+    pub(super) fn build(b: &Builder) -> Result<Self, Error> {
+        let contig = b
+            .contig
+            .clone()
+            .ok_or_else(|| Error::argument("Contig cannot be null"))?;
+        let id =
+            b.id.clone().filter(|s| !s.is_empty()).ok_or_else(|| {
+                Error::argument("ID field cannot be the null or the empty string")
+            })?;
+        let filter_order: Vec<_> = b
+            .filters
+            .iter()
+            .flatten()
+            .map(|f| f.clone().unwrap_or_else(|| "null".to_owned()))
+            .collect();
+        let filters = b
+            .filters
+            .as_ref()
+            .map(|_| filter_order.iter().cloned().collect());
+        let common = CommonInfo::new(b.source.clone(), b.log_error, filters, b.attributes.clone())?;
+        let input = b
+            .alleles
+            .as_deref()
+            .ok_or_else(|| Error::argument("Alleles cannot be null"))?;
+        let mut alleles = Vec::with_capacity(input.len());
+        let mut has_ref = false;
+        for a in input {
+            if alleles
+                .iter()
+                .any(|prev| a.equalsWithReferenceState(prev, true))
+            {
+                return Err(Error::argument(format!(
+                    "Duplicate allele added to VariantContext: {a}"
+                )));
+            }
+            if a.isReference() {
+                if has_ref {
+                    return Err(Error::argument(format!(
+                    "Alleles for a VariantContext must contain at most one reference allele: {}",list(input))));
+                }
+                alleles.insert(0, a.clone());
+                has_ref = true;
+            } else {
+                alleles.push(a.clone());
+            }
+        }
+        if input.is_empty() {
+            return Err(Error::argument(
+                "Cannot create a VariantContext with an empty allele list",
+            ));
+        }
+        if !has_ref {
+            return Err(Error::argument(format!(
+                "Alleles for a VariantContext must contain at least one reference allele: {}",
+                list(input)
+            )));
+        }
+        let vc = Self {
+            common,
+            contig,
+            start: b.start,
+            stop: b.stop,
+            id,
+            alleles: Arc::from(alleles),
+            genotypes: b.genotypes.clone(),
+            filter_order,
+            fully_decoded: b.fully_decoded,
+            types: Default::default(),
+            genotype_counts: OnceLock::new(),
+            monomorphic: OnceLock::new(),
+        };
+        if b.checks.contains(&true) {
+            vc.validateStop()?;
+        }
+        if b.checks[Check::ALLELES as usize] && vc.alleles.iter().any(Allele::isNoCall) {
+            return Err(Error::argument(format!(
+                "BUG: Cannot add a no call allele to a variant context {} vc={}",
+                list(&vc.alleles),
+                vc.toString()?
+            )));
+        }
+        if b.checks[Check::GENOTYPES as usize] {
+            for g in vc.getGenotypes().iterator()? {
+                if g.isAvailable() {
+                    for a in g.getAlleles() {
+                        if !vc.hasAllele(a) && a.isCalled() {
+                            return Err(Error::state(format!(
+                                "Allele in genotype {a} not in the variant context {}",
+                                list(&vc.alleles)
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        if b.checks[Check::FILTERS as usize] {
+            for filter in b.filters.iter().flatten() {
+                let s = filter
+                    .as_ref()
+                    .ok_or_else(|| Error::state("'null' is not a valid filter string."))?;
+                if s.is_empty() || !s.bytes().all(|b| matches!(b,b'!'..=b':'|b'<'..=b'~')) {
+                    return Err(Error::state(format!(
+                        "Filter '{s}' contains an illegal character. It must conform to the regex ;'{}",Self::VALID_FILTER)));
+                }
+            }
+        }
+        Ok(vc)
+    }
+    fn validateStop(&self) -> Result<(), Error> {
+        if self.hasAttribute(C::END_KEY) {
+            let end = self.getAttributeAsInt(C::END_KEY, -1)?;
+            if end != self.getEnd() {
+                return Err(TribbleException::new(format!(
+                    "Badly formed variant context at location {}:{}; getEnd() was {} but this VariantContext contains an END key with value {end}",
+                    self.contig,self.getStart(),self.getEnd())).into());
+            }
+        } else {
+            let n = self.stop.wrapping_sub(self.start).wrapping_add(1);
+            if !self.hasSymbolicAlleles() && n != i64::from(self.getReference().length()) {
+                return Err(Error::state(format!(
+                    "BUG: GenomeLoc {}:{}-{} has a size == {n} but the variation reference allele has length {} this = {}",
+                    self.contig,self.start,self.stop,self.getReference().length(),self.toString()?)));
+            }
+        }
+        Ok(())
+    }
+    pub fn getCommonInfo(&self) -> &CommonInfo {
+        &self.common
+    }
+    pub fn getSource(&self) -> Option<&str> {
+        self.common.getName()
+    }
+    pub fn hasID(&self) -> bool {
+        self.id != C::EMPTY_ID_FIELD
+    }
+    pub fn emptyID(&self) -> bool {
+        !self.hasID()
+    }
+    pub fn getID(&self) -> &str {
+        &self.id
+    }
+    pub fn getContig(&self) -> &str {
+        &self.contig
+    }
+    pub fn getStart(&self) -> i32 {
+        self.start as i32
+    }
+    pub fn getEnd(&self) -> i32 {
+        self.stop as i32
+    }
+    pub fn isFullyDecoded(&self) -> bool {
+        self.fully_decoded
+    }
+    pub fn getReference(&self) -> &Allele {
+        &self.alleles[0]
+    }
+    pub fn getAlleles(&self) -> &[Allele] {
+        &self.alleles
+    }
+    pub fn getAlternateAlleles(&self) -> &[Allele] {
+        &self.alleles[1..]
+    }
+    pub fn isBiallelic(&self) -> bool {
+        self.alleles.len() == 2
+    }
+    pub fn getNAlleles(&self) -> i32 {
+        self.alleles.len() as i32
+    }
+    pub fn getAllele(&self, bases: impl AsRef<[u8]>) -> Option<&Allele> {
+        static NO_CALL: Allele = Allele::NO_CALL;
+        let bases = bases.as_ref();
+        if NO_CALL.basesMatch(bases) {
+            return Some(&NO_CALL);
+        }
+        self.alleles.iter().find(|a| a.basesMatch(bases))
+    }
+    pub fn getAlternateAllele(&self, i: i32) -> Result<&Allele, Error> {
+        let index = i.wrapping_add(1);
+        self.alleles
+            .get(index as usize)
+            .ok_or_else(|| Error::bounds(index, self.alleles.len()))
+    }
+    pub fn hasAllele(&self, a: &Allele) -> bool {
+        self.hasAlleleWithReferenceState(a, false)
+    }
+    pub fn hasAlleleWithReferenceState(&self, a: &Allele, ignoreRefState: bool) -> bool {
+        self.alleles
+            .iter()
+            .any(|b| b.equalsWithReferenceState(a, ignoreRefState))
+    }
+    pub fn hasAlternateAllele(&self, a: &Allele) -> bool {
+        self.hasAlternateAlleleWithReferenceState(a, false)
+    }
+    pub fn hasAlternateAlleleWithReferenceState(&self, a: &Allele, ignoreRefState: bool) -> bool {
+        self.getAlternateAlleles()
+            .iter()
+            .any(|b| b.equalsWithReferenceState(a, ignoreRefState))
+    }
+    pub fn hasSameAllelesAs(&self, other: &Self) -> bool {
+        self.getReference() == other.getReference() && self.hasSameAlternateAllelesAs(other)
+    }
+    pub fn hasSameAlternateAllelesAs(&self, other: &Self) -> bool {
+        self.alleles.len() == other.alleles.len()
+            && self
+                .getAlternateAlleles()
+                .iter()
+                .all(|a| other.hasAlternateAllele(a))
+    }
+    pub fn getAlleleIndex(&self, a: &Allele) -> i32 {
+        self.alleles
+            .iter()
+            .position(|x| x == a)
+            .map_or(-1, |i| i as i32)
+    }
+    pub fn getAlleleIndices(&self, alleles: &[Allele]) -> Vec<i32> {
+        alleles.iter().map(|a| self.getAlleleIndex(a)).collect()
+    }
+    #[deprecated(note = "Use getGLIndicesOfAlternateAllele")]
+    pub fn getGLIndecesOfAlternateAllele(&self, a: &Allele) -> Result<[i32; 3], Error> {
+        self.getGLIndicesOfAlternateAllele(a)
+    }
+    pub fn getGLIndicesOfAlternateAllele(&self, target: &Allele) -> Result<[i32; 3], Error> {
+        let i = self.getAlleleIndex(target);
+        if i == -1 {
+            return Err(Error::argument(format!(
+                "Allele {target} not in this VariantContex {}",
+                self.toString()?
+            )));
+        }
+        Ok(GenotypeLikelihoods::getPLIndicesOfAlleles(0, i))
+    }
+    pub fn getType(&self) -> Type {
+        self.getTypeIgnoringNonRef(false)
+    }
+    pub fn getTypeIgnoringNonRef(&self, ignoreNonRef: bool) -> Type {
+        *self.types[usize::from(ignoreNonRef)].get_or_init(|| {
+            let ref_len = self.getReference().length();
+            let mut ty = None;
+            for a in self.getAlternateAlleles() {
+                if ignoreNonRef && a.isNonRefAllele() {
+                    continue;
+                }
+                let next = if a.isSymbolic() {
+                    Type::SYMBOLIC
+                } else if a.length() != ref_len {
+                    Type::INDEL
+                } else if ref_len == 1 {
+                    Type::SNP
+                } else {
+                    Type::MNP
+                };
+                if ty.is_some_and(|v| v != next) {
+                    return Type::MIXED;
+                }
+                ty = Some(next);
+            }
+            ty.unwrap_or(Type::NO_VARIATION)
+        })
+    }
+    pub fn isSNP(&self) -> bool {
+        self.getType() == Type::SNP
+    }
+    pub fn isVariant(&self) -> bool {
+        self.getType() != Type::NO_VARIATION
+    }
+    pub fn isPointEvent(&self) -> bool {
+        self.isSNP() || !self.isVariant()
+    }
+    pub fn isIndel(&self) -> bool {
+        self.getType() == Type::INDEL
+    }
+    pub fn isSimpleInsertion(&self) -> bool {
+        self.isSimpleIndel() && self.getReference().length() == 1
+    }
+    pub fn isSimpleDeletion(&self) -> bool {
+        self.isSimpleIndel() && self.alleles[1].length() == 1
+    }
+    pub fn isSimpleIndel(&self) -> bool {
+        if !self.isIndel() || !self.isBiallelic() {
+            return false;
+        }
+        let r = self.getReference().getBases();
+        let a = self.alleles[1].getBases();
+        !r.is_empty() && !a.is_empty() && r[0] == a[0] && (r.len() == 1 || a.len() == 1)
+    }
+    pub fn isComplexIndel(&self) -> bool {
+        self.isIndel() && !self.isSimpleIndel()
+    }
+    pub fn isSymbolic(&self) -> bool {
+        self.getType() == Type::SYMBOLIC
+    }
+    pub fn isStructuralIndel(&self) -> bool {
+        // The upstream test is signed, so long deletions do not qualify.
+        self.isIndel()
+            && self.getAlternateAlleles().iter().any(|a| {
+                a.length().wrapping_sub(self.getReference().length())
+                    > Self::MAX_ALLELE_SIZE_FOR_NON_SV
+            })
+    }
+    pub fn isSymbolicOrSV(&self) -> bool {
+        self.isSymbolic() || self.isStructuralIndel()
+    }
+    pub fn isMNP(&self) -> bool {
+        self.getType() == Type::MNP
+    }
+    pub fn isMixed(&self) -> bool {
+        self.getType() == Type::MIXED
+    }
+    pub fn getIndelLengths(&self) -> Option<Vec<i32>> {
+        (self.isIndel() || self.isMixed()).then(|| {
+            self.getAlternateAlleles()
+                .iter()
+                .map(|a| a.length().wrapping_sub(self.getReference().length()))
+                .collect()
+        })
+    }
+    pub fn isReferenceBlock(&self) -> bool {
+        self.isBiallelic()
+            && self.alleles[1].isNonRefAllele()
+            && !matches!(self.getAttribute(C::END_KEY), None | Some(Value::Null))
+    }
+    pub fn hasSymbolicAlleles(&self) -> bool {
+        Self::hasSymbolicAllelesIn(&self.alleles)
+    }
+    pub fn hasSymbolicAllelesIn(alleles: &[Allele]) -> bool {
+        alleles.iter().any(Allele::isSymbolic)
+    }
+    pub fn getStructuralVariantType(&self) -> Result<Option<StructuralVariantType>, Error> {
+        self.getAttributeAsString(C::SVTYPE, None)
+            .map(|v| StructuralVariantType::valueOf(&v).map_err(Error::argument))
+            .transpose()
+    }
+    pub fn getNSamples(&self) -> i32 {
+        self.getGenotypes().size()
+    }
+    pub fn hasGenotypes(&self) -> bool {
+        !self.getGenotypes().isEmpty()
+    }
+    pub fn hasGenotypesForSamples(
+        &self,
+        samples: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<bool, Error> {
+        Ok(self.getGenotypes().containsSamples(samples)?)
+    }
+    pub fn getGenotypes(&self) -> &GenotypesContext {
+        self.genotypes.as_deref().unwrap_or(Self::NO_GENOTYPES)
+    }
+    pub fn getGenotypesOrderedByName(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = &Arc<Genotype>>, Error> {
+        Ok(self.getGenotypes().iterateInSampleNameOrder()?)
+    }
+    pub fn getGenotypesOrderedBy(
+        &self,
+        order: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<Option<&Arc<Genotype>>>, Error> {
+        Ok(self.getGenotypes().iterateInExplicitOrder(order)?)
+    }
+    pub fn getGenotypesForSample(&self, sample: &str) -> Result<GenotypesContext, Error> {
+        self.getGenotypesForSamples([sample])
+    }
+    pub fn getGenotypesForSamples(
+        &self,
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<GenotypesContext, Error> {
+        Ok(self.getGenotypes().subsetToSamples(names)?)
+    }
+    pub fn getSampleNames(&self) -> Result<HashSet<Option<&str>>, Error> {
+        Ok(self.getGenotypes().getSampleNames()?)
+    }
+    pub fn getSampleNamesOrderedByName(&self) -> Result<&[Option<String>], Error> {
+        Ok(self.getGenotypes().getSampleNamesOrderedByName()?)
+    }
+    pub fn getGenotype<'a>(
+        &self,
+        sample: impl Into<Option<&'a str>>,
+    ) -> Result<Option<&Arc<Genotype>>, Error> {
+        Ok(self.getGenotypes().getBySample(sample)?)
+    }
+    pub fn hasGenotype<'a>(&self, sample: impl Into<Option<&'a str>>) -> Result<bool, Error> {
+        Ok(self.getGenotypes().containsSample(sample)?)
+    }
+    pub fn getGenotypeByIndex(&self, i: i32) -> Result<Option<&Arc<Genotype>>, Error> {
+        if i >= self.getNSamples() {
+            return Ok(None);
+        }
+        Ok(Some(self.getGenotypes().get(i)?))
+    }
+    pub fn getMaxPloidy(&self, defaultPloidy: i32) -> Result<i32, Error> {
+        Ok(self.getGenotypes().getMaxPloidy(defaultPloidy)?)
+    }
+    pub fn calcVCFGenotypeKeys(&self, header: &VCFHeader) -> Result<Vec<String>, Error> {
+        let mut keys = HashSet::new();
+        let mut saw_gt = false;
+        for g in self.getGenotypes().iterator()? {
+            keys.extend(g.getExtendedAttributes().into_keys());
+            saw_gt |= g.isAvailable();
+            for (present, key) in [
+                (g.hasGQ(), C::GENOTYPE_QUALITY_KEY),
+                (g.hasDP(), C::DEPTH_KEY),
+                (g.hasAD(), C::GENOTYPE_ALLELE_DEPTHS),
+                (g.hasPL(), C::GENOTYPE_PL_KEY),
+                (g.isFiltered(), C::GENOTYPE_FILTER_KEY),
+            ] {
+                if present {
+                    keys.insert(key.to_owned());
+                }
+            }
+        }
+        let mut sorted: Vec<_> = keys.into_iter().collect();
+        sorted.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        if saw_gt || (sorted.is_empty() && header.hasGenotypingData()) {
+            sorted.insert(0, C::GENOTYPE_KEY.to_owned());
+        }
+        Ok(sorted)
+    }
+    pub fn subContextFromSample(&self, sample: &str) -> Result<Self, Error> {
+        self.subContextFromSamples([sample])
+    }
+    pub fn subContextFromSamples(
+        &self,
+        samples: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self, Error> {
+        self.subContextFromSamplesWithAlleles(samples, true)
+    }
+    /// The subset preserves the sample-set iteration order and the original
+    /// allele order. The reference is retained even when absent from every GT.
+    pub fn subContextFromSamplesWithAlleles(
+        &self,
+        samples: impl IntoIterator<Item = impl AsRef<str>>,
+        rederiveAllelesFromGenotypes: bool,
+    ) -> Result<Self, Error> {
+        let names: Vec<_> = samples.into_iter().collect();
+        let selected: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
+        if !rederiveAllelesFromGenotypes
+            && self
+                .getSampleNames()?
+                .iter()
+                .all(|name| name.is_some_and(|s| selected.contains(s)))
+        {
+            return Ok(self.clone());
+        }
+        let subset = self.getGenotypesForSamples(names)?;
+        let alleles = if rederiveAllelesFromGenotypes {
+            let mut observed = HashSet::new();
+            observed.insert(self.getReference());
+            for g in subset.iterator()? {
+                observed.extend(g.getAlleles().iter().filter(|a| a.isCalled()));
+            }
+            self.alleles
+                .iter()
+                .filter(|a| observed.contains(*a))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            self.alleles.to_vec()
+        };
+        Builder::fromVariant(self)
+            .alleles(alleles)
+            .genotypes(subset)
+            .make()
+    }
+    pub fn getCalledChrCount(&self) -> Result<i32, Error> {
+        self.called_count(None, self.getGenotypes())
+    }
+    pub fn getCalledChrCountForAllele(&self, a: &Allele) -> Result<i32, Error> {
+        self.called_count(Some(a), self.getGenotypes())
+    }
+    pub fn getCalledChrCountForSamples(
+        &self,
+        samples: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<i32, Error> {
+        self.getCalledChrCountForAlleleAndSamples(None, samples)
+    }
+    pub fn getCalledChrCountForAlleleAndSamples<'a>(
+        &self,
+        allele: impl Into<Option<&'a Allele>>,
+        samples: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<i32, Error> {
+        let mut names = samples.into_iter().peekable();
+        if names.peek().is_none() {
+            self.called_count(allele.into(), self.getGenotypes())
+        } else {
+            self.called_count(allele.into(), &self.getGenotypesForSamples(names)?)
+        }
+    }
+    fn called_count(&self, allele: Option<&Allele>, gs: &GenotypesContext) -> Result<i32, Error> {
+        let mut n = 0i32;
+        for g in gs.iterator()?.filter(|g| !g.isFiltered()) {
+            let count = match allele {
+                Some(a) => g.countAllele(a),
+                None => g.getAlleles().iter().filter(|a| a.isCalled()).count() as i32,
+            };
+            n = n.wrapping_add(count);
+        }
+        Ok(n)
+    }
+    pub fn isMonomorphicInSamples(&self) -> Result<bool, Error> {
+        if let Some(&v) = self.monomorphic.get() {
+            return Ok(v);
+        }
+        let mono = !self.isVariant()
+            || (self.hasGenotypes()
+                && self.getCalledChrCountForAllele(self.getReference())?
+                    == self.getCalledChrCount()?);
+        Ok(*self.monomorphic.get_or_init(|| mono))
+    }
+    pub fn isPolymorphicInSamples(&self) -> Result<bool, Error> {
+        Ok(!self.isMonomorphicInSamples()?)
+    }
+    fn genotype_count(&self, kind: GenotypeType) -> Result<i32, Error> {
+        let index = kind as usize;
+        if let Some(counts) = self.genotype_counts.get() {
+            return Ok(counts[index]);
+        }
+        let mut counts = [0i32; 6];
+        for g in self.getGenotypes().iterator()? {
+            let value = &mut counts[g.getType() as usize];
+            *value = value.wrapping_add(1);
+        }
+        Ok(self.genotype_counts.get_or_init(|| counts)[index])
+    }
+    pub fn getNoCallCount(&self) -> Result<i32, Error> {
+        self.genotype_count(GenotypeType::NO_CALL)
+    }
+    pub fn getHomRefCount(&self) -> Result<i32, Error> {
+        self.genotype_count(GenotypeType::HOM_REF)
+    }
+    pub fn getHetCount(&self) -> Result<i32, Error> {
+        self.genotype_count(GenotypeType::HET)
+    }
+    pub fn getHomVarCount(&self) -> Result<i32, Error> {
+        self.genotype_count(GenotypeType::HOM_VAR)
+    }
+    pub fn getMixedCount(&self) -> Result<i32, Error> {
+        self.genotype_count(GenotypeType::MIXED)
+    }
+    pub fn getAltAlleleWithHighestAlleleCount(&self) -> Result<Option<&Allele>, Error> {
+        if self.isBiallelic() {
+            return Ok(self.alleles.get(1));
+        }
+        let mut best = None;
+        let mut maximum = i32::MIN;
+        for a in self.getAlternateAlleles() {
+            let count = self.getCalledChrCountForAllele(a)?;
+            if count > maximum {
+                maximum = count;
+                best = Some(a);
+            }
+        }
+        Ok(best)
+    }
+    pub fn extraStrictValidation(
+        &self,
+        reportedReference: Option<&Allele>,
+        observedReference: &Allele,
+        rsIDs: Option<&HashSet<String>>,
+    ) -> Result<(), Error> {
+        self.validateReferenceBases(reportedReference, observedReference)?;
+        self.validateRSIDs(rsIDs)?;
+        self.validateAlternateAlleles()?;
+        self.validateChromosomeCounts()
+    }
+    pub fn validateReferenceBases(
+        &self,
+        reportedReference: Option<&Allele>,
+        observedReference: &Allele,
+    ) -> Result<(), Error> {
+        if let Some(reported) = reportedReference.filter(|r| !r.basesMatchAllele(observedReference))
+        {
+            return Err(Error::internal(format!(
+                "the REF allele is incorrect for the record at position {}:{}, fasta says {} vs. VCF says {}",
+                self.contig,self.getStart(),observedReference.getBaseString(),reported.getBaseString())));
+        }
+        Ok(())
+    }
+    pub fn validateRSIDs(&self, rsIDs: Option<&HashSet<String>>) -> Result<(), Error> {
+        if let Some(valid) = rsIDs.filter(|_| self.hasID()) {
+            for id in self.id.split(C::ID_FIELD_SEPARATOR) {
+                if id.starts_with("rs") && !valid.contains(id) {
+                    return Err(Error::internal(format!(
+                        "the rsID {id} for the record at position {}:{} is not in dbSNP",
+                        self.contig,
+                        self.getStart()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn validateAlternateAlleles(&self) -> Result<(), Error> {
+        if !self.hasGenotypes() {
+            return Ok(());
+        }
+        let expected: HashSet<_> = self.alleles.iter().filter(|a| !a.isSymbolic()).collect();
+        let mut observed = HashSet::from([self.getReference()]);
+        for g in self.getGenotypes().iterator()?.filter(|g| g.isCalled()) {
+            observed.extend(
+                g.getAlleles()
+                    .iter()
+                    .filter(|a| a.isCalled() && !a.isSymbolic()),
+            );
+        }
+        if expected != observed {
+            return Err(Error::internal(format!(
+                "one or more of the ALT allele(s) for the record at position {}:{} are not observed at all in the sample genotypes",
+                self.contig,self.getStart())));
+        }
+        Ok(())
+    }
+    pub fn validateChromosomeCounts(&self) -> Result<(), Error> {
+        let n = self.getAlternateAlleles().len().max(1);
+        for key in [C::ALLELE_COUNT_KEY, C::ALLELE_FREQUENCY_KEY] {
+            let actual = self.getAttributeAsList(key).len();
+            if actual != 0 && actual != n {
+                return Err(Error::internal(format!(
+                    "the {key} tag has the incorrect number of records at position {}:{}, {actual} vs. {n}",self.contig,self.getStart())));
+            }
+        }
+        if !self.hasGenotypes() {
+            return Ok(());
+        }
+        let integer = |v: &Value| {
+            FormatUtil::new()
+                .parseInt(&v.to_string())
+                .map_err(|e| Error::new("java.lang.NumberFormatException", e))
+        };
+        if let Some(an) = self.getAttribute(C::ALLELE_NUMBER_KEY) {
+            if matches!(an, Value::Null) {
+                return Err(Error::null("Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getAttribute(String)\" is null"));
+            }
+            let reported = integer(an)?;
+            let observed = self.getCalledChrCount()?;
+            if reported != observed {
+                return Err(Error::internal(format!(
+                "the Allele Number (AN) tag is incorrect for the record at position {}:{}, {reported} vs. {observed}",self.contig,self.getStart())));
+            }
+        }
+        if self.hasAttribute(C::ALLELE_COUNT_KEY) {
+            let acs = self.getAttributeAsList(C::ALLELE_COUNT_KEY);
+            for i in 0..n {
+                let observed = match self.getAlternateAlleles().get(i) {
+                    Some(a) => self.getCalledChrCountForAllele(a)?,
+                    None => 0,
+                };
+                let value = acs
+                    .get(i)
+                    .ok_or_else(|| Error::bounds(i as i32, acs.len()))?;
+                if matches!(value, Value::Null) {
+                    return Err(Error::null("Cannot invoke \"Object.toString()\" because the return value of \"java.util.List.get(int)\" is null"));
+                }
+                let reported = integer(value)?;
+                if reported != observed {
+                    return Err(Error::internal(format!(
+                    "the Allele Count (AC) tag is incorrect for the record at position {}:{}, {reported} vs. {observed}",self.contig,self.getStart())));
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Decode strings according to the header. The leniency switch only
+    /// relaxes INFO cardinalities. Genotype attributes always use lenient
+    /// cardinality checks, and FT is handled separately from extended fields.
+    pub fn fullyDecode(&self, header: &VCFHeader, lenientDecoding: bool) -> Result<Self, Error> {
+        if self.isFullyDecoded() {
+            return Ok(self.clone());
+        }
+        let mut builder = Builder::fromVariant(self);
+        builder.attributes(&self.decode_attributes(
+            self.getAttributes(),
+            header,
+            lenientDecoding,
+        )?);
+        let mut genotypes = GenotypesContext::create();
+        for g in self.getGenotypes().iterator()? {
+            let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true)?;
+            genotypes.add(
+                GenotypeBuilder::fromGenotype(g)
+                    .attributes(&decoded)?
+                    .make(),
+            )?;
+        }
+        builder
+            .genotypesNoValidation(genotypes)
+            .fullyDecoded(true)
+            .make()
+    }
+    fn decode_attributes(
+        &self,
+        attributes: &VariantAttributes,
+        header: &VCFHeader,
+        lenient: bool,
+    ) -> Result<VariantAttributes, Error> {
+        let mut result = VariantAttributes::with_capacity(attributes.len());
+        // Reproduce the usual Java HashMap bucket order when multiple fields
+        // could fail. Rust maps lack insertion order within a single bucket,
+        // so a UTF-16 tiebreaker makes diagnostics deterministic.
+        let capacity = (attributes.len().saturating_mul(4) / 3 + 1)
+            .next_power_of_two()
+            .max(16);
+        let bucket = |s: &str| {
+            let hash = s.javaHashCode() as u32;
+            ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
+        };
+        let mut fields: Vec<_> = attributes.iter().collect();
+        fields.sort_by(|(a, _), (b, _)| {
+            bucket(a)
+                .cmp(&bucket(b))
+                .then_with(|| a.javaCompareTo(b).cmp(&0))
+        });
+        for (field, value) in fields {
+            if field == C::GENOTYPE_FILTER_KEY {
+                continue;
+            }
+            let format = VariantContextUtils::getMetaDataForField(header, field)?;
+            let decoded = self.decode_value(field, value, format)?;
+            if !matches!(decoded, Value::Null)
+                && !lenient
+                && format.getCountType() != Count::UNBOUNDED
+                && format.getType() != FieldType::Flag
+            {
+                let observed = match &decoded {
+                    Value::List(xs) => xs.len(),
+                    Value::Integers(xs) => xs.len(),
+                    Value::Doubles(xs) => xs.len(),
+                    Value::Alleles(xs) => xs.len(),
+                    _ => 1,
+                };
+                let expected = format.getCountForVariantContext(self)?;
+                if observed as i32 != expected {
+                    return Err(TribbleException::invalidHeader(&format!(
+                        "Discordant field size detected for field {field} at {}:{}.  Field had {observed} values but the header says this should have {expected} values based on header record {format}",
+                        self.contig,self.getStart())).into());
+                }
+            }
+            result.insert(field.clone(), decoded);
+        }
+        Ok(result)
+    }
+    fn decode_value(
+        &self,
+        field: &str,
+        value: &Value,
+        format: &VCFCompoundHeaderLine,
+    ) -> Result<Value, Error> {
+        match value {
+            Value::String(_) | Value::Missing => {
+                let s = value.string_cast()?;
+                if field == C::GENOTYPE_PL_KEY {
+                    return Ok(VariantLikelihoods::fromPLField(s).into());
+                }
+                if s.contains(',') {
+                    let trimmed = s.trim_end_matches(',');
+                    if trimmed.is_empty() {
+                        return Ok(Value::List(Vec::new()));
+                    }
+                    let decoded = trimmed
+                        .split(',')
+                        .map(|part| self.decode_one(field, part, format))
+                        .collect::<Result<_, _>>()?;
+                    Ok(Value::List(decoded))
+                } else {
+                    self.decode_one(field, s, format)
+                }
+            }
+            Value::List(xs) if xs.is_empty() => Err(Error::bounds(0, 0)),
+            Value::List(xs) if matches!(xs.first(), Some(Value::String(_) | Value::Missing)) => {
+                let mut values = Vec::with_capacity(xs.len());
+                for x in xs {
+                    if matches!(x, Value::Null) {
+                        return Err(Error::null(
+                            "Cannot invoke \"String.equals(Object)\" because \"string\" is null",
+                        ));
+                    }
+                    values.push(self.decode_one(field, x.string_cast()?, format)?);
+                }
+                Ok(Value::List(values))
+            }
+            _ => Ok(value.clone()),
+        }
+    }
+    fn decode_one(
+        &self,
+        field: &str,
+        s: &str,
+        format: &VCFCompoundHeaderLine,
+    ) -> Result<Value, Error> {
+        if s == C::MISSING_VALUE_v4 {
+            return Ok(Value::Null);
+        }
+        let bad_number = || {
+            Error::from(TribbleException::new(format!(
+                "Could not decode field {field} with value {s} of declared type {}",
+                format.getType()
+            )))
+        };
+        match format.getType() {
+            FieldType::String | FieldType::Character => Ok(s.into()),
+            FieldType::Flag if s == "1" || s.eq_ignore_ascii_case("true") => Ok(true.into()),
+            FieldType::Flag => Err(TribbleException::new(format!(
+                "VariantContext FLAG fields {field} cannot contain false values as seen at {}:{}",
+                self.contig,
+                self.getStart()
+            ))
+            .into()),
+            FieldType::Integer => FormatUtil::new()
+                .parseInt(s)
+                .map(Value::Integer)
+                .map_err(|_| bad_number()),
+            FieldType::Float => VCFUtils::parseVcfDouble(s)
+                .map(Value::Double)
+                .map_err(|_| bad_number()),
+        }
+    }
+    fn describe(&self, genotypes: Option<&str>) -> String {
+        let mut alleles = self.alleles.to_vec();
+        alleles.sort();
+        let end = if self.start == self.stop {
+            String::new()
+        } else {
+            format!("-{}", self.stop)
+        };
+        let quality = if self.hasLog10PError() {
+            quality_text(self.getPhredScaledQual())
+        } else {
+            ".".to_owned()
+        };
+        let gt = genotypes.map(|s| format!(" GT={s}")).unwrap_or_default();
+        format!(
+            "[VC {} @ {}:{}{end} Q{quality} of type={} alleles={} attr={}{gt} filters={}",
+            self.getSource().unwrap_or("null"),
+            self.contig,
+            self.start,
+            self.getType(),
+            list(&alleles),
+            ParsingUtils::sortedString(self.getAttributes()),
+            self.filter_order.join(",")
+        )
+    }
+    /// String-backed lazy genotypes are displayed directly, without running
+    /// the parser. Other lazy payloads have no generic Java Object.toString.
+    pub fn toString(&self) -> Result<String, Error> {
+        if self.getGenotypes().isLazyWithData() {
+            if let Some(raw) = self.getGenotypes().getUnparsedGenotypeData::<String>() {
+                return Ok(self.describe(Some(&raw)));
+            }
+            if let Some(raw) = self
+                .getGenotypes()
+                .getUnparsedGenotypeData::<&'static str>()
+            {
+                return Ok(self.describe(Some(&raw)));
+            }
+            return Err(Error::state(
+                "Cannot format a non-text lazy genotype payload without decoding",
+            ));
+        }
+        self.toStringDecodeGenotypes()
+    }
+    pub fn toStringDecodeGenotypes(&self) -> Result<String, Error> {
+        Ok(self.describe(Some(&self.getGenotypes().toString()?)))
+    }
+    pub fn toStringWithoutGenotypes(&self) -> String {
+        self.describe(None)
+    }
+}
+impl fmt::Display for VariantContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.toString() {
+            Ok(s) => f.write_str(&s),
+            Err(e) => fmt::Display::fmt(&e, f),
+        }
+    }
+}
+
+// Java Formatter rounds the decimal digits half up for "%.2f". Rust's
+// fixed-point formatting would round the binary value to nearest-even.
+fn quality_text(value: f64) -> String {
+    if !value.is_finite() {
+        return Value::Double(value).to_string();
+    }
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    let text = value.abs().to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let mut digits = whole.as_bytes().to_vec();
+    let mut fraction = fraction.bytes().chain(std::iter::repeat(b'0'));
+    digits.extend(fraction.by_ref().take(2));
+    if fraction.next().is_some_and(|b| b >= b'5') {
+        let mut carry = true;
+        for digit in digits.iter_mut().rev() {
+            if *digit == b'9' {
+                *digit = b'0';
+            } else {
+                *digit += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            digits.insert(0, b'1');
+        }
+    }
+    digits.insert(digits.len() - 2, b'.');
+    format!("{sign}{}", String::from_utf8(digits).expect("ASCII digits"))
+}
+
+impl VCFCompoundHeaderLine {
+    /// Java getCount(VariantContext). A Number=G declaration is the only
+    /// cardinality that may force genotype decoding.
+    pub fn getCountForVariantContext(&self, vc: &VariantContext) -> Result<i32, Error> {
+        let n = vc.getNAlleles();
+        if self.getCountType() == Count::G {
+            return Ok(GenotypeLikelihoods::numLikelihoods(n, vc.getMaxPloidy(2)?)?);
+        }
+        Ok(self.getCountForSite(n, 0)?)
+    }
+}

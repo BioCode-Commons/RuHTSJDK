@@ -53,6 +53,7 @@ fn cause_description(cause: &(dyn Error + 'static)) -> String {
         super::SAMFormatException,
         super::FileTruncatedException,
         super::cram::CRAMException,
+        super::util::htsget::HtsgetMalformedResponseException,
         super::util::RuntimeScriptException,
         super::util::RuntimeIOException,
         super::util::RuntimeEOFException,
@@ -193,6 +194,9 @@ macro_rules! native_exception {
             pub fn getClassName(&self) -> &'static str {
                 match stringify!($name) {
                     "CRAMException" => concat!("htsjdk.samtools.cram.", stringify!($name)),
+                    "HtsgetMalformedResponseException" => {
+                        concat!("htsjdk.samtools.util.htsget.", stringify!($name))
+                    }
                     "RuntimeScriptException" | "RuntimeIOException" | "RuntimeEOFException" => {
                         concat!("htsjdk.samtools.util.", stringify!($name))
                     }

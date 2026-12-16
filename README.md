@@ -21,6 +21,8 @@ The tenth batch includes CRAM block compression, read features, encoding selecti
 
 The eleventh batch adds native local SAM, BAM and CRAM readers, interval and locus iterators, index readers, stream writers and bounded asynchronous writer queues. Reader and reference adapters use local files or caller-supplied resources. These APIs do not provide automatic network access. The asynchronous pool releases blocked writers after an error.
 
+The twelfth batch adds VCF headers and metadata, variant and genotype builders, numeric expression helpers, local format conversion and htsget metadata types. HTTP transport is outside the metadata API. Numeric normalization uses pxfm and a separate path for subnormal results. Equivalence for arbitrary floating-point exponents remains under review.
+
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 
 When rebuilding a multi-reference index, HTSJDK 5.0.0 and RuHTSJDK calculate a mapped span as `end - start`. A query at the last aligned base can miss a read when that base falls in the next index bin. Keep a verified CRAI with its matching CRAM and compare boundary queries against a sequential scan after rebuilding the index.
@@ -39,9 +41,9 @@ The local seekable streams implement read-only access. The reference index reade
 
 Text helpers count Java string offsets in UTF-16 units. Use `wordWrapUtf16` or `wordWrapSingleLineUtf16` to preserve individual UTF-16 units when a line break splits a surrogate pair. The Rust string overloads report an error in that case. A zero width on a nonempty line also returns an error because Java can fail to make progress at that width.
 
-The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes a separate candidate API.
+The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes numeric predicates and the supported expression syntax.
 
-The library uses Rust 2021, libdeflater, flate2 with zlib-rs, crc32fast, bzip2, lzma-rust2 and RustCrypto md-5, sha1 and sha2. The default build needs a C compiler. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
+The library uses Rust 2021, libdeflater, flate2 with zlib-rs, crc32fast, bzip2, lzma-rust2 and RustCrypto md-5, sha1 and sha2. The variant helpers use [pxfm](https://docs.rs/pxfm/0.1.30/pxfm/) for base-10 logarithms and powers in the normal range. The default build needs a C compiler. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
 
 ```rust
 use ruhtsjdk::htsjdk::samtools::util::{Interval, Locatable};

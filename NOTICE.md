@@ -25,3 +25,5 @@ The FASTA, Tribble, GFF3, metrics, utilities, and VCF ports retain their applica
 The CRAM and asynchronous BGZF ports retain the corresponding HTSJDK source notices. The external Rust dependencies and versions are listed in Cargo.lock.
 
 The alignment reader, writer, index and asynchronous I/O ports retain their applicable HTSJDK notices.
+
+The variant data types, VCF helpers and conversion utilities retain the applicable HTSJDK notices. The dependency versions are listed in Cargo.lock.

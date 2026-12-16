@@ -69,6 +69,8 @@ pub mod htsjdk {
         mod alignment_block;
         #[path = "AsyncSAMFileWriter.rs"]
         mod async_sam_file_writer;
+        #[path = "BamConverter.rs"]
+        mod bam_converter;
         #[path = "BAMFileConstants.rs"]
         mod bam_file_constants;
         #[path = "BamFileIoUtils.rs"]
@@ -163,6 +165,8 @@ pub mod htsjdk {
         mod cramcrai_indexer;
         #[path = "CSIIndex.rs"]
         mod csi_index;
+        #[path = "CustomReaderFactory.rs"]
+        mod custom_reader_factory;
         #[path = "DefaultSAMRecordFactory.rs"]
         mod default_sam_record_factory;
         #[path = "Defaults.rs"]
@@ -171,10 +175,14 @@ pub mod htsjdk {
         mod disk_based_bam_file_index;
         #[path = "DownsamplingIterator.rs"]
         mod downsampling_iterator;
+        #[path = "DownsamplingIteratorFactory.rs"]
+        mod downsampling_iterator_factory;
         #[path = "DuplicateScoringStrategy.rs"]
         mod duplicate_scoring_strategy;
         #[path = "DuplicateSet.rs"]
         mod duplicate_set;
+        #[path = "DuplicateSetIterator.rs"]
+        mod duplicate_set_iterator;
         #[path = "FileTruncatedException.rs"]
         mod file_truncated_exception;
         #[path = "GenomicIndexUtil.rs"]
@@ -263,6 +271,8 @@ pub mod htsjdk {
         mod sam_record_query_hash_comparator;
         #[path = "SAMRecordQueryNameComparator.rs"]
         mod sam_record_query_name_comparator;
+        #[path = "SAMRecordSetBuilder.rs"]
+        mod sam_record_set_builder;
         #[path = "SAMSequenceDictionary.rs"]
         mod sam_sequence_dictionary;
         #[path = "SAMSequenceDictionaryCodec.rs"]
@@ -277,6 +287,8 @@ pub mod htsjdk {
         mod sam_tag;
         #[path = "SAMTagUtil.rs"]
         mod sam_tag_util;
+        #[path = "SAMTestUtil.rs"]
+        mod sam_test_util;
         #[path = "SAMTextHeaderCodec.rs"]
         mod sam_text_header_codec;
         #[path = "SAMTextReader.rs"]
@@ -316,6 +328,7 @@ pub mod htsjdk {
         pub use abstract_sam_header_record::AbstractSAMHeaderRecord;
         pub use alignment_block::AlignmentBlock;
         pub use async_sam_file_writer::AsyncSAMFileWriter;
+        pub use bam_converter::BamConverter;
         pub use bam_file_constants::BAMFileConstants;
         pub use bam_file_io_utils::BamFileIoUtils;
         pub use bam_file_reader::{
@@ -370,12 +383,19 @@ pub mod htsjdk {
         pub use crambai_indexer::CRAMBAIIndexer;
         pub use cramcrai_indexer::CRAMCRAIIndexer;
         pub use csi_index::{CSIIndex, CSIIndexBinList, CSIIndexContent};
+        pub use custom_reader_factory::{CustomReaderFactory, ICustomReaderFactory};
         pub use default_sam_record_factory::DefaultSAMRecordFactory;
         pub use defaults::{DefaultSettings, DefaultValue, Defaults};
         pub use disk_based_bam_file_index::DiskBasedBAMFileIndex;
         pub use downsampling_iterator::DownsamplingIterator;
+        pub use downsampling_iterator_factory::{
+            DownsamplingIteratorFactory, DownsamplingStrategy, ReaderDownsamplingIterator,
+        };
         pub use duplicate_scoring_strategy::{DuplicateScoringStrategy, ScoringStrategy};
         pub use duplicate_set::DuplicateSet;
+        pub use duplicate_set_iterator::{
+            DuplicateSetInput, DuplicateSetIterator, DuplicateSetIteratorError,
+        };
         pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
         pub use high_accuracy_downsampling_iterator::HighAccuracyDownsamplingIterator;
@@ -431,6 +451,10 @@ pub mod htsjdk {
         pub use sam_record_iterator::{AssertingIterator, SAMRecordIterator};
         pub use sam_record_query_hash_comparator::SAMRecordQueryHashComparator;
         pub use sam_record_query_name_comparator::SAMRecordQueryNameComparator;
+        pub use sam_record_set_builder::{
+            BuilderRecord, SAMRecordSetBuilder, SAMRecordSetError, SAMRecordSetIterator,
+            SAMRecordSetReader,
+        };
         pub use sam_sequence_dictionary::SAMSequenceDictionary;
         pub use sam_sequence_dictionary_codec::SAMSequenceDictionaryCodec;
         pub use sam_sequence_record::SAMSequenceRecord;
@@ -438,6 +462,7 @@ pub mod htsjdk {
         pub use sam_streams::SamStreams;
         pub use sam_tag::SAMTag;
         pub use sam_tag_util::SAMTagUtil;
+        pub use sam_test_util::{SAMTestError, SAMTestUtil, SanityCheckFailedException};
         pub use sam_text_header_codec::{SAMHeaderError, SAMTextHeaderCodec};
         pub use sam_text_reader::{SAMTextReader, SAMTextRecordIterator};
         pub use sam_text_writer::{SAMTextOutput, SAMTextWriter};
@@ -470,6 +495,10 @@ pub mod htsjdk {
             mod crai_index;
             #[path = "CRAIIndexMerger.rs"]
             mod crai_index_merger;
+            #[path = "CramComparison.rs"]
+            mod cram_comparison;
+            #[path = "CramConverter.rs"]
+            mod cram_converter;
             #[path = "CRAMException.rs"]
             mod cram_exception;
             #[path = "CramStats.rs"]
@@ -479,8 +508,12 @@ pub mod htsjdk {
             pub use crai_entry::CRAIEntry;
             pub use crai_index::CRAIIndex;
             pub use crai_index_merger::CRAIIndexMerger;
+            pub use cram_comparison::CramComparison;
+            pub(super) use cram_converter::copy_header;
+            pub use cram_converter::CramConverter;
             pub use cram_exception::CRAMException;
             pub use cram_stats::CramStats;
+            pub(super) use cram_stats::{grouped, ratio};
 
             pub mod build {
                 #[path = "CompressionHeaderFactory.rs"]
@@ -975,6 +1008,8 @@ pub mod htsjdk {
                 mod cram_lazy_reference_source;
                 #[path = "CRAMReferenceSource.rs"]
                 mod cram_reference_source;
+                #[path = "EnaRefService.rs"]
+                mod ena_ref_service;
                 #[path = "GaveUpException.rs"]
                 mod gave_up_exception;
                 #[path = "ReferenceContext.rs"]
@@ -986,6 +1021,7 @@ pub mod htsjdk {
 
                 pub use cram_lazy_reference_source::CRAMLazyReferenceSource;
                 pub use cram_reference_source::CRAMReferenceSource;
+                pub use ena_ref_service::{EnaRefService, EnaResponse};
                 pub use gave_up_exception::GaveUpException;
                 pub use reference_context::ReferenceContext;
                 pub use reference_context_type::ReferenceContextType;
@@ -1214,10 +1250,16 @@ pub mod htsjdk {
             mod abstract_indexed_fasta_sequence_file;
             #[path = "BlockCompressedIndexedFastaSequenceFile.rs"]
             mod block_compressed_indexed_fasta_sequence_file;
+            #[path = "FastaReferenceWriter.rs"]
+            mod fasta_reference_writer;
+            #[path = "FastaReferenceWriterBuilder.rs"]
+            mod fasta_reference_writer_builder;
             #[path = "FastaSequenceFile.rs"]
             mod fasta_sequence_file;
             #[path = "FastaSequenceIndex.rs"]
             mod fasta_sequence_index;
+            #[path = "FastaSequenceIndexCreator.rs"]
+            mod fasta_sequence_index_creator;
             #[path = "FastaSequenceIndexEntry.rs"]
             mod fasta_sequence_index_entry;
             #[path = "IndexedFastaSequenceFile.rs"]
@@ -1236,8 +1278,11 @@ pub mod htsjdk {
             pub use abstract_fasta_sequence_file::AbstractFastaSequenceFile;
             pub use abstract_indexed_fasta_sequence_file::AbstractIndexedFastaSequenceFile;
             pub use block_compressed_indexed_fasta_sequence_file::BlockCompressedIndexedFastaSequenceFile;
+            pub use fasta_reference_writer::{FastaReferenceWriter, FastaReferenceWriterError};
+            pub use fasta_reference_writer_builder::FastaReferenceWriterBuilder;
             pub use fasta_sequence_file::FastaSequenceFile;
             pub use fasta_sequence_index::FastaSequenceIndex;
+            pub use fasta_sequence_index_creator::FastaSequenceIndexCreator;
             pub use fasta_sequence_index_entry::FastaSequenceIndexEntry;
             pub use indexed_fasta_sequence_file::IndexedFastaSequenceFile;
             pub use reference_sequence::ReferenceSequence;
@@ -1591,6 +1636,22 @@ pub mod htsjdk {
             pub use tuple::{Tuple, TupleElement};
             pub use whole_genome_reference_sequence_mask::WholeGenomeReferenceSequenceMask;
 
+            pub mod htsget {
+                #[path = "HtsgetClass.rs"]
+                mod htsget_class;
+                #[path = "HtsgetFormat.rs"]
+                mod htsget_format;
+                #[path = "HtsgetMalformedResponseException.rs"]
+                mod htsget_malformed_response_exception;
+                #[path = "HtsgetRequestField.rs"]
+                mod htsget_request_field;
+
+                pub use htsget_class::HtsgetClass;
+                pub use htsget_format::HtsgetFormat;
+                pub use htsget_malformed_response_exception::HtsgetMalformedResponseException;
+                pub use htsget_request_field::HtsgetRequestField;
+            }
+
             pub mod zip {
                 #[path = "DeflaterFactory.rs"]
                 mod deflater_factory;
@@ -1886,46 +1947,164 @@ pub mod htsjdk {
     }
 
     pub mod variant {
+        pub mod utils {
+            #[path = "BinomialCoefficientUtil.rs"]
+            mod binomial_coefficient_util;
+            #[path = "GeneralUtils.rs"]
+            mod general_utils;
+
+            pub use binomial_coefficient_util::{
+                BinomialCoefficientError, BinomialCoefficientUtil,
+            };
+            pub use general_utils::{GeneralUtils, GeneralUtilsError};
+        }
+
         /// Variant data types and numeric expressions for downstream filters.
         pub mod variantcontext {
             #[path = "Allele.rs"]
             mod allele;
+            #[path = "CommonInfo.rs"]
+            mod common_info;
+            #[path = "FastGenotype.rs"]
+            mod fast_genotype;
+            #[path = "Genotype.rs"]
+            mod genotype;
+            #[path = "GenotypeBuilder.rs"]
+            mod genotype_builder;
+            #[path = "GenotypeJEXLContext.rs"]
+            mod genotype_jexl_context;
+            #[path = "GenotypeLikelihoods.rs"]
+            mod genotype_likelihoods;
+            #[path = "GenotypeNumLikelihoodsCache.rs"]
+            mod genotype_num_likelihoods_cache;
             #[path = "GenotypeType.rs"]
             mod genotype_type;
+            #[path = "GenotypesContext.rs"]
+            mod genotypes_context;
+            #[path = "JEXLMap.rs"]
+            mod jexl_map;
+            #[path = "JexlMissingValueTreatment.rs"]
+            mod jexl_missing_value_treatment;
+            #[path = "LazyGenotypesContext.rs"]
+            mod lazy_genotypes_context;
             #[path = "SimpleAllele.rs"]
             mod simple_allele;
             #[path = "StructuralVariantType.rs"]
             mod structural_variant_type;
+            #[path = "VariantContext.rs"]
+            mod variant_context;
+            #[path = "VariantContextBuilder.rs"]
+            mod variant_context_builder;
+            #[path = "VariantContextComparator.rs"]
+            mod variant_context_comparator;
+            #[path = "VariantContextUtils.rs"]
+            mod variant_context_utils;
+            #[path = "VariantJEXLContext.rs"]
+            mod variant_jexl_context;
 
             pub use allele::{Allele, AlleleError};
+            pub use common_info::{CommonInfo, CommonInfoError};
+            pub use fast_genotype::FastGenotype;
+            pub use genotype::{
+                Genotype, GenotypeError, VariantAttribute, VariantAttributes, VariantLikelihoods,
+            };
+            pub use genotype_builder::GenotypeBuilder;
+            pub use genotype_jexl_context::GenotypeJEXLContext;
+            pub use genotype_likelihoods::{
+                GenotypeLikelihoods, GenotypeLikelihoodsAllelePair, GenotypeLikelihoodsError,
+            };
+            pub use genotype_num_likelihoods_cache::GenotypeNumLikelihoodsCache;
             pub use genotype_type::GenotypeType;
+            pub use genotypes_context::{GenotypesContext, GenotypesContextError};
+            pub use jexl_map::JEXLMap;
+            pub use jexl_missing_value_treatment::JexlMissingValueTreatment;
+            pub use lazy_genotypes_context::{LazyData, LazyGenotypesContext, LazyParser};
             pub use simple_allele::SimpleAllele;
             pub use structural_variant_type::StructuralVariantType;
+            pub use variant_context::{
+                VariantContext, VariantContextError, VariantType, VariantValidation,
+            };
+            pub use variant_context_builder::VariantContextBuilder;
+            pub use variant_context_comparator::VariantContextComparator;
+            pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
+            pub use variant_jexl_context::VariantJEXLContext;
         }
 
         pub mod vcf {
+            #[path = "VCFAltHeaderLine.rs"]
+            mod vcf_alt_header_line;
+            #[path = "VCFCompoundHeaderLine.rs"]
+            mod vcf_compound_header_line;
             #[path = "VCFConstants.rs"]
             mod vcf_constants;
+            #[path = "VCFContigHeaderLine.rs"]
+            mod vcf_contig_header_line;
+            #[path = "VCFFilterHeaderLine.rs"]
+            mod vcf_filter_header_line;
+            #[path = "VCFFormatHeaderLine.rs"]
+            mod vcf_format_header_line;
+            #[path = "VCFHeader.rs"]
+            mod vcf_header;
+            #[path = "VCFHeaderLine.rs"]
+            mod vcf_header_line;
             #[path = "VCFHeaderLineCount.rs"]
             mod vcf_header_line_count;
+            #[path = "VCFHeaderLineTranslator.rs"]
+            mod vcf_header_line_translator;
             #[path = "VCFHeaderLineType.rs"]
             mod vcf_header_line_type;
             #[path = "VCFHeaderVersion.rs"]
             mod vcf_header_version;
+            #[path = "VCFInfoHeaderLine.rs"]
+            mod vcf_info_header_line;
+            #[path = "VCFMetaHeaderLine.rs"]
+            mod vcf_meta_header_line;
             #[path = "VCFPassThruTextTransformer.rs"]
             mod vcf_pass_thru_text_transformer;
+            #[path = "VCFPedigreeHeaderLine.rs"]
+            mod vcf_pedigree_header_line;
             #[path = "VCFPercentEncodedTextTransformer.rs"]
             mod vcf_percent_encoded_text_transformer;
+            #[path = "VCFSampleHeaderLine.rs"]
+            mod vcf_sample_header_line;
+            #[path = "VCFSimpleHeaderLine.rs"]
+            mod vcf_simple_header_line;
+            #[path = "VCFStandardHeaderLines.rs"]
+            mod vcf_standard_header_lines;
             #[path = "VCFTextTransformer.rs"]
             mod vcf_text_transformer;
+            #[path = "VCFUtils.rs"]
+            mod vcf_utils;
+            #[path = "VCFIDHeaderLine.rs"]
+            mod vcfid_header_line;
 
+            pub use vcf_alt_header_line::VCFAltHeaderLine;
+            pub use vcf_compound_header_line::{
+                SupportedHeaderLineType, VCFCompoundHeaderLine, VCFFieldCount,
+            };
             pub use vcf_constants::VCFConstants;
+            pub use vcf_contig_header_line::VCFContigHeaderLine;
+            pub use vcf_filter_header_line::VCFFilterHeaderLine;
+            pub use vcf_format_header_line::VCFFormatHeaderLine;
+            pub use vcf_header::{VCFHeader, VCFMetadataLine, HEADER_FIELDS};
+            pub use vcf_header_line::{VCFHeaderFields, VCFHeaderLine, VCFHeaderLineError};
             pub use vcf_header_line_count::VCFHeaderLineCount;
+            pub use vcf_header_line_translator::{
+                VCF3Parser, VCF4Parser, VCFHeaderLineTranslator, VCFLineParser,
+            };
             pub use vcf_header_line_type::VCFHeaderLineType;
             pub use vcf_header_version::{VCFHeaderVersion, VCFHeaderVersionError};
+            pub use vcf_info_header_line::VCFInfoHeaderLine;
+            pub use vcf_meta_header_line::VCFMetaHeaderLine;
             pub use vcf_pass_thru_text_transformer::VCFPassThruTextTransformer;
+            pub use vcf_pedigree_header_line::VCFPedigreeHeaderLine;
             pub use vcf_percent_encoded_text_transformer::VCFPercentEncodedTextTransformer;
+            pub use vcf_sample_header_line::VCFSampleHeaderLine;
+            pub use vcf_simple_header_line::VCFSimpleHeaderLine;
+            pub use vcf_standard_header_lines::{VCFStandardHeaderLines, VCFStandardRegistry};
             pub use vcf_text_transformer::VCFTextTransformer;
+            pub use vcf_utils::{TemporaryIndexedVcf, VCFUtils, VCFUtilsError};
+            pub use vcfid_header_line::VCFIDHeaderLine;
         }
     }
 }

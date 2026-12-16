@@ -447,11 +447,68 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             compare: &self.compare,
         })
     }
+    /// Transfer the sorted stream into a caller that outlives its constructor.
+    /// Retain the spill paths until the merge readers have been released.
+    pub(crate) fn intoOwnedIterator(
+        mut self,
+    ) -> Result<impl CloseableIterator<Item = Result<T, SortingError>>, SortingError> {
+        if self.cleaned {
+            return Err(SortingError::IllegalStateException(Some(
+                "Cannot call iterator() after cleanup() was called.",
+            )));
+        }
+        self.doneAdding()?;
+        let merge = if self.files.is_empty() {
+            if self.consumed {
+                return Err(SortingError::IllegalStateException(Some(
+                    "Cannot repeat destructive in-memory iteration.",
+                )));
+            }
+            self.sort();
+            None
+        } else {
+            Some(Merge::open(&self.files, &self.codec, &self.compare)?)
+        };
+        Ok(OwnedIterator { merge, owner: self })
+    }
+
     pub fn cleanup(&mut self) {
         self.started = true;
         self.cleaned = true;
         self.records = VecDeque::new();
         self.files.clear();
+    }
+}
+
+struct OwnedIterator<T, C, F> {
+    merge: Option<Merge<T, C>>,
+    owner: SortingCollection<T, C, F>,
+}
+impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> Iterator for OwnedIterator<T, C, F> {
+    type Item = Result<T, SortingError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.merge {
+            Some(merge) => merge.hasNext().then(|| merge.pop(&self.owner.compare)),
+            None => self.owner.records.pop_front().map(Ok),
+        }
+    }
+}
+impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> CloseableIterator
+    for OwnedIterator<T, C, F>
+{
+    fn hasNext(&mut self) -> bool {
+        match &self.merge {
+            Some(merge) => merge.hasNext(),
+            None => !self.owner.records.is_empty(),
+        }
+    }
+    fn close(&mut self) {
+        if let Some(merge) = &mut self.merge {
+            merge.heap.clear();
+        }
+    }
+    fn remove(&mut self) -> Result<(), IteratorError> {
+        Err(IteratorError::UnsupportedOperationException(None))
     }
 }
 
