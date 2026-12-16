@@ -30,6 +30,10 @@ pub struct DefaultBitOutputStream<W> {
 }
 
 impl<W: Write> DefaultBitOutputStream<W> {
+    pub(crate) fn getRef(&self) -> &W {
+        &self.out
+    }
+
     pub fn new(out: W) -> Self {
         Self {
             out,

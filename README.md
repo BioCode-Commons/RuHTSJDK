@@ -17,6 +17,8 @@ The eighth batch adds BED feature codecs, linear and interval indexes, Tabix ind
 
 The ninth batch adds local FASTA sources, indexed feature readers, GFF3 codecs, interval lists, typed metrics, and the first VCF header and allele types. Indexed FASTA and BGZF FASTA use local FAI and GZI sidecars. A sequential FASTA source reports an unsupported operation for random access. The error carrier exposes the original exception class through `getClassName()`. Use `Defaults::fromProperties` for an independent settings snapshot. Constructing a snapshot leaves process-wide settings unchanged.
 
+The tenth batch includes CRAM block compression, read features, encoding selection, compression headers, data series, content digests and record I/O. Native BZIP2 and XZ streams use Rust codecs. GZIP members use libdeflate by default. Compare decoded output when independent encoders produce different compressed representations. The asynchronous BGZF reader uses a bounded queue and accepts owned input. The numeric parser preserves the JDK diagnostic for a repeated decimal point in the significand.
+
 Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to `SAMLineParser`. Date and numeric conversion default to English number symbols and UTC. Set a fixed time zone offset when rendering dates for a different locale. Header parsing accepts ISO-8601 and common legacy English date formats.
 
 A shallow `SAMRecord` clone shares its read and quality arrays, array-valued tags and any existing transient cache. Assigning a replacement array detaches that field. Drop the guard returned by `getReadBasesMut` or `getBaseQualitiesMut` to publish edits to shallow copies. A borrowed slice keeps its old view until you read the field again. Use `deepCopy` for independent buffers. Its header is shared and the copy has no file source.
@@ -31,7 +33,7 @@ Text helpers count Java string offsets in UTF-16 units. Use `wordWrapUtf16` or `
 
 The [JEXL replacement interface for RuGATK](docs/JEXL.md) describes a separate candidate API.
 
-The library uses Rust 2021, libdeflater, flate2 with zlib-rs, crc32fast and RustCrypto md-5. The default build needs a C compiler. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
+The library uses Rust 2021, libdeflater, flate2 with zlib-rs, crc32fast, bzip2, lzma-rust2 and RustCrypto md-5, sha1 and sha2. The default build needs a C compiler. Build it from the repository root with `cargo build --release --locked`. Generate the API reference with `cargo doc --no-deps --locked`.
 
 ```rust
 use ruhtsjdk::htsjdk::samtools::util::{Interval, Locatable};

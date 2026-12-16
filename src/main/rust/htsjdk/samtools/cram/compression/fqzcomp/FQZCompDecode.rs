@@ -1,0 +1,223 @@
+//! FQZComp version 5 block decoding with per-record context updates.
+#![allow(non_snake_case)]
+use super::super::{range::RangeCoder, CompressionUtils};
+use super::{FQZModels, FQZParam, FQZParams, FQZState, FQZUtils};
+use crate::htsjdk::samtools::cram::CRAMException;
+use std::io::{self, ErrorKind};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FQZCompDecode;
+impl FQZCompDecode {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub fn uncompress(mut data: &[u8]) -> io::Result<Vec<u8>> {
+        Self::uncompressBuffer(&mut data)
+    }
+
+    /// Advance the remaining buffer through all bytes consumed by the
+    /// parameter table and the adaptive range coder.
+    pub fn uncompressBuffer(data: &mut &[u8]) -> io::Result<Vec<u8>> {
+        let size = CompressionUtils::readUint7(data)?;
+        let version = FQZUtils::byte(data)?;
+        if version != 5 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                CRAMException::withMessage(format!(
+                    "Invalid FQZComp format version number: {version}"
+                )),
+            ));
+        }
+        let mut params = FQZParams::new(data)?;
+        let mut models = FQZModels::new(&params)?;
+        let mut state = FQZState::new();
+        let mut coder = RangeCoder::new();
+        coder.rangeDecodeStart(data)?;
+        if size < 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("capacity < 0: ({size} < 0)"),
+            ));
+        }
+        let mut output = Vec::with_capacity((size as usize).min(65536));
+        let mut last = 0;
+        while output.len() < size as usize {
+            if state.getBases() == 0 {
+                state.resizeArrays(state.getReadOrdinal());
+                state.setContext(0);
+                Self::decodeFQZNewRecord(data, &mut coder, &mut models, &mut params, &mut state)?;
+                let length = state.getRecordLength();
+                let ordinal = state.getReadOrdinal() as usize;
+                if state.getIsDuplicate() {
+                    let n = length as usize;
+                    let begin = output.len().checked_sub(n).ok_or_else(bounds)?;
+                    if n > size as usize - output.len() {
+                        return Err(bounds());
+                    }
+                    output.extend_from_within(begin..);
+                    state.setBases(0);
+                    state.setContext(0);
+                    state.setIsDuplicate(false);
+                    state.getQualityLengthArrayMut()[ordinal - 1] = length;
+                    continue;
+                }
+                state.resizeArrays(state.getReadOrdinal());
+                state.getQualityLengthArrayMut()[ordinal - 1] = length;
+                last = state.getContext();
+            }
+            let quality = models.getQualityMut()[last as usize].modelDecode(data, &mut coder)?;
+            let block = &params.getFQZParamList()[state.getSelectorTable() as usize];
+            let value = if block.isDoQmap() {
+                at(block.getQualityMap(), quality)?
+            } else {
+                quality
+            };
+            output.push(value as u8);
+            last = Self::fqzUpdateContext(block, &mut state, quality)?;
+            state.setContext(last);
+        }
+        if params.getFQZFlags().doReverse() {
+            Self::reverseQualities(&mut output, size, &state)?;
+        }
+        Ok(output)
+    }
+
+    /// Decode selector, record length, reversal and duplication markers.
+    /// A negative fixed length caches the length read from the first record.
+    pub fn decodeFQZNewRecord(
+        data: &mut &[u8],
+        coder: &mut RangeCoder<'_>,
+        model: &mut FQZModels,
+        params: &mut FQZParams,
+        state: &mut FQZState,
+    ) -> io::Result<()> {
+        let selector = if params.getMaxSelector() > 0 {
+            model
+                .getSelectorMut()
+                .ok_or_else(null)?
+                .modelDecode(data, coder)?
+        } else {
+            0
+        };
+        state.setSelector(selector);
+        let index = at(params.getSelectorTable(), selector)?;
+        state.setSelectorTable(index);
+        let reverse = params.getFQZFlags().doReverse();
+        let blocks = params.getFQZParamListMut();
+        let count = blocks.len();
+        let block = blocks
+            .get_mut(index as usize)
+            .ok_or_else(|| FQZUtils::bounds(index, count))?;
+        let length = if block.getFixedLen() >= 0 {
+            let mut bytes = [0; 4];
+            for (slot, model) in bytes.iter_mut().zip(model.getLengthMut()) {
+                *slot = model.modelDecode(data, coder)? as u8;
+            }
+            let length = i32::from_le_bytes(bytes);
+            if block.getFixedLen() > 0 {
+                block.setFixedLen(length.wrapping_neg());
+            }
+            length
+        } else {
+            block.getFixedLen().wrapping_neg()
+        };
+        state.setRecordLength(length);
+        if reverse {
+            let ordinal = state.getReadOrdinal();
+            let value = model.getReverseMut().modelDecode(data, coder)? != 0;
+            let array = state.getReverseArrayMut();
+            let count = array.len();
+            *array
+                .get_mut(ordinal as usize)
+                .ok_or_else(|| FQZUtils::bounds(ordinal, count))? = value;
+        }
+        state.setIsDuplicate(false);
+        if block.isDoDedup() {
+            state.setIsDuplicate(model.getDuplicateMut().modelDecode(data, coder)? != 0);
+        }
+        state.setBases(length);
+        state.setDelta(0);
+        state.setQualityContext(0);
+        state.setPreviousQuality(0);
+        state.setReadOrdinal(state.getReadOrdinal().wrapping_add(1));
+        Ok(())
+    }
+
+    pub fn fqzUpdateContext(
+        params: &FQZParam,
+        state: &mut FQZState,
+        quality: i32,
+    ) -> io::Result<i32> {
+        let history = (state.getQualityContext() << params.getQualityContextShift())
+            .wrapping_add(at(params.getQualityContextTable(), quality)?);
+        state.setQualityContext(history);
+        let mask = (1 << params.getQualityContextBits()) - 1;
+        let mut last = params
+            .getContext()
+            .wrapping_add((history & mask) << params.getQualityContextLocation());
+        if params.isDoPos() {
+            let position = at(
+                params.getPositionContextTable().ok_or_else(null)?,
+                state.getBases().min(1023),
+            )?;
+            last = last.wrapping_add(position << params.getPositionContextLocation());
+        }
+        if params.isDoDelta() {
+            let delta = at(
+                params.getDeltaContextTable().ok_or_else(null)?,
+                state.getDelta().min(255),
+            )?;
+            last = last.wrapping_add(delta << params.getDeltaContextLocation());
+            state.setDelta(
+                state
+                    .getDelta()
+                    .wrapping_add(i32::from(state.getPreviousQuality() != quality)),
+            );
+            state.setPreviousQuality(quality);
+        }
+        if params.isDoSel() {
+            last = last.wrapping_add(state.getSelector() << params.getSelectorContextLocation());
+        }
+        state.setBases(state.getBases().wrapping_sub(1));
+        Ok(last & 0xffff)
+    }
+
+    pub fn reverseQualities(output: &mut [u8], length: i32, state: &FQZState) -> io::Result<()> {
+        let mut start = 0i32;
+        let mut record = 0;
+        while start < length && record != state.getReadOrdinal() {
+            let reverse = at(state.getReverseArray(), record)?;
+            let n = at(state.getQualityLengthArray(), record)?;
+            if reverse {
+                let mut lo = 0;
+                let mut hi = n.wrapping_sub(1);
+                while lo < hi {
+                    let left = start.wrapping_add(lo) as usize;
+                    let right = start.wrapping_add(hi) as usize;
+                    if left >= output.len() || right >= output.len() {
+                        return Err(bounds());
+                    }
+                    output.swap(left, right);
+                    lo += 1;
+                    hi -= 1;
+                }
+            }
+            start = start.wrapping_add(n);
+            record += 1;
+        }
+        Ok(())
+    }
+}
+fn at<T: Copy>(array: &[T], index: i32) -> io::Result<T> {
+    array
+        .get(index as usize)
+        .copied()
+        .ok_or_else(|| FQZUtils::bounds(index, array.len()))
+}
+fn bounds() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "IndexOutOfBoundsException")
+}
+fn null() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, "NullPointerException")
+}

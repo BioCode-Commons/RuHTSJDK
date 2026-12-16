@@ -314,6 +314,7 @@ pub mod htsjdk {
         pub use sam_pair_util::{PairOrientation, SamPairError, SamPairUtil, SetMateInfoIterator};
         pub use sam_program_record::SAMProgramRecord;
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
+        pub(crate) use sam_record::RecordBytes;
         pub use sam_record::{
             SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBufferMut,
             SAMRecordError, SAMTagAndValue,
@@ -363,9 +364,18 @@ pub mod htsjdk {
             pub use cram_exception::CRAMException;
 
             pub mod build {
+                #[path = "CompressionHeaderFactory.rs"]
+                mod compression_header_factory;
+                #[path = "CramIO.rs"]
+                mod cram_io;
+                #[path = "CRAMReferenceRegion.rs"]
+                mod cram_reference_region;
                 #[path = "Utils.rs"]
                 mod utils;
 
+                pub use compression_header_factory::{ByteSizeRange, CompressionHeaderFactory};
+                pub use cram_io::CramIO;
+                pub use cram_reference_region::CRAMReferenceRegion;
                 pub use utils::Utils;
             }
 
@@ -383,12 +393,42 @@ pub mod htsjdk {
             }
 
             pub mod compression {
+                #[path = "BZIP2ExternalCompressor.rs"]
+                mod bzip2_external_compressor;
                 #[path = "CompressionUtils.rs"]
                 mod compression_utils;
+                #[path = "ExternalCompressor.rs"]
+                mod external_compressor;
+                #[path = "GZIPExternalCompressor.rs"]
+                mod gzip_external_compressor;
+                #[path = "LZMAExternalCompressor.rs"]
+                mod lzma_external_compressor;
+                #[path = "RANS4x8ExternalCompressor.rs"]
+                mod rans4x8_external_compressor;
+                #[path = "RANSNx16ExternalCompressor.rs"]
+                mod rans_nx16_external_compressor;
+                #[path = "RAWExternalCompressor.rs"]
+                mod raw_external_compressor;
+                #[path = "TrialCompressor.rs"]
+                mod trial_compressor;
 
+                pub use bzip2_external_compressor::BZIP2ExternalCompressor;
                 pub use compression_utils::CompressionUtils;
+                pub use external_compressor::ExternalCompressor;
+                pub use gzip_external_compressor::GZIPExternalCompressor;
+                pub use lzma_external_compressor::LZMAExternalCompressor;
+                pub use rans4x8_external_compressor::RANS4x8ExternalCompressor;
+                pub use rans_nx16_external_compressor::RANSNx16ExternalCompressor;
+                pub use raw_external_compressor::RAWExternalCompressor;
+                pub use trial_compressor::TrialCompressor;
 
                 pub mod fqzcomp {
+                    #[path = "FQZCompDecode.rs"]
+                    mod fqz_comp_decode;
+                    #[path = "FQZCompEncode.rs"]
+                    mod fqz_comp_encode;
+                    #[path = "FQZCompExternalCompressor.rs"]
+                    mod fqz_comp_external_compressor;
                     #[path = "FQZGlobalFlags.rs"]
                     mod fqz_global_flags;
                     #[path = "FQZModels.rs"]
@@ -402,12 +442,38 @@ pub mod htsjdk {
                     #[path = "FQZUtils.rs"]
                     mod fqz_utils;
 
+                    pub use fqz_comp_decode::FQZCompDecode;
+                    pub use fqz_comp_encode::FQZCompEncode;
+                    pub use fqz_comp_external_compressor::FQZCompExternalCompressor;
                     pub use fqz_global_flags::FQZGlobalFlags;
                     pub use fqz_models::FQZModels;
                     pub use fqz_param::FQZParam;
                     pub use fqz_params::FQZParams;
                     pub use fqz_state::FQZState;
                     pub use fqz_utils::FQZUtils;
+                }
+
+                pub mod nametokenisation {
+                    #[path = "NameTokenisationDecode.rs"]
+                    mod name_tokenisation_decode;
+                    #[path = "NameTokenisationEncode.rs"]
+                    mod name_tokenisation_encode;
+                    #[path = "NameTokeniserExternalCompressor.rs"]
+                    mod name_tokeniser_external_compressor;
+                    #[path = "TokenStreams.rs"]
+                    mod token_streams;
+
+                    pub use name_tokenisation_decode::NameTokenisationDecode;
+                    pub use name_tokenisation_encode::NameTokenisationEncode;
+                    pub use name_tokeniser_external_compressor::NameTokeniserExternalCompressor;
+                    pub use token_streams::TokenStreams;
+
+                    pub mod tokens {
+                        #[path = "EncodeToken.rs"]
+                        mod encode_token;
+
+                        pub use encode_token::{DupOrDiffToken, EncodeToken, EndToken};
+                    }
                 }
 
                 pub mod range {
@@ -417,12 +483,21 @@ pub mod htsjdk {
                     mod constants;
                     #[path = "RangeCoder.rs"]
                     mod range_coder;
+                    #[path = "RangeDecode.rs"]
+                    mod range_decode;
+                    #[path = "RangeEncode.rs"]
+                    mod range_encode;
+                    #[path = "RangeExternalCompressor.rs"]
+                    mod range_external_compressor;
                     #[path = "RangeParams.rs"]
                     mod range_params;
 
                     pub use byte_model::ByteModel;
                     pub use constants::Constants;
                     pub use range_coder::RangeCoder;
+                    pub use range_decode::RangeDecode;
+                    pub use range_encode::RangeEncode;
+                    pub use range_external_compressor::RangeExternalCompressor;
                     pub use range_params::{RangeOrder, RangeParams};
                 }
 
@@ -473,30 +548,51 @@ pub mod htsjdk {
             pub mod digest {
                 #[path = "AbstractSerialDigest.rs"]
                 mod abstract_serial_digest;
+                #[path = "ByteSumCombine.rs"]
+                mod byte_sum_combine;
                 #[path = "Combine.rs"]
                 mod combine;
+                #[path = "ContentDigests.rs"]
+                mod content_digests;
                 #[path = "Crc32Hasher.rs"]
                 mod crc32_hasher;
                 #[path = "IntegerSumCombine.rs"]
                 mod integer_sum_combine;
+                #[path = "MessageDigestHasher.rs"]
+                mod message_digest_hasher;
+                #[path = "SERIES.rs"]
+                mod series;
 
                 pub use abstract_serial_digest::AbstractSerialDigest;
+                pub use byte_sum_combine::ByteSumCombine;
                 pub use combine::Combine;
+                pub use content_digests::{ContentDigests, KNOWN_DIGESTS};
                 pub use crc32_hasher::Crc32Hasher;
                 pub use integer_sum_combine::IntegerSumCombine;
+                pub use message_digest_hasher::MessageDigestHasher;
+                pub use series::SERIES;
             }
 
             pub mod encoding {
                 #[path = "ByteArrayLenCodec.rs"]
                 mod byte_array_len_codec;
+                #[path = "ByteArrayLenEncoding.rs"]
+                mod byte_array_len_encoding;
                 #[path = "CRAMCodec.rs"]
                 mod cram_codec;
                 #[path = "CRAMEncoding.rs"]
                 mod cram_encoding;
+                #[path = "EncodingFactory.rs"]
+                mod encoding_factory;
 
                 pub use byte_array_len_codec::ByteArrayLenCodec;
+                pub use byte_array_len_encoding::ByteArrayLenEncoding;
                 pub use cram_codec::CRAMCodec;
                 pub use cram_encoding::{CRAMEncoding, EncodingStream};
+                pub use encoding_factory::{
+                    EncodingFactory, FactoryCodec, FactoryEncoding, FactoryReadStreams,
+                    FactoryValue, FactoryWriteStreams,
+                };
 
                 pub mod core {
                     #[path = "BetaIntegerCodec.rs"]
@@ -629,6 +725,16 @@ pub mod htsjdk {
                     pub use external_long_encoding::ExternalLongEncoding;
                 }
 
+                pub mod reader {
+                    #[path = "CramRecordReader.rs"]
+                    mod cram_record_reader;
+                    #[path = "DataSeriesReader.rs"]
+                    mod data_series_reader;
+
+                    pub use cram_record_reader::CramRecordReader;
+                    pub use data_series_reader::DataSeriesReader;
+                }
+
                 pub mod readfeatures {
                     #[path = "BaseQualityScore.rs"]
                     mod base_quality_score;
@@ -670,6 +776,16 @@ pub mod htsjdk {
                     pub use scores::Scores;
                     pub use soft_clip::SoftClip;
                     pub use substitution::Substitution;
+                }
+
+                pub mod writer {
+                    #[path = "CramRecordWriter.rs"]
+                    mod cram_record_writer;
+                    #[path = "DataSeriesWriter.rs"]
+                    mod data_series_writer;
+
+                    pub use cram_record_writer::CramRecordWriter;
+                    pub use data_series_writer::DataSeriesWriter;
                 }
             }
 
@@ -720,11 +836,20 @@ pub mod htsjdk {
             }
 
             pub mod r#ref {
+                #[path = "CRAMLazyReferenceSource.rs"]
+                mod cram_lazy_reference_source;
+                #[path = "CRAMReferenceSource.rs"]
+                mod cram_reference_source;
+                #[path = "GaveUpException.rs"]
+                mod gave_up_exception;
                 #[path = "ReferenceContext.rs"]
                 mod reference_context;
                 #[path = "ReferenceContextType.rs"]
                 mod reference_context_type;
 
+                pub use cram_lazy_reference_source::CRAMLazyReferenceSource;
+                pub use cram_reference_source::CRAMReferenceSource;
+                pub use gave_up_exception::GaveUpException;
                 pub use reference_context::ReferenceContext;
                 pub use reference_context_type::ReferenceContextType;
             }
@@ -734,12 +859,28 @@ pub mod htsjdk {
                 mod alignment_context;
                 #[path = "AlignmentSpan.rs"]
                 mod alignment_span;
+                #[path = "CompressionHeader.rs"]
+                mod compression_header;
+                #[path = "CompressionHeaderEncodingMap.rs"]
+                mod compression_header_encoding_map;
+                #[path = "CompressorCache.rs"]
+                mod compressor_cache;
                 #[path = "CompressorDescriptor.rs"]
                 mod compressor_descriptor;
                 #[path = "ContainerHeader.rs"]
                 mod container_header;
+                #[path = "CRAMCodecModelContext.rs"]
+                mod cram_codec_model_context;
+                #[path = "CRAMCompressionProfile.rs"]
+                mod cram_compression_profile;
+                #[path = "CRAMCompressionRecord.rs"]
+                mod cram_compression_record;
+                #[path = "CRAMEncodingStrategy.rs"]
+                mod cram_encoding_strategy;
                 #[path = "CramHeader.rs"]
                 mod cram_header;
+                #[path = "CRAMRecordReadFeatures.rs"]
+                mod cram_record_read_features;
                 #[path = "DataSeries.rs"]
                 mod data_series;
                 #[path = "DataSeriesType.rs"]
@@ -750,19 +891,46 @@ pub mod htsjdk {
                 mod encoding_id;
                 #[path = "ReadTag.rs"]
                 mod read_tag;
+                #[path = "SliceBlocks.rs"]
+                mod slice_blocks;
+                #[path = "SliceBlocksReadStreams.rs"]
+                mod slice_blocks_read_streams;
+                #[path = "SliceBlocksWriteStreams.rs"]
+                mod slice_blocks_write_streams;
+                #[path = "SubstitutionBase.rs"]
+                mod substitution_base;
+                #[path = "SubstitutionMatrix.rs"]
+                mod substitution_matrix;
                 #[path = "TagKeyCache.rs"]
                 mod tag_key_cache;
 
                 pub use alignment_context::AlignmentContext;
                 pub use alignment_span::AlignmentSpan;
+                pub use compression_header::CompressionHeader;
+                pub use compression_header_encoding_map::CompressionHeaderEncodingMap;
+                pub use compressor_cache::CompressorCache;
                 pub use compressor_descriptor::CompressorDescriptor;
                 pub use container_header::ContainerHeader;
+                pub use cram_codec_model_context::{CRAMCodecModelContext, CodecRecord};
+                pub use cram_compression_profile::CRAMCompressionProfile;
+                pub use cram_compression_record::CRAMCompressionRecord;
+                pub use cram_encoding_strategy::{
+                    CRAMEncodingStrategy, CompressorMap, TrialCandidatesMap,
+                };
                 pub use cram_header::CramHeader;
+                pub use cram_record_read_features::{
+                    CRAMReadFeature, CRAMRecordReadFeatures, DecodeResult,
+                };
                 pub use data_series::DataSeries;
                 pub use data_series_type::DataSeriesType;
                 pub use encoding_descriptor::EncodingDescriptor;
                 pub use encoding_id::EncodingID;
                 pub use read_tag::{ReadTag, ReadTagError};
+                pub use slice_blocks::SliceBlocks;
+                pub use slice_blocks_read_streams::SliceBlocksReadStreams;
+                pub use slice_blocks_write_streams::SliceBlocksWriteStreams;
+                pub use substitution_base::SubstitutionBase;
+                pub use substitution_matrix::SubstitutionMatrix;
                 pub use tag_key_cache::{TagKeyCache, TagKeyInfo};
 
                 pub mod block {
@@ -770,9 +938,12 @@ pub mod htsjdk {
                     mod block_compression_method;
                     #[path = "BlockContentType.rs"]
                     mod block_content_type;
+                    #[path = "Block.rs"]
+                    mod block_impl;
 
                     pub use block_compression_method::BlockCompressionMethod;
                     pub use block_content_type::BlockContentType;
+                    pub use block_impl::Block;
                 }
             }
         }
@@ -954,6 +1125,8 @@ pub mod htsjdk {
             mod abstract_record_and_offset;
             #[path = "AsciiWriter.rs"]
             mod ascii_writer;
+            #[path = "AsyncBlockCompressedInputStream.rs"]
+            mod async_block_compressed_input_stream;
             #[path = "AsyncBufferedIterator.rs"]
             mod async_buffered_iterator;
             #[path = "BinaryCodec.rs"]
@@ -1133,6 +1306,7 @@ pub mod htsjdk {
             pub use abstract_progress_logger::AbstractProgressLogger;
             pub use abstract_record_and_offset::{AbstractRecordAndOffset, AlignmentType};
             pub use ascii_writer::AsciiWriter;
+            pub use async_block_compressed_input_stream::AsyncBlockCompressedInputStream;
             pub use async_buffered_iterator::AsyncBufferedIterator;
             pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;

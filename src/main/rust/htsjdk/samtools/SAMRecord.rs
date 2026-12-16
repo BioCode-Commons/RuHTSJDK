@@ -576,27 +576,27 @@ impl Reference {
 /// This lets a caller keep a byte slice across an edit to a different record
 /// without holding a read lock or invalidating that slice.
 #[derive(Default)]
-struct RecordBytes {
+pub(crate) struct RecordBytes {
     data: Vec<u8>,
     next: OnceLock<Arc<RecordBytes>>,
 }
 
 impl RecordBytes {
-    fn new(data: Vec<u8>) -> Arc<Self> {
+    pub(crate) fn new(data: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             data,
             next: OnceLock::new(),
         })
     }
 
-    fn current(mut value: &Self) -> &[u8] {
+    pub(crate) fn current(mut value: &Self) -> &[u8] {
         while let Some(next) = value.next.get() {
             value = next;
         }
         &value.data
     }
 
-    fn edit(owner: &mut Arc<Self>) -> SAMRecordBufferMut<'_> {
+    pub(crate) fn edit(owner: &mut Arc<Self>) -> SAMRecordBufferMut<'_> {
         while let Some(next) = owner.next.get() {
             *owner = Arc::clone(next);
         }
@@ -814,6 +814,19 @@ impl SAMRecord {
         }
         text
     }
+    pub(crate) fn qualityBuffer(&self) -> Option<Arc<RecordBytes>> {
+        self.qualities.clone()
+    }
+
+    pub(crate) fn setSharedBuffers(
+        &mut self,
+        bases: Arc<RecordBytes>,
+        qualities: Arc<RecordBytes>,
+    ) {
+        self.bases = Some(bases);
+        self.qualities = Some(qualities);
+    }
+
     pub fn getReadBases(&self) -> Option<&[u8]> {
         self.bases.as_deref().map(RecordBytes::current)
     }

@@ -344,6 +344,18 @@ fn float_token(s: &str) -> Result<&str, String> {
     if matches!(token, "Infinity" | "+Infinity" | "-Infinity") {
         return Ok(token);
     }
+    // The JDK decimal scanner reports a second decimal point as soon
+    // as it sees it. A later invalid character does not mask that error.
+    let unsigned = token.strip_prefix(['+', '-']).unwrap_or(token);
+    let mut point = false;
+    for byte in unsigned.bytes() {
+        match byte {
+            b'0'..=b'9' => {}
+            b'.' if point => return Err("multiple points".to_owned()),
+            b'.' => point = true,
+            _ => break,
+        }
+    }
     let value = token.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(token);
     if hexadecimal(value).is_none()
         && !value
