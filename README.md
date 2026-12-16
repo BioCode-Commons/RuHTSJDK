@@ -21,7 +21,9 @@ The tenth batch includes CRAM block compression, read features, encoding selecti
 
 The eleventh batch adds native local SAM, BAM and CRAM readers, interval and locus iterators, index readers, stream writers and bounded asynchronous writer queues. Reader and reference adapters use local files or caller-supplied resources. These APIs do not provide automatic network access. The asynchronous pool releases blocked writers after an error.
 
-The twelfth batch adds VCF headers and metadata, variant and genotype builders, numeric expression helpers, local format conversion and htsget metadata types. HTTP transport is outside the metadata API. Numeric normalization uses pxfm and a separate path for subnormal results. Equivalence for arbitrary floating-point exponents remains under review.
+The twelfth batch adds VCF headers and metadata, variant and genotype builders, numeric expression helpers, local format conversion and htsget metadata types. HTTP transport is outside the metadata API. Numeric normalization uses pxfm and a separate path for subnormal results. The numeric comparison rules below apply to calculated probabilities.
+
+The thirteenth batch adds local paths, seekable HTTP streams, htsget requests, VCF text codecs, variant filters, asynchronous and sorted writers, BCF typed values and plugin support types. HTTP requests use the Rust transport. The transport controls the host and body length and keeps range requests across same-scheme redirects. The compatibility tests use local servers. External storage providers require separate integration testing.
 
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 
@@ -58,7 +60,7 @@ assert_eq!(region.getIntersectionLength(&window), Ok(1));
 
 Each port keeps the upstream package directory, class name and method spelling where Rust permits it. For example, `src/main/java/htsjdk/samtools/util/CoordMath.java` maps to `src/main/rust/htsjdk/samtools/util/CoordMath.rs`. Overloaded methods identify their Java signatures in source comments. Source correspondence alone does not establish functional equivalence.
 
-The compatibility target covers results, field types, record order, missing values, errors, observable state and index queries. Numerical outputs require bitwise agreement. Compressed bytes and virtual offsets may differ across encoders. The decoded content must agree, and each index must return the correct records for its own file.
+The compatibility target covers results, field types, record order, missing values, errors, observable state and index queries. Computed finite floating-point results may differ by one unit in the last place (ULP). Compare adjacent values in the original precision. Compare unmodified fields, stored floating-point bits, integer results, signed zeros, infinities, NaNs, decisions and ordering exactly. Compressed bytes and virtual offsets may differ across encoders. The decoded content must agree, and each index must return the correct records for its own file.
 
 Use the documented checked methods when matching Java exceptions. Rust iterators signal normal exhaustion with `None`. Use explicit close callbacks for resource-owning sources. Text readers use UTF-8 except where a reader specifies byte-oriented ASCII behavior. Labels and bin summaries follow the English reference environment.
 

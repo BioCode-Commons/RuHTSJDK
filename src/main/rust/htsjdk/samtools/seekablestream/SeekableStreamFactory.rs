@@ -1,0 +1,210 @@
+/*
+ * The MIT License
+ *
+ * Copyright (c) 2013 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+//! Seekable streams for local files and native providers. HTTP, HTTPS and
+//! FTP are recognized for dispatch. No network transport is installed by
+//! default. Applications can supply one through ISeekableStreamFactory.
+#![allow(non_snake_case)]
+use super::{
+    ISeekableStreamFactory, SeekableFileStream, SeekablePathStream, SeekableStream, SeekableWrapper,
+};
+use crate::htsjdk::io::{HtsPath, HtsPathError, IOPath};
+use std::{
+    fmt, io,
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+};
+
+#[derive(Debug)]
+pub struct SeekableFactoryError {
+    class: &'static str,
+    message: String,
+    cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+impl SeekableFactoryError {
+    pub fn new(class: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            class,
+            message: message.into(),
+            cause: None,
+        }
+    }
+    pub fn className(&self) -> &'static str {
+        self.class
+    }
+    pub fn getMessage(&self) -> &str {
+        &self.message
+    }
+    pub(super) fn argument(message: &str) -> Self {
+        Self::new("java.lang.IllegalArgumentException", message)
+    }
+    pub(super) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new("java.lang.UnsupportedOperationException", message)
+    }
+    pub(super) fn io(error: io::Error) -> Self {
+        Self {
+            class: "java.io.IOException",
+            message: error.to_string(),
+            cause: Some(Box::new(error)),
+        }
+    }
+    fn file(path: &Path, error: io::Error) -> Self {
+        let reason = match error.kind() {
+            io::ErrorKind::NotFound => "No such file or directory",
+            io::ErrorKind::PermissionDenied => "Permission denied",
+            io::ErrorKind::IsADirectory => "Is a directory",
+            _ => return Self::io(error),
+        };
+        Self {
+            class: "java.io.FileNotFoundException",
+            message: format!("{} ({reason})", path.display()),
+            cause: Some(Box::new(error)),
+        }
+    }
+}
+impl From<HtsPathError> for SeekableFactoryError {
+    fn from(e: HtsPathError) -> Self {
+        Self {
+            class: e.className(),
+            message: e.to_string(),
+            cause: Some(Box::new(e)),
+        }
+    }
+}
+impl From<io::Error> for SeekableFactoryError {
+    fn from(e: io::Error) -> Self {
+        Self::io(e)
+    }
+}
+impl fmt::Display for SeekableFactoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for SeekableFactoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_deref().map(|e| e as &dyn std::error::Error)
+    }
+}
+type Result<T> = std::result::Result<T, SeekableFactoryError>;
+type Instance = Arc<dyn ISeekableStreamFactory>;
+static CURRENT: OnceLock<RwLock<Instance>> = OnceLock::new();
+
+#[derive(Debug, Copy, Clone, Default)]
+pub struct SeekableStreamFactory;
+impl SeekableStreamFactory {
+    pub const FILE_SCHEME: &'static str = "file";
+    fn current() -> &'static RwLock<Instance> {
+        CURRENT.get_or_init(|| RwLock::new(Arc::new(Self)))
+    }
+    pub fn getInstance() -> Instance {
+        Self::current()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub fn setInstance(factory: Instance) {
+        let previous = std::mem::replace(
+            &mut *Self::current().write().unwrap_or_else(|e| e.into_inner()),
+            factory,
+        );
+        drop(previous);
+    }
+    pub fn isFilePath(path: &str) -> bool {
+        !Self::canBeHandledByLegacyUrlSupport(path)
+    }
+    pub fn canBeHandledByLegacyUrlSupport(path: &str) -> bool {
+        ["http://", "https://", "ftp://"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    }
+    pub fn isBeingHandledByLegacyUrlSupport(path: &str) -> Result<bool> {
+        Ok(Self::isBeingHandledByLegacyUrlSupportForPath(
+            &HtsPath::new(path)?,
+        ))
+    }
+    /// Preserve the provider chosen when creating this identifier.
+    pub fn isBeingHandledByLegacyUrlSupportForPath(path: &dyn IOPath) -> bool {
+        !path.hasFileSystemProvider()
+            && Self::canBeHandledByLegacyUrlSupport(path.getRawInputString())
+    }
+    /// The upstream default factory skips the wrapper for scheme "file".
+    /// A caller-provided IOPath can opt into pathname-based wrapping by
+    /// supplying a non-file scheme with a native file-system provider.
+    pub fn getStreamForIOPath(
+        path: &dyn IOPath,
+        wrapper: Option<SeekableWrapper<'_>>,
+    ) -> Result<Box<dyn SeekableStream>> {
+        // A metadata-only HTTP path must never be interpreted as a local
+        // pathname. Applications may supply a transport via setInstance.
+        let scheme = path.getScheme();
+        if ["http", "https", "ftp"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+        {
+            return Err(SeekableFactoryError::unsupported(format!(
+                "No native seekable transport installed for {scheme}"
+            )));
+        }
+        if path.hasFileSystemProvider() {
+            let local = path.toPath()?;
+            if path.getScheme() == Self::FILE_SCHEME {
+                if local.is_dir() {
+                    return Err(SeekableFactoryError::file(
+                        local,
+                        io::ErrorKind::IsADirectory.into(),
+                    ));
+                }
+                return Ok(Box::new(
+                    SeekableFileStream::new(local)
+                        .map_err(|e| SeekableFactoryError::file(local, e))?,
+                ));
+            }
+            let stream = match wrapper {
+                Some(w) => SeekablePathStream::withWrapper(local, move |f| w.apply(f))?,
+                None => SeekablePathStream::new(local)?,
+            };
+            return Ok(Box::new(stream));
+        }
+        Err(SeekableFactoryError::new(
+            "htsjdk.tribble.TribbleException",
+            format!(
+                "Unknown path type. No FileSystemProvider available for {}",
+                path.getRawInputString()
+            ),
+        ))
+    }
+}
+impl ISeekableStreamFactory for SeekableStreamFactory {
+    fn getStreamFor(&self, path: &str) -> Result<Box<dyn SeekableStream>> {
+        self.getStreamForWithWrapper(path, None)
+    }
+    fn getStreamForWithWrapper(
+        &self,
+        path: &str,
+        wrapper: Option<SeekableWrapper<'_>>,
+    ) -> Result<Box<dyn SeekableStream>> {
+        Self::getStreamForIOPath(&HtsPath::new(path)?, wrapper)
+    }
+}

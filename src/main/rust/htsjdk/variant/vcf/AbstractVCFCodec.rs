@@ -1,0 +1,1047 @@
+/*
+ * Copyright (c) 2012 The Broad Institute
+ *
+ * Permission is hereby granted, free of charge, to any person
+ * obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following
+ * conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+ * OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+ * HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+ * THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+//! Shared VCF 3 and VCF 4 text reader. A deferred genotype parser retains its
+//! own raw sample text, site alleles and position. The codec's current line
+//! number and header remain visible to deferred parses, as in HTSJDK.
+#![allow(non_snake_case, deprecated)]
+use super::{
+    VCFAltHeaderLine, VCFConstants as C, VCFContigHeaderLine, VCFEncoderError, VCFFilterHeaderLine,
+    VCFFormatHeaderLine, VCFHeader, VCFHeaderLine, VCFHeaderLineError, VCFHeaderLineType,
+    VCFHeaderVersion as Version, VCFInfoHeaderLine, VCFMetaHeaderLine, VCFMetadataLine as Line,
+    VCFPedigreeHeaderLine, VCFPercentEncodedTextTransformer, VCFSampleHeaderLine,
+    VCFStandardHeaderLines, VCFUtils, VCFUtilsError, HEADER_FIELDS,
+};
+use crate::htsjdk::{
+    samtools::{
+        util::{BlockCompressedInputStream, IOUtil, TupleElement},
+        Defaults,
+    },
+    tribble::{
+        index::tabix::TabixFormat, readers::LineIterator, util::ParsingUtils, TribbleException,
+    },
+    variant::variantcontext::{
+        Allele, AlleleError, GenotypeBuilder, GenotypeError, GenotypeLikelihoods,
+        GenotypeLikelihoodsError, GenotypesContextError, LazyData, LazyGenotypesContext,
+        VariantAttribute as Value, VariantAttributes, VariantContext, VariantContextBuilder,
+        VariantContextError,
+    },
+};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+    fs::File,
+    io::{self, Read},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VCFCodecError {
+    class: String,
+    message: Option<String>,
+}
+use VCFCodecError as Error;
+impl Error {
+    pub(super) fn new(class: &str, message: impl Into<String>) -> Self {
+        Self {
+            class: class.into(),
+            message: Some(message.into()),
+        }
+    }
+    fn malformed(line: i32, message: impl fmt::Display) -> Self {
+        TribbleException::new(format!(
+            "The provided VCF file is malformed at approximately line number {line}: {message}"
+        ))
+        .into()
+    }
+    fn header(message: impl AsRef<str>) -> Self {
+        TribbleException::invalidHeader(message.as_ref()).into()
+    }
+    fn bounds(message: impl Into<String>) -> Self {
+        Self::new("java.lang.ArrayIndexOutOfBoundsException", message)
+    }
+    pub fn className(&self) -> &str {
+        &self.class
+    }
+    pub fn getMessage(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.getMessage().unwrap_or(self.className()))
+    }
+}
+impl std::error::Error for Error {}
+impl From<TribbleException> for Error {
+    fn from(e: TribbleException) -> Self {
+        Self {
+            class: e.getClassName().into(),
+            message: e.getMessageOption(),
+        }
+    }
+}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::new("java.io.IOException", e.to_string())
+    }
+}
+macro_rules! convert_error {
+    ($($ty:ty),+) => {$(
+        impl From<$ty> for Error {
+            fn from(e:$ty)->Self { Self::new(e.className(),e.getMessage()) }
+        }
+    )+};
+}
+convert_error!(
+    VCFHeaderLineError,
+    VCFUtilsError,
+    GenotypeError,
+    AlleleError
+);
+macro_rules! convert_optional_error {
+    ($($ty:ty),+) => {$(
+        impl From<$ty> for Error {
+            fn from(e:$ty)->Self {
+                Self{class:e.className().into(),message:e.getMessage().map(String::from)}
+            }
+        }
+    )+};
+}
+convert_optional_error!(VCFEncoderError, GenotypesContextError, VariantContextError);
+impl From<GenotypeLikelihoodsError> for Error {
+    fn from(e: GenotypeLikelihoodsError) -> Self {
+        Self {
+            class: e.className().into(),
+            message: e.getMessage(),
+        }
+    }
+}
+impl From<Error> for GenotypesContextError {
+    fn from(e: Error) -> Self {
+        Self::Decode {
+            class: e.class,
+            message: e.message,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParserState {
+    header: Option<Arc<VCFHeader>>,
+    version: Option<Version>,
+    line: i32,
+    // The Java codec allocates each split buffer on first use and keeps
+    // its original length, including across calls to setVCFHeader.
+    fields: Vec<String>,
+    genotype_slots: Option<usize>,
+}
+
+pub struct AbstractVCFCodec {
+    legacy: bool,
+    header: Option<Arc<VCFHeader>>,
+    version: Option<Version>,
+    state: Arc<Mutex<ParserState>>,
+    name: Option<String>,
+    modify: bool,
+    remap: Option<String>,
+    optimistic: bool,
+}
+
+impl AbstractVCFCodec {
+    pub const MAX_ALLELE_SIZE_BEFORE_WARNING: i32 = 1 << 20;
+    pub const NUM_STANDARD_FIELDS: usize = 8;
+    pub(super) fn new(legacy: bool) -> Self {
+        Self {
+            legacy,
+            header: None,
+            version: None,
+            state: Arc::default(),
+            name: Some("Unknown".into()),
+            modify: true,
+            remap: None,
+            optimistic: Defaults::OPTIMISTIC_VCF_4_4,
+        }
+    }
+    fn position(&self) -> MutexGuard<'_, ParserState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn getName(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    pub fn setName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
+        self.name = name.into().map(str::to_owned);
+    }
+    pub fn getHeader(&self) -> Option<&VCFHeader> {
+        self.header.as_deref()
+    }
+    pub fn getVersion(&self) -> Option<Version> {
+        self.version
+    }
+    pub fn disableOnTheFlyModifications(&mut self) {
+        self.modify = false;
+    }
+    pub fn setRemappedSampleName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
+        self.remap = name.into().map(str::to_owned);
+    }
+    /// Native counterpart of the optimistic_vcf_4_4 system property.
+    pub fn setOptimisticVCF44(&mut self, allow: bool) {
+        self.optimistic = allow;
+    }
+    pub fn getTabixFormat(&self) -> TabixFormat {
+        TabixFormat::VCF
+    }
+
+    fn validate_transition(&self, header: &VCFHeader, version: Version) -> Result<(), Error> {
+        VCFHeader::validateVersionTransition(self.version, version)?;
+        if let (Some(previous), Some(next_version)) = (&self.header, header.getVCFHeaderVersion()) {
+            VCFHeader::validateVersionTransition(previous.getVCFHeaderVersion(), next_version)?;
+        }
+        Ok(())
+    }
+    pub fn setVCFHeader(
+        &mut self,
+        newHeader: impl Into<Arc<VCFHeader>>,
+        newVersion: Version,
+    ) -> Result<Arc<VCFHeader>, Error> {
+        let mut header = newHeader.into();
+        self.validate_transition(&header, newVersion)?;
+        if self.modify {
+            header = Arc::new(VCFStandardHeaderLines::repairStandardHeaderLines(&header)?);
+            self.validate_transition(&header, newVersion)?;
+        }
+        self.header = Some(header.clone());
+        self.version = Some(newVersion);
+        let mut state = self.position();
+        state.header = Some(header.clone());
+        state.version = self.version;
+        Ok(header)
+    }
+    pub fn getAltHeaderLine(
+        &self,
+        line: &str,
+        version: Version,
+    ) -> Result<VCFAltHeaderLine, Error> {
+        Ok(VCFAltHeaderLine::new(line, version)?)
+    }
+    pub fn getPedigreeHeaderLine(
+        &self,
+        line: &str,
+        version: Version,
+    ) -> Result<VCFPedigreeHeaderLine, Error> {
+        Ok(VCFPedigreeHeaderLine::new(line, version)?)
+    }
+    pub fn getMetaHeaderLine(
+        &self,
+        line: &str,
+        version: Version,
+    ) -> Result<VCFMetaHeaderLine, Error> {
+        Ok(VCFMetaHeaderLine::new(line, version)?)
+    }
+    pub fn getSampleHeaderLine(
+        &self,
+        line: &str,
+        version: Version,
+    ) -> Result<VCFSampleHeaderLine, Error> {
+        Ok(VCFSampleHeaderLine::new(line, version)?)
+    }
+    fn parse_columns(&self, line: &str, samples: &mut Vec<String>) -> Result<(), Error> {
+        let names: Vec<_> = line[1..].trim_end_matches('\t').split('\t').collect();
+        if names.len() < Self::NUM_STANDARD_FIELDS {
+            return Err(Error::header(format!(
+                "there are not enough columns present in the header line: {line}"
+            )));
+        }
+        for (field, &name) in HEADER_FIELDS::values().iter().zip(&names) {
+            let column = HEADER_FIELDS::valueOf(name).map_err(|_| {
+                Error::header(format!(
+                    "unknown column name '{name}'; it does not match a legal column header name."
+                ))
+            })?;
+            if column != *field {
+                return Err(Error::header(format!(
+                    "we were expecting column name '{}' but we saw '{name}'",
+                    field.name()
+                )));
+            }
+        }
+        if let Some(&field) = names.get(Self::NUM_STANDARD_FIELDS) {
+            if field != "FORMAT" {
+                return Err(Error::header(format!(
+                    "we were expecting column name 'FORMAT' but we saw '{field}'"
+                )));
+            }
+            let mut seen: HashSet<_> = samples.iter().cloned().collect();
+            for &name in &names[9..] {
+                if seen.insert(name.to_owned()) {
+                    samples.push(name.to_owned());
+                }
+            }
+            if samples.is_empty() {
+                return Err(Error::header(
+                    "The FORMAT field was provided but there is no genotype/sample data",
+                ));
+            }
+        }
+        if let Some(remap) = &self.remap {
+            if samples.len() != 1 {
+                let count = if samples.is_empty() { "no" } else { "multiple" };
+                return Err(TribbleException::new(format!("Cannot remap sample name to {remap} because {count} samples are specified in the VCF header, and on-the-fly sample name remapping is only supported for single-sample VCFs")).into());
+            }
+            samples[0].clone_from(remap);
+        }
+        Ok(())
+    }
+    pub fn parseHeaderFromLines(
+        &mut self,
+        headerStrings: &[impl AsRef<str>],
+        version: Version,
+    ) -> Result<Arc<VCFHeader>, Error> {
+        self.version = Some(version);
+        let mut meta = Vec::new();
+        let mut samples = Vec::new();
+        let mut contig = 0;
+        for text in headerStrings {
+            let line = text.as_ref();
+            if !line.starts_with("##") {
+                if !line.starts_with('#') {
+                    return Err(Error::header(format!(
+                        "there are not enough columns present in the header line: {line}"
+                    )));
+                }
+                self.parse_columns(line, &mut samples)?;
+                continue;
+            }
+            let after = |prefix: &str| {
+                line.get(prefix.len() + 1..).ok_or_else(|| {
+                    Error::new(
+                        "java.lang.StringIndexOutOfBoundsException",
+                        format!(
+                            "begin {}, end {}, length {}",
+                            prefix.len() + 1,
+                            line.len(),
+                            line.len()
+                        ),
+                    )
+                })
+            };
+            let declaration = if line.starts_with(C::INFO_HEADER_START) {
+                Line::Info(VCFInfoHeaderLine::parse(
+                    after(C::INFO_HEADER_START)?,
+                    version,
+                )?)
+            } else if line.starts_with(C::FILTER_HEADER_START) {
+                Line::Filter(VCFFilterHeaderLine::parse(
+                    after(C::FILTER_HEADER_START)?,
+                    version,
+                )?)
+            } else if line.starts_with(C::FORMAT_HEADER_START) {
+                Line::Format(VCFFormatHeaderLine::parse(
+                    after(C::FORMAT_HEADER_START)?,
+                    version,
+                )?)
+            } else if line.starts_with(C::CONTIG_HEADER_START) {
+                let value = VCFContigHeaderLine::new(
+                    after(C::CONTIG_HEADER_START)?,
+                    version,
+                    &C::CONTIG_HEADER_START[2..],
+                    contig,
+                )?;
+                contig += 1;
+                Line::Contig(value)
+            } else if line.starts_with(C::ALT_HEADER_START) {
+                Line::Alt(self.getAltHeaderLine(after(C::ALT_HEADER_START)?, version)?)
+            } else if line.starts_with(C::PEDIGREE_HEADER_START) && version >= Version::VCF4_3 {
+                Line::Pedigree(
+                    self.getPedigreeHeaderLine(after(C::PEDIGREE_HEADER_START)?, version)?,
+                )
+            } else if line.starts_with(C::META_HEADER_START) {
+                Line::Meta(self.getMetaHeaderLine(after(C::META_HEADER_START)?, version)?)
+            } else if line.starts_with(C::SAMPLE_HEADER_START) {
+                Line::Sample(self.getSampleHeaderLine(after(C::SAMPLE_HEADER_START)?, version)?)
+            } else if let Some((key, value)) = line[2..].split_once('=') {
+                Line::Plain(VCFHeaderLine::new(key, value)?)
+            } else {
+                continue;
+            };
+            meta.push(declaration);
+        }
+        self.setVCFHeader(VCFHeader::withVersion(version, meta, samples)?, version)
+    }
+
+    pub fn readActualHeader(
+        &mut self,
+        source: &mut dyn LineIterator,
+    ) -> Result<Arc<VCFHeader>, Error> {
+        let mut lines = Vec::new();
+        let mut found = None;
+        while source.hasNext()? {
+            let Some(line) = source.peek()? else { break };
+            {
+                let mut state = self.position();
+                state.line = state.line.wrapping_add(1);
+            }
+            if let Some(data) = line.strip_prefix("##") {
+                if let Some((key, value)) = data.trim_end_matches('=').split_once('=') {
+                    if !value.contains('=') && Version::isFormatString(key) {
+                        let mut version = Version::toHeaderVersion(value).ok_or_else(|| {
+                            Error::header(format!("{value} is not a supported version"))
+                        })?;
+                        if !self.legacy {
+                            self.version = Some(version);
+                            if self.optimistic && version == Version::VCF4_4 {
+                                version = Version::VCF4_3;
+                                self.version = Some(version);
+                            }
+                        }
+                        let supported = if self.legacy {
+                            version <= Version::VCF3_3
+                        } else {
+                            (Version::VCF4_0..=Version::VCF4_3).contains(&version)
+                        };
+                        if !supported {
+                            let family = if self.legacy { 3 } else { 4 };
+                            return Err(Error::header(format!("This codec is strictly for VCFv{family} and does not support {value}")));
+                        }
+                        found = Some(version);
+                    }
+                }
+                lines.push(source.nextLine()?);
+            } else if line.starts_with('#') {
+                let version = found.ok_or_else(|| {
+                    Error::header("We never saw a header line specifying VCF version")
+                })?;
+                lines.push(source.nextLine()?);
+                return self.parseHeaderFromLines(&lines, version);
+            } else {
+                break;
+            }
+        }
+        Err(Error::header("We never saw the required CHROM header line (starting with one #) for the input VCF file"))
+    }
+
+    pub fn parseFilters(&self, field: &str) -> Result<Option<Vec<String>>, Error> {
+        parse_filters(field, self.legacy, self.position().line)
+    }
+    pub fn decode(&mut self, line: &str) -> Result<Option<VariantContext>, Error> {
+        self.decode_line(line, true)
+    }
+    pub fn decodeLoc(&mut self, line: &str) -> Result<Option<VariantContext>, Error> {
+        self.decode_line(line, false)
+    }
+    fn decode_line(
+        &self,
+        line: &str,
+        include_genotypes: bool,
+    ) -> Result<Option<VariantContext>, Error> {
+        if line.starts_with('#') {
+            return Ok(None);
+        }
+        let header = self.header.as_deref().ok_or_else(|| {
+            TribbleException::new("VCF Header cannot be null when decoding a record")
+        })?;
+        let mut parts = [""; 9];
+        let (n, line_no) = {
+            let mut state = self.position();
+            if state.fields.is_empty() {
+                state
+                    .fields
+                    .resize_with(header.getColumnCount().min(9) as usize, String::new);
+            }
+            let length = state.fields.len();
+            let n = ParsingUtils::splitIntoWithCondense(line, &mut parts[..length], '\t', true)
+                .map_err(Error::bounds)?;
+            for (field, text) in state.fields.iter_mut().zip(&parts[..n]) {
+                field.clear();
+                field.push_str(text);
+            }
+            let expected = if header.hasGenotypingData() { 9 } else { 8 };
+            if n != expected {
+                return Err(TribbleException::new(format!("Line {}: there aren't enough columns for line {line} (we expected 9 tokens, and saw {n} )",state.line)).into());
+            }
+            state.line = state.line.wrapping_add(1);
+            (length, state.line)
+        };
+        let mut builder = VariantContextBuilder::new();
+        builder.source(self.getName()).chr(parts[0]);
+        let pos = parts[1].parse::<i32>().map_err(|_| {
+            Error::malformed(
+                line_no,
+                format!(
+                    "{} is not a valid start position in the VCF format",
+                    parts[1]
+                ),
+            )
+        })?;
+        builder.start(i64::from(pos));
+        match parts[2] {
+            "" => {
+                return Err(Error::malformed(
+                    line_no,
+                    "The VCF specification requires a valid ID field",
+                ))
+            }
+            C::EMPTY_ID_FIELD => builder.noID(),
+            id => builder.id(id),
+        };
+        let reference = parts[3].to_uppercase();
+        builder.log10PError(Self::parseQual(parts[5])?);
+        if let Some(mut filters) = parse_filters(parts[6], self.legacy, line_no)? {
+            // new HashSet<>(filters) exposes the order of its hash buckets.
+            let capacity = (filters.len().saturating_mul(4) / 3 + 1)
+                .next_power_of_two()
+                .max(16);
+            filters.sort_by_key(|s| {
+                let hash = s.javaHashCode() as u32;
+                ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
+            });
+            builder.filters(filters);
+        }
+        let attributes = self.parse_info(parts[7], line_no, header)?;
+        let stop = if let Some(value) = attributes.get(C::END_KEY) {
+            value.to_string().parse::<i32>().map_err(|_| {
+                Error::malformed(line_no, "the END value in the INFO field is not valid")
+            })?
+        } else {
+            pos.wrapping_add(reference.encode_utf16().count() as i32)
+                .wrapping_sub(1)
+        };
+        builder.stop(i64::from(stop)).attributes(&attributes);
+        let alleles = Self::parseAlleles(&reference, parts[4], line_no)?;
+        if n > Self::NUM_STANDARD_FIELDS && include_genotypes {
+            let legacy = self.legacy;
+            let state = self.state.clone();
+            let contig = parts[0].to_owned();
+            let calls = alleles.clone();
+            let lazy = LazyGenotypesContext::new(
+                move |raw: &String| {
+                    let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
+                    current
+                        .genotypes(legacy, raw, &calls, &contig, pos)
+                        .map_err(Into::into)
+                },
+                parts[8].to_owned(),
+                header.getNGenotypeSamples(),
+            );
+            if !header.samplesWereAlreadySorted() {
+                lazy.decode()?;
+            }
+            builder.genotypesNoValidation(lazy.intoContext());
+        }
+        builder
+            .alleles(alleles)
+            .make()
+            .map(Some)
+            .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))
+    }
+    fn parse_info(
+        &self,
+        field: &str,
+        line_no: i32,
+        header: &VCFHeader,
+    ) -> Result<VariantAttributes, Error> {
+        let mut map = VariantAttributes::new();
+        if field.is_empty() {
+            return Err(Error::malformed(
+                line_no,
+                "The VCF specification requires a valid (non-zero length) info field",
+            ));
+        }
+        if field == C::EMPTY_INFO_FIELD {
+            return Ok(map);
+        }
+        if field.contains(['\t', ' ']) {
+            return Err(Error::malformed(line_no,format!("The VCF specification does not allow for whitespace in the INFO field. Offending field value was \"{field}\"")));
+        }
+        let decode = |s: &str| decode_text(s, self.version).into_owned();
+        for token in field.split(';') {
+            let (key, value) = if let Some((key, raw)) = token.split_once('=') {
+                let value = if raw.contains(',') {
+                    Value::List(raw.split(',').map(|s| Value::String(decode(s))).collect())
+                } else {
+                    let text = decode(raw);
+                    if text == "0"
+                        && header
+                            .getInfoHeaderLine(key)
+                            .is_some_and(|x| x.getType() == VCFHeaderLineType::Flag)
+                    {
+                        continue;
+                    }
+                    Value::String(if text.is_empty() {
+                        C::MISSING_VALUE_v4.into()
+                    } else {
+                        text
+                    })
+                };
+                (key, value)
+            } else {
+                let non_flag = header
+                    .getInfoHeaderLine(token)
+                    .is_some_and(|x| x.getType() != VCFHeaderLineType::Flag);
+                (
+                    token,
+                    if non_flag {
+                        Value::String(C::MISSING_VALUE_v4.into())
+                    } else {
+                        Value::Boolean(true)
+                    },
+                )
+            };
+            map.insert(key.to_owned(), value);
+        }
+        Ok(map)
+    }
+    pub fn oneAllele(index: &str, alleles: &[Allele]) -> Result<Allele, Error> {
+        if index == C::EMPTY_ALLELE {
+            return Ok(Allele::NO_CALL);
+        }
+        let i = index.parse::<i32>().map_err(|_| {
+            TribbleException::internalCodecException(format!(
+                "The following invalid GT allele index was encountered in the file: {index}"
+            ))
+        })?;
+        if i >= alleles.len() as i32 {
+            return Err(TribbleException::internalCodecException(format!(
+                "The allele with index {index} is not defined in the REF/ALT columns in the record"
+            ))
+            .into());
+        }
+        alleles.get(i as usize).cloned().ok_or_else(|| {
+            Error::new(
+                "java.lang.IndexOutOfBoundsException",
+                format!("Index {i} out of bounds for length {}", alleles.len()),
+            )
+        })
+    }
+    pub fn parseGenotypeAlleles(
+        gt: &str,
+        alleles: &[Allele],
+        cache: &mut HashMap<String, Vec<Allele>>,
+    ) -> Result<Vec<Allele>, Error> {
+        if let Some(value) = cache.get(gt) {
+            return Ok(value.clone());
+        }
+        let value: Vec<_> = gt
+            .split(['|', '/', '\\'])
+            .filter(|s| !s.is_empty())
+            .map(|s| Self::oneAllele(s, alleles))
+            .collect::<Result<_, _>>()?;
+        cache.insert(gt.to_owned(), value.clone());
+        Ok(value)
+    }
+    pub fn parseQual(value: &str) -> Result<f64, Error> {
+        if value == C::MISSING_VALUE_v4 {
+            return Ok(VariantContext::NO_LOG10_PERROR);
+        }
+        let q = VCFUtils::parseVcfDouble(value)?;
+        if q < 0.0 && (q - C::MISSING_QUALITY_v3_DOUBLE).abs() < C::VCF_ENCODING_EPSILON {
+            return Ok(VariantContext::NO_LOG10_PERROR);
+        }
+        Ok(q / -10.0)
+    }
+    pub fn parseAlleles(reference: &str, alts: &str, lineNo: i32) -> Result<Vec<Allele>, Error> {
+        Self::check_allele(reference, true, lineNo)?;
+        let mut alleles = vec![Allele::create(reference, true)?];
+        // String.split(",") discards trailing empty alternatives while the
+        // no-comma fast path rejects a completely empty ALT.
+        let text = alts.trim_end_matches(',');
+        if text.is_empty() && !alts.is_empty() {
+            return Ok(alleles);
+        }
+        for alt in text.split(',') {
+            Self::check_allele(alt, false, lineNo)?;
+            let allele = Allele::create(alt, false)?;
+            if !allele.isNoCall() {
+                alleles.push(allele);
+            }
+        }
+        Ok(alleles)
+    }
+    fn check_allele(allele: &str, is_ref: bool, line: i32) -> Result<(), Error> {
+        if allele.is_empty() {
+            return Err(Error::malformed(
+                line,
+                "empty alleles are not permitted in VCF records",
+            ));
+        }
+        if Allele::wouldBeSymbolicAllele(allele.as_bytes()) {
+            if is_ref {
+                return Err(Error::malformed(
+                    line,
+                    format!("Symbolic alleles not allowed as reference allele: {allele}"),
+                ));
+            }
+            return Ok(());
+        }
+        if allele.starts_with([C::DELETION_ALLELE_v3, C::INSERTION_ALLELE_v3]) {
+            return Err(Error::malformed(line,"Insertions/Deletions are not supported when reading 3.x VCF's. Please convert your file to VCF4 using VCFTools, available at http://vcftools.sourceforge.net/index.html"));
+        }
+        if !Allele::acceptableAlleleBases(allele, is_ref) {
+            let message = if allele.contains(['[', ']', ':', '.']) {
+                "VCF support for complex rearrangements with breakends has not yet been implemented"
+                    .into()
+            } else {
+                format!("unparsable vcf record with allele {allele}")
+            };
+            return Err(Error::malformed(line, message));
+        }
+        if is_ref && allele == C::EMPTY_ALLELE {
+            return Err(Error::malformed(
+                line,
+                "The reference allele cannot be missing",
+            ));
+        }
+        Ok(())
+    }
+    pub fn canDecodeFile(potentialInput: &str, magic: &str) -> bool {
+        let Ok(path) = IOUtil::getPath(potentialInput) else {
+            return false;
+        };
+        let mut bytes = vec![0; magic.encode_utf16().count()];
+        let mut matches = |r: &mut dyn Read| {
+            bytes.fill(0);
+            r.read(&mut bytes).is_ok() && bytes == magic.as_bytes()
+        };
+        if File::open(&path).is_ok_and(|mut f| matches(&mut f)) {
+            return true;
+        }
+        if File::open(&path).is_ok_and(|f| matches(&mut flate2::read::MultiGzDecoder::new(f))) {
+            return true;
+        }
+        File::open(&path).is_ok_and(|f| matches(&mut BlockCompressedInputStream::new(f)))
+    }
+    pub fn createGenotypeMap(
+        &self,
+        text: &str,
+        alleles: &[Allele],
+        chr: &str,
+        pos: i32,
+    ) -> Result<LazyData, Error> {
+        self.position()
+            .genotypes(self.legacy, text, alleles, chr, pos)
+    }
+}
+fn decode_text(value: &str, version: Option<Version>) -> Cow<'_, str> {
+    if version.is_some_and(|v| v >= Version::VCF4_3) {
+        VCFPercentEncodedTextTransformer::decodePercentEncodedChars(value)
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+fn parse_filters(field: &str, legacy: bool, line: i32) -> Result<Option<Vec<String>>, Error> {
+    match field {
+        C::UNFILTERED => Ok(None),
+        C::PASSES_FILTERS_v3 if legacy => Ok(Some(Vec::new())),
+        C::PASSES_FILTERS_v4 if !legacy => Ok(Some(Vec::new())),
+        C::PASSES_FILTERS_v3 => Err(Error::malformed(
+            line,
+            "0 is an invalid filter name in vcf4",
+        )),
+        "" if legacy => Err(Error::malformed(
+            line,
+            "The VCF specification requires a valid filter status",
+        )),
+        "" => Err(Error::malformed(
+            line,
+            "The VCF specification requires a valid filter status: filter was ",
+        )),
+        _ => {
+            let text = field.trim_end_matches(';');
+            Ok(Some(if text.is_empty() {
+                Vec::new()
+            } else {
+                text.split(';').map(str::to_owned).collect()
+            }))
+        }
+    }
+}
+
+impl ParserState {
+    fn genotypes(
+        &mut self,
+        legacy: bool,
+        raw: &str,
+        alleles: &[Allele],
+        chr: &str,
+        pos: i32,
+    ) -> Result<LazyData, Error> {
+        let header=self.header.as_deref().ok_or_else(||Error::new("java.lang.NullPointerException","Cannot invoke \"htsjdk.variant.vcf.VCFHeader.getColumnCount()\" because \"this.header\" is null"))?;
+        let n = *self
+            .genotype_slots
+            .get_or_insert_with(|| (header.getColumnCount() - 8) as usize);
+        let mut columns = vec![""; n];
+        let count = ParsingUtils::splitInto(raw, &mut columns, '\t').map_err(Error::bounds)?;
+        if count != n {
+            return Err(Error::malformed(self.line,format!("there are {} genotypes while the header requires that {} genotypes be present for all records at {chr}:{pos}",count as i32-1,n as i32-1)));
+        }
+        let keys = ParsingUtils::split(
+            columns
+                .first()
+                .ok_or_else(|| Error::bounds("Index 0 out of bounds for length 0"))?,
+            ':',
+        );
+        let mut calls = Vec::with_capacity(n - 1);
+        let mut cache = HashMap::new();
+        // The upstream PL override is scoped to the entire record.
+        let mut pl_set = false;
+        for (offset, raw_sample) in columns.iter().enumerate().skip(1) {
+            let sample = header
+                .getGenotypeSamples()
+                .get(offset - 1)
+                .ok_or_else(|| Error {
+                    class: "java.util.NoSuchElementException".into(),
+                    message: None,
+                })?;
+            let values: Vec<_> = raw_sample
+                .split(':')
+                .map(|s| decode_text(s, self.version))
+                .collect();
+            if keys.len() < values.len() {
+                if self.fields.is_empty() {
+                    return Err(Error::new(
+                        "java.lang.NullPointerException",
+                        "Cannot load from object array because \"this.parts\" is null",
+                    ));
+                }
+                let part = |i: usize| {
+                    self.fields.get(i).ok_or_else(|| {
+                        Error::bounds(format!(
+                            "Index {i} out of bounds for length {}",
+                            self.fields.len()
+                        ))
+                    })
+                };
+                return Err(Error::malformed(
+                    self.line,
+                    format!(
+                        "There are too many keys for the sample {sample}, keys = {}, values = {}",
+                        part(8)?,
+                        part(offset)?
+                    ),
+                ));
+            }
+            let mut gb = GenotypeBuilder::withName(sample);
+            gb.maxAttributes(keys.len() as i32 - 1);
+            let mut gt = None;
+            for (i, &key) in keys.iter().enumerate() {
+                if key == C::GENOTYPE_KEY {
+                    gt = Some(i);
+                    continue;
+                }
+                let Some(value) = values.get(i).map(Cow::as_ref) else {
+                    continue;
+                };
+                if key == C::GENOTYPE_FILTER_KEY {
+                    if let Some(filters) = parse_filters(value, legacy, self.line)? {
+                        gb.filters(filters);
+                    }
+                } else if value != C::MISSING_VALUE_v4 {
+                    match key {
+                        C::GENOTYPE_QUALITY_KEY => {
+                            if value == C::MISSING_GENOTYPE_QUALITY_v3 {
+                                gb.noGQ();
+                            } else {
+                                let number = VCFUtils::parseVcfDouble(value)?;
+                                let floor = number.floor();
+                                let rounded = if number - floor >= 0.5 {
+                                    floor + 1.0
+                                } else {
+                                    floor
+                                };
+                                gb.GQ(rounded as i64 as i32);
+                            }
+                        }
+                        C::GENOTYPE_ALLELE_DEPTHS => {
+                            if let Some(v) = decode_ints(value) {
+                                gb.AD(v);
+                            } else {
+                                gb.noAD();
+                            }
+                        }
+                        C::GENOTYPE_PL_KEY => {
+                            if let Some(v) = decode_ints(value) {
+                                gb.PL(v);
+                            } else {
+                                gb.noPL();
+                            }
+                            pl_set = true;
+                        }
+                        C::GENOTYPE_LIKELIHOODS_KEY => {
+                            if !pl_set {
+                                if let Some(v) =
+                                    GenotypeLikelihoods::fromGLField(value)?.getAsPLs()?
+                                {
+                                    gb.PL(v);
+                                } else {
+                                    gb.noPL();
+                                }
+                            }
+                        }
+                        C::DEPTH_KEY => {
+                            let depth = value.parse::<i32>().map_err(|_| {
+                                Error::new(
+                                    "java.lang.NumberFormatException",
+                                    format!("For input string: \"{value}\""),
+                                )
+                            })?;
+                            gb.DP(depth);
+                        }
+                        _ => {
+                            gb.attribute(key, value)?;
+                        }
+                    }
+                }
+            }
+            match gt {
+                None if self.version.is_some_and(|v| v < Version::VCF4_1) => {
+                    return Err(Error::malformed(self.line,"Unable to find the GT field for the record; the GT field is required before VCF4.1"));
+                }
+                Some(i) if i > 0 => {
+                    return Err(Error::malformed(self.line,format!("Saw GT field at position {i}, but it must be at the first position for genotypes when present")));
+                }
+                Some(_) => {
+                    let gt = &values[0];
+                    gb.alleles(AbstractVCFCodec::parseGenotypeAlleles(
+                        gt, alleles, &mut cache,
+                    )?);
+                    gb.phased(gt.contains(C::PHASED));
+                }
+                None => {}
+            }
+            calls.push(Arc::new(gb.make()));
+        }
+        Ok(LazyData::new(
+            calls,
+            header.getSampleNamesInOrder().unwrap_or_default().to_vec(),
+            header.getSampleNameToOffset().cloned().unwrap_or_default(),
+        ))
+    }
+}
+fn decode_ints(value: &str) -> Option<Vec<i32>> {
+    value.split(',').map(|s| s.parse::<i32>().ok()).collect()
+}
+
+/// The two upstream concrete codecs share source types and overloads.
+/// Inherent methods expose typed errors. The Tribble adapters preserve
+/// the error object in the returned io::Error for downcasting.
+macro_rules! codec_traits {
+    ($name:ident, $legacy:expr, $magic:ident) => {
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+        impl std::ops::Deref for $name {
+            type Target = super::AbstractVCFCodec;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl std::ops::DerefMut for $name {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+        impl $name {
+            pub fn new() -> Self {
+                Self(super::AbstractVCFCodec::new($legacy))
+            }
+            pub fn canDecode(&self, input: &str) -> bool {
+                super::AbstractVCFCodec::canDecodeFile(input, Self::$magic)
+            }
+            pub fn decode(
+                &mut self,
+                line: &str,
+            ) -> Result<
+                Option<crate::htsjdk::variant::variantcontext::VariantContext>,
+                super::VCFCodecError,
+            > {
+                self.0.decode(line)
+            }
+            pub fn decodeLoc(
+                &mut self,
+                line: &str,
+            ) -> Result<
+                Option<crate::htsjdk::variant::variantcontext::VariantContext>,
+                super::VCFCodecError,
+            > {
+                self.0.decodeLoc(line)
+            }
+            pub fn readActualHeader(
+                &mut self,
+                source: &mut dyn crate::htsjdk::tribble::readers::LineIterator,
+            ) -> Result<std::sync::Arc<super::VCFHeader>, super::VCFCodecError> {
+                self.0.readActualHeader(source)
+            }
+        }
+        impl crate::htsjdk::tribble::FeatureCodec for $name {
+            type Record = crate::htsjdk::variant::variantcontext::VariantContext;
+            type Header = std::sync::Arc<super::VCFHeader>;
+            type Source<R: std::io::Read> = crate::htsjdk::tribble::readers::LineIteratorImpl<
+                crate::htsjdk::tribble::readers::SynchronousLineReader<R>,
+            >;
+            type IndexableSource<R: std::io::Read> =
+                crate::htsjdk::tribble::readers::AsciiLineReaderIterator<R>;
+            fn getFeatureType(&self) -> &'static str {
+                "htsjdk.variant.variantcontext.VariantContext"
+            }
+            fn canDecode(&self, path: &str) -> bool {
+                self.canDecode(path)
+            }
+            fn getTabixFormat(
+                &self,
+            ) -> Result<
+                crate::htsjdk::tribble::index::tabix::TabixFormat,
+                crate::htsjdk::tribble::TribbleException,
+            > {
+                Ok(self.0.getTabixFormat())
+            }
+        }
+        impl crate::htsjdk::tribble::AsciiFeatureCodec for $name {
+            fn decodeLine(&mut self, line: &str) -> std::io::Result<Option<Self::Record>> {
+                self.0.decode(line).map_err(std::io::Error::other)
+            }
+            fn readActualHeader(
+                &mut self,
+                source: &mut dyn crate::htsjdk::tribble::readers::LineIterator,
+            ) -> std::io::Result<Option<Self::Header>> {
+                self.0
+                    .readActualHeader(source)
+                    .map(Some)
+                    .map_err(std::io::Error::other)
+            }
+        }
+        impl crate::htsjdk::tribble::NameAwareCodec for $name {
+            fn getName(&self) -> Option<&str> {
+                self.0.getName()
+            }
+            fn setName(&mut self, name: Option<&str>) {
+                self.0.setName(name)
+            }
+        }
+    };
+}
+pub(super) use codec_traits;

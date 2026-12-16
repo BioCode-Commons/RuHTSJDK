@@ -27,3 +27,5 @@ The CRAM and asynchronous BGZF ports retain the corresponding HTSJDK source noti
 The alignment reader, writer, index and asynchronous I/O ports retain their applicable HTSJDK notices.
 
 The variant data types, VCF helpers and conversion utilities retain the applicable HTSJDK notices. The dependency versions are listed in Cargo.lock.
+
+The path, HTTP, htsget, variant, BCF and plugin modules retain their applicable HTSJDK notices.

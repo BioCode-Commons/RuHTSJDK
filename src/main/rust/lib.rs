@@ -3,6 +3,34 @@
 
 pub mod htsjdk {
     pub mod beta {
+        pub mod exception {
+            #[path = "HtsjdkException.rs"]
+            mod htsjdk_exception;
+            #[path = "HtsjdkIOException.rs"]
+            mod htsjdk_io_exception;
+            #[path = "HtsjdkPluginException.rs"]
+            mod htsjdk_plugin_exception;
+            #[path = "HtsjdkUnsupportedOperationException.rs"]
+            mod htsjdk_unsupported_operation_exception;
+
+            pub use htsjdk_exception::HtsjdkException;
+            pub use htsjdk_io_exception::HtsjdkIOException;
+            pub use htsjdk_plugin_exception::HtsjdkPluginException;
+            pub use htsjdk_unsupported_operation_exception::HtsjdkUnsupportedOperationException;
+        }
+
+        pub mod io {
+            pub mod bundle {
+                #[path = "BundleResourceType.rs"]
+                mod bundle_resource_type;
+                #[path = "SignatureStream.rs"]
+                mod signature_stream;
+
+                pub use bundle_resource_type::BundleResourceType;
+                pub use signature_stream::SignatureStream;
+            }
+        }
+
         pub mod plugin {
             #[path = "HtsContentType.rs"]
             mod hts_content_type;
@@ -53,10 +81,16 @@ pub mod htsjdk {
     pub mod io {
         #[path = "AsyncWriterPool.rs"]
         mod async_writer_pool;
+        #[path = "HtsPath.rs"]
+        mod hts_path;
+        #[path = "IOPath.rs"]
+        mod io_path;
         #[path = "Writer.rs"]
         mod writer;
 
         pub use async_writer_pool::{AsyncWriterPool, PooledWriter, WriterQueue};
+        pub use hts_path::{HtsPath, HtsPathError};
+        pub use io_path::IOPath;
         pub use writer::{Writer, WriterError};
     }
 
@@ -1297,26 +1331,38 @@ pub mod htsjdk {
         pub mod seekablestream {
             #[path = "ByteArraySeekableStream.rs"]
             mod byte_array_seekable_stream;
+            #[path = "ISeekableStreamFactory.rs"]
+            mod i_seekable_stream_factory;
             #[path = "ReadableSeekableStreamByteChannel.rs"]
             mod readable_seekable_stream_byte_channel;
             #[path = "SeekableBufferedStream.rs"]
             mod seekable_buffered_stream;
             #[path = "SeekableFileStream.rs"]
             mod seekable_file_stream;
+            #[path = "SeekableHTTPStream.rs"]
+            mod seekable_http_stream;
             #[path = "SeekableMemoryStream.rs"]
             mod seekable_memory_stream;
             #[path = "SeekablePathStream.rs"]
             mod seekable_path_stream;
             #[path = "SeekableStream.rs"]
             mod seekable_stream;
+            #[path = "SeekableStreamFactory.rs"]
+            mod seekable_stream_factory;
+            #[path = "UserPasswordInput.rs"]
+            mod user_password_input;
 
             pub use byte_array_seekable_stream::ByteArraySeekableStream;
+            pub use i_seekable_stream_factory::{ISeekableStreamFactory, SeekableWrapper};
             pub use readable_seekable_stream_byte_channel::ReadableSeekableStreamByteChannel;
             pub use seekable_buffered_stream::SeekableBufferedStream;
             pub use seekable_file_stream::SeekableFileStream;
+            pub use seekable_http_stream::SeekableHTTPStream;
             pub use seekable_memory_stream::SeekableMemoryStream;
             pub use seekable_path_stream::SeekablePathStream;
             pub use seekable_stream::SeekableStream;
+            pub use seekable_stream_factory::{SeekableFactoryError, SeekableStreamFactory};
+            pub use user_password_input::UserPasswordInput;
         }
 
         pub mod util {
@@ -1396,6 +1442,8 @@ pub mod htsjdk {
             mod gzip_codec;
             #[path = "Histogram.rs"]
             mod histogram;
+            #[path = "HttpUtils.rs"]
+            mod http_utils;
             #[path = "Interval.rs"]
             mod interval;
             #[path = "IntervalCodec.rs"]
@@ -1414,6 +1462,8 @@ pub mod htsjdk {
             mod interval_tree_map;
             #[path = "IntervalUtil.rs"]
             mod interval_util;
+            #[path = "IOUtil.rs"]
+            mod io_util;
             #[path = "Iso8601Date.rs"]
             mod iso8601_date;
             #[path = "IterableAdapter.rs"]
@@ -1456,6 +1506,8 @@ pub mod htsjdk {
             mod peekable_iterator;
             #[path = "PositionalOutputStream.rs"]
             mod positional_output_stream;
+            #[path = "ProcessExecutor.rs"]
+            mod process_executor;
             #[path = "ProgressLogger.rs"]
             mod progress_logger;
             #[path = "ProgressLoggerInterface.rs"]
@@ -1508,6 +1560,8 @@ pub mod htsjdk {
             mod temp_stream_factory;
             #[path = "TerminatorlessBlockCompressedOutputStream.rs"]
             mod terminatorless_block_compressed_output_stream;
+            #[path = "TestUtil.rs"]
+            mod test_util;
             #[path = "TrimmingUtil.rs"]
             mod trimming_util;
             #[path = "Tuple.rs"]
@@ -1562,6 +1616,10 @@ pub mod htsjdk {
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use gzip_codec::{GzipCodec, GzipFormat};
             pub use histogram::{Histogram, HistogramBin, HistogramKey};
+            pub use http_utils::{
+                HttpError, HttpMethod, HttpProxy, HttpRequest, HttpResponse, HttpTransport,
+                HttpUtils, NativeHttpTransport,
+            };
             pub use interval::Interval;
             pub use interval_codec::IntervalCodec;
             pub use interval_coordinate_comparator::IntervalCoordinateComparator;
@@ -1575,6 +1633,7 @@ pub mod htsjdk {
                 IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
             };
             pub use interval_util::{IntervalCombiner, IntervalUtil};
+            pub use io_util::{IOUtil, IOUtilError, IOUtilLines, IOUtilOutput};
             pub use iso8601_date::Iso8601Date;
             pub use iterable_adapter::IterableAdapter;
             pub use iterable_once_iterator::IterableOnceIterator;
@@ -1596,6 +1655,7 @@ pub mod htsjdk {
             pub use peek_iterator::PeekIterator;
             pub use peekable_iterator::PeekableIterator;
             pub use positional_output_stream::PositionalOutputStream;
+            pub use process_executor::{ExitStatusAndOutput, ProcessExecutor, ProcessFailure};
             pub use progress_logger::ProgressLogger;
             pub use progress_logger_interface::ProgressLoggerInterface;
             pub use quality_encoding_detector::{
@@ -1632,6 +1692,7 @@ pub mod htsjdk {
             pub use string_util::StringUtil;
             pub use temp_stream_factory::TempStreamFactory;
             pub use terminatorless_block_compressed_output_stream::TerminatorlessBlockCompressedOutputStream;
+            pub use test_util::{TestSerialization, TestUtil, TestUtilError};
             pub use trimming_util::TrimmingUtil;
             pub use tuple::{Tuple, TupleElement};
             pub use whole_genome_reference_sequence_mask::WholeGenomeReferenceSequenceMask;
@@ -1639,17 +1700,41 @@ pub mod htsjdk {
             pub mod htsget {
                 #[path = "HtsgetClass.rs"]
                 mod htsget_class;
+                #[path = "HtsgetErrorResponse.rs"]
+                mod htsget_error_response;
                 #[path = "HtsgetFormat.rs"]
                 mod htsget_format;
                 #[path = "HtsgetMalformedResponseException.rs"]
                 mod htsget_malformed_response_exception;
+                #[path = "HtsgetPOSTRequest.rs"]
+                mod htsget_post_request;
+                #[path = "HtsgetRequest.rs"]
+                mod htsget_request;
                 #[path = "HtsgetRequestField.rs"]
                 mod htsget_request_field;
+                #[path = "HtsgetResponse.rs"]
+                mod htsget_response;
 
                 pub use htsget_class::HtsgetClass;
+                pub use htsget_error_response::HtsgetErrorResponse;
                 pub use htsget_format::HtsgetFormat;
                 pub use htsget_malformed_response_exception::HtsgetMalformedResponseException;
+                pub use htsget_post_request::HtsgetPOSTRequest;
+                pub use htsget_request::{
+                    HtsgetHttpRequest, HtsgetHttpResponse, HtsgetRequest, HtsgetRequestError,
+                    HtsgetTransport,
+                };
                 pub use htsget_request_field::HtsgetRequestField;
+                pub use htsget_response::{
+                    HtsgetBlock, HtsgetDataStream, HtsgetResponse, HtsgetResponseError,
+                };
+            }
+
+            pub mod nio {
+                #[path = "DeleteOnExitPathHook.rs"]
+                mod delete_on_exit_path_hook;
+
+                pub use delete_on_exit_path_hook::DeleteOnExitPathHook;
             }
 
             pub mod zip {
@@ -1917,6 +2002,8 @@ pub mod htsjdk {
         }
 
         pub mod util {
+            #[path = "HTTPHelper.rs"]
+            mod http_helper;
             #[path = "LittleEndianInputStream.rs"]
             mod little_endian_input_stream;
             #[path = "LittleEndianOutputStream.rs"]
@@ -1925,15 +2012,25 @@ pub mod htsjdk {
             mod math_utils;
             #[path = "ParsingUtils.rs"]
             mod parsing_utils;
+            #[path = "RemoteURLHelper.rs"]
+            mod remote_url_helper;
             #[path = "TabixUtils.rs"]
             mod tabix_utils;
+            #[path = "URLHelper.rs"]
+            mod url_helper;
+            #[path = "URLHelperFactory.rs"]
+            mod url_helper_factory;
 
+            pub use http_helper::HTTPHelper;
             pub use little_endian_input_stream::LittleEndianInputStream;
             pub use little_endian_output_stream::LittleEndianOutputStream;
             pub use math_utils::{MathUtils, RunningStat};
             pub(crate) use parsing_utils::local_path;
             pub use parsing_utils::{Color, ParsingUtils};
+            pub use remote_url_helper::RemoteURLHelper;
             pub use tabix_utils::{TIndex, TIntv, TPair64, TabixUtils};
+            pub use url_helper::{URLHelper, URLInputStream};
+            pub use url_helper_factory::URLHelperFactory;
 
             pub mod popgen {
                 #[path = "HardyWeinbergCalculation.rs"]
@@ -1946,7 +2043,30 @@ pub mod htsjdk {
         }
     }
 
+    pub mod utils {
+        #[path = "ValidationUtils.rs"]
+        mod validation_utils;
+
+        pub use validation_utils::{ValidationError, ValidationTarget, ValidationUtils};
+    }
+
     pub mod variant {
+        pub mod bcf2 {
+            #[path = "BCF2Decoder.rs"]
+            mod bcf2_decoder;
+            #[path = "BCF2Type.rs"]
+            mod bcf2_type;
+            #[path = "BCF2Utils.rs"]
+            mod bcf2_utils;
+            #[path = "BCFVersion.rs"]
+            mod bcf_version;
+
+            pub use bcf2_decoder::BCF2Decoder;
+            pub use bcf2_type::BCF2Type;
+            pub use bcf2_utils::{BCF2Error, BCF2Utils};
+            pub use bcf_version::BCFVersion;
+        }
+
         pub mod utils {
             #[path = "BinomialCoefficientUtil.rs"]
             mod binomial_coefficient_util;
@@ -2028,17 +2148,82 @@ pub mod htsjdk {
             pub use variant_context_comparator::VariantContextComparator;
             pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
             pub use variant_jexl_context::VariantJEXLContext;
+
+            pub mod filter {
+                #[path = "CompoundFilter.rs"]
+                mod compound_filter;
+                #[path = "FilteringIterator.rs"]
+                mod filtering_iterator;
+                #[path = "FilteringVariantContextIterator.rs"]
+                mod filtering_variant_context_iterator;
+                #[path = "GenotypeQualityFilter.rs"]
+                mod genotype_quality_filter;
+                #[path = "HeterozygosityFilter.rs"]
+                mod heterozygosity_filter;
+                #[path = "PassingVariantFilter.rs"]
+                mod passing_variant_filter;
+                #[path = "SnpFilter.rs"]
+                mod snp_filter;
+                #[path = "VariantContextFilter.rs"]
+                mod variant_context_filter;
+
+                pub use compound_filter::CompoundFilter;
+                #[allow(deprecated)]
+                pub use filtering_iterator::FilteringIterator;
+                pub use filtering_variant_context_iterator::FilteringVariantContextIterator;
+                pub use genotype_quality_filter::GenotypeQualityFilter;
+                pub use heterozygosity_filter::HeterozygosityFilter;
+                pub use passing_variant_filter::PassingVariantFilter;
+                pub use snp_filter::SnpFilter;
+                pub use variant_context_filter::VariantContextFilter;
+            }
+
+            pub mod writer {
+                #[path = "AsyncVariantContextWriter.rs"]
+                mod async_variant_context_writer;
+                #[path = "BCF2Encoder.rs"]
+                mod bcf2_encoder;
+                #[path = "IntGenotypeFieldAccessors.rs"]
+                mod int_genotype_field_accessors;
+                #[path = "Options.rs"]
+                mod options;
+                #[path = "SortingVariantContextWriter.rs"]
+                mod sorting_variant_context_writer;
+                #[path = "SortingVariantContextWriterBase.rs"]
+                mod sorting_variant_context_writer_base;
+                #[path = "VariantContextWriter.rs"]
+                mod variant_context_writer;
+
+                pub use async_variant_context_writer::AsyncVariantContextWriter;
+                pub use bcf2_encoder::BCF2Encoder;
+                pub use int_genotype_field_accessors::{
+                    ADAccessor, Accessor, DPAccessor, GQAccessor, IntGenotypeFieldAccessors,
+                    PLAccessor,
+                };
+                pub use options::Options;
+                pub use sorting_variant_context_writer::SortingVariantContextWriter;
+                pub use sorting_variant_context_writer_base::SortingVariantContextWriterBase;
+                pub use variant_context_writer::VariantContextWriter;
+            }
         }
 
         pub mod vcf {
+            #[path = "AbstractVCFCodec.rs"]
+            mod abstract_vcf_codec;
+            #[path = "VCF3Codec.rs"]
+            mod vcf3_codec;
             #[path = "VCFAltHeaderLine.rs"]
             mod vcf_alt_header_line;
+            #[path = "VCFCodec.rs"]
+            mod vcf_codec;
             #[path = "VCFCompoundHeaderLine.rs"]
             mod vcf_compound_header_line;
             #[path = "VCFConstants.rs"]
             mod vcf_constants;
             #[path = "VCFContigHeaderLine.rs"]
             mod vcf_contig_header_line;
+            #[path = "VCFEncoder.rs"]
+            mod vcf_encoder;
             #[path = "VCFFilterHeaderLine.rs"]
             mod vcf_filter_header_line;
             #[path = "VCFFormatHeaderLine.rs"]
@@ -2065,6 +2250,8 @@ pub mod htsjdk {
             mod vcf_pedigree_header_line;
             #[path = "VCFPercentEncodedTextTransformer.rs"]
             mod vcf_percent_encoded_text_transformer;
+            #[path = "VCFRecordCodec.rs"]
+            mod vcf_record_codec;
             #[path = "VCFSampleHeaderLine.rs"]
             mod vcf_sample_header_line;
             #[path = "VCFSimpleHeaderLine.rs"]
@@ -2078,12 +2265,16 @@ pub mod htsjdk {
             #[path = "VCFIDHeaderLine.rs"]
             mod vcfid_header_line;
 
+            pub use abstract_vcf_codec::{AbstractVCFCodec, VCFCodecError};
+            pub use vcf3_codec::VCF3Codec;
             pub use vcf_alt_header_line::VCFAltHeaderLine;
+            pub use vcf_codec::VCFCodec;
             pub use vcf_compound_header_line::{
                 SupportedHeaderLineType, VCFCompoundHeaderLine, VCFFieldCount,
             };
             pub use vcf_constants::VCFConstants;
             pub use vcf_contig_header_line::VCFContigHeaderLine;
+            pub use vcf_encoder::{VCFEncoder, VCFEncoderError};
             pub use vcf_filter_header_line::VCFFilterHeaderLine;
             pub use vcf_format_header_line::VCFFormatHeaderLine;
             pub use vcf_header::{VCFHeader, VCFMetadataLine, HEADER_FIELDS};
@@ -2099,6 +2290,7 @@ pub mod htsjdk {
             pub use vcf_pass_thru_text_transformer::VCFPassThruTextTransformer;
             pub use vcf_pedigree_header_line::VCFPedigreeHeaderLine;
             pub use vcf_percent_encoded_text_transformer::VCFPercentEncodedTextTransformer;
+            pub use vcf_record_codec::VCFRecordCodec;
             pub use vcf_sample_header_line::VCFSampleHeaderLine;
             pub use vcf_simple_header_line::VCFSimpleHeaderLine;
             pub use vcf_standard_header_lines::{VCFStandardHeaderLines, VCFStandardRegistry};

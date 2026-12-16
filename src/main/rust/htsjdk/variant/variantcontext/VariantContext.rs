@@ -187,7 +187,7 @@ pub struct VariantContext {
     id: String,
     alleles: Arc<[Allele]>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
-    pub(super) filter_order: Vec<String>,
+    pub(crate) filter_order: Vec<String>,
     fully_decoded: bool,
     types: [OnceLock<Type>; 2],
     genotype_counts: OnceLock<[i32; 6]>,
@@ -1046,7 +1046,7 @@ impl VariantContext {
             format!("-{}", self.stop)
         };
         let quality = if self.hasLog10PError() {
-            quality_text(self.getPhredScaledQual())
+            Self::format_decimal(self.getPhredScaledQual(), 2)
         } else {
             ".".to_owned()
         };
@@ -1097,35 +1097,45 @@ impl fmt::Display for VariantContext {
     }
 }
 
-// Java Formatter rounds the decimal digits half up for "%.2f". Rust's
-// fixed-point formatting would round the binary value to nearest-even.
-fn quality_text(value: f64) -> String {
-    if !value.is_finite() {
-        return Value::Double(value).to_string();
+impl VariantContext {
+    // Java Formatter rounds the decimal digits half up. Rust's
+    // fixed-point formatting would round the binary value to nearest-even.
+    pub(crate) fn format_decimal(value: f64, precision: usize) -> String {
+        if !value.is_finite() {
+            return Value::Double(value).to_string();
+        }
+        Self::format_decimal_digits(&value.to_string(), precision)
     }
-    let sign = if value.is_sign_negative() { "-" } else { "" };
-    let text = value.abs().to_string();
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let mut digits = whole.as_bytes().to_vec();
-    let mut fraction = fraction.bytes().chain(std::iter::repeat(b'0'));
-    digits.extend(fraction.by_ref().take(2));
-    if fraction.next().is_some_and(|b| b >= b'5') {
-        let mut carry = true;
-        for digit in digits.iter_mut().rev() {
-            if *digit == b'9' {
-                *digit = b'0';
-            } else {
-                *digit += 1;
-                carry = false;
-                break;
+
+    // Work on the original decimal digits. Converting a normalized
+    // coefficient back to f64 can round it across a decimal tie.
+    pub(crate) fn format_decimal_digits(text: &str, precision: usize) -> String {
+        let (sign, text) = match text.strip_prefix('-') {
+            Some(unsigned) => ("-", unsigned),
+            None => ("", text),
+        };
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let mut digits = whole.as_bytes().to_vec();
+        let mut fraction = fraction.bytes().chain(std::iter::repeat(b'0'));
+        digits.extend(fraction.by_ref().take(precision));
+        if fraction.next().is_some_and(|b| b >= b'5') {
+            let mut carry = true;
+            for digit in digits.iter_mut().rev() {
+                if *digit == b'9' {
+                    *digit = b'0';
+                } else {
+                    *digit += 1;
+                    carry = false;
+                    break;
+                }
+            }
+            if carry {
+                digits.insert(0, b'1');
             }
         }
-        if carry {
-            digits.insert(0, b'1');
-        }
+        digits.insert(digits.len() - precision, b'.');
+        format!("{sign}{}", String::from_utf8(digits).expect("ASCII digits"))
     }
-    digits.insert(digits.len() - 2, b'.');
-    format!("{sign}{}", String::from_utf8(digits).expect("ASCII digits"))
 }
 
 impl VCFCompoundHeaderLine {
