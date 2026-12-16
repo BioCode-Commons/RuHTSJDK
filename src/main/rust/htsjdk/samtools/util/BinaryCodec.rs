@@ -217,6 +217,18 @@ impl<'a> BinaryCodec<'a> {
         format!("{message}; BinaryCodec in {mode}mode; {source}")
     }
 
+    fn read_failure(&self, error: io::Error) -> io::Error {
+        // Java catches IOException here. RuntimeIOException from a BGZF
+        // decoder already carries the diagnostic and cause to propagate.
+        if error
+            .get_ref()
+            .is_some_and(|e| e.is::<RuntimeIOException>())
+        {
+            return error;
+        }
+        io_failure(self.diagnostic("Read error"), error)
+    }
+
     fn eof(&self, message: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -352,7 +364,7 @@ impl<'a> BinaryCodec<'a> {
             return reader
                 .0
                 .read_range(buffer, offset, length)
-                .map_err(|e| io_failure(self.diagnostic("Read error"), e));
+                .map_err(|e| self.read_failure(e));
         }
         let range = checked_range(buffer.len(), offset, length)?;
         let bytes = &mut buffer[range];
@@ -365,7 +377,7 @@ impl<'a> BinaryCodec<'a> {
                 Ok(0) => return Ok(-1),
                 Ok(n) => return Ok(n as i32),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(io_failure(self.diagnostic("Read error"), e)),
+                Err(e) => return Err(self.read_failure(e)),
             }
         }
     }
@@ -398,10 +410,7 @@ impl<'a> BinaryCodec<'a> {
     pub fn readByte(&mut self) -> io::Result<i8> {
         self.require_read()?;
         if let Some(Input::Cram(reader)) = self.input.as_mut() {
-            let byte = reader
-                .0
-                .read_byte()
-                .map_err(|e| io_failure(self.diagnostic("Read error"), e))?;
+            let byte = reader.0.read_byte().map_err(|e| self.read_failure(e))?;
             if byte == -1 {
                 return Err(self.eof("Premature EOF"));
             }
