@@ -5,7 +5,8 @@
 //! identity encoding and performs no transparent decompression. Proxy settings
 //! are explicit. Redirects stay on the original scheme. The client owns
 //! request framing and the destination host, matching HttpURLConnection's
-//! default restrictions on caller-supplied headers.
+//! default restrictions on caller-supplied headers. URL user-info is never
+//! converted into an authorization header, including after a redirect.
 #![allow(non_snake_case)]
 use super::TupleElement;
 use std::{
@@ -276,6 +277,28 @@ impl HttpTransport for NativeHttpTransport {
         let mut forward_range = true;
         for _ in 0..20 {
             let mut query = agent.request(method.as_str(), &url);
+            let current = query.request_url().map_err(|_| {
+                HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL")
+            })?;
+            if !matches!(current.scheme(), "http" | "https") {
+                return Err(HttpError::new(
+                    "java.net.MalformedURLException",
+                    "Expected an HTTP or HTTPS URL",
+                ));
+            }
+            // ureq synthesizes Basic authentication from URL user-info.
+            // HttpURLConnection uses explicit request headers instead.
+            let parsed = current.as_url();
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let mut destination = parsed.clone();
+                destination
+                    .set_password(None)
+                    .and_then(|()| destination.set_username(""))
+                    .map_err(|()| {
+                        HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL")
+                    })?;
+                query = agent.request_url(method.as_str(), &destination);
+            }
             for (name, value) in &request.headers {
                 // A redirected htsget block can move to a storage host.
                 // Its public byte range remains necessary, but arbitrary
@@ -308,15 +331,6 @@ impl HttpTransport for NativeHttpTransport {
             }
             if let Some((start, end)) = request.range.filter(|_| forward_range) {
                 query = query.set("Range", &format!("bytes={start}-{end}"));
-            }
-            let current = query.request_url().map_err(|_| {
-                HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL")
-            })?;
-            if !matches!(current.scheme(), "http" | "https") {
-                return Err(HttpError::new(
-                    "java.net.MalformedURLException",
-                    "Expected an HTTP or HTTPS URL",
-                ));
             }
             let result = if method == HttpMethod::Post {
                 query.send_bytes(request.body.unwrap_or_default())

@@ -29,13 +29,13 @@
 //! creation order, so equal keys retain their original insertion order.
 #![allow(non_snake_case)]
 
-use super::{CloseableIterator, IteratorError, TempStreamFactory};
+use super::{CloseableIterator, IteratorError, TempInputStream, TempStreamFactory};
 use std::{
     cmp::Ordering,
     collections::VecDeque,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
@@ -155,7 +155,9 @@ impl Spill {
             }
         }
         let (path, file) = result?;
-        let mut stream = TempStreamFactory.wrapTempOutputStream(file, BUFFER_SIZE);
+        let mut stream = TempStreamFactory
+            .tryWrapTempOutputStream(file, BUFFER_SIZE)
+            .map_err(io::Error::other)?;
         codec.setOutputStream(&mut stream)?;
         for record in records {
             codec.encode(record, &mut stream)?;
@@ -168,7 +170,7 @@ impl Spill {
 struct Run<T, C> {
     id: usize,
     head: T,
-    stream: BufReader<File>,
+    stream: TempInputStream<File>,
     codec: C,
 }
 
@@ -187,7 +189,9 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
         // Bound aggregate buffering even with many spill files.
         let capacity = ((64 * 1024 * 1024 / files.len().max(1)).min(BUFFER_SIZE as usize)) as i32;
         for (id, file) in files.iter().enumerate() {
-            let mut stream = TempStreamFactory.wrapTempInputStream(File::open(&file.0)?, capacity);
+            let mut stream = TempStreamFactory
+                .tryWrapTempInputStream(File::open(&file.0)?, capacity)
+                .map_err(io::Error::other)?;
             let mut codec = prototype.clone();
             codec.setInputStream(&mut stream)?;
             if let Some(head) = codec.decode(&mut stream)? {

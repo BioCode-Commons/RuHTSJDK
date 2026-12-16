@@ -27,11 +27,13 @@
 //! until clear. The spill uses the native TempStreamFactory representation.
 #![allow(non_snake_case)]
 
-use super::{file_uri, SortingCollectionCodec, TempStreamFactory};
+use super::{
+    file_uri, SortingCollectionCodec, TempInputStream, TempOutputStream, TempStreamFactory,
+};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -51,8 +53,8 @@ impl Drop for SpillPath {
 
 struct Spill {
     // Drop open file handles before removing the path, including on errors.
-    output: BufWriter<File>,
-    input: Option<BufReader<File>>,
+    output: TempOutputStream<File>,
+    input: Option<TempInputStream<File>>,
     path: SpillPath,
 }
 
@@ -77,7 +79,9 @@ impl Spill {
                 match options.open(&path) {
                     Ok(file) => {
                         return Ok(Self {
-                            output: TempStreamFactory.wrapTempOutputStream(file, BUFFER_SIZE),
+                            output: TempStreamFactory
+                                .tryWrapTempOutputStream(file, BUFFER_SIZE)
+                                .map_err(io::Error::other)?,
                             input: None,
                             path: SpillPath(path),
                         })
@@ -230,7 +234,10 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
             self.can_add = false;
             if spill.input.is_none() {
                 let file = File::open(&spill.path.0).map_err(read_error)?;
-                let mut reader = TempStreamFactory.wrapTempInputStream(file, BUFFER_SIZE);
+                let mut reader = TempStreamFactory
+                    .tryWrapTempInputStream(file, BUFFER_SIZE)
+                    .map_err(io::Error::other)
+                    .map_err(read_error)?;
                 self.codec.setInputStream(&mut reader).map_err(read_error)?;
                 spill.input = Some(reader);
             }

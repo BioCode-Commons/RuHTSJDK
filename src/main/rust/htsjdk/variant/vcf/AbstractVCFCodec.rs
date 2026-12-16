@@ -520,7 +520,7 @@ impl AbstractVCFCodec {
             });
             builder.filters(filters);
         }
-        let attributes = self.parse_info(parts[7], line_no, header)?;
+        let (attributes, info_keys) = self.parse_info(parts[7], line_no, header)?;
         let stop = if let Some(value) = attributes.get(C::END_KEY) {
             value.to_string().parse::<i32>().map_err(|_| {
                 Error::malformed(line_no, "the END value in the INFO field is not valid")
@@ -529,7 +529,9 @@ impl AbstractVCFCodec {
             pos.wrapping_add(reference.encode_utf16().count() as i32)
                 .wrapping_sub(1)
         };
-        builder.stop(i64::from(stop)).attributes(&attributes);
+        builder
+            .stop(i64::from(stop))
+            .decoded_attributes(attributes, info_keys, 16);
         let alleles = Self::parseAlleles(&reference, parts[4], line_no)?;
         if n > Self::NUM_STANDARD_FIELDS && include_genotypes {
             let legacy = self.legacy;
@@ -562,8 +564,9 @@ impl AbstractVCFCodec {
         field: &str,
         line_no: i32,
         header: &VCFHeader,
-    ) -> Result<VariantAttributes, Error> {
+    ) -> Result<(VariantAttributes, Vec<String>), Error> {
         let mut map = VariantAttributes::new();
+        let mut keys = Vec::new();
         if field.is_empty() {
             return Err(Error::malformed(
                 line_no,
@@ -571,7 +574,7 @@ impl AbstractVCFCodec {
             ));
         }
         if field == C::EMPTY_INFO_FIELD {
-            return Ok(map);
+            return Ok((map, keys));
         }
         if field.contains(['\t', ' ']) {
             return Err(Error::malformed(line_no,format!("The VCF specification does not allow for whitespace in the INFO field. Offending field value was \"{field}\"")));
@@ -610,9 +613,11 @@ impl AbstractVCFCodec {
                     },
                 )
             };
-            map.insert(key.to_owned(), value);
+            if map.insert(key.to_owned(), value).is_none() {
+                keys.push(key.to_owned());
+            }
         }
-        Ok(map)
+        Ok((map, keys))
     }
     pub fn oneAllele(index: &str, alleles: &[Allele]) -> Result<Allele, Error> {
         if index == C::EMPTY_ALLELE {

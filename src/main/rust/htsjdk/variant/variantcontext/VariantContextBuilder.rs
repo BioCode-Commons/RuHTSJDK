@@ -31,7 +31,10 @@ use super::{
     Allele, Genotype, GenotypesContext, VariantAttribute, VariantAttributes, VariantContext,
     VariantContextError as Error, VariantContextUtils, VariantValidation as Check,
 };
-use crate::htsjdk::variant::vcf::VCFConstants;
+use crate::htsjdk::{
+    samtools::util::{JavaComparable, TupleElement},
+    variant::vcf::VCFConstants,
+};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -47,6 +50,8 @@ pub struct VariantContextBuilder {
     pub(super) log_error: f64,
     pub(super) filters: Option<Vec<Option<String>>>,
     pub(super) attributes: Option<VariantAttributes>,
+    info_keys: Vec<String>,
+    info_capacity: usize,
     pub(super) fully_decoded: bool,
     pub(super) checks: [bool; 3],
     filters_modifiable: bool,
@@ -71,6 +76,8 @@ impl VariantContextBuilder {
             log_error: VariantContext::NO_LOG10_PERROR,
             filters: None,
             attributes: None,
+            info_keys: Vec::new(),
+            info_capacity: 0,
             fully_decoded: false,
             checks: [false; 3],
             filters_modifiable: false,
@@ -103,7 +110,7 @@ impl VariantContextBuilder {
         b.fully_decoded = parent.isFullyDecoded();
         b.genotypes = parent.genotypes.clone();
         b.alleles = Some(parent.getAlleles().to_vec());
-        b.attributes(parent.getAttributes());
+        b.set_attributes(parent.getAttributes().clone(), parent.info_order.clone());
         if parent.filtersWereApplied() {
             b.filters(&parent.filter_order);
         }
@@ -127,7 +134,10 @@ impl VariantContextBuilder {
         b.genotypes = parent.genotypes.clone();
         b.no_genotypes = parent.no_genotypes;
         b.fully_decoded = parent.fully_decoded;
-        b.attributes(parent.attributes.as_ref());
+        b.set_attributes(
+            parent.attributes.clone().unwrap_or_default(),
+            parent.info_order(),
+        );
         if let Some(filters) = &parent.filters {
             b.set_filters(filters.clone());
         }
@@ -198,16 +208,77 @@ impl VariantContextBuilder {
         &mut self,
         attributes: impl Into<Option<&'a VariantAttributes>>,
     ) -> &mut Self {
-        self.attributes = Some(attributes.into().cloned().unwrap_or_default());
+        let map = attributes.into().cloned().unwrap_or_default();
+        let keys = Self::unordered_keys(&map);
+        self.set_attributes(map, keys)
+    }
+    // A Rust HashMap supplied by a caller has no insertion order. Break
+    // bucket ties in UTF-16 order for that API. Codecs retain source order.
+    fn unordered_keys(map: &VariantAttributes) -> Vec<String> {
+        let mut keys: Vec<_> = map.keys().cloned().collect();
+        keys.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        keys
+    }
+    fn set_attributes(&mut self, map: VariantAttributes, keys: Vec<String>) -> &mut Self {
+        // HashMap.putAll sizes an empty target from floor(n / 0.75) + 1.
+        self.info_capacity = if keys.is_empty() {
+            0
+        } else {
+            (keys.len() * 4 / 3 + 1).next_power_of_two()
+        };
+        self.attributes = Some(map);
+        self.info_keys = keys;
         self
+    }
+    // Preserve iteration order through both the source HashMap and the
+    // builder copy. The first map is constructed with individual put calls.
+    pub(crate) fn decoded_attributes(
+        &mut self,
+        map: VariantAttributes,
+        mut keys: Vec<String>,
+        initial_capacity: usize,
+    ) -> &mut Self {
+        let capacity = initial_capacity
+            .max((keys.len() * 4).div_ceil(3))
+            .next_power_of_two();
+        Self::order_buckets(&mut keys, capacity);
+        self.set_attributes(map, keys)
+    }
+    fn order_buckets(keys: &mut [String], capacity: usize) {
+        keys.sort_by_key(|key| {
+            let hash = key.as_str().javaHashCode() as u32;
+            (hash ^ (hash >> 16)) as usize & (capacity - 1)
+        });
+    }
+    pub(super) fn info_order(&self) -> Vec<String> {
+        let mut keys = self.info_keys.clone();
+        if !keys.is_empty() {
+            Self::order_buckets(&mut keys, self.info_capacity);
+        }
+        keys
+    }
+    fn append_key(&mut self, key: String) {
+        self.info_keys.push(key);
+        if self.info_capacity == 0 {
+            self.info_capacity = 16;
+        }
+        if self.info_keys.len() * 4 > self.info_capacity * 3 {
+            self.info_capacity *= 2;
+        }
     }
     pub fn putAttributes<'a>(
         &mut self,
         attributes: impl Into<Option<&'a VariantAttributes>>,
     ) -> &mut Self {
-        let values = self.attributes.get_or_insert_with(VariantAttributes::new);
+        self.attributes.get_or_insert_with(VariantAttributes::new);
         if let Some(map) = attributes.into() {
-            values.extend(map.clone());
+            let keys = Self::unordered_keys(map);
+            if self.info_capacity == 0 {
+                return self.set_attributes(map.clone(), keys);
+            }
+            for key in keys {
+                self.attribute(&key, map[&key].clone());
+            }
         }
         self
     }
@@ -216,15 +287,22 @@ impl VariantContextBuilder {
         key: impl Into<String>,
         value: impl Into<VariantAttribute>,
     ) -> &mut Self {
-        self.attributes
+        let key = key.into();
+        if self
+            .attributes
             .get_or_insert_with(VariantAttributes::new)
-            .insert(key.into(), value.into());
+            .insert(key.clone(), value.into())
+            .is_none()
+        {
+            self.append_key(key);
+        }
         self
     }
     pub fn rmAttribute(&mut self, key: &str) -> &mut Self {
         self.attributes
             .get_or_insert_with(VariantAttributes::new)
             .remove(key);
+        self.info_keys.retain(|k| k != key);
         self
     }
     pub fn rmAttributes(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
@@ -232,6 +310,7 @@ impl VariantContextBuilder {
         for key in keys {
             values.remove(key.as_ref());
         }
+        self.info_keys.retain(|k| values.contains_key(k));
         self
     }
     fn set_filters(&mut self, filters: Vec<Option<String>>) -> &mut Self {

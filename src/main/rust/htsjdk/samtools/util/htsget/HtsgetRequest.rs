@@ -239,6 +239,17 @@ impl HtsgetRequest {
     pub fn getEndpoint(&self) -> &str {
         &self.endpoint
     }
+    /// Rebuild the decoded URI components, without adding request parameters.
+    pub(in crate::htsjdk::samtools) fn changeScheme(raw: &str, scheme: &str) -> Result<String> {
+        check_uri(raw).map_err(HtsgetResponseError::UriSyntax)?;
+        let mut endpoint = Endpoint::parse(raw);
+        let server = endpoint
+            .authority
+            .split_once(':')
+            .map_or("", |(_, tail)| tail);
+        endpoint.authority = format!("{scheme}:{server}");
+        endpoint.render_with_query(None)
+    }
     pub fn getFormat(&self) -> Option<HtsgetFormat> {
         self.format
     }
@@ -549,14 +560,19 @@ impl Endpoint {
         }
     }
     fn render(self, params: &str) -> Result<String> {
+        self.render_with_query(Some(params))
+    }
+    fn render_with_query(self, params: Option<&str>) -> Result<String> {
         let mut uri = self.authority;
         uri.push_str(&encode(&self.path, "/@"));
         if let Some(q) = self.query {
             uri.push('?');
             uri.push_str(&encode(&q, "/@?[]"));
-            uri.push('&');
-            uri.push_str(&encode(params, "/@?[]"));
-        } else if !params.is_empty() {
+            if let Some(params) = params {
+                uri.push('&');
+                uri.push_str(&encode(params, "/@?[]"));
+            }
+        } else if let Some(params) = params.filter(|s| !s.is_empty()) {
             uri.push('?');
             uri.push_str(&encode(params, "/@?[]"));
         }

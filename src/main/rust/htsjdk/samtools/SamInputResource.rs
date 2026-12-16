@@ -25,16 +25,18 @@
 //! SAM data and optional index resources. File and path sources are opened
 //! on first access and share one cursor between the two stream views.
 //!
-//! Local file URLs are supported. Other URL and htsget identities can be
-//! represented, but opening a remote transport requires a caller-provided
-//! seekable stream. Native stream labels replace JVM object identity strings.
+//! URL resources use the installed SeekableStreamFactory on first access,
+//! including HTTP(S), FTP and file URLs. htsget URIs are opened separately by
+//! SamReaderFactory. Native stream labels replace JVM object identity strings.
 //!
 //! Use ofOwnedInputStream or ofOwnedSeekableStream for BAM data if the
 //! reader factory will run BGZF decompression on a background thread.
 //! Borrowed streams remain usable synchronously and for index lookups.
 #![allow(non_snake_case)]
 
-use super::seekablestream::{SeekableFileStream, SeekablePathStream, SeekableStream};
+use super::seekablestream::{
+    SeekableFileStream, SeekablePathStream, SeekableStream, SeekableStreamFactory,
+};
 use std::{
     fmt,
     fs::File,
@@ -231,6 +233,9 @@ impl<'a> InputResource<'a> {
     pub fn r#type(&self) -> InputResourceType {
         self.kind
     }
+    pub fn asHtsgetURI(&self) -> Option<&str> {
+        (self.kind == InputResourceType::HTSGET).then_some(self.label.as_str())
+    }
     pub fn asFile(&self) -> Option<&Path> {
         match self.kind {
             InputResourceType::FILE | InputResourceType::PATH => self.path.as_deref(),
@@ -250,15 +255,27 @@ impl<'a> InputResource<'a> {
         if self.seekable.is_some() {
             return Ok(());
         }
-        let Some(path) = self.path.as_deref() else {
-            return if self.kind == InputResourceType::URL {
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "No local provider for this URL",
-                ))
-            } else {
-                Ok(())
+        if self.kind == InputResourceType::URL {
+            // Resolve the factory at first use, then retain that exact cursor.
+            // The optional owned hook keeps the built-in streams usable for
+            // async BAM, without imposing Send on custom synchronous sources.
+            let factory = SeekableStreamFactory::getInstance();
+            let stream = match factory
+                .getOwnedStreamForURL(&self.label)
+                .map_err(io::Error::other)?
+            {
+                Some(s) => Cursor::Owned(s),
+                None => Cursor::Local(
+                    factory
+                        .getStreamForURL(&self.label)
+                        .map_err(io::Error::other)?,
+                ),
             };
+            self.seekable = Some(stream);
+            return Ok(());
+        }
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
         };
         if self.kind == InputResourceType::FILE && path.exists() && !path.is_file() {
             return Ok(());

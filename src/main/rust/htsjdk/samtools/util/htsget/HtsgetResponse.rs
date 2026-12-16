@@ -170,6 +170,7 @@ pub(super) fn parse_object(raw: &str) -> Result<Object> {
     // The Java JSONObject(String) constructor stops at its closing brace.
     Tokener {
         text: raw,
+        orders: None,
         cursor: raw.len() - first.len() + 1,
     }
     .object(1)
@@ -181,6 +182,24 @@ pub(super) fn parse_object(raw: &str) -> Result<Object> {
 struct Tokener<'a> {
     text: &'a str,
     cursor: usize,
+    orders: Option<(usize, Vec<Vec<String>>)>,
+}
+
+/// Retain top-level member insertion order for formats that iterate a
+/// JSONObject. Objects nested inside each document use ordinary maps.
+pub(crate) fn ordered_json_documents(text: &str) -> Result<(Value, Vec<Vec<String>>)> {
+    let depth = if text.trim_start_matches(|c: char| c <= ' ').starts_with('[') {
+        2
+    } else {
+        1
+    };
+    let mut parser = Tokener {
+        text,
+        cursor: 0,
+        orders: Some((depth, Vec::new())),
+    };
+    let value = parser.value(0)?;
+    Ok((value, parser.orders.unwrap().1))
 }
 impl Tokener<'_> {
     fn peek(&self) -> Option<char> {
@@ -278,6 +297,11 @@ impl Tokener<'_> {
     }
     fn object(&mut self, depth: usize) -> Result<Object> {
         let mut object = Object::new();
+        if let Some((level, lists)) = &mut self.orders {
+            if *level == depth {
+                lists.push(Vec::new());
+            }
+        }
         loop {
             self.skip_space();
             match self.peek() {
@@ -298,6 +322,11 @@ impl Tokener<'_> {
             }
             if object.contains_key(&key) {
                 return Err(self.error(&format!("Duplicate key \"{key}\"")));
+            }
+            if let Some((level, lists)) = &mut self.orders {
+                if *level == depth {
+                    lists.last_mut().unwrap().push(key.clone());
+                }
             }
             object.insert(key, self.value(depth)?);
             self.skip_space();

@@ -28,6 +28,14 @@ pub trait ISeekableStreamFactory: Send + Sync {
     fn getStreamForURL(&self, external_form: &str) -> Result<Box<dyn SeekableStream>> {
         self.getStreamFor(external_form)
     }
+    /// Return a stream that can move to a background reader. A custom factory
+    /// can return None to keep its existing getStreamForURL implementation.
+    fn getOwnedStreamForURL(
+        &self,
+        _external_form: &str,
+    ) -> Result<Option<Box<dyn SeekableStream + Send>>> {
+        Ok(None)
+    }
     fn getStreamForWithWrapper(
         &self,
         path: &str,

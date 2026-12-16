@@ -22,13 +22,14 @@
  * THE SOFTWARE.
  */
 
-//! Factory for local SAM, gzip/BGZF SAM, BAM and CRAM readers.
+//! Factory for local SAM, gzip/BGZF SAM, BAM and CRAM readers and htsget BAM.
 //!
 //! File and path inputs are classified by content. Explicit seekable and
 //! URL inputs follow HTSJDK's source-name rules. The factory consumes its
 //! input resource and the returned reader owns the corresponding streams.
-//! Remote transports require a caller-provided input stream.
-//! Async BAM supports files, local file URLs and explicit owned streams.
+//! htsget uses a configurable HTTP transport. Other URL resources use
+//! the installed SeekableStreamFactory for both data and index streams.
+//! Async BAM supports files, built-in URL streams and explicit owned streams.
 //! Borrowed BAM data must use synchronous reading. An index may still
 //! borrow its source in either mode. SAM text and CRAM remain synchronous.
 #![allow(non_snake_case)]
@@ -42,11 +43,11 @@ use super::{
     seekablestream::{SeekableBufferedStream, SeekableStream},
     util::{
         zip::InflaterFactory, BlockCompressedInputStream, BlockCompressedStreamConstants as Bgzf,
-        BlockGunzipper,
+        BlockGunzipper, HttpTransport, NativeHttpTransport,
     },
     BAMFileReader, BAMFileReaderError, BAMFileSpan, BAMIndex, BAMReaderIndex, CRAMFileReader,
-    DefaultSAMRecordFactory, Defaults, InputResource, InputResourceType, QueryInterval,
-    ReaderImplementation, SAMFileHeader, SAMRecordFactory, SAMTextReader, SamFiles,
+    DefaultSAMRecordFactory, Defaults, HtsgetBAMFileReader, InputResource, InputResourceType,
+    QueryInterval, ReaderImplementation, SAMFileHeader, SAMRecordFactory, SAMTextReader, SamFiles,
     SamInputResource, SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
     SamStreams, ValidationStringency,
 };
@@ -170,6 +171,12 @@ impl SamReaderFactoryOption {
                 Self::VALIDATE_CRC_CHECKSUMS => input.enableCrcChecking(true),
                 Self::INCLUDE_SOURCE_IN_RECORDS => unreachable!(),
             }
+        } else if let Reader::Htsget(input) = &mut reader.input {
+            match self {
+                Self::EAGERLY_DECODE => input.setEagerDecode(true),
+                Self::VALIDATE_CRC_CHECKSUMS => input.enableCrcChecking(true),
+                _ => {}
+            }
         } else if let Reader::Cram(input) = &mut reader.input {
             match self {
                 Self::CACHE_FILE_BASED_INDEXES => input.enableIndexCaching(true),
@@ -191,6 +198,7 @@ enum Reader<'a> {
     Text(Box<SAMTextReader<'a>>),
     Bam(Box<BAMFileReader<'a>>),
     Cram(Box<CRAMFileReader<'a>>),
+    Htsget(Box<HtsgetBAMFileReader>),
 }
 
 /// Common reader returned for all formats. Record provenance uses the
@@ -205,6 +213,7 @@ impl<'a> FactorySamReader<'a> {
             Reader::Text(r) => r.as_ref(),
             Reader::Bam(r) => r.as_ref(),
             Reader::Cram(r) => r.as_ref(),
+            Reader::Htsget(r) => r.as_ref(),
         }
     }
     fn inner_mut(&mut self) -> &mut dyn ReaderImplementation<'a> {
@@ -212,6 +221,7 @@ impl<'a> FactorySamReader<'a> {
             Reader::Text(r) => r.as_mut(),
             Reader::Bam(r) => r.as_mut(),
             Reader::Cram(r) => r.as_mut(),
+            Reader::Htsget(r) => r.as_mut(),
         }
     }
     pub fn underlyingReader(&mut self) -> &mut dyn ReaderImplementation<'a> {
@@ -220,6 +230,7 @@ impl<'a> FactorySamReader<'a> {
     pub fn isAsynchronous(&self) -> bool {
         match &self.input {
             Reader::Bam(input) => input.isAsynchronous(),
+            Reader::Htsget(input) => input.isAsynchronous(),
             Reader::Text(_) | Reader::Cram(_) => false,
         }
     }
@@ -256,6 +267,9 @@ impl<'a> SamReader<'a> for FactorySamReader<'a> {
     }
     fn hasIndex(&self) -> bool {
         self.inner().hasIndex()
+    }
+    fn isQueryable(&self) -> bool {
+        self.inner().isQueryable()
     }
     fn indexing(&mut self) -> &mut dyn SamReaderIndexing<'a> {
         self
@@ -294,6 +308,7 @@ pub struct SamReaderFactory {
     asynchronous: bool,
     records: RecordFactory,
     inflater: InflaterFactory,
+    htsget_transport: Arc<dyn HttpTransport>,
     reference: OnceCell<SharedReference>,
 }
 impl Default for SamReaderFactory {
@@ -309,6 +324,7 @@ impl SamReaderFactory {
             asynchronous: Defaults::USE_ASYNC_IO_READ_FOR_SAMTOOLS,
             records: Arc::new(DefaultSAMRecordFactory::new()),
             inflater: BlockGunzipper::getDefaultInflaterFactory(),
+            htsget_transport: Arc::new(NativeHttpTransport),
             reference: OnceCell::new(),
         }
     }
@@ -336,6 +352,11 @@ impl SamReaderFactory {
     }
     pub fn inflaterFactory(&mut self, factory: InflaterFactory) -> &mut Self {
         self.inflater = factory;
+        self
+    }
+    /// Use this transport for both htsget tickets and their data blocks.
+    pub fn htsgetTransport(&mut self, transport: Arc<dyn HttpTransport>) -> &mut Self {
+        self.htsget_transport = transport;
         self
     }
     /// Apply to subsequently opened BAM readers. Stream inputs must use
@@ -448,9 +469,15 @@ impl SamReaderFactory {
         let (data, index) = resource.intoParts();
         let input = match data.r#type() {
             InputResourceType::HTSGET => {
-                return Err(SamReaderFactoryError::unsupported(
-                    "No local provider for htsget",
-                ))
+                Reader::Htsget(Box::new(HtsgetBAMFileReader::fromHtsgetURIWithTransport(
+                    data.asHtsgetURI().expect("htsget resource"),
+                    false,
+                    self.policy,
+                    self.records.clone(),
+                    self.asynchronous,
+                    self.inflater,
+                    self.htsget_transport.clone(),
+                )?))
             }
             InputResourceType::SEEKABLE_STREAM | InputResourceType::URL => {
                 self.named(data, index)?

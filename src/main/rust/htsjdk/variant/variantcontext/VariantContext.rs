@@ -188,6 +188,7 @@ pub struct VariantContext {
     alleles: Arc<[Allele]>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     pub(crate) filter_order: Vec<String>,
+    pub(super) info_order: Vec<String>,
     fully_decoded: bool,
     types: [OnceLock<Type>; 2],
     genotype_counts: OnceLock<[i32; 6]>,
@@ -289,6 +290,7 @@ impl VariantContext {
             alleles: Arc::from(alleles),
             genotypes: b.genotypes.clone(),
             filter_order,
+            info_order: b.info_order(),
             fully_decoded: b.fully_decoded,
             types: Default::default(),
             genotype_counts: OnceLock::new(),
@@ -891,11 +893,14 @@ impl VariantContext {
             return Ok(self.clone());
         }
         let mut builder = Builder::fromVariant(self);
-        builder.attributes(&self.decode_attributes(
-            self.getAttributes(),
-            header,
-            lenientDecoding,
-        )?);
+        let info = self.decode_attributes(self.getAttributes(), header, lenientDecoding)?;
+        let keys = self
+            .info_order
+            .iter()
+            .filter(|k| info.contains_key(*k))
+            .cloned()
+            .collect();
+        builder.decoded_attributes(info, keys, 10);
         let mut genotypes = GenotypesContext::create();
         for g in self.getGenotypes().iterator()? {
             let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true)?;
@@ -917,9 +922,8 @@ impl VariantContext {
         lenient: bool,
     ) -> Result<VariantAttributes, Error> {
         let mut result = VariantAttributes::with_capacity(attributes.len());
-        // Reproduce the usual Java HashMap bucket order when multiple fields
-        // could fail. Rust maps lack insertion order within a single bucket,
-        // so a UTF-16 tiebreaker makes diagnostics deterministic.
+        // INFO has a retained source order. Genotype maps without ordering
+        // metadata use a deterministic UTF-16 tie breaker within buckets.
         let capacity = (attributes.len().saturating_mul(4) / 3 + 1)
             .next_power_of_two()
             .max(16);
@@ -927,12 +931,20 @@ impl VariantContext {
             let hash = s.javaHashCode() as u32;
             ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
         };
-        let mut fields: Vec<_> = attributes.iter().collect();
-        fields.sort_by(|(a, _), (b, _)| {
-            bucket(a)
-                .cmp(&bucket(b))
-                .then_with(|| a.javaCompareTo(b).cmp(&0))
-        });
+        let fields: Vec<_> = if std::ptr::eq(attributes, self.getAttributes()) {
+            self.info_order
+                .iter()
+                .map(|key| (key, &attributes[key]))
+                .collect()
+        } else {
+            let mut fields: Vec<_> = attributes.iter().collect();
+            fields.sort_by(|(a, _), (b, _)| {
+                bucket(a)
+                    .cmp(&bucket(b))
+                    .then_with(|| a.javaCompareTo(b).cmp(&0))
+            });
+            fields
+        };
         for (field, value) in fields {
             if field == C::GENOTYPE_FILTER_KEY {
                 continue;

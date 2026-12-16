@@ -22,12 +22,14 @@
  * THE SOFTWARE.
  */
 
-//! Seekable streams for local files and native providers. HTTP, HTTPS and
-//! FTP are recognized for dispatch. No network transport is installed by
-//! default. Applications can supply one through ISeekableStreamFactory.
+//! Seekable streams for local files, provider paths and legacy HTTP(S)/FTP.
+//! Legacy connections are opened only when no filesystem provider was chosen.
+//! Supplying a metadata-only provider does not grant access to its resources.
 #![allow(non_snake_case)]
+use super::super::util::{ftp::FTPEndpoint, HttpError, HttpTransport};
 use super::{
-    ISeekableStreamFactory, SeekableFileStream, SeekablePathStream, SeekableStream, SeekableWrapper,
+    ISeekableStreamFactory, SeekableFTPStream, SeekableFileStream, SeekableHTTPStream,
+    SeekablePathStream, SeekableStream, SeekableWrapper,
 };
 use crate::htsjdk::io::{HtsPath, HtsPathError, IOPath};
 use std::{
@@ -85,6 +87,15 @@ impl SeekableFactoryError {
 }
 impl From<HtsPathError> for SeekableFactoryError {
     fn from(e: HtsPathError) -> Self {
+        Self {
+            class: e.className(),
+            message: e.to_string(),
+            cause: Some(Box::new(e)),
+        }
+    }
+}
+impl From<HttpError> for SeekableFactoryError {
+    fn from(e: HttpError) -> Self {
         Self {
             class: e.className(),
             message: e.to_string(),
@@ -156,10 +167,33 @@ impl SeekableStreamFactory {
         path: &dyn IOPath,
         wrapper: Option<SeekableWrapper<'_>>,
     ) -> Result<Box<dyn SeekableStream>> {
-        // A metadata-only HTTP path must never be interpreted as a local
-        // pathname. Applications may supply a transport via setInstance.
+        let stream =
+            Self::getStreamForIOPathWithTransport(path, wrapper, None, FTPEndpoint::default())?;
+        Ok(stream)
+    }
+    /// Select the transport for a single open without changing the global
+    /// factory. An HTTP transport does not override a filesystem provider.
+    pub fn getStreamForIOPathWithTransport(
+        path: &dyn IOPath,
+        wrapper: Option<SeekableWrapper<'_>>,
+        http: Option<Arc<dyn HttpTransport>>,
+        ftp: FTPEndpoint,
+    ) -> Result<Box<dyn SeekableStream + Send>> {
         let scheme = path.getScheme();
-        if ["http", "https", "ftp"]
+        let url = path.getRawInputString();
+        if !path.hasFileSystemProvider() {
+            match scheme {
+                "http" | "https" => {
+                    let stream = match http {
+                        Some(transport) => SeekableHTTPStream::withTransport(url, None, transport),
+                        None => SeekableHTTPStream::new(url),
+                    };
+                    return Ok(Box::new(stream));
+                }
+                "ftp" => return Ok(Box::new(SeekableFTPStream::withEndpoint(url, None, ftp)?)),
+                _ => {}
+            }
+        } else if ["http", "https", "ftp"]
             .iter()
             .any(|s| scheme.eq_ignore_ascii_case(s))
         {
@@ -199,6 +233,18 @@ impl SeekableStreamFactory {
 impl ISeekableStreamFactory for SeekableStreamFactory {
     fn getStreamFor(&self, path: &str) -> Result<Box<dyn SeekableStream>> {
         self.getStreamForWithWrapper(path, None)
+    }
+    fn getOwnedStreamForURL(
+        &self,
+        external_form: &str,
+    ) -> Result<Option<Box<dyn SeekableStream + Send>>> {
+        Self::getStreamForIOPathWithTransport(
+            &HtsPath::new(external_form)?,
+            None,
+            None,
+            FTPEndpoint::default(),
+        )
+        .map(Some)
     }
     fn getStreamForWithWrapper(
         &self,

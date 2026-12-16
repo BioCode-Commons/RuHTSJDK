@@ -22,13 +22,35 @@
  * THE SOFTWARE.
  */
 
-//! Tribble text, color, and local resource utilities. This partial port
-//! handles ordinary paths and file URIs. It has no remote URL helper or
-//! custom filesystem provider. Color values do not require Java's AWT cache.
+//! Tribble text, color, and input resource utilities. openInputStream returns
+//! a local File for callers needing a native file handle. openResourceStream
+//! also handles legacy HTTP, HTTPS and FTP identifiers through URLHelper.
+//! Custom filesystem providers and the AWT color cache are not implemented.
 #![allow(non_snake_case)]
 
-use crate::htsjdk::samtools::util::{JavaComparable, StringUtil};
-use std::{fmt::Display, fs::File, io, path::PathBuf};
+use super::{RemoteURLHelper, URLHelper, URLHelperFactory, URLInputStream};
+use crate::htsjdk::samtools::{
+    seekablestream::SeekableStreamFactory,
+    util::{HttpError, JavaComparable, StringUtil},
+};
+use std::{
+    fmt::Display,
+    fs::File,
+    io,
+    path::PathBuf,
+    sync::{Arc, OnceLock, RwLock},
+};
+
+type HelperFactory = Arc<dyn URLHelperFactory>;
+fn helper_factory() -> &'static RwLock<HelperFactory> {
+    static CURRENT: OnceLock<RwLock<HelperFactory>> = OnceLock::new();
+    CURRENT.get_or_init(|| {
+        fn remote(url: &str) -> Result<Box<dyn URLHelper>, HttpError> {
+            Ok(Box::new(RemoteURLHelper::new(url)?))
+        }
+        RwLock::new(Arc::new(remote))
+    })
+}
 
 /// An opaque sRGB value with java.awt.Color channel and packed RGB accessors.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -75,6 +97,7 @@ impl ParsingUtils {
         Self
     }
 
+    /// Open a local file or file URI. For arbitrary URL input use openResourceStream.
     pub fn openInputStream(path: &str) -> io::Result<File> {
         File::open(local_path(path)?)
     }
@@ -87,8 +110,60 @@ impl ParsingUtils {
         Self::openInputStream(uri)
     }
 
+    /// Open a file, file URI, or a legacy URL through the selected factory.
+    pub fn openResourceStream(path: &str) -> io::Result<URLInputStream> {
+        Self::openResourceStreamWithWrapper(path, std::convert::identity)
+    }
+    /// Local files and legacy URL providers both bypass channel wrappers.
+    pub fn openResourceStreamWithWrapper<F>(uri: &str, wrapper: F) -> io::Result<URLInputStream>
+    where
+        F: FnOnce(File) -> File,
+    {
+        if Self::legacy_url(uri)? {
+            return Self::getURLHelper(uri)
+                .and_then(|helper| helper.openInputStream())
+                .map_err(HttpError::intoIOError);
+        }
+        Self::openInputStreamWithWrapper(uri, wrapper).map(URLInputStream::new)
+    }
+    fn legacy_url(uri: &str) -> io::Result<bool> {
+        if !SeekableStreamFactory::canBeHandledByLegacyUrlSupport(uri) {
+            return Ok(false);
+        }
+        SeekableStreamFactory::isBeingHandledByLegacyUrlSupport(uri).map_err(io::Error::other)
+    }
     pub fn resourceExists(resource: &str) -> io::Result<bool> {
+        if Self::legacy_url(resource)? {
+            return match Self::getURLHelper(resource).and_then(|helper| helper.exists()) {
+                Ok(exists) => Ok(exists),
+                Err(error) if error.className() == "java.net.MalformedURLException" => Ok(false),
+                Err(error) => Err(error.intoIOError()),
+            };
+        }
         Ok(local_path(resource)?.exists())
+    }
+    pub fn getURLHelper(url: &str) -> Result<Box<dyn URLHelper>, HttpError> {
+        Self::getURLHelperFactory().getHelper(url)
+    }
+    pub fn setURLHelperFactory(factory: HelperFactory) {
+        let previous = std::mem::replace(
+            &mut *helper_factory().write().unwrap_or_else(|e| e.into_inner()),
+            factory,
+        );
+        drop(previous);
+    }
+    pub fn setURLHelperFactoryNullable(factory: Option<HelperFactory>) -> Result<(), HttpError> {
+        let factory = factory.ok_or_else(|| {
+            HttpError::new("java.lang.NullPointerException", "Null URLHelperFactory")
+        })?;
+        Self::setURLHelperFactory(factory);
+        Ok(())
+    }
+    pub fn getURLHelperFactory() -> HelperFactory {
+        helper_factory()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Join a collection or an entire array in iteration order.

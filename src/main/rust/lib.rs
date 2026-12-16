@@ -3,6 +3,32 @@
 
 pub mod htsjdk {
     pub mod beta {
+        pub mod codecs {
+            pub mod reads {
+                pub mod bam {
+                    #[path = "BAMDecoderOptions.rs"]
+                    mod bam_decoder_options;
+                    #[path = "BAMEncoderOptions.rs"]
+                    mod bam_encoder_options;
+
+                    pub use bam_decoder_options::BAMDecoderOptions;
+                    pub use bam_encoder_options::BAMEncoderOptions;
+                }
+
+                pub mod cram {
+                    #[path = "CRAMDecoderOptions.rs"]
+                    mod cram_decoder_options;
+                    #[path = "CRAMEncoderOptions.rs"]
+                    mod cram_encoder_options;
+
+                    pub use cram_decoder_options::{
+                        CRAMDecoderOptions, CRAMOptionsError, PluginReferenceSource,
+                    };
+                    pub use cram_encoder_options::CRAMEncoderOptions;
+                }
+            }
+        }
+
         pub mod exception {
             #[path = "HtsjdkException.rs"]
             mod htsjdk_exception;
@@ -20,13 +46,45 @@ pub mod htsjdk {
         }
 
         pub mod io {
+            #[path = "IOPathUtils.rs"]
+            mod io_path_utils;
+
+            pub use io_path_utils::IOPathUtils;
+
             pub mod bundle {
+                #[path = "BundleBuilder.rs"]
+                mod bundle_builder;
+                #[path = "Bundle.rs"]
+                mod bundle_impl;
+                #[path = "BundleJSON.rs"]
+                mod bundle_json;
+                #[path = "BundleResource.rs"]
+                mod bundle_resource;
+                #[path = "BundleResourceBase.rs"]
+                mod bundle_resource_base;
                 #[path = "BundleResourceType.rs"]
                 mod bundle_resource_type;
+                #[path = "InputStreamResource.rs"]
+                mod input_stream_resource;
+                #[path = "IOPathResource.rs"]
+                mod io_path_resource;
+                #[path = "OutputStreamResource.rs"]
+                mod output_stream_resource;
+                #[path = "SeekableStreamResource.rs"]
+                mod seekable_stream_resource;
                 #[path = "SignatureStream.rs"]
                 mod signature_stream;
 
+                pub use bundle_builder::BundleBuilder;
+                pub use bundle_impl::Bundle;
+                pub use bundle_json::BundleJSON;
+                pub use bundle_resource::{BundleResource, BundleResourceError};
+                pub use bundle_resource_base::BundleResourceBase;
                 pub use bundle_resource_type::BundleResourceType;
+                pub use input_stream_resource::InputStreamResource;
+                pub use io_path_resource::IOPathResource;
+                pub use output_stream_resource::OutputStreamResource;
+                pub use seekable_stream_resource::SeekableStreamResource;
                 pub use signature_stream::SignatureStream;
             }
         }
@@ -56,23 +114,74 @@ pub mod htsjdk {
             pub use upgradeable::Upgradeable;
 
             pub mod hapref {
+                #[path = "HapRefDecoderOptions.rs"]
+                mod hap_ref_decoder_options;
+                #[path = "HaploidReferenceDecoderOptions.rs"]
+                mod haploid_reference_decoder_options;
+                #[path = "HaploidReferenceEncoderOptions.rs"]
+                mod haploid_reference_encoder_options;
                 #[path = "HaploidReferenceFormats.rs"]
                 mod haploid_reference_formats;
 
+                pub use hap_ref_decoder_options::HapRefDecoderOptions;
+                pub use haploid_reference_decoder_options::HaploidReferenceDecoderOptions;
+                pub use haploid_reference_encoder_options::HaploidReferenceEncoderOptions;
                 pub use haploid_reference_formats::HaploidReferenceFormats;
             }
 
+            pub mod interval {
+                #[path = "HtsInterval.rs"]
+                mod hts_interval;
+                #[path = "HtsIntervalUtils.rs"]
+                mod hts_interval_utils;
+                #[path = "HtsQuery.rs"]
+                mod hts_query;
+                #[path = "HtsQueryInterval.rs"]
+                mod hts_query_interval;
+                #[path = "HtsQueryRule.rs"]
+                mod hts_query_rule;
+
+                pub use hts_interval::HtsInterval;
+                pub use hts_interval_utils::{HtsIntervalError, HtsIntervalUtils, HtsLocatable};
+                pub use hts_query::{HtsQuery, HtsQueryError, HtsQueryResult};
+                pub use hts_query_interval::HtsQueryInterval;
+                pub use hts_query_rule::HtsQueryRule;
+            }
+
             pub mod reads {
+                #[path = "ReadsBundle.rs"]
+                mod reads_bundle;
+                #[path = "ReadsDecoderOptions.rs"]
+                mod reads_decoder_options;
+                #[path = "ReadsEncoderOptions.rs"]
+                mod reads_encoder_options;
                 #[path = "ReadsFormats.rs"]
                 mod reads_formats;
+                #[path = "ReadsQuery.rs"]
+                mod reads_query;
 
+                pub use reads_bundle::ReadsBundle;
+                pub use reads_decoder_options::{
+                    ChannelTransformer, ReadsDecoderOptions, SeekableByteChannel,
+                };
+                pub use reads_encoder_options::ReadsEncoderOptions;
                 pub use reads_formats::ReadsFormats;
+                pub use reads_query::ReadsQuery;
             }
 
             pub mod variants {
+                #[path = "VariantsBundle.rs"]
+                mod variants_bundle;
+                #[path = "VariantsDecoderOptions.rs"]
+                mod variants_decoder_options;
+                #[path = "VariantsEncoderOptions.rs"]
+                mod variants_encoder_options;
                 #[path = "VariantsFormats.rs"]
                 mod variants_formats;
 
+                pub use variants_bundle::VariantsBundle;
+                pub use variants_decoder_options::VariantsDecoderOptions;
+                pub use variants_encoder_options::VariantsEncoderOptions;
                 pub use variants_formats::VariantsFormats;
             }
         }
@@ -223,6 +332,8 @@ pub mod htsjdk {
         mod genomic_index_util;
         #[path = "HighAccuracyDownsamplingIterator.rs"]
         mod high_accuracy_downsampling_iterator;
+        #[path = "HtsgetBAMFileReader.rs"]
+        mod htsget_bam_file_reader;
         #[path = "IndexFileBuffer.rs"]
         mod index_file_buffer;
         #[path = "IndexFileBufferFactory.rs"]
@@ -433,6 +544,9 @@ pub mod htsjdk {
         pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
         pub use high_accuracy_downsampling_iterator::HighAccuracyDownsamplingIterator;
+        pub use htsget_bam_file_reader::{
+            HtsgetBAMFileReader, HtsgetBAMQueryMultipleIntervalsIteratorFilter,
+        };
         pub use index_file_buffer::IndexFileBuffer;
         pub use index_file_buffer_factory::IndexFileBufferFactory;
         pub use index_merger::IndexMerger;
@@ -1256,6 +1370,16 @@ pub mod htsjdk {
             pub use whole_read_clipped_filter::WholeReadClippedFilter;
         }
 
+        pub mod liftover {
+            #[path = "Chain.rs"]
+            mod chain;
+            #[path = "LiftOver.rs"]
+            mod lift_over;
+
+            pub use chain::{Chain, ChainError, ContinuousBlock};
+            pub use lift_over::{LiftOver, PartialLiftover};
+        }
+
         pub mod metrics {
             #[path = "Header.rs"]
             mod header;
@@ -1339,6 +1463,10 @@ pub mod htsjdk {
             mod seekable_buffered_stream;
             #[path = "SeekableFileStream.rs"]
             mod seekable_file_stream;
+            #[path = "SeekableFTPStream.rs"]
+            mod seekable_ftp_stream;
+            #[path = "SeekableFTPStreamHelper.rs"]
+            mod seekable_ftp_stream_helper;
             #[path = "SeekableHTTPStream.rs"]
             mod seekable_http_stream;
             #[path = "SeekableMemoryStream.rs"]
@@ -1357,6 +1485,8 @@ pub mod htsjdk {
             pub use readable_seekable_stream_byte_channel::ReadableSeekableStreamByteChannel;
             pub use seekable_buffered_stream::SeekableBufferedStream;
             pub use seekable_file_stream::SeekableFileStream;
+            pub use seekable_ftp_stream::SeekableFTPStream;
+            pub use seekable_ftp_stream_helper::SeekableFTPStreamHelper;
             pub use seekable_http_stream::SeekableHTTPStream;
             pub use seekable_memory_stream::SeekableMemoryStream;
             pub use seekable_path_stream::SeekablePathStream;
@@ -1544,6 +1674,10 @@ pub mod htsjdk {
             mod sam_record_with_ordinal;
             #[path = "SequenceUtil.rs"]
             mod sequence_util;
+            #[path = "SnappyLoader.rs"]
+            mod snappy_loader;
+            #[path = "SnappyLoaderInternal.rs"]
+            mod snappy_loader_internal;
             #[path = "SolexaQualityConverter.rs"]
             mod solexa_quality_converter;
             #[path = "SortingCollection.rs"]
@@ -1682,6 +1816,10 @@ pub mod htsjdk {
             pub use sequence_util::{
                 SequenceListsDifferException, SequenceUtil, SequenceUtilError,
             };
+            pub use snappy_loader::SnappyLoader;
+            pub use snappy_loader_internal::{
+                SnappyInputStream, SnappyLoaderInternal, SnappyOutputStream,
+            };
             pub use solexa_quality_converter::SolexaQualityConverter;
             pub use sorting_collection::{
                 SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
@@ -1690,12 +1828,28 @@ pub mod htsjdk {
             pub use stop_watch::StopWatch;
             pub use string_line_reader::StringLineReader;
             pub use string_util::StringUtil;
-            pub use temp_stream_factory::TempStreamFactory;
+            pub use temp_stream_factory::{TempInputStream, TempOutputStream, TempStreamFactory};
             pub use terminatorless_block_compressed_output_stream::TerminatorlessBlockCompressedOutputStream;
             pub use test_util::{TestSerialization, TestUtil, TestUtilError};
             pub use trimming_util::TrimmingUtil;
             pub use tuple::{Tuple, TupleElement};
             pub use whole_genome_reference_sequence_mask::WholeGenomeReferenceSequenceMask;
+
+            pub mod ftp {
+                #[path = "FTPClient.rs"]
+                mod ftp_client;
+                #[path = "FTPReply.rs"]
+                mod ftp_reply;
+                #[path = "FTPStream.rs"]
+                mod ftp_stream;
+                #[path = "FTPUtils.rs"]
+                mod ftp_utils;
+
+                pub use ftp_client::{FTPClient, FTPEndpoint};
+                pub use ftp_reply::FTPReply;
+                pub use ftp_stream::FTPStream;
+                pub use ftp_utils::FTPUtils;
+            }
 
             pub mod htsget {
                 #[path = "HtsgetClass.rs"]
@@ -1725,6 +1879,7 @@ pub mod htsjdk {
                     HtsgetTransport,
                 };
                 pub use htsget_request_field::HtsgetRequestField;
+                pub(crate) use htsget_response::ordered_json_documents;
                 pub use htsget_response::{
                     HtsgetBlock, HtsgetDataStream, HtsgetResponse, HtsgetResponseError,
                 };
@@ -2002,6 +2157,8 @@ pub mod htsjdk {
         }
 
         pub mod util {
+            #[path = "FTPHelper.rs"]
+            mod ftp_helper;
             #[path = "HTTPHelper.rs"]
             mod http_helper;
             #[path = "LittleEndianInputStream.rs"]
@@ -2021,6 +2178,7 @@ pub mod htsjdk {
             #[path = "URLHelperFactory.rs"]
             mod url_helper_factory;
 
+            pub use ftp_helper::FTPHelper;
             pub use http_helper::HTTPHelper;
             pub use little_endian_input_stream::LittleEndianInputStream;
             pub use little_endian_output_stream::LittleEndianOutputStream;
@@ -2052,8 +2210,14 @@ pub mod htsjdk {
 
     pub mod variant {
         pub mod bcf2 {
+            #[path = "BCF2Codec.rs"]
+            mod bcf2_codec;
             #[path = "BCF2Decoder.rs"]
             mod bcf2_decoder;
+            #[path = "BCF2GenotypeFieldDecoders.rs"]
+            mod bcf2_genotype_field_decoders;
+            #[path = "BCF2LazyGenotypesDecoder.rs"]
+            mod bcf2_lazy_genotypes_decoder;
             #[path = "BCF2Type.rs"]
             mod bcf2_type;
             #[path = "BCF2Utils.rs"]
@@ -2061,7 +2225,10 @@ pub mod htsjdk {
             #[path = "BCFVersion.rs"]
             mod bcf_version;
 
+            pub use bcf2_codec::{BCF2Codec, BCF2LazyData};
             pub use bcf2_decoder::BCF2Decoder;
+            pub use bcf2_genotype_field_decoders::{BCF2FieldDecoder, BCF2GenotypeFieldDecoders};
+            pub use bcf2_lazy_genotypes_decoder::BCF2LazyGenotypesDecoder;
             pub use bcf2_type::BCF2Type;
             pub use bcf2_utils::{BCF2Error, BCF2Utils};
             pub use bcf_version::BCFVersion;
@@ -2183,6 +2350,16 @@ pub mod htsjdk {
                 mod async_variant_context_writer;
                 #[path = "BCF2Encoder.rs"]
                 mod bcf2_encoder;
+                #[path = "BCF2FieldEncoder.rs"]
+                mod bcf2_field_encoder;
+                #[path = "BCF2FieldWriter.rs"]
+                mod bcf2_field_writer;
+                #[path = "BCF2FieldWriterManager.rs"]
+                mod bcf2_field_writer_manager;
+                #[path = "BCF2Writer.rs"]
+                mod bcf2_writer;
+                #[path = "IndexingVariantContextWriter.rs"]
+                mod indexing_variant_context_writer;
                 #[path = "IntGenotypeFieldAccessors.rs"]
                 mod int_genotype_field_accessors;
                 #[path = "Options.rs"]
@@ -2193,9 +2370,16 @@ pub mod htsjdk {
                 mod sorting_variant_context_writer_base;
                 #[path = "VariantContextWriter.rs"]
                 mod variant_context_writer;
+                #[path = "VCFWriter.rs"]
+                mod vcf_writer;
 
                 pub use async_variant_context_writer::AsyncVariantContextWriter;
                 pub use bcf2_encoder::BCF2Encoder;
+                pub use bcf2_field_encoder::{BCF2FieldEncoder, BCF2FieldEncoderKind};
+                pub use bcf2_field_writer::{BCF2FieldWriter, BCF2FieldWriterKind};
+                pub use bcf2_field_writer_manager::BCF2FieldWriterManager;
+                pub use bcf2_writer::BCF2Writer;
+                pub use indexing_variant_context_writer::IndexingVariantContextWriter;
                 pub use int_genotype_field_accessors::{
                     ADAccessor, Accessor, DPAccessor, GQAccessor, IntGenotypeFieldAccessors,
                     PLAccessor,
@@ -2204,6 +2388,7 @@ pub mod htsjdk {
                 pub use sorting_variant_context_writer::SortingVariantContextWriter;
                 pub use sorting_variant_context_writer_base::SortingVariantContextWriterBase;
                 pub use variant_context_writer::VariantContextWriter;
+                pub use vcf_writer::VCFWriter;
             }
         }
 

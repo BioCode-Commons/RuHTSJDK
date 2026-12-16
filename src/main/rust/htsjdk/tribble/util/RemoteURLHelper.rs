@@ -1,7 +1,7 @@
 //! Protocol-based URL helper delegation. The built-in transport handles
-//! HTTP and HTTPS. Another protocol can be supplied by a URLHelperFactory.
+//! HTTP, HTTPS and FTP. Another protocol can be supplied by a URLHelperFactory.
 #![allow(non_snake_case)]
-use super::{HTTPHelper, URLHelper, URLHelperFactory, URLInputStream};
+use super::{FTPHelper, HTTPHelper, URLHelper, URLHelperFactory, URLInputStream};
 use crate::htsjdk::samtools::util::{HttpError, HttpTransport, NativeHttpTransport};
 use std::sync::Arc;
 
@@ -22,10 +22,9 @@ impl RemoteURLHelper {
                 helper: Box::new(HTTPHelper::withTransport(url, transport)),
             })
         } else if protocol.starts_with("ftp") {
-            Err(HttpError::new(
-                "java.lang.UnsupportedOperationException",
-                "FTP transport is not installed",
-            ))
+            Ok(Self {
+                helper: Box::new(FTPHelper::new(url)?),
+            })
         } else {
             Err(HttpError::new(
                 "java.lang.IllegalArgumentException",

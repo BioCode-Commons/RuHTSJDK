@@ -10,6 +10,7 @@ description = "Incremental native Rust port of HTSJDK for RuGATK and RuPicard"
 path = "src/main/rust/lib.rs"
 
 [dependencies]
+snap = { version = "1.1.2", optional = true }
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 base64 = "0.22.1"
@@ -25,7 +26,8 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 libdeflater = { version = "1.27.1", optional = true }
 
 [features]
-default = ["libdeflate"]
+default = ["libdeflate", "snappy"]
+snappy = ["dep:snap"]
 libdeflate = ["dep:libdeflater"]
 # Keep the original feature name working for existing consumers.
 bgzf-libdeflate = ["libdeflate"]

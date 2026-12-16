@@ -28,7 +28,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use super::{
-    util::{CloseableIterator, IteratorError},
+    util::{htsget::HtsgetRequestError, CloseableIterator, IteratorError, SAMRecordPrefetchError},
     BAMFileIterator, BAMFileReader, BAMFileReaderError, BAMFileSpan, BAMIndex, BAMIndexError,
     BAMReaderIndex, BAMReaderType, QueryInterval, SAMFileHeader, SAMHeaderError, SAMLineError,
     SAMRecord, SAMRecordError, SAMRecordFactory, SAMSortOrderChecker, SAMTextReader, SortOrder,
@@ -43,6 +43,8 @@ type Source = Arc<dyn Any + Send + Sync>;
 #[derive(Debug)]
 pub enum SamReaderError {
     Bam(BAMFileReaderError),
+    Htsget(HtsgetRequestError),
+    Prefetch(SAMRecordPrefetchError),
     Index(BAMIndexError),
     Indexing(super::SAMException),
     Io(io::Error),
@@ -57,6 +59,8 @@ impl SamReaderError {
     pub fn className(&self) -> &'static str {
         match self {
             Self::Bam(e) => e.className(),
+            Self::Htsget(e) => e.className(),
+            Self::Prefetch(e) => e.className(),
             Self::Index(e) => e.className(),
             Self::Indexing(_) => "htsjdk.samtools.SAMException",
             Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
@@ -71,6 +75,7 @@ impl SamReaderError {
     pub fn getMessage(&self) -> Option<String> {
         match self {
             Self::Bam(e) => e.getMessage(),
+            Self::Htsget(e) => e.getMessage(),
             Self::Index(e) => e.getMessage(),
             Self::Indexing(e) => e.getMessage().map(str::to_owned),
             Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
@@ -89,6 +94,8 @@ impl fmt::Display for SamReaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bam(e) => fmt::Display::fmt(e, f),
+            Self::Htsget(e) => fmt::Display::fmt(e, f),
+            Self::Prefetch(e) => fmt::Display::fmt(e, f),
             Self::Index(e) => fmt::Display::fmt(e, f),
             Self::Indexing(e) => fmt::Display::fmt(e, f),
             Self::Io(e) => fmt::Display::fmt(e, f),
@@ -104,6 +111,8 @@ impl std::error::Error for SamReaderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bam(e) => Some(e),
+            Self::Htsget(e) => Some(e),
+            Self::Prefetch(e) => Some(e),
             Self::Index(e) => Some(e),
             Self::Indexing(e) => Some(e),
             Self::Io(e) => Some(e),
@@ -125,6 +134,8 @@ macro_rules! from_error {
     };
 }
 from_error!(BAMFileReaderError, Bam);
+from_error!(HtsgetRequestError, Htsget);
+from_error!(SAMRecordPrefetchError, Prefetch);
 from_error!(BAMIndexError, Index);
 from_error!(super::SAMException, Indexing);
 from_error!(io::Error, Io);

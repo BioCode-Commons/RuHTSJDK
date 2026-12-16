@@ -25,6 +25,10 @@ The twelfth batch adds VCF headers and metadata, variant and genotype builders, 
 
 The thirteenth batch adds local paths, seekable HTTP streams, htsget requests, VCF text codecs, variant filters, asynchronous and sorted writers, BCF typed values and plugin support types. HTTP requests use the Rust transport. The transport controls the host and body length and keeps range requests across same-scheme redirects. The compatibility tests use local servers. External storage providers require separate integration testing.
 
+The fourteenth batch adds bundle paths and JSON, read and variant options, binary variant codecs, text and binary variant writers, chain mapping, FTP streams and URL-backed readers. The default `snappy` feature uses the Rust snap crate with Xerial stream framing. Use `--no-default-features --features libdeflate` to disable Snappy while keeping native DEFLATE.
+
+For a variant file with both a Tribble index and a Tabix index, the reference lookup order can vary across JVM launches. The default Rust lookup checks the Tribble index first. Use `resolveIndexWithOrder` to select a specific order. Path extension replacement is intended for ordinary HTS file suffixes. Nested resources and third-party filesystem providers require separate integration tests.
+
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 
 When rebuilding a multi-reference index, HTSJDK 5.0.0 and RuHTSJDK calculate a mapped span as `end - start`. A query at the last aligned base can miss a read when that base falls in the next index bin. Keep a verified CRAI with its matching CRAM and compare boundary queries against a sequential scan after rebuilding the index.
@@ -37,7 +41,7 @@ A shallow `SAMRecord` clone shares its read and quality arrays, array-valued tag
 
 The prefetch iterator preserves record order and the order of errors reported by a reader. Closing it waits for any active source read to return. Map traversal can depend on the runtime for keys with many identical hashes. Rely on key and value equality for unordered maps.
 
-Temporary sort files use the uncompressed stream format. They are private to the running sort. Compressed streams are compared after decoding, including byte order, length and content. The MD5 stream wrappers implement file checksums for compatibility.
+Temporary sort files use Snappy when available and otherwise use uncompressed streams. They are private to the running sort. Compressed streams are compared after decoding, including byte order, length and content. The MD5 stream wrappers implement file checksums for compatibility.
 
 The local seekable streams implement read-only access. The reference index reader handles uncompressed five-column FAI files. Rust borrows keep caller-owned streams open. Use owned stream values to transfer responsibility for closing them. Interval trees traverse keys by start and end position. Overlap detectors return sets. Code that needs a particular order for unordered values should sort them explicitly.
 
