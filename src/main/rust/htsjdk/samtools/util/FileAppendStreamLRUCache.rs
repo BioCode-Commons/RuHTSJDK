@@ -89,9 +89,15 @@ impl FileAppendStreamLRUCache {
             let open = || OpenOptions::new().create(true).append(true).open(&file);
             // HTSJDK retries once after asking the VM to release unused
             // handles. Rust closes unused files when their owners are dropped.
-            let handle = open()
-                .or_else(|_| open())
-                .map_err(|e| io::Error::new(e.kind(), format!("{}not found", file.display())))?;
+            let handle = open().or_else(|_| open()).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    super::super::SAMException::withMessageAndCause(
+                        format!("{}not found", file.display()),
+                        e,
+                    ),
+                )
+            })?;
             self.pending.borrow_mut().opened = Some(BufWriter::with_capacity(128 * 1024, handle));
         }
         let stream = self.cache.get(file);

@@ -29,13 +29,15 @@
 //! creation order, so equal keys retain their original insertion order.
 #![allow(non_snake_case)]
 
-use super::{CloseableIterator, IteratorError, TempInputStream, TempStreamFactory};
+use super::{
+    CloseableIterator, IteratorError, TempInputStream, TempOutputStream, TempStreamFactory,
+};
 use std::{
     cmp::Ordering,
     collections::VecDeque,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
@@ -107,7 +109,13 @@ impl std::error::Error for SortingError {
 }
 
 /// RAII also removes incomplete runs on codec failure or an early return.
-pub(super) struct Spill(PathBuf);
+pub(super) struct Spill(PathBuf, SpillFormat);
+
+#[derive(Clone, Copy)]
+pub(super) enum SpillFormat {
+    Temporary,
+    PlainLongs,
+}
 
 impl Drop for Spill {
     fn drop(&mut self) {
@@ -116,7 +124,7 @@ impl Drop for Spill {
 }
 
 impl Spill {
-    fn create(directory: &Path) -> io::Result<(Self, File)> {
+    fn create(directory: &Path, format: SpillFormat) -> io::Result<(Self, File)> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
@@ -130,9 +138,17 @@ impl Spill {
             let id = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let path = directory.join(format!("sortingcollection.{pid}.{id}.tmp"));
             match options.open(&path) {
-                Ok(file) => return Ok((Self(path), file)),
+                Ok(file) => return Ok((Self(path, format), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        super::RuntimeIOException::withMessageAndCause(
+                            format!("{}: {error}", path.display()),
+                            error,
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -143,21 +159,28 @@ impl Spill {
         directories: &[PathBuf],
         records: &[T],
         codec: &mut C,
+        format: SpillFormat,
     ) -> io::Result<Self> {
         let mut result = Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "At least one temp directory must be provided.",
         ));
         for directory in directories {
-            result = Self::create(directory);
+            result = Self::create(directory, format);
             if result.is_ok() {
                 break;
             }
         }
         let (path, file) = result?;
-        let mut stream = TempStreamFactory
-            .tryWrapTempOutputStream(file, BUFFER_SIZE)
-            .map_err(io::Error::other)?;
+        // SortingLongCollection uses plain DataOutputStream even with Snappy enabled.
+        let mut stream = match format {
+            SpillFormat::Temporary => TempStreamFactory
+                .tryWrapTempOutputStream(file, BUFFER_SIZE)
+                .map_err(io::Error::other)?,
+            SpillFormat::PlainLongs => {
+                TempOutputStream::Plain(BufWriter::with_capacity(BUFFER_SIZE as usize, file))
+            }
+        };
         codec.setOutputStream(&mut stream)?;
         for record in records {
             codec.encode(record, &mut stream)?;
@@ -189,9 +212,15 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
         // Bound aggregate buffering even with many spill files.
         let capacity = ((64 * 1024 * 1024 / files.len().max(1)).min(BUFFER_SIZE as usize)) as i32;
         for (id, file) in files.iter().enumerate() {
-            let mut stream = TempStreamFactory
-                .tryWrapTempInputStream(File::open(&file.0)?, capacity)
-                .map_err(io::Error::other)?;
+            let input = File::open(&file.0)?;
+            let mut stream = match file.1 {
+                SpillFormat::Temporary => TempStreamFactory
+                    .tryWrapTempInputStream(input, capacity)
+                    .map_err(io::Error::other)?,
+                SpillFormat::PlainLongs => {
+                    TempInputStream::Plain(BufReader::with_capacity(capacity as usize, input))
+                }
+            };
             let mut codec = prototype.clone();
             codec.setInputStream(&mut stream)?;
             if let Some(head) = codec.decode(&mut stream)? {
@@ -414,6 +443,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             &self.directories,
             self.records.make_contiguous(),
             &mut self.codec,
+            SpillFormat::Temporary,
         )?;
         self.files.push(file);
         self.records.clear();

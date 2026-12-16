@@ -67,7 +67,11 @@ impl PairInfoMapError {
         match self {
             Self::IllegalArgument(s) | Self::IllegalState(s) | Self::Duplicate(s) => Some(s),
             Self::NoSuchElement | Self::UnsupportedOperation => None,
-            Self::Io(_) => Some("Error loading new map from disk."),
+            Self::Io(error) => error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<super::SAMException>())
+                .and_then(super::SAMException::getMessage)
+                .or(Some("Error loading new map from disk.")),
         }
     }
 }
@@ -173,7 +177,15 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         let streams = FileAppendStreamLRUCache::new(maxOpenFiles)
             .map_err(PairInfoMapError::IllegalArgument)?;
         Ok(Self {
-            dir: directory()?,
+            dir: directory().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    super::SAMException::withMessageAndCause(
+                        "Exception creating temporary directory.",
+                        error,
+                    ),
+                )
+            })?,
             streams,
             codec,
             active: None,
@@ -297,6 +309,13 @@ fn no_stream() -> PairInfoMapError {
 }
 impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
     fn drop(&mut self) {
+        // The map owns these temporary parts. Never flush pending data
+        // just to delete it, especially if the directory lost write access.
+        for index in self.counts.items.keys() {
+            if let Some(stream) = self.streams.remove(self.dir.join(format!("{index}.tmp"))) {
+                drop(stream.into_parts());
+            }
+        }
         let _ = self.streams.finalizeAll();
         let _ = fs::remove_dir_all(&self.dir);
     }
