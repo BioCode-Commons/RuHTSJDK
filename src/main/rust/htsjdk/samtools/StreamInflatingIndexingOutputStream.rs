@@ -85,8 +85,13 @@ impl<R: Read> Indexer<R> {
     }
 }
 
+fn aborted() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "BAM output aborted")
+}
+
 struct PipeInput {
-    incoming: Receiver<Vec<u8>>,
+    incoming: Receiver<Option<Vec<u8>>>,
+    cancelled: bool,
     current: Cursor<Vec<u8>>,
 }
 impl Read for PipeInput {
@@ -99,15 +104,21 @@ impl Read for PipeInput {
             if n != 0 {
                 return Ok(n);
             }
-            let Ok(next) = self.incoming.recv() else {
-                return Ok(0);
-            };
-            self.current = Cursor::new(next);
+            match self.incoming.recv() {
+                Ok(Some(next)) => self.current = Cursor::new(next),
+                Err(_) => return Ok(0),
+                // A failed copy can end exactly on a BGZF boundary. Do
+                // not let the indexer mistake that prefix for a full BAM.
+                Ok(None) => {
+                    self.cancelled = true;
+                    return Err(aborted());
+                }
+            }
         }
     }
 }
 struct PipeOutput {
-    sender: SyncSender<Vec<u8>>,
+    sender: SyncSender<Option<Vec<u8>>>,
     started: bool,
 }
 impl Write for PipeOutput {
@@ -115,7 +126,7 @@ impl Write for PipeOutput {
         let n = data.len().min(BUFFER);
         if n != 0 {
             self.sender
-                .send(data[..n].to_vec())
+                .send(Some(data[..n].to_vec()))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pipe closed"))?;
             self.started = true;
         }
@@ -135,14 +146,24 @@ pub struct StreamInflatingIndexingOutputStream<W: Write> {
 impl<W: Write> StreamInflatingIndexingOutputStream<W> {
     pub fn new(output: W, indexPath: impl AsRef<Path>) -> io::Result<Self> {
         let (sender, incoming) = sync_channel(1);
-        let input = PipeInput {
+        let mut input = PipeInput {
+            cancelled: false,
             incoming,
             current: Cursor::new(Vec::new()),
         };
-        let indexer = Indexer::new(indexPath, input);
+        let path = indexPath.as_ref().to_owned();
         let worker = thread::Builder::new()
             .name("BamIndexingThread".into())
-            .spawn(move || indexer.build())?;
+            .spawn(move || {
+                let result = Indexer::new(path, &mut input).build();
+                // Only translate an error caused by reading the cancellation.
+                // Preserve any earlier failure, including a failed BAI open.
+                if input.cancelled {
+                    Err(aborted())
+                } else {
+                    result
+                }
+            })?;
         Ok(Self {
             output: Some(output),
             pipe: Some(BufWriter::with_capacity(
@@ -189,11 +210,26 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
             .output
             .take()
             .map_or(Ok(()), |mut output| output.flush());
-        let result = self.finish_index();
-        primary?;
-        match result? {
+        if let Err(error) = primary {
+            self.cancel_index();
+            return Err(error);
+        }
+        match self.finish_index()? {
             Some(error) => Err(io::Error::other(error)),
             None => Ok(()),
+        }
+    }
+
+    fn cancel_index(&mut self) -> io::Error {
+        if let Some(pipe) = self.pipe.take() {
+            // Discard the buffered tail without flushing it on drop.
+            let (out, _) = pipe.into_parts();
+            let _ = out.sender.send(None);
+        }
+        match self.finish_index() {
+            Ok(Some(error)) => io::Error::other(error),
+            Err(error) => error,
+            Ok(None) => aborted(),
         }
     }
 
@@ -231,16 +267,7 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
         let result = copied.and_then(|()| close(writer.output.take().expect("open output")));
         if let Err(error) = result {
             if abort {
-                // Discard an unsubmitted tail. Dropping a BufWriter would
-                // otherwise start indexing after the primary failed.
-                if let Some(pipe) = writer.pipe.take() {
-                    drop(pipe.into_parts());
-                }
-                let _ = writer.finish_index();
-                report(
-                    path,
-                    io::Error::new(io::ErrorKind::BrokenPipe, "BAM output aborted"),
-                );
+                report(path, writer.cancel_index());
             } else {
                 // An active indexer can finish a fully copied BAM even
                 // when creating the digest subsequently failed.
@@ -287,6 +314,84 @@ impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
 }
 impl<W: Write> Drop for StreamInflatingIndexingOutputStream<W> {
     fn drop(&mut self) {
-        let _ = self.close();
+        if self.block_copy && self.worker.is_some() {
+            // A caller-provided iterator or sink unwound during the copy.
+            self.cancel_index();
+        } else {
+            let _ = self.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::{BAMFileWriter, SAMFileHeader, SortOrder};
+    use std::fs;
+
+    fn header() -> Vec<u8> {
+        let mut h = SAMFileHeader::new();
+        h.setSortOrder(SortOrder::coordinate);
+        let mut bytes = Vec::new();
+        BAMFileWriter::writeHeader(&mut bytes, &h).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn primary_failure_preserves_an_index_open_error() {
+        let mut data = header();
+        data.resize(BUFFER, 0);
+        let mut reported = None;
+        let err = StreamInflatingIndexingOutputStream::copy(
+            io::sink(),
+            &std::env::temp_dir(),
+            |out| {
+                out.write_all(&data)?;
+                Err(io::Error::other("copy failed"))
+            },
+            |_| panic!("incomplete copy"),
+            |_, error| reported = Some(error),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "copy failed");
+        let error = reported.unwrap();
+        assert!(error.get_ref().unwrap().is::<SAMException>());
+        assert!(error
+            .to_string()
+            .starts_with("Exception opening output file"));
+    }
+
+    #[test]
+    fn failed_flush_does_not_release_the_index_tail() {
+        struct Fail;
+        impl Write for Fail {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush failed"))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("bam-flush-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let index = dir.join("old.bai");
+        fs::write(&index, b"old").unwrap();
+        let mut out = StreamInflatingIndexingOutputStream::new(Fail, &index).unwrap();
+        out.write(&header()).unwrap();
+        assert_eq!(out.close().unwrap_err().to_string(), "flush failed");
+        out.close().unwrap();
+        drop(out);
+        assert_eq!(fs::read(&index).unwrap(), b"old");
+        fs::remove_file(&index).unwrap();
+
+        // If a complete BGZF member has already reached the worker,
+        // cancellation must not finalize a valid-looking header-only BAI.
+        let mut out = StreamInflatingIndexingOutputStream::new(Fail, &index).unwrap();
+        out.write(&header()).unwrap();
+        out.pipe.as_mut().unwrap().flush().unwrap();
+        assert_eq!(out.close().unwrap_err().to_string(), "flush failed");
+        assert!(fs::metadata(&index).unwrap().len() <= 8);
+        fs::remove_file(index).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

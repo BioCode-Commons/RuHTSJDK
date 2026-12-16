@@ -34,7 +34,12 @@ fn sam(message: String) -> io::Error {
 }
 
 fn diagnostic(path: &Path, error: io::Error) {
-    eprintln!("BamIndexingThread ({}): {error}", path.display());
+    // A closed diagnostic stream must not turn a sidecar failure into a panic.
+    let _ = writeln!(
+        io::stderr(),
+        "BamIndexingThread ({}): {error}",
+        path.display()
+    );
 }
 
 impl BamFileIoUtils {
@@ -62,6 +67,8 @@ impl BamFileIoUtils {
     }
     /// Like reheaderBamFileWithOptions, with a handler for index open
     /// failures or cancellation (BrokenPipe) instead of the default stderr.
+    /// If both outputs fail, the handler receives the worker failure and
+    /// the caller receives the primary error.
     pub fn reheaderBamFileReporting(
         header: &SAMFileHeader,
         input: impl AsRef<Path>,
