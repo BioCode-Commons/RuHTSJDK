@@ -309,14 +309,8 @@ fn no_stream() -> PairInfoMapError {
 }
 impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
     fn drop(&mut self) {
-        // The map owns these temporary parts. Never flush pending data
-        // just to delete it, especially if the directory lost write access.
-        for index in self.counts.items.keys() {
-            if let Some(stream) = self.streams.remove(self.dir.join(format!("{index}.tmp"))) {
-                drop(stream.into_parts());
-            }
-        }
-        let _ = self.streams.finalizeAll();
+        // A codec can fail before the new part gets its first count.
+        self.streams.discard_all();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -381,5 +375,31 @@ impl<K: Eq + Hash + Clone + TupleElement + fmt::Display, V: Clone, C: PairInfoCo
         } else {
             Some(self.nextEntry())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Partial;
+    impl PairInfoCodec<i32, u8> for Partial {
+        fn encode(&mut self, out: &mut dyn Write, _: &i32, value: &u8) -> io::Result<()> {
+            out.write_all(&[*value])?;
+            Err(io::Error::other("incomplete record"))
+        }
+
+        fn decode(&mut self, _: &mut dyn Read) -> io::Result<(i32, u8)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn drop_discards_an_uncounted_first_record() {
+        let mut map = CoordinateSortedPairInfoMap::new(2, Partial).unwrap();
+        assert!(map.put(3, 1, 42).is_err());
+        let part = File::open(map.file(3)).unwrap();
+        drop(map);
+        assert_eq!(part.metadata().unwrap().len(), 0);
     }
 }
