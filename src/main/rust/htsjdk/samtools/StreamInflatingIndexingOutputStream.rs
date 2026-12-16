@@ -3,7 +3,8 @@
 //! already indexed. Call close to join the worker and observe its errors.
 #![allow(non_snake_case)]
 use super::{
-    util::BlockGunzipper, BAMFileReader, BAMIndexer, DefaultSAMRecordFactory, SAMRecord,
+    util::{BlockCompressedStreamConstants, BlockGunzipper, RuntimeIOException},
+    BAMFileReader, BAMIndexer, DefaultSAMRecordFactory, SAMException, SAMRecord,
     ValidationStringency,
 };
 use std::{
@@ -16,7 +17,9 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-const BUFFER: usize = 64 * 1024;
+// SamStreams.isBAMFile reads this much before the Java worker can
+// start indexing, or needs end-of-stream to recognize a shorter BAM.
+const BUFFER: usize = BlockCompressedStreamConstants::MAX_COMPRESSED_BLOCK_SIZE;
 
 /// The worker accepts a stream of complete BAM bytes, including the header.
 pub struct Indexer<R: Read> {
@@ -31,6 +34,14 @@ impl<R: Read> Indexer<R> {
         }
     }
     pub fn run(self) -> io::Result<()> {
+        match self.build()? {
+            Some(error) => Err(io::Error::other(error)),
+            None => Ok(()),
+        }
+    }
+    // Separate the file-open failure from invalid sort order, decoding,
+    // processing and finish errors. Only block copy can tolerate the former.
+    fn build(self) -> io::Result<Option<SAMException>> {
         let mut reader = BAMFileReader::fromInputStream(
             self.stream,
             None,
@@ -45,7 +56,18 @@ impl<R: Read> Indexer<R> {
         let header = reader
             .getFileHeader()
             .ok_or_else(|| io::Error::other("Missing BAM header"))?;
-        let mut index = BAMIndexer::fromFile(self.index, header).map_err(io::Error::other)?;
+        let mut index = match BAMIndexer::fromFile(self.index, header) {
+            Ok(index) => index,
+            Err(e)
+                if e.getCause()
+                    .and_then(|cause| cause.downcast_ref::<io::Error>())
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|cause| cause.is::<RuntimeIOException>()) =>
+            {
+                return Ok(Some(e))
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        };
         for row in reader.getIterator().map_err(io::Error::other)? {
             let mut row = row.map_err(io::Error::other)?;
             if !row.getReadUnmappedFlag()
@@ -58,7 +80,8 @@ impl<R: Read> Indexer<R> {
                 .map_err(io::Error::other)?;
         }
         index.finish().map_err(io::Error::other)?;
-        reader.close().map_err(io::Error::other)
+        reader.close().map_err(io::Error::other)?;
+        Ok(None)
     }
 }
 
@@ -83,14 +106,18 @@ impl Read for PipeInput {
         }
     }
 }
-struct PipeOutput(SyncSender<Vec<u8>>);
+struct PipeOutput {
+    sender: SyncSender<Vec<u8>>,
+    started: bool,
+}
 impl Write for PipeOutput {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = data.len().min(BUFFER);
         if n != 0 {
-            self.0
+            self.sender
                 .send(data[..n].to_vec())
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pipe closed"))?;
+            self.started = true;
         }
         Ok(n)
     }
@@ -102,7 +129,8 @@ impl Write for PipeOutput {
 pub struct StreamInflatingIndexingOutputStream<W: Write> {
     output: Option<W>,
     pipe: Option<BufWriter<PipeOutput>>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    worker: Option<JoinHandle<io::Result<Option<SAMException>>>>,
+    block_copy: bool,
 }
 impl<W: Write> StreamInflatingIndexingOutputStream<W> {
     pub fn new(output: W, indexPath: impl AsRef<Path>) -> io::Result<Self> {
@@ -114,11 +142,18 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
         let indexer = Indexer::new(indexPath, input);
         let worker = thread::Builder::new()
             .name("BamIndexingThread".into())
-            .spawn(move || indexer.run())?;
+            .spawn(move || indexer.build())?;
         Ok(Self {
             output: Some(output),
-            pipe: Some(BufWriter::with_capacity(BUFFER, PipeOutput(sender))),
+            pipe: Some(BufWriter::with_capacity(
+                BUFFER,
+                PipeOutput {
+                    sender,
+                    started: false,
+                },
+            )),
             worker: Some(worker),
+            block_copy: false,
         })
     }
     pub fn writeByte(&mut self, b: i32) -> io::Result<()> {
@@ -138,8 +173,12 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
         if let Some(output) = &mut self.output {
             output.flush()?;
         }
-        if let Some(pipe) = &mut self.pipe {
-            pipe.flush()?;
+        // Recompressing a header flushes the primary stream. Retain the
+        // bounded index tail until the primary (including its MD5) closes.
+        if !self.block_copy {
+            if let Some(pipe) = &mut self.pipe {
+                pipe.flush()?;
+            }
         }
         Ok(())
     }
@@ -150,14 +189,76 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
             .output
             .take()
             .map_or(Ok(()), |mut output| output.flush());
-        let transfer = self.pipe.take().map_or(Ok(()), |mut pipe| pipe.flush());
-        let status = match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| io::Error::other("BAM indexing thread panicked"))?,
+        let result = self.finish_index();
+        primary?;
+        match result? {
+            Some(error) => Err(io::Error::other(error)),
             None => Ok(()),
-        };
-        primary.and(status).and(transfer)
+        }
+    }
+
+    fn finish_index(&mut self) -> io::Result<Option<SAMException>> {
+        let transfer = self.pipe.take().map_or(Ok(()), |mut pipe| pipe.flush());
+        if let Some(worker) = self.worker.take() {
+            if let Some(error) = worker
+                .join()
+                .map_err(|_| io::Error::other("BAM indexing thread panicked"))??
+            {
+                return Ok(Some(error));
+            }
+        }
+        transfer?;
+        Ok(None)
+    }
+
+    /// Returns true only if the index was written. Report on the calling
+    /// thread so a caller can retain the failure without intercepting stderr.
+    pub(super) fn copy(
+        output: W,
+        path: &Path,
+        action: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+        close: impl FnOnce(W) -> io::Result<()>,
+        report: impl FnOnce(&Path, io::Error),
+    ) -> io::Result<bool> {
+        let mut writer = Self::new(output, path)?;
+        writer.block_copy = true;
+        let copied = action(&mut writer);
+        let started = writer
+            .pipe
+            .as_ref()
+            .is_none_or(|p| p.get_ref().started || p.buffer().len() == BUFFER);
+        let abort = copied.is_err() || !started;
+        let result = copied.and_then(|()| close(writer.output.take().expect("open output")));
+        if let Err(error) = result {
+            if abort {
+                // Discard an unsubmitted tail. Dropping a BufWriter would
+                // otherwise start indexing after the primary failed.
+                if let Some(pipe) = writer.pipe.take() {
+                    drop(pipe.into_parts());
+                }
+                let _ = writer.finish_index();
+                report(
+                    path,
+                    io::Error::new(io::ErrorKind::BrokenPipe, "BAM output aborted"),
+                );
+            } else {
+                // An active indexer can finish a fully copied BAM even
+                // when creating the digest subsequently failed.
+                match writer.finish_index() {
+                    Ok(Some(e)) => report(path, io::Error::other(e)),
+                    Err(e) => report(path, e),
+                    Ok(None) => {}
+                }
+            }
+            return Err(error);
+        }
+        match writer.finish_index()? {
+            Some(error) => {
+                report(path, io::Error::other(error));
+                Ok(false)
+            }
+            None => Ok(true),
+        }
     }
 }
 impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
@@ -168,7 +269,16 @@ impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
         let accepted = data
             .get(..count)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid write count"))?;
-        self.pipe.as_mut().ok_or_else(closed)?.write_all(accepted)?;
+        if let Some(pipe) = &mut self.pipe {
+            if let Err(error) = pipe.write_all(accepted) {
+                if !self.block_copy || error.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(error);
+                }
+                // Never retry bytes already accepted by the primary.
+                // Joining the worker will give the actual reason.
+                self.pipe = None;
+            }
+        }
         Ok(count)
     }
     fn flush(&mut self) -> io::Result<()> {
