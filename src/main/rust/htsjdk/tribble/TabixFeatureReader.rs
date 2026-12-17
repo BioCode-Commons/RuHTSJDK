@@ -84,7 +84,7 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
         path: &str,
     ) -> io::Result<PositionalBufferedStream<BlockCompressedInputStream<'static>>> {
         Ok(PositionalBufferedStream::new(
-            BlockCompressedInputStream::fromFile(local_path(path)?)?,
+            BlockCompressedInputStream::fromFile(local_path(path)?)?.withTextReads(),
         ))
     }
 

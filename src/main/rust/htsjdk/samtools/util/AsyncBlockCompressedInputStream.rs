@@ -31,7 +31,9 @@
 #![allow(non_snake_case)]
 
 use super::{
-    buffered_line_reader::decode_utf8, zip::InflaterFactory,
+    block_compressed_input_stream::{text_available, BlockKind},
+    buffered_line_reader::decode_utf8,
+    zip::InflaterFactory,
     BlockCompressedFilePointerUtil as Pointer, BlockCompressedInputStream as Bgzf,
     BlockCompressedStreamConstants as Constants, BlockGunzipper, FileTermination, GZIIndex,
     LocationAware,
@@ -61,6 +63,7 @@ struct FileInfo {
     length: Option<i64>,
 }
 struct Block {
+    kind: BlockKind,
     start: i64,
     next: i64,
     data: Vec<u8>,
@@ -96,6 +99,7 @@ impl Block {
         Self {
             start,
             next: input.getFilePointer(),
+            kind: input.blockKind(),
             data,
             exception,
         }
@@ -232,6 +236,14 @@ impl State {
             .as_ref()
             .is_some_and(|b| b.data.len() == self.offset)
     }
+    fn forget_kind(&mut self) {
+        if let Some(block) = &mut self.current {
+            block.kind = BlockKind::Eof;
+        }
+    }
+    fn block_kind(&self) -> BlockKind {
+        self.current.as_ref().map_or(BlockKind::Eof, |b| b.kind)
+    }
     fn remaining(&self) -> &[u8] {
         self.current
             .as_ref()
@@ -296,8 +308,11 @@ impl State {
     }
 }
 
+/// Native [`Read`] returns zero at an empty BGZF member by default.
+/// For concatenated text, see [`Self::withTextReads`].
 pub struct AsyncBlockCompressedInputStream {
     state: RefCell<State>,
+    text_reads: bool,
 }
 impl AsyncBlockCompressedInputStream {
     pub const INCORRECT_HEADER_SIZE_MSG: &'static str = Bgzf::INCORRECT_HEADER_SIZE_MSG;
@@ -309,6 +324,7 @@ impl AsyncBlockCompressedInputStream {
 
     fn lazy(open: Open, file: Option<FileInfo>, depth: usize) -> Self {
         Self {
+            text_reads: false,
             state: RefCell::new(State {
                 open: Some(open),
                 worker: None,
@@ -321,6 +337,26 @@ impl AsyncBlockCompressedInputStream {
             }),
         }
     }
+
+    /// Enable sequential text reading through [`Read`]. Use this when empty
+    /// BGZF members can separate parts of one text stream, before wrapping
+    /// the stream in a buffer or passing it to a generic reader.
+    ///
+    /// By default an empty member returns `Ok(0)`, which consumers such as
+    /// [`Read::read_to_end`] treat as EOF. Text reads skip any number of
+    /// empty members, even where a buffered HTSJDK reader can stop (for
+    /// example, three in a row). A partial header of 1–17 bytes ends text
+    /// only immediately after an empty member. Other errors propagate.
+    ///
+    /// Each read still returns data from at most one member. The Java-style
+    /// methods keep their block boundaries in either mode. Leave the default
+    /// in place for binary formats and indexed access.
+    #[must_use]
+    pub fn withTextReads(mut self) -> Self {
+        self.text_reads = true;
+        self
+    }
+
     pub fn new(input: impl Read + Send + 'static) -> Self {
         Self::withInflaterFactory(input, BlockGunzipper::getDefaultInflaterFactory())
     }
@@ -411,9 +447,14 @@ impl AsyncBlockCompressedInputStream {
         self.getFilePointer()
     }
     pub fn seek(&mut self, position: i64) -> io::Result<()> {
-        self.state.get_mut().seek(position)
+        let state = self.state.get_mut();
+        let result = state.seek(position);
+        // The foreground block can survive a failed worker seek.
+        state.forget_kind();
+        result
     }
     pub fn seekWithIndex(&mut self, index: &GZIIndex, offset: i64) -> io::Result<()> {
+        self.state.get_mut().forget_kind();
         let point = index
             .getVirtualOffsetForSeek(offset)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
@@ -543,7 +584,15 @@ impl Read for AsyncBlockCompressedInputStream {
             return Ok(0);
         }
         let state = self.state.get_mut();
-        let n = state.available()?.min(data.len());
+        let available = if self.text_reads {
+            text_available(state.block_kind(), || {
+                let n = state.available();
+                (n, state.block_kind())
+            })?
+        } else {
+            state.available()?
+        };
+        let n = available.min(data.len());
         data[..n].copy_from_slice(&state.remaining()[..n]);
         state.offset += n;
         Ok(n)

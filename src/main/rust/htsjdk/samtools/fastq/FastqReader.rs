@@ -94,7 +94,8 @@ impl<'a> FastqReader<BufReader<BlockCompressedInputStream<'a>>> {
         input: BlockCompressedInputStream<'a>,
         skipBlankLines: bool,
     ) -> io::Result<Self> {
-        let mut reader = Self::withReader(file, BufReader::new(input), skipBlankLines)?;
+        let mut reader =
+            Self::withReader(file, BufReader::new(input.withTextReads()), skipBlankLines)?;
         reader.close_action = Some(|buffer| buffer.get_mut().close());
         Ok(reader)
     }
