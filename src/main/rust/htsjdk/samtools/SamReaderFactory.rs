@@ -590,6 +590,11 @@ impl SamReaderFactory {
         };
         Ok(Reader::Bam(Box::new(reader)))
     }
+    /// BGZF that the ordinary BAM check misses goes straight to the SAM
+    /// parser. In particular, two or more leading empty members can hide
+    /// BAM magic. Both f3a1522 and HTSJDK 5.0.0 returned zero records
+    /// without an error in that case. Reading through the empty members
+    /// now exposes the binary input as a SAM parse error.
     fn text<'a>(&self, input: impl Read + 'a) -> Result<Reader<'a>> {
         Ok(Reader::Text(Box::new(SAMTextReader::new(
             input,
@@ -660,10 +665,23 @@ impl SamReaderFactory {
             };
             return Ok(Reader::Cram(Box::new(reader)));
         }
+        let prefix_len = prefix.len();
         let input = Cursor::new(prefix).chain(data);
         match format {
             Format::Bam | Format::Cram => unreachable!(),
-            Format::Bgzf => self.text(BlockCompressedInputStream::new(input)),
+            Format::Bgzf => {
+                // From here on a complete BGZF header has been recognized.
+                // A short detection window already reached physical EOF. In
+                // either case, retire the source at its first EOF so SAM's
+                // lookahead after a partial last line cannot resume it.
+                let limit = if prefix_len < Bgzf::MAX_COMPRESSED_BLOCK_SIZE {
+                    prefix_len as u64
+                } else {
+                    u64::MAX
+                };
+                let input = input.take(limit).chain(io::empty());
+                self.text(BlockCompressedInputStream::new(input).withTextReads())
+            }
             Format::Gzip => self.text(MultiGzDecoder::new(input)),
             Format::Text => {
                 if index.is_some() {

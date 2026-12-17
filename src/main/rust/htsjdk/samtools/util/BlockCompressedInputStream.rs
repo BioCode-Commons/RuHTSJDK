@@ -153,7 +153,34 @@ impl Source<'_> {
     }
 }
 
+/// The async worker can read ahead even past physical EOF. Tag each
+/// queued result so the foreground stops at that EOF without waiting for
+/// another result. Only the decoder can identify a partial header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockKind {
+    Member,
+    Empty,
+    Eof,
+    ShortHeader,
+}
+
+/// Return bytes from at most one data block. Empty members may separate
+/// concatenated text files. A partial header is ignored only after one.
+pub(super) fn text_available(
+    mut previous: BlockKind,
+    mut next: impl FnMut() -> (io::Result<usize>, BlockKind),
+) -> io::Result<usize> {
+    loop {
+        match next() {
+            (Ok(0), BlockKind::Empty) => previous = BlockKind::Empty,
+            (Err(_), BlockKind::ShortHeader) if previous == BlockKind::Empty => return Ok(0),
+            (result, _) => return result,
+        }
+    }
+}
+
 struct State<'a> {
+    kind: BlockKind,
     source: Source<'a>,
     gunzipper: BlockGunzipper,
     compressed: Vec<u8>,
@@ -194,6 +221,7 @@ impl State<'_> {
     }
 
     fn process_next_block(&mut self) -> io::Result<DecompressedBlock> {
+        self.kind = BlockKind::Member;
         let address = self.stream_offset;
         self.compressed.resize(C::MAX_COMPRESSED_BLOCK_SIZE, 0);
         let header = match self
@@ -205,9 +233,11 @@ impl State<'_> {
         };
         self.stream_offset += header as i64;
         if header == 0 {
+            self.kind = BlockKind::Eof;
             return Ok(DecompressedBlock::new(address, Vec::new(), 0));
         }
         if header != C::BLOCK_HEADER_LENGTH {
+            self.kind = BlockKind::ShortHeader;
             return Ok(DecompressedBlock::withException(
                 address,
                 header as i32,
@@ -288,6 +318,9 @@ impl State<'_> {
         }
         self.gunzipper
             .unzipBlock(&mut bytes, &self.compressed, length)?;
+        if bytes.is_empty() {
+            self.kind = BlockKind::Empty;
+        }
         Ok(DecompressedBlock::new(address, bytes, length as i32))
     }
 
@@ -306,12 +339,15 @@ fn block_length(bytes: &[u8]) -> usize {
 }
 
 /// A forward-only reader when constructed from an ordinary byte stream.
+/// Native [`Read`] returns zero at an empty BGZF member by default.
+/// For concatenated text, see [`Self::withTextReads`].
 /// Use open, fromFile or fromSeekable to enable virtual seeks. A custom
 /// SeekableStream may supply random access to a remote resource.
 pub struct BlockCompressedInputStream<'a> {
     // CramInput::available_bytes takes a shared reference. Checking BGZF
     // availability can itself require a blocking read and decompression.
     state: RefCell<State<'a>>,
+    text_reads: bool,
 }
 
 impl<'a> BlockCompressedInputStream<'a> {
@@ -325,7 +361,9 @@ impl<'a> BlockCompressedInputStream<'a> {
 
     fn from_source(source: Source<'a>, factory: InflaterFactory) -> Self {
         Self {
+            text_reads: false,
             state: RefCell::new(State {
+                kind: BlockKind::Eof,
                 source,
                 gunzipper: BlockGunzipper::withInflaterFactory(factory),
                 compressed: Vec::new(),
@@ -334,6 +372,29 @@ impl<'a> BlockCompressedInputStream<'a> {
                 offset: 0,
             }),
         }
+    }
+
+    /// Enable sequential text reading through [`Read`]. Use this when empty
+    /// BGZF members can separate parts of one text stream, before wrapping
+    /// the stream in a buffer or passing it to a generic reader.
+    ///
+    /// By default an empty member returns `Ok(0)`, which consumers such as
+    /// [`Read::read_to_end`] treat as EOF. Text reads skip any number of
+    /// empty members, even where a buffered HTSJDK reader can stop (for
+    /// example, three in a row). A partial header of 1–17 bytes ends text
+    /// only immediately after an empty member. Other errors propagate.
+    ///
+    /// Each read still returns data from at most one member. The Java-style
+    /// methods keep their block boundaries in either mode. Leave the default
+    /// in place for binary formats and indexed access.
+    #[must_use]
+    pub fn withTextReads(mut self) -> Self {
+        self.text_reads = true;
+        self
+    }
+
+    pub(super) fn blockKind(&self) -> BlockKind {
+        self.state.borrow().kind
     }
 
     pub fn new(reader: impl Read + 'a) -> Self {
@@ -447,6 +508,7 @@ impl<'a> BlockCompressedInputStream<'a> {
 
     pub fn close(&mut self) -> io::Result<()> {
         let state = self.state.get_mut();
+        state.kind = BlockKind::Eof;
         match &mut state.source {
             Source::File(file) => file.close()?,
             Source::Stream(stream) => stream.close_input()?,
@@ -531,6 +593,13 @@ impl<'a> BlockCompressedInputStream<'a> {
 
     /// Seek by a compressed block address in bits 16..63 and an offset in bits 0..15.
     pub fn seek(&mut self, position: i64) -> io::Result<()> {
+        let result = self.seek_inner(position);
+        // A seek can load a member even when the requested offset is invalid.
+        self.state.get_mut().kind = BlockKind::Eof;
+        result
+    }
+
+    fn seek_inner(&mut self, position: i64) -> io::Result<()> {
         let state = self.state.get_mut();
         let file = match &mut state.source {
             Source::Closed => return Err(io::Error::other(Self::CANNOT_SEEK_CLOSED_STREAM_MSG)),
@@ -566,6 +635,7 @@ impl<'a> BlockCompressedInputStream<'a> {
 
     /// Convenience overload for an uncompressed byte offset in a .gzi index.
     pub fn seekWithIndex(&mut self, index: &GZIIndex, uncompressed_offset: i64) -> io::Result<()> {
+        self.state.get_mut().kind = BlockKind::Eof;
         let virtual_offset = index
             .getVirtualOffsetForSeek(uncompressed_offset)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
@@ -722,7 +792,15 @@ impl Read for BlockCompressedInputStream<'_> {
             return Ok(0);
         }
         let state = self.state.get_mut();
-        let n = state.available()?.min(dst.len());
+        let available = if self.text_reads {
+            text_available(state.kind, || {
+                let n = state.available();
+                (n, state.kind)
+            })?
+        } else {
+            state.available()?
+        };
+        let n = available.min(dst.len());
         dst[..n].copy_from_slice(&state.remaining()[..n]);
         state.offset += n;
         Ok(n)
