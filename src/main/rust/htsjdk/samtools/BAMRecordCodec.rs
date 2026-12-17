@@ -29,7 +29,10 @@
 
 use super::{
     cram::io::CramInput,
-    util::{BinaryCodec, BlockCompressedInputStream, RuntimeEOFException, SortingCollectionCodec},
+    util::{
+        AsyncBlockCompressedInputStream, BinaryCodec, BlockCompressedInputStream,
+        RuntimeEOFException, SortingCollectionCodec,
+    },
     BAMFileConstants, BAMRecord, BAMRecordError, BinaryCigarCodec, BinaryTagCodec, Cigar,
     CigarElement, CigarOperator, DefaultSAMRecordFactory, GenomicIndexUtil, SAMFileHeader,
     SAMRecord, SAMRecordError, SAMRecordFactory, SAMTag, SAMTagValue, ValidationStringency,
@@ -40,6 +43,16 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, BAMRecordError>;
+
+const FIXED: usize = BAMFileConstants::FIXED_BLOCK_SIZE as usize;
+type Frame<'a> = (&'a [u8; FIXED], &'a [u8]);
+
+fn frame(bytes: &[u8]) -> Option<(usize, Frame<'_>)> {
+    let (prefix, body) = bytes.split_first_chunk::<4>()?;
+    let length = usize::try_from(i32::from_le_bytes(*prefix)).ok()?;
+    let fields = body.get(..length)?.split_first_chunk::<FIXED>()?;
+    Some((4 + length, fields))
+}
 
 pub struct BAMRecordCodec<'stream> {
     header: Option<Arc<SAMFileHeader>>,
@@ -127,16 +140,25 @@ impl<'stream> BAMRecordCodec<'stream> {
         stream: &mut BlockCompressedInputStream<'_>,
         filename: Option<&str>,
     ) -> Result<Option<BAMRecord>> {
-        const FIXED: usize = BAMFileConstants::FIXED_BLOCK_SIZE as usize;
-        let frame = stream.takeBuffered(|bytes| {
-            let (prefix, body) = bytes.split_first_chunk::<4>()?;
-            let length = usize::try_from(i32::from_le_bytes(*prefix)).ok()?;
-            let fields = body.get(..length)?.split_first_chunk::<FIXED>()?;
-            Some((4 + length, fields))
-        });
-        let Some((fixed, variable)) = frame else {
-            return self.decodeFromCramInput(stream, filename);
-        };
+        match stream.takeBuffered(frame) {
+            Some(fields) => self.decodeFrame(fields),
+            None => self.decodeFromCramInput(stream, filename),
+        }
+    }
+    /// Inspect only the foreground member. A miss leaves both the cursor
+    /// and the worker queue alone until the ordinary field reads need data.
+    pub(super) fn decodeFromAsyncBGZF(
+        &self,
+        stream: &mut AsyncBlockCompressedInputStream,
+        filename: Option<&str>,
+    ) -> Result<Option<BAMRecord>> {
+        match stream.takeBuffered(frame) {
+            Some(fields) => self.decodeFrame(fields),
+            None => self.decodeFromCramInput(stream, filename),
+        }
+    }
+
+    fn decodeFrame(&self, (fixed, variable): Frame<'_>) -> Result<Option<BAMRecord>> {
         // The stream now points past the variable block, including when
         // the factory rejects a reference index or returns another error.
         let int =
@@ -516,5 +538,75 @@ impl SortingCollectionCodec<SAMRecord> for BAMRecordCodec<'_> {
         self.decodeFrom(stream)
             .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
             .map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::htsjdk::samtools::util::BlockCompressedOutputStream;
+
+    #[test]
+    fn prefix_and_fixed_fields_must_be_complete() {
+        let mut bytes = [0; 4 + FIXED + 1];
+        for length in [-1, 0, 1, 31, 32, 33] {
+            bytes[..4].copy_from_slice(&i32::to_le_bytes(length));
+            for end in 0..=bytes.len() {
+                let parsed = frame(&bytes[..end]).map(|(used, (_, rest))| (used, rest.len()));
+                let expected = match (length, end) {
+                    (32, 36..) => Some((36, 0)),
+                    (33, 37..) => Some((37, 1)),
+                    _ => None,
+                };
+                assert_eq!(parsed, expected, "length {length}, buffered {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_and_factory_errors_consume_the_same_bytes_as_field_reads() {
+        let codec = BAMRecordCodec::new(Arc::new(SAMFileHeader::new()));
+        let read = |raw: &[u8], buffered| {
+            let mut data = Vec::new();
+            {
+                let mut writer = BlockCompressedOutputStream::new(&mut data, None).unwrap();
+                writer.write_all(raw).unwrap();
+                writer.close().unwrap();
+            }
+            let mut input = AsyncBlockCompressedInputStream::new(io::Cursor::new(data));
+            assert_eq!(input.available().unwrap() as usize, raw.len());
+            let result = if buffered {
+                codec.decodeFromAsyncBGZF(&mut input, Some("test.bam"))
+            } else {
+                codec.decodeFromCramInput(&mut input, Some("test.bam"))
+            };
+            (
+                result.map(|r| r.is_some()).map_err(|e| e.to_string()),
+                input.getFilePointer(),
+            )
+        };
+        let mut raw = [0; 4 + FIXED + 1];
+        raw[..4].copy_from_slice(&33_i32.to_le_bytes());
+        // Neither reference is in the empty dictionary. The variable byte
+        // must already be consumed when the first index fails.
+        raw[4..8].copy_from_slice(&3_i32.to_le_bytes());
+        raw[24..28].copy_from_slice(&4_i32.to_le_bytes());
+        for end in [0, 1, 3, 4, 5, 35, 36, 37] {
+            let slow = read(&raw[..end], false);
+            assert_eq!(read(&raw[..end], true), slow);
+            if end < 4 {
+                assert_eq!(slow.0, Ok(false));
+            } else if end == raw.len() {
+                assert!(slow.0.unwrap_err().contains("'3'"));
+                assert_ne!(slow.1, 0);
+            } else {
+                assert!(slow.0.is_err());
+            }
+        }
+        for length in [-1, 0, 1, 31] {
+            raw[..4].copy_from_slice(&i32::to_le_bytes(length));
+            assert_eq!(read(&raw, true), read(&raw, false));
+            assert_eq!(read(&raw, true).1, 4);
+        }
     }
 }

@@ -434,6 +434,28 @@ impl AsyncBlockCompressedInputStream {
     pub fn setCheckCrcs(&mut self, check: bool) {
         self.state.get_mut().check.store(check, Ordering::Release);
     }
+    /// Consume a complete prefix of the current decoded block. A miss leaves
+    /// the cursor untouched and never loads the next member. Commit before
+    /// returning a view so a consumer error cannot rewind the stream.
+    pub(in crate::htsjdk::samtools) fn takeBuffered<'b, T>(
+        &'b mut self,
+        select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
+    ) -> Option<T> {
+        let state = self.state.get_mut();
+        let block = state.current.as_ref()?;
+        // Leave oversized, nonstandard members to the ordinary Read path.
+        if block.data.len() > 1 << 16 {
+            return None;
+        }
+        let remaining = block.data.get(state.offset..)?;
+        let (length, value) = select(remaining)?;
+        if length > remaining.len() {
+            return None;
+        }
+        state.offset += length;
+        Some(value)
+    }
+
     pub fn available(&self) -> io::Result<i32> {
         Ok(self.state.borrow_mut().available()? as i32)
     }
@@ -596,5 +618,44 @@ impl Read for AsyncBlockCompressedInputStream {
         data[..n].copy_from_slice(&state.remaining()[..n]);
         state.offset += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod buffered_tests {
+    use super::*;
+
+    #[test]
+    fn member_size_limit_and_failed_lookahead_preserve_the_cursor() {
+        for size in [0, 1, 65535, 65536, 65537] {
+            let mut input = AsyncBlockCompressedInputStream::new(io::empty());
+            assert!(input.takeBuffered(|_| Some((0, ()))).is_none());
+            input.state.get_mut().current = Some(Block {
+                data: vec![7; size],
+                kind: if size == 0 {
+                    BlockKind::Empty
+                } else {
+                    BlockKind::Member
+                },
+                start: 0,
+                next: 1 << 16,
+                exception: None,
+            });
+            assert!(input.takeBuffered(|_| Some((size + 1, ()))).is_none());
+            assert_eq!(input.getFilePointer(), 0);
+            let byte = input.takeBuffered(|b| Some((1, *b.first()?)));
+            if size == 0 || size > 65536 {
+                assert_eq!(byte, None);
+                assert_eq!(input.getFilePointer(), 0);
+            } else {
+                assert_eq!(byte, Some(7));
+                assert_eq!(
+                    input.takeBuffered(|b| Some((b.len(), b.len()))),
+                    Some(size - 1)
+                );
+                assert_eq!(input.getFilePointer(), 1 << 16);
+            }
+            assert!(input.state.get_mut().worker.is_none());
+        }
     }
 }

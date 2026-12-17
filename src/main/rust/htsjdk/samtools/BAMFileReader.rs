@@ -1127,7 +1127,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         let filename = self.reader.input_file_name.as_deref();
         let decoded = match stream {
             BamInput::Sync(input) => self.codec.decodeFromBGZF(input, filename),
-            BamInput::Async(input) => self.codec.decodeFromCramInput(input.as_mut(), filename),
+            BamInput::Async(input) => self.codec.decodeFromAsyncBGZF(input, filename),
         };
         let Some(mut record) = decoded? else {
             return Ok(None);

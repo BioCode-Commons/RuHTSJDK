@@ -1101,3 +1101,66 @@ fn close_and_close_errors_reach_the_caller_in_both_modes() {
     check!(BlockCompressedInputStream, true);
     check!(AsyncBlockCompressedInputStream, false);
 }
+
+#[test]
+fn async_bam_fast_path_and_cross_member_fallback_agree() {
+    let (header, record) = bam_parts();
+    let mut raw = header;
+    for _ in 0..2048 {
+        raw.extend_from_slice(&record);
+    }
+    let mut bytes = file(&raw);
+    let second = u16::from_le_bytes([bytes[16], bytes[17]]) as usize + 1;
+    assert!(second + EMPTY.len() < bytes.len());
+    let read = |data: &[u8], asynchronous| {
+        let mut factory = SamReaderFactory::makeDefault();
+        factory.setUseAsyncIo(asynchronous);
+        let input = SamInputResource::ofOwnedInputStream(Cursor::new(data.to_owned()));
+        let mut reader = factory.openResource(input).unwrap();
+        assert_eq!(reader.isAsynchronous(), asynchronous);
+        let mut output = Vec::new();
+        let mut codec = BAMRecordCodec::new(None);
+        for row in reader.iterator().unwrap() {
+            match row {
+                Ok(mut r) => codec.encodeTo(&mut r, &mut output).unwrap(),
+                Err(error) => return (output, Some(error.to_string())),
+            }
+        }
+        (output, None)
+    };
+    let good = read(&bytes, false);
+    assert_eq!(good.0, record.repeat(2048));
+    assert_eq!(good.1, None);
+    assert_eq!(good, read(&bytes, true));
+    bytes[second + 18] |= 6;
+    let broken = read(&bytes, false);
+    assert!(broken.1.is_some() && !broken.0.is_empty());
+    assert_eq!(broken, read(&bytes, true));
+}
+
+#[test]
+fn async_bam_handles_empty_input_and_one_record_split_at_any_byte() {
+    let (header, record) = bam_parts();
+    let read = |bytes| {
+        let mut factory = SamReaderFactory::makeDefault();
+        factory.setUseAsyncIo(true);
+        let input = SamInputResource::ofOwnedInputStream(Cursor::new(bytes));
+        let mut reader = factory.openResource(input).unwrap();
+        assert!(reader.isAsynchronous());
+        let mut output = Vec::new();
+        let mut codec = BAMRecordCodec::new(None);
+        for result in reader.iterator().unwrap() {
+            codec.encodeTo(&mut result.unwrap(), &mut output).unwrap();
+        }
+        output
+    };
+    assert!(read(file(&header)).is_empty());
+    for i in 0..=record.len() {
+        let first = blocks([header.as_slice(), &record[..i]].concat());
+        assert_eq!(
+            read([first, file(&record[i..])].concat()),
+            record,
+            "split {i}"
+        );
+    }
+}
