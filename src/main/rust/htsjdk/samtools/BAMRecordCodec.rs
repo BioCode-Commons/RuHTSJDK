@@ -536,7 +536,7 @@ impl SortingCollectionCodec<SAMRecord> for BAMRecordCodec<'_> {
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
         self.decodeFrom(stream)
-            .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
+            .and_then(|v| v.map(BAMRecord::intoSpillRecord).transpose())
             .map_err(io::Error::other)
     }
 }

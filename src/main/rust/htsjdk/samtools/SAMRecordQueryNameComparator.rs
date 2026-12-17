@@ -36,7 +36,21 @@ impl SAMRecordQueryNameComparator {
     }
 
     pub fn compareReadNames(a: &str, b: &str) -> i32 {
-        a.javaCompareTo(b)
+        // Machine names often share long ASCII prefixes. Skip only
+        // identical whole chunks on character boundaries, then let the
+        // same comparator return the full signed difference.
+        let mut offset = 0;
+        for (x, y) in a
+            .as_bytes()
+            .chunks_exact(8)
+            .zip(b.as_bytes().chunks_exact(8))
+        {
+            if x != y || !x.is_ascii() {
+                break;
+            }
+            offset += 8;
+        }
+        a[offset..].javaCompareTo(&b[offset..])
     }
 }
 

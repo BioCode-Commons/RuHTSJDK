@@ -272,6 +272,11 @@ impl SAMUtils {
         fastq
             .into()
             .map(|s| {
+                // Valid FASTQ characters fit in one byte. Preserve the
+                // original UTF-16 diagnostic on any invalid character.
+                if s.bytes().all(|b| (33..=126).contains(&b)) {
+                    return Ok(s.bytes().map(|b| b - 33).collect());
+                }
                 s.encode_utf16()
                     .map(|ch| character(ch).map(|q| q as u8))
                     .collect::<Result<Vec<_>>>()

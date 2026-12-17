@@ -2286,7 +2286,35 @@ impl SAMRecord {
 // Store each key type in a separate map. This supports heterogeneous keys
 // while preserving the Eq and Hash semantics of each native key type.
 type TransientValue = Arc<dyn Any + Send + Sync>;
-type TransientCache = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
+use super::sam_record_duplicate_comparator::Coordinates;
+
+// The duplicate comparator's private key is read on every comparison.
+// Keep it under the same lock and Arc as the ordinary transient maps.
+// In particular, clones share it iff they already shared transient state.
+#[derive(Default, Debug)]
+struct TransientCache {
+    maps: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    duplicate: Option<Coordinates>,
+}
+
+impl SAMRecord {
+    pub(super) fn duplicateCoordinates(&self) -> Option<Coordinates> {
+        self.transient
+            .get()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .duplicate
+    }
+
+    pub(super) fn setDuplicateCoordinates(&self, key: Coordinates) {
+        self.transient
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .duplicate = Some(key);
+    }
+}
+
 type TransientMap<K> = HashMap<K, Option<TransientValue>>;
 
 impl SAMRecord {
@@ -2302,6 +2330,7 @@ impl SAMRecord {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache
+            .maps
             .get(&TypeId::of::<K>())?
             .downcast_ref::<TransientMap<K>>()?;
         map.get(&key)?.clone()
@@ -2320,6 +2349,7 @@ impl SAMRecord {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache
+            .maps
             .entry(TypeId::of::<K>())
             .or_insert_with(|| Box::new(TransientMap::<K>::new()))
             .downcast_mut::<TransientMap<K>>()?;
@@ -2335,6 +2365,7 @@ impl SAMRecord {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache
+            .maps
             .get_mut(&TypeId::of::<K>())?
             .downcast_mut::<TransientMap<K>>()?;
         map.remove(&key).flatten()

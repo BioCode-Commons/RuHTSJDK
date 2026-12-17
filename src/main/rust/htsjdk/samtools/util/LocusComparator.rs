@@ -41,6 +41,7 @@ impl LocusComparator {
     }
 
     /// Return the signed difference, including Java integer wraparound.
+    #[inline]
     pub fn compare(&self, lhs: &dyn Locus, rhs: &dyn Locus) -> i32 {
         let difference = lhs.getSequenceIndex().wrapping_sub(rhs.getSequenceIndex());
         if difference == 0 {

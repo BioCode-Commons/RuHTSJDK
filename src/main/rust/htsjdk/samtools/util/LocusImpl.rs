@@ -53,10 +53,12 @@ impl LocusImpl {
 }
 
 impl Locus for LocusImpl {
+    #[inline]
     fn getSequenceIndex(&self) -> i32 {
         self.sequence_index
     }
 
+    #[inline]
     fn getPosition(&self) -> i32 {
         self.position
     }

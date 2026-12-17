@@ -243,7 +243,10 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     }
 
     pub(super) fn projected(tag: i16) -> bool {
-        matches!(&tag.to_le_bytes(), b"RG" | b"MQ" | b"SA" | b"PG" | b"RX")
+        matches!(
+            &tag.to_le_bytes(),
+            b"RG" | b"MQ" | b"SA" | b"PG" | b"RX" | b"BQ"
+        )
     }
 
     /// All unsigned scalar values decoded from four bytes fit into a u32, so

@@ -92,7 +92,24 @@ impl<W: Write> AsciiWriter<W> {
 
     /// Java Writer.write(String), including both code units for supplementary characters.
     pub fn writeString(&mut self, text: &str) -> io::Result<()> {
-        self.append_bytes(text.encode_utf16().map(|ch| ch as u8))
+        if !text.is_ascii() {
+            return self.append_bytes(text.encode_utf16().map(|ch| ch as u8));
+        }
+        // The low bytes are the input itself. Keep exactly the same drain
+        // boundaries, including a previous short write that failed.
+        if self.output.is_none() {
+            return Err(closed());
+        }
+        let mut input = text.as_bytes();
+        while !input.is_empty() {
+            let count = input.len().min(BUFFER_SIZE - self.buffer.len());
+            self.buffer.extend_from_slice(&input[..count]);
+            input = &input[count..];
+            if self.buffer.len() == BUFFER_SIZE {
+                self.drain()?;
+            }
+        }
+        Ok(())
     }
 
     /// Java Writer.write(int).

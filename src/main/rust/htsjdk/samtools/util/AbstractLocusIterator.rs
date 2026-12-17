@@ -567,14 +567,22 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
         Ok(None)
     }
     fn emit_before(&mut self, stop: LocusImpl) -> LocusResult<Option<K>> {
-        self.accumulator.remove_skipped(stop);
+        // A populated window head has no leading holes to discard.
+        if !matches!(self.accumulator.window.front(), Some(Some(_))) {
+            self.accumulator.remove_skipped(stop);
+        }
         let Some(locus) = self.accumulator.front() else {
             return Ok(None);
         };
         if LocusComparator::new().compare(&stop, &locus) <= 0 {
             return Ok(None);
         }
-        if self.emit_uncovered {
+        // next_uncovered cannot emit between adjacent positions on
+        // the same sequence. Avoid querying the mask for its maximum.
+        if self.emit_uncovered
+            && (self.last_reference != locus.getSequenceIndex()
+                || self.last_position.wrapping_add(1) < locus.getPosition())
+        {
             if let Some(uncovered) = self.next_uncovered(locus)? {
                 return Ok(Some(uncovered));
             }
@@ -608,7 +616,7 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
             self.iterator()?;
         }
         while !self.finished {
-            let Some(record) = self.peek.clone() else {
+            let Some(record) = self.peek.as_ref() else {
                 break;
             };
             let index = record.getReferenceIndex()?;
@@ -649,7 +657,9 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
                     &mut self.accumulator,
                     &mut self.targets,
                     reference,
-                    &record,
+                    // make_room may return many loci before this read
+                    // is consumed. Neither it nor reference changes peek.
+                    self.peek.as_ref().expect("current read"),
                     self.quality,
                     self.indels,
                 )?;

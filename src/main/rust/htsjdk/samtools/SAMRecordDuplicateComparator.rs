@@ -30,18 +30,12 @@ use super::{
     DuplicateScoringStrategy, SAMAttributeError, SAMFileHeader, SAMRecord, SAMRecordComparator,
     SAMRecordError, SAMRecordQueryNameComparator, ScoringStrategy,
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Mutex};
 
 type CompareResult<T> = Result<T, SAMRecordError>;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-struct SortKey;
-
-#[derive(Clone, Copy)]
-struct Coordinates {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Coordinates {
     library: i16,
     read: Option<i32>,
     mate: Option<i32>,
@@ -88,10 +82,8 @@ impl State {
         }
     }
     fn cache(&mut self, record: &SAMRecord) -> CompareResult<Coordinates> {
-        if let Some(value) = record.getTransientAttribute(SortKey) {
-            return Ok(*value
-                .downcast_ref::<Coordinates>()
-                .expect("private sort key"));
+        if let Some(key) = record.duplicateCoordinates() {
+            return Ok(key);
         }
         if self.ids.is_empty() {
             let header=record.getHeader().ok_or_else(||SAMRecordError::NullPointer(
@@ -119,7 +111,7 @@ impl State {
             key.mate = Some(mate_coordinate(record)?);
             Ok(key)
         })();
-        record.setTransientAttribute(SortKey, Some(Arc::new(key)));
+        record.setDuplicateCoordinates(key);
         result
     }
 }

@@ -636,6 +636,19 @@ impl BAMRecord {
         Ok(self.intoRetainedRecord())
     }
 
+    // The spill merge must check the entire frame before it returns a
+    // record. The reader's checked scalar projection can do that without
+    // constructing every tag. It declines arrays, CG and invalid blocks.
+    // Keep bases and qualities eager for shallow clones.
+    pub(super) fn intoSpillRecord(mut self) -> Result<SAMRecord> {
+        self.getReadName()?;
+        self.getCigarOrNull()?;
+        self.getReadBases()?;
+        self.getBaseQualities()?;
+        super::sam_record::ValidationInput::loadAttributes(&mut self)?;
+        Ok(self.intoRetainedRecord())
+    }
+
     /// Leave CIGAR and tags pending unless a filter or validation needed them.
     /// A caller can replace the CIGAR before the first access to a CG tag.
     pub(super) fn intoReaderRecord(mut self) -> Result<SAMRecord> {
