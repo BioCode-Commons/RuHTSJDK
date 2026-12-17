@@ -706,6 +706,19 @@ impl super::sam_record::ValidationInput for BAMRecord {
         self.getCigarLength()
     }
     fn loadAttributes(&mut self) -> Result<()> {
+        let policy = self.getValidationStringency();
+        if !self.attributes_decoded {
+            if let Some(tags) = self
+                .original
+                .as_ref()
+                .and_then(|b| b.get(self.tagOffset() as usize..))
+            {
+                if self.record.projectScalars(tags, policy) {
+                    self.attributes_decoded = true;
+                    return Ok(());
+                }
+            }
+        }
         self.decodeAttributes()
     }
     fn readLength(&self) -> i32 {

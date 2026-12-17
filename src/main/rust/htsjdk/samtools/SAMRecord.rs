@@ -173,8 +173,25 @@ impl DeferredTags {
         })
     }
 }
+// Already validated. No CG, arrays or other shared mutable data.
+#[derive(Clone, Debug)]
+struct ScalarTags {
+    raw: Vec<u8>,
+    policy: ValidationStringency,
+    all: OnceLock<Option<Node>>,
+}
+impl ScalarTags {
+    fn full(&self) -> &Option<Node> {
+        self.all.get_or_init(|| {
+            super::BinaryTagCodec::readTags(&self.raw, 0, self.raw.len() as i32, self.policy)
+                .expect("complete scalar block checked by validationTags")
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SAMRecordAttributes {
+    scalars: Option<Box<ScalarTags>>,
     attributes: Option<Node>,
     deferred: Option<Box<DeferredTags>>,
     // The CIGAR can consume a CG tag supplied either on disk or by a
@@ -258,6 +275,7 @@ impl SAMRecordAttributes {
     pub const fn new() -> Self {
         Self {
             attributes: None,
+            scalars: None,
             deferred: None,
             without_cg: OnceLock::new(),
         }
@@ -265,14 +283,29 @@ impl SAMRecordAttributes {
     pub fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
         Self {
             attributes,
+            scalars: None,
             deferred: None,
             without_cg: OnceLock::new(),
         }
     }
     pub fn setAttributes(&mut self, attributes: Option<Node>) {
+        self.scalars = None;
         self.attributes = attributes;
         self.deferred = None;
         self.without_cg.take();
+    }
+
+    pub(super) fn projectScalars(&mut self, raw: &[u8], policy: ValidationStringency) -> bool {
+        let Some(head) = super::BinaryTagCodec::validationTags(raw) else {
+            return false;
+        };
+        self.setAttributes(head);
+        self.scalars = Some(Box::new(ScalarTags {
+            raw: raw.to_vec(),
+            policy,
+            all: OnceLock::new(),
+        }));
+        true
     }
 
     fn decoded(&self) -> Result<Option<&Node>, &Error> {
@@ -282,6 +315,9 @@ impl SAMRecordAttributes {
         self.originalTags()
     }
     fn originalTags(&self) -> Result<Option<&Node>, &Error> {
+        if let Some(tags) = &self.scalars {
+            return Ok(tags.full().as_ref());
+        }
         match &self.deferred {
             None => Ok(self.attributes.as_ref()),
             Some(tags) => match tags.decode() {
@@ -336,6 +372,10 @@ impl SAMRecordAttributes {
         self.decoded().ok().flatten()
     }
     fn materialize(&mut self) -> Result<(), Error> {
+        if let Some(tags) = self.scalars.take() {
+            tags.full();
+            self.attributes = tags.all.into_inner().expect("initialized above");
+        }
         if let Some(list) = self.without_cg.take() {
             self.attributes = list.map(|n| *n);
             self.deferred = None;
@@ -389,6 +429,9 @@ impl SAMRecordAttributes {
     }
     fn find(&self, key: impl SAMAttributeKey) -> Result<Option<&Node>, Error> {
         let tag = key.binaryTag()?;
+        if self.scalars.is_some() && super::BinaryTagCodec::projected(tag) {
+            return Ok(self.attributes.as_ref().and_then(|n| n.find(tag)));
+        }
         Ok(self.tryGetBinaryAttributes()?.and_then(|n| n.find(tag)))
     }
     pub fn hasAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
@@ -2808,5 +2851,183 @@ impl SAMRecord {
             self.setAttribute(tag, value)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+
+    #[test]
+    fn validation_preserves_tags_and_edits() {
+        let input = b"ZZZlong text\0RGZold\0MQC\x12RGZnew\0XYi\x02\0\0\0";
+        let policy = ValidationStringency::STRICT;
+        let mut tags = SAMRecordAttributes::new();
+        assert!(tags.projectScalars(input, policy));
+        let mut control = SAMRecordAttributes::fromBinaryAttributes(
+            super::super::BinaryTagCodec::readTags(input, 0, input.len() as i32, policy).unwrap(),
+        );
+        assert_eq!(tags.getStringAttribute("RG").unwrap(), Some("new"));
+        assert_eq!(tags.getIntegerAttribute("MQ").unwrap(), Some(18));
+        assert!(!tags.hasAttribute("SA").unwrap());
+        assert!(tags.scalars.as_ref().unwrap().all.get().is_none());
+        let mut edit = tags.clone();
+        edit.setAttribute("MQ", Value::Integer(5)).unwrap();
+        assert_eq!(tags.getStringAttribute("ZZ").unwrap(), Some("long text"));
+        assert_eq!(tags, control);
+        control.setAttribute("MQ", Value::Integer(5)).unwrap();
+        assert_eq!(edit, control);
+        assert_eq!(edit.getIntegerAttribute("XY").unwrap(), Some(2));
+        tags.clearAttributes();
+        assert_eq!(tags, SAMRecordAttributes::new());
+    }
+
+    #[test]
+    fn decline_shared_arrays_cg_unusual_tails_and_invalid_values() {
+        let mut tags = SAMRecordAttributes::new();
+        for bad in [
+            b"XXZtruncated".as_slice(),
+            b"ZZi\0",
+            b"AAZx\0AAZy\0",
+            b"CGC\x01",
+            b"XXBC\0\0\0\0",
+            b"XXHAB\0",
+            b"XX!",
+            b"X",
+        ] {
+            let mut raw = b"AAZordinary text\0".to_vec();
+            raw.extend_from_slice(bad);
+            assert!(!tags.projectScalars(&raw, ValidationStringency::STRICT));
+        }
+    }
+
+    #[test]
+    fn block_length_limits_and_scalar_widths() {
+        use super::super::BinaryTagCodec;
+        let policy = ValidationStringency::STRICT;
+        let mut tags = SAMRecordAttributes::new();
+        for size in [0, 1, 4, 15, 16, 17, 255, 256, 257] {
+            let mut bytes = b"XXZ".to_vec();
+            bytes.resize(size, 0);
+            if size >= 4 {
+                bytes[3..size - 1].fill(b'x');
+            }
+            assert_eq!(
+                tags.projectScalars(&bytes, policy),
+                (16..=256).contains(&size)
+            );
+            if (16..=256).contains(&size) {
+                assert!(!tags.hasAttribute("RG").unwrap());
+                assert!(tags.scalars.as_ref().unwrap().all.get().is_none());
+                assert_eq!(
+                    tags.getStringAttribute("XX").unwrap().unwrap().len(),
+                    size - 4
+                );
+            }
+        }
+        let data = b"ZZC\xffAAc\x80BBs\x01\x80CCS\xff\xffDDi\x01\0\0\x80EEI\xff\xff\xff\xffFFf\0\0\x80\x3fGGA!RGZold\0RGZnew\0SAZx\0MQC\x12PGZp\0RXZa\0";
+        let full = SAMRecordAttributes::fromBinaryAttributes(
+            BinaryTagCodec::readTags(data, 0, data.len() as i32, policy).unwrap(),
+        );
+        assert!(tags.projectScalars(data, policy));
+        for name in ["RG", "SA", "MQ", "PG", "RX"] {
+            assert_eq!(tags.getAttribute(name), full.getAttribute(name));
+        }
+        assert!(tags.scalars.as_ref().unwrap().all.get().is_none());
+        assert_eq!(tags.deepCopy(), full);
+        assert_eq!(
+            tags.clone().tryIntoBinaryAttributes(),
+            full.clone().tryIntoBinaryAttributes()
+        );
+        tags.setAttribute("RG", None).unwrap();
+        assert!(!tags.hasAttribute("RG").unwrap());
+        assert_eq!(
+            tags.getUnsignedIntegerAttribute("EE").unwrap(),
+            Some(u32::MAX.into())
+        );
+    }
+
+    #[test]
+    fn validation_keeps_the_first_error_and_marks_failed_decodes() {
+        use super::super::BAMRecord;
+        let bam = |raw: &[u8], flags| {
+            BAMRecord::new(
+                None,
+                -1,
+                0,
+                2,
+                0,
+                0,
+                0,
+                flags,
+                0,
+                -1,
+                0,
+                0,
+                [b"r\0".as_slice(), raw].concat(),
+            )
+            .unwrap()
+        };
+        let mut bad_type = bam(b"RGC\x01XXZsome text\0", 4);
+        let err = SAMRecord::validateFields(&mut bad_type, true).unwrap_err();
+        assert!(err.to_string().contains("cannot be cast"));
+        assert!(bad_type.getAttribute("XX").unwrap().is_some());
+
+        // A malformed later tag must fail before the cast of RG.
+        let raw = b"RGC\x01XXZsome text";
+        let mut checked = bam(raw, 4);
+        let expected = bam(raw, 4).getAttributes().unwrap_err().to_string();
+        let err = SAMRecord::validateFields(&mut checked, true).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert!(checked.getAttributes().unwrap().is_empty());
+
+        // In first-only mode an invalid flag stops validation before tags.
+        let mut early = bam(raw, 6);
+        let errors = SAMRecord::validateFields(&mut early, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            errors[0].getType(),
+            SAMValidationErrorType::INVALID_FLAG_PROPER_PAIR
+        );
+        assert_eq!(early.getAttributes().unwrap_err().to_string(), expected);
+    }
+
+    #[test]
+    fn validated_reader_records_retain_wire_bytes_until_an_edit() {
+        use super::super::{BAMRecord, BAMRecordCodec};
+        let raw = b"r\0ZZi\x01\0\0\0RGZgroup\0RXZabc\0";
+        let mut source =
+            BAMRecord::new(None, -1, 0, 2, 0, 0, 0, 4, 0, -1, 0, 0, raw.to_vec()).unwrap();
+        assert!(SAMRecord::validateFields(&mut source, true)
+            .unwrap()
+            .is_none());
+        let mut read = source.intoReaderRecord().unwrap();
+        assert_eq!(read.getStringAttribute("RX").unwrap(), Some("abc"));
+        assert!(read
+            .attributes
+            .scalars
+            .as_ref()
+            .unwrap()
+            .all
+            .get()
+            .is_none());
+        let mut codec = BAMRecordCodec::new(None);
+        let mut encoded = Vec::new();
+        codec.encodeTo(&mut read, &mut encoded).unwrap();
+        assert_eq!(&encoded[36..], raw);
+        read.setAttribute("RX", Value::String("updated".into()))
+            .unwrap();
+        encoded.clear();
+        codec.encodeTo(&mut read, &mut encoded).unwrap();
+        let decoded = codec
+            .decodeFrom(encoded.as_slice())
+            .unwrap()
+            .unwrap()
+            .intoSAMRecord()
+            .unwrap();
+        assert_eq!(decoded.getStringAttribute("RX").unwrap(), Some("updated"));
+        assert_eq!(decoded.getIntegerAttribute("ZZ").unwrap(), Some(1));
+        assert_eq!(decoded.getStringAttribute("RG").unwrap(), Some("group"));
     }
 }

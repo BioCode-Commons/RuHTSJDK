@@ -203,6 +203,49 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Ok(())
     }
 
+    // Validate short, scalar-only blocks without allocating strings and
+    // list nodes for unrelated fields. Decline CG, duplicate tails, arrays,
+    // hex, unknown types and any malformed length. The original checked
+    // decoder owns all diagnostics and nontrivial list semantics.
+    pub(super) fn validationTags(block: &[u8]) -> Option<Option<Node>> {
+        if !(16..=256).contains(&block.len()) {
+            return None;
+        }
+        let mut bytes = Bytes(block);
+        let mut head: Option<Node> = None;
+        let mut tail = None;
+        while !bytes.0.is_empty() {
+            let tag = i16::from_le_bytes(bytes.fixed().ok()?);
+            if tail == Some(tag) || tag == i16::from_le_bytes(*b"CG") {
+                return None;
+            }
+            tail = tail.max(Some(tag));
+            let kind = bytes.byte().ok()?;
+            let size = match kind {
+                b'A' | b'c' | b'C' => 1,
+                b's' | b'S' => 2,
+                b'i' | b'I' | b'f' => 4,
+                b'Z' => bytes.0.iter().position(|&b| b == 0)? + 1,
+                _ => return None,
+            };
+            if Self::projected(tag) {
+                let entry = Node::decoded(tag, bytes.scalar(kind).ok()?, false);
+                if let Some(first) = &mut head {
+                    first.insert(entry).ok()?;
+                } else {
+                    head = Some(entry);
+                }
+            } else {
+                bytes.take(size).ok()?;
+            }
+        }
+        Some(head)
+    }
+
+    pub(super) fn projected(tag: i16) -> bool {
+        matches!(&tag.to_le_bytes(), b"RG" | b"MQ" | b"SA" | b"PG" | b"RX")
+    }
+
     /// All unsigned scalar values decoded from four bytes fit into a u32, so
     /// the Java range check cannot emit a validation warning.
     pub fn readTags(
