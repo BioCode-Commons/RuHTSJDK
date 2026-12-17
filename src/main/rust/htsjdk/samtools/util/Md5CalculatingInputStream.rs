@@ -32,8 +32,8 @@ use crate::htsjdk::samtools::{
 };
 use md5::{Digest, Md5};
 use std::{
-    fs,
-    io::{self, Read},
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -71,7 +71,17 @@ impl Md5Digest {
         let bytes = std::mem::take(&mut self.state).finalize();
         let hash = self.hash.insert(format!("{bytes:x}"));
         if let Some(path) = &self.file {
-            fs::write(path, hash.as_bytes())?;
+            File::create(path)
+                .and_then(|mut file| file.write_all(hash.as_bytes()))
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        super::RuntimeIOException::withMessageAndCause(
+                            format!("{}: {e}", path.display()),
+                            e,
+                        ),
+                    )
+                })?;
         }
         Ok(())
     }

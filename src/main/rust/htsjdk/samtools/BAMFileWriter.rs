@@ -33,8 +33,8 @@ use super::{
         ProgressLoggerInterface,
     },
     BAMFileConstants, BAMFileSpan, BAMIndexer, BAMRecord, BAMRecordCodec, Chunk, SAMAttributeError,
-    SAMFileHeader, SAMFileSource, SAMFileWriter, SAMFileWriterImpl, SAMRecord, SAMRecordError,
-    SAMTextHeaderCodec, SAMWriterError, SAMWriterSink, SortOrder,
+    SAMException, SAMFileHeader, SAMFileSource, SAMFileWriter, SAMFileWriterImpl, SAMRecord,
+    SAMRecordError, SAMTextHeaderCodec, SAMWriterError, SAMWriterSink, SortOrder,
 };
 use std::{
     io::{self, Write},
@@ -47,6 +47,16 @@ type Result<T> = std::result::Result<T, SAMWriterError>;
 
 fn sam_error(message: impl Into<String>) -> SAMWriterError {
     SAMRecordError::from(SAMAttributeError::Sam(message.into())).into()
+}
+
+// Keep the public writer error variants exhaustive for existing callers.
+fn index_error(
+    message: impl Into<String>,
+    cause: impl std::error::Error + Send + Sync + 'static,
+) -> SAMWriterError {
+    SAMWriterError::Io(io::Error::other(SAMException::withMessageAndCause(
+        message, cause,
+    )))
 }
 
 fn open_error(e: io::Error) -> SAMWriterError {
@@ -63,6 +73,7 @@ pub struct BAMOutput<'a> {
     codec: BAMRecordCodec<'static>,
     dictionary: Option<Vec<(String, i32)>>,
     index: Option<BAMIndexer<'static>>,
+    close_output: Option<Box<dyn FnOnce() -> io::Result<()> + 'a>>,
 }
 
 /// SAMFileWriterImpl handles SAM records, sort checking and disk-backed sorts.
@@ -92,6 +103,7 @@ impl<'a> BAMFileWriter<'a> {
                 codec: BAMRecordCodec::new(None),
                 dictionary: None,
                 index: None,
+                close_output: None,
             }),
         }
     }
@@ -143,6 +155,12 @@ impl<'a> BAMFileWriter<'a> {
         ))
     }
 
+    /// Finish a wrapped sink (for example an MD5 sidecar) after the
+    /// BGZF terminator and before the last BAI reference and counts.
+    pub fn setOutputCloseAction(&mut self, close: impl FnOnce() -> io::Result<()> + 'a) {
+        self.writer.getWriter().close_output = Some(Box::new(close));
+    }
+
     pub fn enableBamIndexConstruction(&mut self) -> Result<()> {
         let order=self.writer.getSortOrder().ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because the return value of \"htsjdk.samtools.BAMFileWriter.getSortOrder()\" is null".into()))?;
@@ -159,8 +177,8 @@ impl<'a> BAMFileWriter<'a> {
             .writer
             .getFileHeader()
             .ok_or_else(|| sam_error("Not creating BAM index"))?;
-        let index =
-            BAMIndexer::fromFile(path, header).map_err(|_| sam_error("Not creating BAM index"))?;
+        let index = BAMIndexer::fromFile(path, header)
+            .map_err(|cause| index_error("Not creating BAM index", cause))?;
         self.writer.getWriter().index = Some(index);
         Ok(())
     }
@@ -184,10 +202,13 @@ impl<'a> BAMFileWriter<'a> {
         let start = out.stream.getFilePointer();
         if let Err(error) = out.codec.encodeBAMTo(alignment, &mut out.stream) {
             if out.index.take().is_some() {
-                return Err(sam_error(format!(
-                    "Exception when processing alignment for BAM index {}",
-                    alignment.getSAMString().unwrap_or_default()
-                )));
+                return Err(index_error(
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        alignment.getSAMString().unwrap_or_default()
+                    ),
+                    error,
+                ));
             }
             return Err(error.into());
         }
@@ -235,12 +256,15 @@ impl BAMOutput<'_> {
             let end = self.stream.getFilePointer();
             let span = BAMFileSpan::fromChunk(Chunk::new(start, end));
             record.setFileSource(Arc::new(SAMFileSource::new(None, Some(span))));
-            if index.processAlignment(record).is_err() {
+            if let Err(error) = index.processAlignment(record) {
                 self.index = None;
-                return Err(sam_error(format!(
-                    "Exception when processing alignment for BAM index {}",
-                    record.toString().unwrap_or_default()
-                )));
+                return Err(index_error(
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        record.toString().unwrap_or_default()
+                    ),
+                    error,
+                ));
             }
         }
         Ok(())
@@ -251,10 +275,13 @@ impl SAMWriterSink for BAMOutput<'_> {
         let start = self.stream.getFilePointer();
         if let Err(error) = self.codec.encodeTo(record, &mut self.stream) {
             if self.index.take().is_some() {
-                return Err(sam_error(format!(
-                    "Exception when processing alignment for BAM index {}",
-                    record.toString().unwrap_or_default()
-                )));
+                return Err(index_error(
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        record.toString().unwrap_or_default()
+                    ),
+                    error,
+                ));
             }
             return Err(error.into());
         }
@@ -293,11 +320,17 @@ impl SAMWriterSink for BAMOutput<'_> {
         Ok(())
     }
     fn finish(&mut self) -> Result<()> {
+        // Release the index even on failure. A later finish must never
+        // complete it after a failed primary or digest close.
+        let index = self.index.take();
         self.stream.close()?;
-        if let Some(index) = &mut self.index {
+        if let Some(close) = self.close_output.take() {
+            close()?;
+        }
+        if let Some(mut index) = index {
             index
                 .finish()
-                .map_err(|_| sam_error("Exception writing BAM index file"))?;
+                .map_err(|cause| index_error("Exception writing BAM index file", cause))?;
         }
         Ok(())
     }
@@ -321,5 +354,58 @@ impl SAMFileWriter for BAMFileWriter<'_> {
     }
     fn close(&mut self) -> Result<()> {
         self.writer.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    struct FailIndexFlush;
+    impl Write for FailIndexFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "index pipe closed",
+            ))
+        }
+    }
+
+    fn indexed() -> BAMFileWriter<'static> {
+        let mut header = SAMFileHeader::new();
+        header.setSortOrder(SortOrder::coordinate);
+        let mut writer = BAMFileWriter::new(io::sink(), None).unwrap();
+        writer.getWriter().index = Some(BAMIndexer::new(FailIndexFlush, &header).unwrap());
+        writer
+    }
+
+    #[test]
+    fn failed_index_finish_preserves_the_io_cause() {
+        let error = indexed().close().unwrap_err();
+        assert!(matches!(error, SAMWriterError::Io(_)));
+        assert_eq!(error.className(), "htsjdk.samtools.SAMException");
+        assert_eq!(error.to_string(), "Exception writing BAM index file");
+        let mut cause: &dyn Error = &error;
+        while let Some(next) = cause.source() {
+            cause = next;
+        }
+        assert_eq!(cause.to_string(), "index pipe closed");
+    }
+
+    #[test]
+    fn failed_close_action_abandons_index_even_on_repeated_finish() {
+        let mut writer = indexed();
+        writer.setOutputCloseAction(|| Err(io::Error::other("digest failed")));
+        assert!(writer
+            .close()
+            .unwrap_err()
+            .to_string()
+            .contains("digest failed"));
+        writer.close().unwrap();
+        writer.finish().unwrap();
     }
 }
