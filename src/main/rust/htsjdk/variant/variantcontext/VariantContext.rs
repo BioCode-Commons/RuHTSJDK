@@ -224,7 +224,11 @@ impl VariantContext {
     pub const PASSES_FILTERS: &'static [&'static str] = &[];
     pub const VALID_FILTER: &'static str = "^[!-:<-~]+$";
     const MAX_ALLELE_SIZE_FOR_NON_SV: i32 = 150;
-    pub(super) fn build(b: &Builder) -> Result<Self, Error> {
+    pub(super) fn build(
+        b: &Builder,
+        attributes: Option<VariantAttributes>,
+        info_order: Vec<String>,
+    ) -> Result<Self, Error> {
         let contig = b
             .contig
             .clone()
@@ -243,7 +247,7 @@ impl VariantContext {
             .filters
             .as_ref()
             .map(|_| filter_order.iter().cloned().collect());
-        let common = CommonInfo::new(b.source.clone(), b.log_error, filters, b.attributes.clone())?;
+        let common = CommonInfo::new(b.source.clone(), b.log_error, filters, attributes)?;
         let input = b
             .alleles
             .as_deref()
@@ -290,7 +294,7 @@ impl VariantContext {
             alleles: Arc::from(alleles),
             genotypes: b.genotypes.clone(),
             filter_order,
-            info_order: b.info_order(),
+            info_order,
             fully_decoded: b.fully_decoded,
             types: Default::default(),
             genotype_counts: OnceLock::new(),
@@ -686,10 +690,9 @@ impl VariantContext {
         } else {
             self.alleles.to_vec()
         };
-        Builder::fromVariant(self)
-            .alleles(alleles)
-            .genotypes(subset)
-            .make()
+        let mut builder = Builder::fromVariant(self);
+        builder.alleles(alleles).genotypes(subset);
+        builder.makeOwned()
     }
     pub fn getCalledChrCount(&self) -> Result<i32, Error> {
         self.called_count(None, self.getGenotypes())

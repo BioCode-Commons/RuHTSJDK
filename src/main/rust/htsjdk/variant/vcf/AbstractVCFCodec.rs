@@ -553,9 +553,9 @@ impl AbstractVCFCodec {
             }
             builder.genotypesNoValidation(lazy.intoContext());
         }
+        builder.alleles(alleles);
         builder
-            .alleles(alleles)
-            .make()
+            .makeOwned()
             .map(Some)
             .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))
     }
@@ -579,6 +579,16 @@ impl AbstractVCFCodec {
         if field.contains(['\t', ' ']) {
             return Err(Error::malformed(line_no,format!("The VCF specification does not allow for whitespace in the INFO field. Offending field value was \"{field}\"")));
         }
+        // Limit speculation on malformed records with repeated delimiters.
+        let capacity = field
+            .as_bytes()
+            .iter()
+            .filter(|&&b| b == b';')
+            .take(63)
+            .count()
+            + 1;
+        map.reserve(capacity);
+        keys.reserve(capacity);
         let decode = |s: &str| decode_text(s, self.version).into_owned();
         for token in field.split(';') {
             let (key, value) = if let Some((key, raw)) = token.split_once('=') {

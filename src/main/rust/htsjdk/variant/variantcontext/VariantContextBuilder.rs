@@ -547,6 +547,23 @@ impl VariantContextBuilder {
             self.attributes_modifiable = false;
             self.filters_modifiable = false;
         }
+        self.freeze_genotypes()?;
+        VariantContext::build(self, self.attributes.clone(), self.info_order())
+    }
+
+    /// Like make(), consuming a single-use builder. Preserve the same checks
+    /// and the same order of INFO keys without cloning nested attribute lists.
+    pub fn makeOwned(mut self) -> Result<VariantContext, Error> {
+        self.freeze_genotypes()?;
+        let attributes = self.attributes.take();
+        let mut keys = std::mem::take(&mut self.info_keys);
+        if !keys.is_empty() {
+            Self::order_buckets(&mut keys, self.info_capacity);
+        }
+        VariantContext::build(&self, attributes, keys)
+    }
+
+    fn freeze_genotypes(&mut self) -> Result<(), Error> {
         if let Some(g) = self.genotypes.as_mut().filter(|g| g.isMutable()) {
             if let Some(unique) = Arc::get_mut(g) {
                 unique.immutable();
@@ -556,7 +573,7 @@ impl VariantContextBuilder {
                 *g = Arc::new(copy);
             }
         }
-        VariantContext::build(self)
+        Ok(())
     }
 }
 

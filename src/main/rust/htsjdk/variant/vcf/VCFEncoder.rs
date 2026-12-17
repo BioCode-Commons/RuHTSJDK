@@ -12,7 +12,7 @@ use crate::htsjdk::{
         VariantAttribute as Value, VariantContext, VariantContextError,
     },
 };
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VCFEncoderError {
@@ -242,25 +242,31 @@ impl VCFEncoder {
             });
         }
         for (key, value) in fields {
-            if !header.hasInfoLine(key) {
+            let definition = header.getInfoHeaderLine(key);
+            if definition.is_none() {
                 self.check_missing(vc, key, "INFO")?;
             }
-            if let Some(text) = Self::formatVCFField(value)? {
-                entries.push((key.as_str(), text));
-            }
+            // Text decoded from INFO is already in its output representation.
+            let text = match value {
+                Value::String(s) => Cow::Borrowed(s.as_str()),
+                _ => match Self::formatVCFField(value)? {
+                    Some(s) => Cow::Owned(s),
+                    None => continue,
+                },
+            };
+            entries.push((key.as_str(), text, definition));
         }
         if entries.is_empty() {
             output.write_str(C::EMPTY_INFO_FIELD)?;
         }
-        entries.sort_by(|(a, _), (b, _)| a.javaCompareTo(b).cmp(&0));
-        for (i, (key, value)) in entries.into_iter().enumerate() {
+        entries.sort_by(|(a, ..), (b, ..)| a.javaCompareTo(b).cmp(&0));
+        for (i, (key, value, definition)) in entries.into_iter().enumerate() {
             if i > 0 {
                 output.write_char(';')?;
             }
             output.write_str(key)?;
             if !value.is_empty()
-                && !header
-                    .getInfoHeaderLine(key)
+                && !definition
                     .is_some_and(|line| line.isFixedCount() && line.getCount().ok() == Some(0))
             {
                 output.write_char('=')?;
@@ -286,7 +292,11 @@ impl VCFEncoder {
                 })?;
                 for item in rest {
                     output.push(',');
-                    output.push_str(Self::formatVCFField(item)?.as_deref().unwrap_or("null"));
+                    match item {
+                        Value::String(text) => output.push_str(text),
+                        _ => output
+                            .push_str(Self::formatVCFField(item)?.as_deref().unwrap_or("null")),
+                    }
                 }
                 output
             }
