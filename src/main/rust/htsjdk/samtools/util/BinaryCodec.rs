@@ -225,12 +225,11 @@ impl<'a> BinaryCodec<'a> {
     }
 
     fn read_failure(&self, error: io::Error) -> io::Error {
-        // Java catches IOException here. RuntimeIOException from a BGZF
-        // decoder already carries the diagnostic and cause to propagate.
-        if error
-            .get_ref()
-            .is_some_and(|e| e.is::<RuntimeIOException>())
-        {
+        // Java catches IOException here. RuntimeIOException and
+        // SAMFormatException from a BGZF decoder are unchecked and propagate.
+        if error.get_ref().is_some_and(|e| {
+            e.is::<RuntimeIOException>() || e.is::<super::super::SAMFormatException>()
+        }) {
             return error;
         }
         io_failure(self.diagnostic("Read error"), error)

@@ -2259,7 +2259,7 @@ pub mod htsjdk {
                 mod libdeflate_inflater;
 
                 pub use deflater_factory::DeflaterFactory;
-                pub use inflater_factory::InflaterFactory;
+                pub use inflater_factory::{InflaterFactory, RejectedBlock};
                 pub use libdeflate_deflater::LibdeflateDeflater;
                 pub use libdeflate_inflater::LibdeflateInflater;
             }

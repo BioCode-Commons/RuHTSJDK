@@ -26,7 +26,7 @@
 //! Input and output may start at arbitrary offsets in larger buffers.
 #![allow(non_snake_case)]
 use super::super::SAMFormatException;
-use super::zip::LibdeflateInflater;
+use super::zip::{LibdeflateInflater, RejectedBlock};
 use super::{zip::InflaterFactory, BlockCompressedStreamConstants as C, RuntimeIOException};
 use flate2::FlushDecompress;
 use std::{
@@ -39,6 +39,8 @@ pub struct BlockGunzipper {
     inflater: LibdeflateInflater,
     scratch: Vec<u8>,
     check_crcs: bool,
+    // Set for a factory whose inflater reports the actual length.
+    rejected: Option<RejectedBlock>,
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(
@@ -51,15 +53,16 @@ const TOO_SMALL: &str = "Output buffer too small for decompressed data";
 const CORRUPT: &str = "Invalid or corrupt compressed data";
 
 #[derive(Debug)]
-struct DataFormatException(&'static str);
+struct DataFormatException(String);
 impl std::fmt::Display for DataFormatException {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for DataFormatException {}
 
-fn data_error(message: &'static str) -> io::Error {
+fn data_error(message: impl Into<String>) -> io::Error {
+    let message = message.into();
     io::Error::new(
         ErrorKind::InvalidData,
         RuntimeIOException::withMessageAndCause(
@@ -83,6 +86,7 @@ impl BlockGunzipper {
     pub fn withInflaterFactory(factory: InflaterFactory) -> Self {
         Self {
             inflater: factory.makeInflater(true),
+            rejected: factory.rejectedBlock(),
             scratch: Vec::new(),
             check_crcs: false,
         }
@@ -150,12 +154,49 @@ impl BlockGunzipper {
         // Some inflaters use wide stores beyond total_out. Publish just
         // the bytes the decoder reports and preserve the tail of a supplied
         // buffer even for an overstated member length.
-        let written = self.inflate_member(compressed, expected)?;
+        let written = match self.rejected {
+            None => self.inflate_member(compressed, expected)?,
+            Some(rejected) => self
+                .inflate_actual(compressed, expected)?
+                .ok_or_else(|| data_error(rejected(block)))?,
+        };
         output[..written].copy_from_slice(&self.scratch[..written]);
         if self.check_crcs && crc32fast::hash(output) != crc {
             return Err(invalid("CRC mismatch"));
         }
         Ok(expected)
+    }
+
+    /// The decoder stops at the requested length or at the end of the data.
+    /// None: the data cannot be decoded up to either of them.
+    fn inflate_actual(&mut self, input: &[u8], expected: usize) -> io::Result<Option<usize>> {
+        if input.is_empty() {
+            return Ok(None);
+        }
+        if expected == 0 {
+            return Ok(Some(0));
+        }
+        self.scratch.resize(expected, 0);
+        #[cfg(feature = "libdeflate")]
+        if let Some(Ok(n)) = self.inflater.nativeBlock(input, &mut self.scratch) {
+            return if n == expected {
+                Ok(Some(n))
+            } else {
+                Err(invalid("Did not inflate expected amount"))
+            };
+        }
+        self.inflater.reset(false);
+        let status = self
+            .inflater
+            .decompress(input, &mut self.scratch, FlushDecompress::None);
+        let written = self.inflater.total_out() as usize;
+        if written == expected {
+            return Ok(Some(written));
+        }
+        if matches!(status, Ok(flate2::Status::StreamEnd)) {
+            return Err(invalid("Did not inflate expected amount"));
+        }
+        Ok(None)
     }
 
     fn inflate_member(&mut self, compressed: &[u8], expected: usize) -> io::Result<usize> {
@@ -260,6 +301,37 @@ mod tests {
                 assert_data_error(result.unwrap_err(), SHORT_ISIZE);
                 assert_eq!(dest, [7; 5]);
             }
+        }
+    }
+
+    #[test]
+    fn actual_length_decides_for_a_reporting_factory() {
+        fn rejected(block: &[u8]) -> String {
+            format!("member of {} bytes", block.len())
+        }
+        for factory in [
+            InflaterFactory::new(),
+            InflaterFactory::withFactory(|raw| flate2::Decompress::new(!raw)),
+        ] {
+            let factory = factory.reportingActualLength(rejected);
+            let mut decoder = BlockGunzipper::withInflaterFactory(factory);
+            let mut run = |payload: &[u8], size| {
+                let block = member(payload, size);
+                let mut dest = [7; 5];
+                decoder
+                    .unzipBlock(&mut dest, &block, block.len())
+                    .map(|n| (n, dest))
+            };
+            assert_eq!(run(STORED, 3).unwrap(), (3, *b"abc\x07\x07"));
+            assert_eq!(run(STORED, 2).unwrap(), (2, *b"ab\x07\x07\x07"));
+            assert_eq!(run(STORED, 0).unwrap(), (0, [7; 5]));
+            for size in [4, 5] {
+                let error = run(STORED, size).unwrap_err();
+                assert_eq!(error.to_string(), "Did not inflate expected amount");
+            }
+            // BTYPE 11 is reserved. An absent payload is no DEFLATE data.
+            assert_data_error(run(&[7], 3).unwrap_err(), "member of 27 bytes");
+            assert_data_error(run(&[], 0).unwrap_err(), "member of 26 bytes");
         }
     }
 

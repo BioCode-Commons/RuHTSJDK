@@ -59,6 +59,9 @@ impl BAMRecordError {
                     if let Some(e) = cause.downcast_ref::<RuntimeIOException>() {
                         return e.getClassName();
                     }
+                    if cause.is::<super::SAMFormatException>() {
+                        return "htsjdk.samtools.SAMFormatException";
+                    }
                 }
                 match e.kind() {
                     io::ErrorKind::InvalidInput => "java.lang.IllegalArgumentException",

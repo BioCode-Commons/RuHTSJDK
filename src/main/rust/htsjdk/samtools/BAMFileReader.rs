@@ -84,6 +84,12 @@ impl BAMFileReaderError {
             Self::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 "htsjdk.samtools.util.RuntimeEOFException"
             }
+            Self::Io(e)
+                if e.get_ref()
+                    .is_some_and(|e| e.is::<super::SAMFormatException>()) =>
+            {
+                "htsjdk.samtools.SAMFormatException"
+            }
             Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
             Self::Record(e) => e.className(),
             Self::Header(e) => e.className(),
