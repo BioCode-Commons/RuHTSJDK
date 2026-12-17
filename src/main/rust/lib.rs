@@ -844,6 +844,7 @@ pub mod htsjdk {
         pub use constant_memory_downsampling_iterator::ConstantMemoryDownsamplingIterator;
         pub use coordinate_sorted_pair_info_map::{
             CoordinateSortedPairInfoMap, PairInfoCodec, PairInfoIterator, PairInfoMapError,
+            PairInfoOrder,
         };
         pub use cram_container_stream_writer::CRAMContainerStreamWriter;
         pub use cram_file_reader::{CRAMFileReader, CRAMIntervalIterator};
@@ -892,7 +893,7 @@ pub mod htsjdk {
         pub use sam_file_source::SAMFileSource;
         pub use sam_file_span::SAMFileSpan;
         pub use sam_file_validator::{
-            SamFileValidationFailure, SamFileValidator, ValidationMetrics,
+            SamFileValidationFailure, SamFileValidator, SamValidationHooks, ValidationMetrics,
         };
         pub use sam_file_writer::{SAMFileWriter, SAMWriterError};
         pub use sam_file_writer_factory::{FactorySAMFileWriter, SAMFileWriterFactory};
