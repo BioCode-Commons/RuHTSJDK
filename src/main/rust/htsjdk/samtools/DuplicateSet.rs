@@ -148,6 +148,11 @@ impl DuplicateSet {
         }
         Ok(&self.records)
     }
+    /// Consume the set after the same sorting and flag updates as getRecords.
+    pub fn intoRecords(mut self) -> SetResult<Vec<SAMRecord>> {
+        self.getRecords()?;
+        Ok(self.records)
+    }
     pub fn getRecordsMut(&mut self, sort: bool) -> SetResult<&mut [SAMRecord]> {
         if sort && self.needs_sorting {
             self.sort()?;

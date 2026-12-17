@@ -38,10 +38,13 @@ use std::{
 type CompareResult<T> = Result<T, SAMRecordError>;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-enum Attr {
-    LibraryId,
-    ReadCoordinate,
-    MateCoordinate,
+struct SortKey;
+
+#[derive(Clone, Copy)]
+struct Coordinates {
+    library: i16,
+    read: Option<i32>,
+    mate: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -84,9 +87,11 @@ impl State {
             self.library_id(name);
         }
     }
-    fn cache(&mut self, record: &SAMRecord) -> CompareResult<()> {
-        if record.getTransientAttribute(Attr::LibraryId).is_some() {
-            return Ok(());
+    fn cache(&mut self, record: &SAMRecord) -> CompareResult<Coordinates> {
+        if let Some(value) = record.getTransientAttribute(SortKey) {
+            return Ok(*value
+                .downcast_ref::<Coordinates>()
+                .expect("private sort key"));
         }
         if self.ids.is_empty() {
             let header=record.getHeader().ok_or_else(||SAMRecordError::NullPointer(
@@ -98,30 +103,29 @@ impl State {
             .and_then(|group| group.getLibrary())
             .unwrap_or(SAMRecordDuplicateComparator::UNKNOWN_LIBRARY_STRING);
         let library = self.library_id(name);
-        // Preserve the order of stores, including a partial cache on failure.
-        record.setTransientAttribute(Attr::LibraryId, Some(Arc::new(library)));
-        let coordinate = if record.getReadNegativeStrandFlag() {
-            record.getUnclippedEnd()?
-        } else {
-            record.getUnclippedStart()?
+        // Read the private transient data just once per comparison. A failed
+        // computation still publishes the prefix for subsequent comparisons.
+        let mut key = Coordinates {
+            library,
+            read: None,
+            mate: None,
         };
-        record.setTransientAttribute(Attr::ReadCoordinate, Some(Arc::new(coordinate)));
-        let mate = mate_coordinate(record)?;
-        record.setTransientAttribute(Attr::MateCoordinate, Some(Arc::new(mate)));
-        Ok(())
+        let result = (|| {
+            key.read = Some(if record.getReadNegativeStrandFlag() {
+                record.getUnclippedEnd()?
+            } else {
+                record.getUnclippedStart()?
+            });
+            key.mate = Some(mate_coordinate(record)?);
+            Ok(key)
+        })();
+        record.setTransientAttribute(SortKey, Some(Arc::new(key)));
+        result
     }
 }
 
-fn cached(record: &SAMRecord, key: Attr) -> CompareResult<i32> {
-    if let Some(value) = record.getTransientAttribute(key) {
-        if let Some(&n) = value.downcast_ref::<i32>() {
-            return Ok(n);
-        }
-        if let Some(&n) = value.downcast_ref::<i16>() {
-            return Ok(i32::from(n));
-        }
-    }
-    Err(SAMRecordError::NullPointer(
+fn cached(value: Option<i32>) -> CompareResult<i32> {
+    value.ok_or_else(|| SAMRecordError::NullPointer(
         "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"htsjdk.samtools.SAMRecord.getTransientAttribute(Object)\" is null".into()))
 }
 fn both_mapped(record: &SAMRecord) -> CompareResult<bool> {
@@ -216,27 +220,23 @@ impl SAMRecordDuplicateComparator {
             .unwrap_or_else(|e| e.into_inner())
             .strategy = strategy;
     }
-    fn prepare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<ScoringStrategy> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.cache(a)?;
-        state.cache(b)?;
-        Ok(state.strategy)
-    }
     fn compare_keys(
         &self,
         a: &SAMRecord,
         b: &SAMRecord,
         collapse: bool,
         consider_pairing: bool,
-    ) -> CompareResult<i32> {
+    ) -> CompareResult<(i32, ScoringStrategy)> {
+        let (left, right, strategy) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.cache(a)?, state.cache(b)?, state.strategy)
+        };
         if a.getHeader().is_none() || b.getHeader().is_none() {
             return Err(SAMRecordError::IllegalArgument(
                 "Records must have non-null SAMFileHeaders to be compared".into(),
             ));
         }
-        let difference =
-            |key: Attr| -> CompareResult<i32> { Ok(cached(a, key)?.wrapping_sub(cached(b, key)?)) };
-        let mut cmp = difference(Attr::LibraryId)?;
+        let mut cmp = i32::from(left.library).wrapping_sub(i32::from(right.library));
         if cmp == 0 {
             cmp = match (a.getReferenceIndex()?, b.getReferenceIndex()?) {
                 (-1, -1) => 0,
@@ -246,7 +246,7 @@ impl SAMRecordDuplicateComparator {
             };
         }
         if cmp == 0 {
-            cmp = difference(Attr::ReadCoordinate)?;
+            cmp = cached(left.read)?.wrapping_sub(cached(right.read)?);
         }
         if cmp == 0 {
             cmp = compare_orientation(orientation(a)?, orientation(b)?, collapse);
@@ -258,7 +258,7 @@ impl SAMRecordDuplicateComparator {
                     .wrapping_sub(b.getMateReferenceIndex()?);
             }
             if cmp == 0 {
-                cmp = difference(Attr::MateCoordinate)?;
+                cmp = cached(left.mate)?.wrapping_sub(cached(right.mate)?);
             }
         }
         if cmp == 0 {
@@ -273,24 +273,21 @@ impl SAMRecordDuplicateComparator {
                 1
             };
         }
-        Ok(cmp)
+        Ok((cmp, strategy))
     }
     /// Compare for set membership, collapsing fragment and paired orientations
     /// that share the same read strand.
     pub fn duplicateSetCompare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<i32> {
-        self.prepare(a, b)?;
-        self.compare_keys(a, b, true, false)
+        Ok(self.compare_keys(a, b, true, false)?.0)
     }
 }
 
 impl SAMRecordComparator for SAMRecordDuplicateComparator {
     fn fileOrderCompare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<i32> {
-        self.prepare(a, b)?;
-        self.compare_keys(a, b, false, true)
+        Ok(self.compare_keys(a, b, false, true)?.0)
     }
     fn compare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<i32> {
-        let strategy = self.prepare(a, b)?;
-        let mut cmp = self.compare_keys(a, b, false, true)?;
+        let (mut cmp, strategy) = self.compare_keys(a, b, false, true)?;
         if cmp == 0 {
             cmp = DuplicateScoringStrategy::compareWithMate(a, b, strategy, true)?;
         }
