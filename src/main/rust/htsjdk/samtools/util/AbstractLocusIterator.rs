@@ -23,8 +23,8 @@
  */
 
 //! Shared coordinate-ordered traversal for per-base pileups and block edges.
-//! Input is consumed lazily. Empty positions in a skipped region occupy no
-//! per-base storage, even for long reference skips in RNA alignments.
+//! Input is consumed lazily. Storage for gaps is bounded independently
+//! of the length of a reference skip.
 #![allow(non_snake_case, private_bounds)]
 
 use super::super::{
@@ -41,7 +41,12 @@ use super::{
     SamRecordIntervalIteratorFactory, SequenceListsDifferException, SequenceUtil,
     WholeGenomeReferenceSequenceMask,
 };
-use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    error::Error,
+    fmt,
+    sync::Arc,
+};
 
 #[derive(Debug)]
 pub enum LocusIteratorError {
@@ -151,6 +156,10 @@ pub(super) struct Accumulation<K> {
     reference: Option<Arc<SAMSequenceRecord>>,
     first: i32,
     last: i32,
+    // Dense short reads use direct indexing relative to first. On the
+    // first distant block, move the active window into the sparse tree.
+    // Switch back only when there are no remaining sparse entries.
+    window: VecDeque<Option<K>>,
     entries: BTreeMap<i32, K>,
 }
 impl<K: LocusModel> Accumulation<K> {
@@ -159,6 +168,7 @@ impl<K: LocusModel> Accumulation<K> {
             reference: None,
             first: 0,
             last: 0,
+            window: VecDeque::new(),
             entries: BTreeMap::new(),
         }
     }
@@ -185,6 +195,10 @@ impl<K: LocusModel> Accumulation<K> {
             }
         } else {
             if prepend {
+                // A leading insertion extends the span one position left.
+                if !self.window.is_empty() {
+                    self.window.push_front(None);
+                }
                 self.first = first;
             }
             self.last = self.last.max(last);
@@ -206,6 +220,22 @@ impl<K: LocusModel> Accumulation<K> {
             .reference
             .as_ref()
             .ok_or_else(|| Failure::state("Empty accumulator"))?;
+        let index = index as usize;
+        if self.entries.is_empty() {
+            if index < 1024 {
+                if index >= self.window.len() {
+                    self.window.resize_with(index + 1, || None);
+                }
+                return Ok(self.window[index]
+                    .get_or_insert_with(|| K::new_locus(reference.clone(), position)));
+            }
+            for (i, locus) in self.window.drain(..).enumerate() {
+                if let Some(locus) = locus {
+                    self.entries
+                        .insert(self.first.wrapping_add(i as i32), locus);
+                }
+            }
+        }
         Ok(self
             .entries
             .entry(position)
@@ -217,6 +247,18 @@ impl<K: LocusModel> Accumulation<K> {
         };
         if LocusComparator::new().compare(&start, &stop) >= 0 {
             return;
+        }
+        // The stop may lie in an empty run. Discard only holes strictly
+        // before it, just like the sparse lower bound below.
+        while let Some(entry) = self.window.front() {
+            if entry.is_some()
+                || (start.getSequenceIndex() == stop.getSequenceIndex()
+                    && self.first >= stop.getPosition())
+            {
+                return;
+            }
+            self.window.pop_front();
+            self.first = self.first.wrapping_add(1);
         }
         let next = self
             .entries
@@ -233,7 +275,11 @@ impl<K: LocusModel> Accumulation<K> {
         }
     }
     fn pop(&mut self) -> Option<K> {
-        let item = self.entries.remove(&self.first);
+        let item = if self.window.is_empty() {
+            self.entries.remove(&self.first)
+        } else {
+            self.window.pop_front().flatten()
+        };
         if self.first == self.last {
             self.reference = None;
         } else {
@@ -242,12 +288,11 @@ impl<K: LocusModel> Accumulation<K> {
         item
     }
     fn at_limit(&self, limit: i32) -> bool {
-        self.reference.is_some()
-            && self
-                .entries
-                .get(&self.first)
-                .map_or(0, |k| k.matching_depth())
-                >= limit
+        let entry = match self.window.front() {
+            Some(item) => item.as_ref(),
+            None => self.entries.get(&self.first),
+        };
+        self.reference.is_some() && entry.map_or(0, |k| k.matching_depth()) >= limit
     }
 }
 
@@ -755,5 +800,89 @@ impl<K: LocusModel> CloseableIterator for AbstractLocusIterator<'_, '_, K> {
     }
     fn remove(&mut self) -> Result<(), IteratorError> {
         Self::remove(self)
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::htsjdk::samtools::util::LocusInfo;
+
+    #[test]
+    fn sparse_promotion_and_leading_insertion() {
+        let mut sequence = SAMSequenceRecord::new("x", 2_000_000).unwrap();
+        sequence.setSequenceIndex(0);
+        let r = Arc::new(sequence);
+        let mut span = Accumulation::<LocusInfo>::new();
+        span.extend(r.clone(), 10, 40, false);
+        span.at(12).unwrap();
+        span.at(30).unwrap();
+        span.extend(r.clone(), 9, 40, true);
+        span.at(9).unwrap();
+        assert_eq!(span.pop().unwrap().getPosition(), 9);
+        span.remove_skipped(LocusImpl::new(0, 11));
+        assert_eq!(span.first(), Some(11));
+        span.remove_skipped(LocusImpl::new(0, 31));
+        assert_eq!(span.pop().unwrap().getPosition(), 12);
+        span.extend(r.clone(), 13, 1_000_000, false);
+        span.at(1_000_000).unwrap();
+        span.at(29).unwrap();
+        for expected in [29, 30, 1_000_000] {
+            span.remove_skipped(LocusImpl::new(1, 1));
+            assert_eq!(span.pop().unwrap().getPosition(), expected);
+        }
+        assert_eq!(span.first(), None);
+        span.extend(r, 1, 2, false);
+        span.at(2).unwrap();
+        assert!(span.at(3).is_err());
+        span.remove_skipped(LocusImpl::new(1, 1));
+        assert_eq!(span.pop().unwrap().getPosition(), 2);
+        assert_eq!(span.first(), None);
+    }
+
+    #[test]
+    fn dense_boundary_preserves_depth_holes_and_sparse_reuse() {
+        use crate::htsjdk::samtools::util::RecordAndOffset;
+        let mut reference = SAMSequenceRecord::new("x", 2000).unwrap();
+        reference.setSequenceIndex(0);
+        let reference = Arc::new(reference);
+        let read = Arc::new(SAMRecord::new(None));
+        for index in [0, 1, 1022, 1023, 1024, 1025] {
+            let mut span = Accumulation::<LocusInfo>::new();
+            assert!(!span.at_limit(0));
+            assert!(span.at(1).is_err());
+            span.remove_skipped(LocusImpl::new(1, 1));
+            span.extend(reference.clone(), 5, 4, false);
+            assert_eq!(span.first(), None);
+            let end = 5 + index;
+            span.extend(reference.clone(), 5, end, false);
+            assert!(span.at(4).is_err());
+            assert!(span.at(end + 1).is_err());
+            span.at(end)
+                .unwrap()
+                .add(RecordAndOffset::new(read.clone(), 0));
+            assert_eq!(span.entries.is_empty(), index < 1024);
+            assert_eq!(span.at_limit(1), index == 0);
+            span.extend(reference.clone(), 4, end, true);
+            assert!(!span.at_limit(1));
+            // Revisit the right edge after shifting the origin. The last
+            // dense offset now requires promotion, retaining its depth.
+            assert_eq!(span.at(end).unwrap().size(), 1);
+            assert_eq!(span.entries.is_empty(), index + 1 < 1024);
+            span.at(4).unwrap().addInserted(read.clone(), 0);
+            assert!(!span.at_limit(1));
+            assert_eq!(span.pop().unwrap().getPosition(), 4);
+            span.remove_skipped(LocusImpl::new(0, end));
+            assert_eq!(span.first(), Some(end));
+            assert!(span.at_limit(1));
+            assert!(!span.at_limit(2));
+            assert_eq!(span.pop().unwrap().getPosition(), end);
+            assert_eq!(span.first(), None);
+            span.extend(reference.clone(), 1, 1, false);
+            span.at(1).unwrap();
+            assert_eq!(span.window.len(), 1);
+            assert_eq!(span.pop().unwrap().getPosition(), 1);
+            assert_eq!(span.first(), None);
+        }
     }
 }
