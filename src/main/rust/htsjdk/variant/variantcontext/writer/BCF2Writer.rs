@@ -245,7 +245,7 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
         } else {
             self.encoder.encodeTypedMissing(Type::INT8)?;
         }
-        for key in &vc.info_order {
+        for key in vc.info_order.iter() {
             let writer = self
                 .fields
                 .getSiteFieldWriter(key)

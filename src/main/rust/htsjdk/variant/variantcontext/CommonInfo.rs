@@ -31,7 +31,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU32, Ordering},
-        LazyLock,
+        Arc, LazyLock,
     },
 };
 
@@ -80,7 +80,7 @@ pub struct CommonInfo {
     name: Option<String>,
     log10_p_error: f64,
     filters: Option<HashSet<String>>,
-    attributes: VariantAttributes,
+    attributes: Arc<VariantAttributes>,
     identity: u32,
 }
 
@@ -119,6 +119,14 @@ impl CommonInfo {
         log10PError: f64,
         filters: Option<HashSet<String>>,
         attributes: Option<VariantAttributes>,
+    ) -> Result<Self, CommonInfoError> {
+        Self::with_attributes(name, log10PError, filters, attributes.map(Arc::new))
+    }
+    pub(super) fn with_attributes(
+        name: Option<String>,
+        log10PError: f64,
+        filters: Option<HashSet<String>>,
+        attributes: Option<Arc<VariantAttributes>>,
     ) -> Result<Self, CommonInfoError> {
         let mut info = Self {
             name,
@@ -234,7 +242,10 @@ impl CommonInfo {
     }
 
     pub fn clearAttributes(&mut self) {
-        self.attributes.clear();
+        self.attributes = Arc::default();
+    }
+    pub(crate) fn shared_attributes(&self) -> &Arc<VariantAttributes> {
+        &self.attributes
     }
     pub fn getAttributes(&self) -> &VariantAttributes {
         &self.attributes
@@ -242,7 +253,7 @@ impl CommonInfo {
     pub fn setAttributes(&mut self, map: Option<&VariantAttributes>) {
         self.clearAttributes();
         if let Some(map) = map {
-            self.attributes.clone_from(map);
+            self.attributes = Arc::new(map.clone());
         }
     }
     pub fn putAttribute(
@@ -264,11 +275,11 @@ impl CommonInfo {
                 "Attempting to overwrite key->value binding: key = {key} this = {self}"
             )));
         }
-        self.attributes.insert(key, value.into());
+        Arc::make_mut(&mut self.attributes).insert(key, value.into());
         Ok(())
     }
     pub fn removeAttribute(&mut self, key: &str) {
-        self.attributes.remove(key);
+        Arc::make_mut(&mut self.attributes).remove(key);
     }
     pub fn putAttributes(
         &mut self,
@@ -278,7 +289,7 @@ impl CommonInfo {
             return Ok(());
         };
         if self.attributes.is_empty() {
-            self.attributes.clone_from(map);
+            self.attributes = Arc::new(map.clone());
         } else {
             for (key, value) in map {
                 self.putAttribute(key, value.clone())?;

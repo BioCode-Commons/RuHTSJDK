@@ -28,7 +28,7 @@
 //! returns text so BCF can encode its header separately using UTF-8.
 #![allow(non_snake_case)]
 use super::{
-    super::{VariantContext, VariantContextBuilder, VariantContextError},
+    super::{VariantAttributes, VariantContext, VariantContextBuilder, VariantContextError},
     IndexingVariantContextWriter as Base, VariantContextWriter,
 };
 use crate::htsjdk::{
@@ -51,6 +51,9 @@ pub struct VCFWriter<W, I = DynamicIndexCreator> {
     written: bool,
     closed: bool,
     pending: String,
+    // Weak references cannot keep annotation payloads alive or alias new
+    // maps after eviction. The encoder and its header change together.
+    info_cache: Vec<(std::sync::Weak<VariantAttributes>, String)>,
 }
 fn state(message: &str) -> io::Error {
     io::Error::other(VariantContextError::state(message))
@@ -130,6 +133,7 @@ impl<W: Write, I: IndexCreator> VCFWriter<W, I> {
             full_format: writeFullFormatField,
             written: false,
             closed: false,
+            info_cache: Vec::new(),
             pending: String::with_capacity(16 * 1024),
         }
     }
@@ -248,6 +252,7 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         } else {
             header.clone()
         };
+        self.info_cache.clear();
         self.encoder = Some(VCFEncoder::new(
             active,
             self.allow_missing,
@@ -271,7 +276,7 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         // A failed field validation leaves the prefix in the writer's
         // private buffer. A later successful record flushes that prefix too.
         encoder
-            .write(&mut self.pending, context)
+            .write_cached(&mut self.pending, context, &mut self.info_cache)
             .map_err(io::Error::other)?;
         self.pending.push('\n');
         self.flush_line().map_err(|e| {

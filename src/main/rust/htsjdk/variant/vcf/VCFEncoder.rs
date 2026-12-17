@@ -9,7 +9,7 @@ use crate::htsjdk::{
     tribble::util::ParsingUtils,
     variant::variantcontext::{
         writer::IntGenotypeFieldAccessors, Allele, Genotype, GenotypeBuilder, GenotypeError,
-        VariantAttribute as Value, VariantContext, VariantContextError,
+        VariantAttribute as Value, VariantAttributes, VariantContext, VariantContextError,
     },
 };
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
@@ -132,6 +132,47 @@ impl VCFEncoder {
         output: &mut W,
         context: &VariantContext,
     ) -> Result<(), Error> {
+        self.write_fields(output, context, |header, out| {
+            self.write_info(context, header, out)
+        })
+    }
+
+    // Only the writer's internal String sink can use this shortcut. Preserve
+    // individual writes and the failure prefix for public Appendable sinks.
+    pub(crate) fn write_cached(
+        &self,
+        output: &mut String,
+        context: &VariantContext,
+        cache: &mut Vec<(std::sync::Weak<VariantAttributes>, String)>,
+    ) -> Result<(), Error> {
+        self.write_fields(output, context, |header, out| {
+            let values = context.shared_attributes();
+            if values.is_empty() || Arc::strong_count(values) == 1 {
+                return self.write_info(context, header, out);
+            }
+            let id = Arc::downgrade(values);
+            if let Some((_, text)) = cache.iter().find(|(old, _)| old.ptr_eq(&id)) {
+                out.push_str(text);
+                return Ok(());
+            }
+            let start = out.len();
+            self.write_info(context, header, out)?;
+            if out.len() - start <= 2048 {
+                if cache.len() == 32 {
+                    cache.clear();
+                }
+                cache.push((id, out[start..].to_owned()));
+            }
+            Ok(())
+        })
+    }
+
+    fn write_fields<W: fmt::Write + ?Sized>(
+        &self,
+        output: &mut W,
+        context: &VariantContext,
+        info: impl FnOnce(&VCFHeader, &mut W) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let header = self.header()?;
         write!(
             output,
@@ -161,7 +202,7 @@ impl VCFEncoder {
         output.write_char('\t')?;
         output.write_str(&self.filter_string(context, header)?)?;
         output.write_char('\t')?;
-        self.write_info(context, header, output)?;
+        info(header, output)?;
 
         let genotypes = context.getGenotypes();
         if genotypes.isLazyWithData() {

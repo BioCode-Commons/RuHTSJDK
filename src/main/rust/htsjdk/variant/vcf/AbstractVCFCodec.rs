@@ -160,7 +160,21 @@ struct ParserState {
     genotype_slots: Option<usize>,
 }
 
+// Annotation-heavy VCFs often repeat the same INFO column on adjacent
+// sites. Bound both the number of entries and their source length. Cache
+// only successful parses and never retain a genotype, position or error.
+struct DecodedInfo {
+    values: Arc<VariantAttributes>,
+    keys: Arc<Vec<String>>,
+}
+enum Info<'a> {
+    Cached(&'a DecodedInfo),
+    Parsed(VariantAttributes, Vec<String>),
+}
 pub struct AbstractVCFCodec {
+    info: HashMap<String, DecodedInfo>,
+    consecutive_misses: u16,
+    skip_info: u16,
     legacy: bool,
     header: Option<Arc<VCFHeader>>,
     version: Option<Version>,
@@ -184,7 +198,15 @@ impl AbstractVCFCodec {
             modify: true,
             remap: None,
             optimistic: Defaults::OPTIMISTIC_VCF_4_4,
+            info: HashMap::new(),
+            consecutive_misses: 0,
+            skip_info: 0,
         }
+    }
+    fn reset_info(&mut self) {
+        self.info.clear();
+        self.consecutive_misses = 0;
+        self.skip_info = 0;
     }
     fn position(&self) -> MutexGuard<'_, ParserState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -233,6 +255,7 @@ impl AbstractVCFCodec {
             header = Arc::new(VCFStandardHeaderLines::repairStandardHeaderLines(&header)?);
             self.validate_transition(&header, newVersion)?;
         }
+        self.reset_info();
         self.header = Some(header.clone());
         self.version = Some(newVersion);
         let mut state = self.position();
@@ -320,6 +343,7 @@ impl AbstractVCFCodec {
         headerStrings: &[impl AsRef<str>],
         version: Version,
     ) -> Result<Arc<VCFHeader>, Error> {
+        self.reset_info();
         self.version = Some(version);
         let mut meta = Vec::new();
         let mut samples = Vec::new();
@@ -396,6 +420,7 @@ impl AbstractVCFCodec {
         &mut self,
         source: &mut dyn LineIterator,
     ) -> Result<Arc<VCFHeader>, Error> {
+        self.reset_info();
         let mut lines = Vec::new();
         let mut found = None;
         while source.hasNext()? {
@@ -453,7 +478,7 @@ impl AbstractVCFCodec {
         self.decode_line(line, false)
     }
     fn decode_line(
-        &self,
+        &mut self,
         line: &str,
         include_genotypes: bool,
     ) -> Result<Option<VariantContext>, Error> {
@@ -520,7 +545,28 @@ impl AbstractVCFCodec {
             });
             builder.filters(filters);
         }
-        let (attributes, info_keys) = self.parse_info(parts[7], line_no, header)?;
+        let field = parts[7];
+        // Highly variable INFO (e.g. per-site depths) should not pay a
+        // lookup, a key copy and eviction on every record. After a full
+        // window with no hits, periodically retry in case the input changes.
+        let eligible = if self.skip_info > 0 {
+            self.skip_info -= 1;
+            false
+        } else {
+            (64..=2048).contains(&field.len())
+        };
+        let hit = if eligible { self.info.get(field) } else { None };
+        let parsed = match hit {
+            Some(info) => Info::Cached(info),
+            None => {
+                let (values, keys) = self.parse_info(field, line_no, header)?;
+                Info::Parsed(values, keys)
+            }
+        };
+        let attributes = match &parsed {
+            Info::Cached(info) => info.values.as_ref(),
+            Info::Parsed(map, _) => map,
+        };
         let stop = if let Some(value) = attributes.get(C::END_KEY) {
             value.to_string().parse::<i32>().map_err(|_| {
                 Error::malformed(line_no, "the END value in the INFO field is not valid")
@@ -529,9 +575,7 @@ impl AbstractVCFCodec {
             pos.wrapping_add(reference.encode_utf16().count() as i32)
                 .wrapping_sub(1)
         };
-        builder
-            .stop(i64::from(stop))
-            .decoded_attributes(attributes, info_keys, 16);
+        builder.stop(i64::from(stop));
         let alleles = Self::parseAlleles(&reference, parts[4], line_no)?;
         if n > Self::NUM_STANDARD_FIELDS && include_genotypes {
             let legacy = self.legacy;
@@ -554,10 +598,36 @@ impl AbstractVCFCodec {
             builder.genotypesNoValidation(lazy.intoContext());
         }
         builder.alleles(alleles);
-        builder
-            .makeOwned()
-            .map(Some)
-            .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))
+        let result = match parsed {
+            Info::Cached(info) => builder.with_decoded_info(info.values.clone(), info.keys.clone()),
+            Info::Parsed(attributes, keys) => {
+                builder.decoded_attributes(attributes, keys, 16);
+                builder.makeOwned()
+            }
+        };
+        let record =
+            result.map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))?;
+        if hit.is_some() {
+            self.consecutive_misses = 0;
+        } else if eligible {
+            self.consecutive_misses += 1;
+            if self.consecutive_misses == 128 {
+                self.reset_info();
+                self.skip_info = 4096;
+                return Ok(Some(record));
+            }
+            if self.info.len() == 128 {
+                self.info.clear();
+            }
+            self.info.insert(
+                field.to_owned(),
+                DecodedInfo {
+                    values: record.shared_attributes().clone(),
+                    keys: record.info_order.clone(),
+                },
+            );
+        }
+        Ok(Some(record))
     }
     fn parse_info(
         &self,
@@ -659,13 +729,15 @@ impl AbstractVCFCodec {
         if let Some(value) = cache.get(gt) {
             return Ok(value.clone());
         }
-        let value: Vec<_> = gt
-            .split(['|', '/', '\\'])
-            .filter(|s| !s.is_empty())
-            .map(|s| Self::oneAllele(s, alleles))
-            .collect::<Result<_, _>>()?;
+        let value = Self::genotype_alleles(gt, alleles)?;
         cache.insert(gt.to_owned(), value.clone());
         Ok(value)
+    }
+    fn genotype_alleles(gt: &str, alleles: &[Allele]) -> Result<Vec<Allele>, Error> {
+        gt.split(['|', '/', '\\'])
+            .filter(|s| !s.is_empty())
+            .map(|s| Self::oneAllele(s, alleles))
+            .collect()
     }
     pub fn parseQual(value: &str) -> Result<f64, Error> {
         if value == C::MISSING_VALUE_v4 {
@@ -830,10 +902,8 @@ impl ParserState {
                     class: "java.util.NoSuchElementException".into(),
                     message: None,
                 })?;
-            let values: Vec<_> = raw_sample
-                .split(':')
-                .map(|s| decode_text(s, self.version))
-                .collect();
+            let mut values = Vec::with_capacity(keys.len().min(16));
+            values.extend(raw_sample.split(':').map(|s| decode_text(s, self.version)));
             if keys.len() < values.len() {
                 if self.fields.is_empty() {
                     return Err(Error::new(
@@ -858,7 +928,8 @@ impl ParserState {
                     ),
                 ));
             }
-            let mut gb = GenotypeBuilder::withName(sample);
+            let mut gb = GenotypeBuilder::new();
+            gb.nameOptional(Some(sample));
             gb.maxAttributes(keys.len() as i32 - 1);
             let mut gt = None;
             for (i, &key) in keys.iter().enumerate() {
@@ -939,14 +1010,18 @@ impl ParserState {
                 }
                 Some(_) => {
                     let gt = &values[0];
-                    gb.alleles(AbstractVCFCodec::parseGenotypeAlleles(
-                        gt, alleles, &mut cache,
-                    )?);
+                    // FORMAT plus one sample. No later call can hit this
+                    // record's allele cache, so omit the key and list copies.
+                    gb.alleles(if n == 2 {
+                        AbstractVCFCodec::genotype_alleles(gt, alleles)?
+                    } else {
+                        AbstractVCFCodec::parseGenotypeAlleles(gt, alleles, &mut cache)?
+                    });
                     gb.phased(gt.contains(C::PHASED));
                 }
                 None => {}
             }
-            calls.push(Arc::new(gb.make()));
+            calls.push(Arc::new(gb.into_genotype()));
         }
         Ok(LazyData::new(
             calls,

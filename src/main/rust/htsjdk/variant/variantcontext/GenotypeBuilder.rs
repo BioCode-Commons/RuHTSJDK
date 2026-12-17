@@ -141,6 +141,10 @@ impl GenotypeBuilder {
     pub fn make(&self) -> Genotype {
         self.template.clone()
     }
+    /// Consuming a one-use parser builder needs no snapshot of the genotype.
+    pub(crate) fn into_genotype(self) -> Genotype {
+        self.template
+    }
     pub fn makeWithShallowCopy(&self) -> Genotype {
         let mut result = self.make();
         result.alleles = Arc::from(self.template.getAlleles());

@@ -188,7 +188,7 @@ pub struct VariantContext {
     alleles: Arc<[Allele]>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     pub(crate) filter_order: Vec<String>,
-    pub(super) info_order: Vec<String>,
+    pub(crate) info_order: Arc<Vec<String>>,
     fully_decoded: bool,
     types: [OnceLock<Type>; 2],
     genotype_counts: OnceLock<[i32; 6]>,
@@ -226,8 +226,8 @@ impl VariantContext {
     const MAX_ALLELE_SIZE_FOR_NON_SV: i32 = 150;
     pub(super) fn build(
         b: &Builder,
-        attributes: Option<VariantAttributes>,
-        info_order: Vec<String>,
+        attributes: Option<Arc<VariantAttributes>>,
+        info_order: Arc<Vec<String>>,
     ) -> Result<Self, Error> {
         let contig = b
             .contig
@@ -247,7 +247,8 @@ impl VariantContext {
             .filters
             .as_ref()
             .map(|_| filter_order.iter().cloned().collect());
-        let common = CommonInfo::new(b.source.clone(), b.log_error, filters, attributes)?;
+        let common =
+            CommonInfo::with_attributes(b.source.clone(), b.log_error, filters, attributes)?;
         let input = b
             .alleles
             .as_deref()

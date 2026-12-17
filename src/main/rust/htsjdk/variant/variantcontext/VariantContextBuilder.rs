@@ -51,7 +51,7 @@ pub struct VariantContextBuilder {
     no_genotypes: bool,
     pub(super) log_error: f64,
     pub(super) filters: Option<Vec<Option<String>>>,
-    pub(super) attributes: Option<VariantAttributes>,
+    attributes: Option<Arc<VariantAttributes>>,
     info_keys: Vec<String>,
     info_capacity: usize,
     pub(super) fully_decoded: bool,
@@ -109,7 +109,7 @@ impl VariantContextBuilder {
         b.alleles(alleles);
         // The location constructor installs Collections.emptyMap(). The
         // no-argument constructor leaves the field null.
-        b.attributes = Some(VariantAttributes::new());
+        b.attributes = Some(Arc::default());
         b.immutable_attributes = true;
         b
     }
@@ -124,7 +124,10 @@ impl VariantContextBuilder {
         b.fully_decoded = parent.isFullyDecoded();
         b.genotypes = parent.genotypes.clone();
         b.alleles = Some(parent.getAlleles().to_vec());
-        b.set_attributes(parent.getAttributes().clone(), parent.info_order.clone());
+        b.set_attributes(
+            parent.shared_attributes().clone(),
+            parent.info_order.to_vec(),
+        );
         if parent.filtersWereApplied() {
             b.filters(&parent.filter_order);
         }
@@ -192,7 +195,7 @@ impl VariantContextBuilder {
         self.filters.as_deref()
     }
     pub fn getAttributes(&self) -> Option<&VariantAttributes> {
-        self.attributes.as_ref()
+        self.attributes.as_deref()
     }
     /// Java's raw getAttributes() view. A direct write bypasses the
     /// copy-on-write step of attribute(), even after makeShared(false).
@@ -239,7 +242,7 @@ impl VariantContextBuilder {
     ) -> &mut Self {
         let map = attributes.into().cloned().unwrap_or_default();
         let keys = Self::unordered_keys(&map);
-        self.set_attributes(map, keys)
+        self.set_attributes(Arc::new(map), keys)
     }
     // A Rust HashMap supplied by a caller has no insertion order. Break
     // bucket ties in UTF-16 order for that API. Codecs retain source order.
@@ -248,7 +251,7 @@ impl VariantContextBuilder {
         keys.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
         keys
     }
-    fn set_attributes(&mut self, map: VariantAttributes, keys: Vec<String>) -> &mut Self {
+    fn set_attributes(&mut self, map: Arc<VariantAttributes>, keys: Vec<String>) -> &mut Self {
         // HashMap.putAll sizes an empty target from floor(n / 0.75) + 1.
         self.info_capacity = if keys.is_empty() {
             0
@@ -274,7 +277,7 @@ impl VariantContextBuilder {
             .max((keys.len() * 4).div_ceil(3))
             .next_power_of_two();
         Self::order_buckets(&mut keys, capacity);
-        self.set_attributes(map, keys)
+        self.set_attributes(Arc::new(map), keys)
     }
     fn order_buckets(keys: &mut [String], capacity: usize) {
         keys.sort_by_key(|key| {
@@ -307,11 +310,11 @@ impl VariantContextBuilder {
         // Unlike attribute(), putAttributes calls putAll directly, including
         // after make(false). The original map can still be visible to a record.
         self.attributes_modifiable = true;
-        self.attributes.get_or_insert_with(VariantAttributes::new);
+        self.attributes.get_or_insert_default();
         if let Some(map) = attributes.into().filter(|map| !map.is_empty()) {
             let keys = Self::unordered_keys(map);
             if self.info_capacity == 0 {
-                return self.set_attributes(map.clone(), keys);
+                return self.set_attributes(Arc::new(map.clone()), keys);
             }
             for key in keys {
                 self.attribute(&key, map[&key].clone());
@@ -356,10 +359,8 @@ impl VariantContextBuilder {
         self
     }
     fn put_raw(&mut self, key: String, value: VariantAttribute) -> Option<VariantAttribute> {
-        let previous = self
-            .attributes
-            .get_or_insert_with(VariantAttributes::new)
-            .insert(key.clone(), value);
+        let previous =
+            Arc::make_mut(self.attributes.get_or_insert_default()).insert(key.clone(), value);
         if previous.is_none() {
             self.append_key(key);
         }
@@ -368,16 +369,14 @@ impl VariantContextBuilder {
     }
     pub fn rmAttribute(&mut self, key: &str) -> &mut Self {
         self.prepare_attributes();
-        self.attributes
-            .get_or_insert_with(VariantAttributes::new)
-            .remove(key);
+        Arc::make_mut(self.attributes.get_or_insert_default()).remove(key);
         self.info_keys.retain(|k| k != key);
         self.publish_attributes();
         self
     }
     pub fn rmAttributes(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
         self.prepare_attributes();
-        let values = self.attributes.get_or_insert_with(VariantAttributes::new);
+        let values = Arc::make_mut(self.attributes.get_or_insert_default());
         for key in keys {
             values.remove(key.as_ref());
         }
@@ -548,7 +547,7 @@ impl VariantContextBuilder {
             self.filters_modifiable = false;
         }
         self.freeze_genotypes()?;
-        VariantContext::build(self, self.attributes.clone(), self.info_order())
+        VariantContext::build(self, self.attributes.clone(), Arc::new(self.info_order()))
     }
 
     /// Like make(), consuming a single-use builder. Preserve the same checks
@@ -560,7 +559,18 @@ impl VariantContextBuilder {
         if !keys.is_empty() {
             Self::order_buckets(&mut keys, self.info_capacity);
         }
-        VariantContext::build(&self, attributes, keys)
+        VariantContext::build(&self, attributes, Arc::new(keys))
+    }
+
+    /// The codec already built this exact INFO field under the same header.
+    /// Reuse its immutable values and order, never other site or sample data.
+    pub(crate) fn with_decoded_info(
+        mut self,
+        attributes: Arc<VariantAttributes>,
+        keys: Arc<Vec<String>>,
+    ) -> Result<VariantContext, Error> {
+        self.freeze_genotypes()?;
+        VariantContext::build(&self, Some(attributes), keys)
     }
 
     fn freeze_genotypes(&mut self) -> Result<(), Error> {
@@ -612,7 +622,7 @@ impl VariantContextBuilder {
 
     fn current_attributes(&self) -> InfoMap {
         InfoMap {
-            values: self.attributes.clone().unwrap_or_default(),
+            values: self.getAttributes().cloned().unwrap_or_default(),
             keys: self.info_keys.clone(),
             capacity: self.info_capacity,
         }
@@ -683,9 +693,12 @@ impl SharedVariantContext {
         record
             .mutable_common_info()
             .setAttributes(Some(&info.values));
-        record.info_order.clone_from(&info.keys);
+        record.info_order = Arc::new(info.keys.clone());
         if !record.info_order.is_empty() {
-            VariantContextBuilder::order_buckets(&mut record.info_order, info.capacity);
+            VariantContextBuilder::order_buckets(
+                Arc::make_mut(&mut record.info_order).as_mut_slice(),
+                info.capacity,
+            );
         }
         let filters = locked(&self.filters);
         record.filter_order = filters
@@ -718,7 +731,7 @@ impl SharedVariantContext {
             .attribute_link
             .ptr_eq(&Arc::downgrade(&self.attributes))
         {
-            builder.attributes = Some(info.values.clone());
+            builder.attributes = Some(Arc::new(info.values.clone()));
             builder.info_keys.clone_from(&info.keys);
             builder.info_capacity = info.capacity;
         }
@@ -824,7 +837,7 @@ impl VariantBuilderAttributes<'_> {
     }
 
     pub fn remove(&mut self, key: &str) -> Option<VariantAttribute> {
-        let previous = self.builder.attributes.as_mut()?.remove(key)?;
+        let previous = Arc::make_mut(self.builder.attributes.as_mut()?).remove(key)?;
         self.builder.info_keys.retain(|k| k != key);
         self.builder.publish_attributes();
         Some(previous)
@@ -834,7 +847,7 @@ impl VariantBuilderAttributes<'_> {
     /// therefore has a different effect on aliases.
     pub fn clear(&mut self) {
         if let Some(map) = self.builder.attributes.as_mut() {
-            map.clear();
+            Arc::make_mut(map).clear();
         }
         self.builder.info_keys.clear();
         self.builder.publish_attributes();
