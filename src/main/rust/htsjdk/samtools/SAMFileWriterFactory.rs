@@ -412,7 +412,8 @@ impl SAMFileWriterFactory {
         let mut settings = self.0.clone();
         settings.level = level;
         let path = path.to_owned();
-        self.dispatch(header, format, format == Format::BAM_TYPE, move |header| {
+        let abandon = matches!(format, Format::BAM_TYPE | Format::SAM_TYPE);
+        self.dispatch(header, format, abandon, move |header| {
             let (output, digest) = settings.output(&path, format)?;
             let mut writer = settings.stream(header, presorted, format, output, Some(&path))?;
             writer.digest = digest;
@@ -680,7 +681,11 @@ impl Settings {
             } else {
                 self.flags
             };
-            let mut writer = SAMTextWriter::withFlagField(output, flags)?;
+            let mut writer = if path.is_some() {
+                SAMTextWriter::with_file_output(output, flags)
+            } else {
+                SAMTextWriter::withFlagField(output, flags)?
+            };
             self.initialize(&mut writer, header, presorted)?;
             Ok(FactorySAMFileWriter::new(writer, format))
         } else {
