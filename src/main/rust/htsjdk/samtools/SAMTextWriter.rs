@@ -127,11 +127,9 @@ impl SAMFileWriterImpl<SAMTextOutput<File>> {
 impl SAMFileWriterImpl<SAMTextOutput<io::Sink>> {
     /// Return one alignment with decimal flags and no trailing newline.
     pub fn getSAMString(record: &SAMRecord) -> Result<String> {
-        let mut bytes = Vec::new();
-        SAMTextWriter::fromWriter(&mut bytes)
-            .getWriter()
-            .writeAlignmentNoNewline(record)?;
-        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e).into())
+        // Java uses StringWriter here, which appends literal "null" for
+        // absent strings. File writers retain their own error handling.
+        Ok(record.getSAMString()?)
     }
 }
 
