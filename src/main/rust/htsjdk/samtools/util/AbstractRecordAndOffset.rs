@@ -91,7 +91,10 @@ impl AbstractRecordAndOffset {
         self.alignment_type
     }
     pub fn getReadBase(&self) -> Result<i8, String> {
-        self.value(self.record.getReadBases(), "getReadBases")
+        self.value(
+            self.record.tryGetReadBases().map_err(|e| e.to_string())?,
+            "getReadBases",
+        )
     }
     pub fn getLength(&self) -> i32 {
         1
@@ -103,7 +106,12 @@ impl AbstractRecordAndOffset {
         self.record.getBaseQualities()
     }
     pub fn getBaseQuality(&self) -> Result<i8, String> {
-        self.value(self.getBaseQualities(), "getBaseQualities")
+        self.value(
+            self.record
+                .tryGetBaseQualities()
+                .map_err(|e| e.to_string())?,
+            "getBaseQualities",
+        )
     }
     fn value(&self, array: Option<&[u8]>, method: &str) -> Result<i8, String> {
         let array=array.ok_or_else(||format!("Cannot load from byte/boolean array because the return value of \"htsjdk.samtools.SAMRecord.{method}()\" is null"))?;

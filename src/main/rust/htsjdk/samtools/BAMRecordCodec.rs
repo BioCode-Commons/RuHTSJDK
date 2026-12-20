@@ -290,31 +290,30 @@ impl<'stream> BAMRecordCodec<'stream> {
         alignment: &mut BAMRecord,
     ) -> Result<()> {
         let count = alignment.getCigar()?.numCigarElements();
-        if count <= BAMRecord::MAX_CIGAR_OPERATORS {
+        if count <= BAMRecord::MAX_CIGAR_OPERATORS
+            && alignment.getVariableBinaryRepresentation().is_some()
+        {
+            // Only -1 requests a tag walk. A short frame can produce other
+            // negative sizes, which HTSJDK still adds to the block length.
+            let tag_len = match alignment.getAttributesBinarySize() {
+                -1 => Self::tagSize(alignment.getBinaryAttributes()?)?,
+                n => n,
+            };
             if let Some(data) = alignment.getVariableBinaryRepresentation() {
-                let size = alignment.getAttributesBinarySize();
-                if size >= 0 {
-                    let name_len = alignment.getReadNameLength()?;
-                    let block_size =
-                        Self::blockSize(name_len, count, alignment.getReadLength(), size)?;
-                    Self::writeFixed(
-                        binary,
-                        warned,
-                        alignment.encodingFields(),
-                        block_size,
-                        name_len,
-                        count,
-                        alignment.getReadLength(),
-                    )?;
-                    binary.writeBytes(data)?;
-                    return Ok(());
-                }
-                // A negative attribute size is impossible on a valid frame.
-                // Defer the error to the field decoder for a precise diagnostic.
-                return Err(SAMRecordError::Format(
-                    "BAM variable fields exceed record length".into(),
-                )
-                .into());
+                let name_len = alignment.getReadNameLength()?;
+                let block_size =
+                    Self::blockSize(name_len, count, alignment.getReadLength(), tag_len)?;
+                Self::writeFixed(
+                    binary,
+                    warned,
+                    alignment.encodingFields(),
+                    block_size,
+                    name_len,
+                    count,
+                    alignment.getReadLength(),
+                )?;
+                binary.writeBytes(data)?;
+                return Ok(());
             }
         }
         Self::writeSAM(binary, warned, alignment.decodedForEncoding()?)
@@ -390,6 +389,19 @@ impl<'stream> BAMRecordCodec<'stream> {
         binary.writeInt(alignment.getInferredInsertSize())?;
         Ok(())
     }
+    fn tagSize(attributes: Option<&super::SAMBinaryTagAndValue>) -> Result<i32> {
+        let mut tag_len = 0_i32;
+        if let Some(head) = attributes {
+            for tag in head.iter() {
+                tag_len = tag_len
+                    .checked_add(BinaryTagCodec::getTagSize(tag.value())?)
+                    .ok_or_else(|| {
+                        SAMRecordError::Format("BAM attributes exceed record length".into())
+                    })?;
+            }
+        }
+        Ok(tag_len)
+    }
     fn writeDecoded(
         binary: &mut BinaryCodec<'_>,
         warned: &mut bool,
@@ -399,37 +411,22 @@ impl<'stream> BAMRecordCodec<'stream> {
         let read_len = alignment.getReadLength();
         let name_len = alignment.getReadNameLength()?;
         let count = cigar.numCigarElements();
-        if let Some(data) = alignment.getVariableBinaryRepresentation() {
-            let block_size = Self::blockSize(
-                name_len,
-                count,
-                read_len,
-                alignment.getAttributesBinarySize(),
-            )?;
-            Self::writeFixed(
-                binary, warned, alignment, block_size, name_len, count, read_len,
-            )?;
-            binary.writeBytes(data)?;
-            return Ok(());
-        }
-        let mut tag_len = 0_i32;
-        if let Some(head) = alignment.tryGetBinaryAttributes()? {
-            for tag in head.iter() {
-                tag_len = tag_len
-                    .checked_add(BinaryTagCodec::getTagSize(tag.value())?)
-                    .ok_or_else(|| {
-                        SAMRecordError::Format("BAM attributes exceed record length".into())
-                    })?;
-            }
-        }
+        let tag_len = match alignment.getAttributesBinarySize() {
+            -1 => Self::tagSize(alignment.tryGetBinaryAttributes()?)?,
+            n => n,
+        };
         let block_size = Self::blockSize(name_len, count, read_len, tag_len)?;
         Self::writeFixed(
             binary, warned, alignment, block_size, name_len, count, read_len,
         )?;
+        if let Some(data) = alignment.getVariableBinaryRepresentation() {
+            binary.writeBytes(data)?;
+            return Ok(());
+        }
         let name = alignment
-            .getReadName()
+            .tryGetReadName()?
             .ok_or_else(|| SAMRecordError::NullPointer("Read name is null".into()))?;
-        let qualities=alignment.getBaseQualities().ok_or_else(||SAMRecordError::NullPointer(
+        let qualities=alignment.tryGetBaseQualities()?.ok_or_else(||SAMRecordError::NullPointer(
             "Cannot read the array length because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?;
         if !qualities.is_empty() && qualities.len() != read_len as usize {
             return Err(BAMRecordError::Runtime(format!("Mismatch between read length and quals length writing read {name}; read length: {read_len}; quals length: {}",qualities.len())));
@@ -438,7 +435,7 @@ impl<'stream> BAMRecordCodec<'stream> {
         for word in BinaryCigarCodec::encode(cigar) {
             binary.writeInt(word)?;
         }
-        let bases = alignment.getReadBases().ok_or_else(|| {
+        let bases = alignment.tryGetReadBases()?.ok_or_else(|| {
             SAMRecordError::NullPointer(
                 "Cannot read the array length because \"readBases\" is null".into(),
             )

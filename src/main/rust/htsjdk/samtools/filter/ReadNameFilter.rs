@@ -157,7 +157,7 @@ fn uri(path: &Path) -> String {
 impl SamRecordFilter for ReadNameFilter {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
         let listed = record
-            .getReadName()
+            .tryGetReadName()?
             .map_or(self.contains_null, |name| self.names.contains(name));
         Ok(listed != self.includeReads)
     }

@@ -205,6 +205,9 @@ impl JavascriptSamRecordFilter {
             Some(8) => record.getReadString().err(),
             Some(9) => record.getBaseQualityString().err(),
             Some(10) => record.getOriginalBaseQualities().err(),
+            Some(11) => record.tryGetReadName().err(),
+            Some(12) => record.tryGetReadBases().err(),
+            Some(13) => record.tryGetBaseQualities().err(),
             _ => None,
         };
         if let Some(failure) = failure {
@@ -490,17 +493,30 @@ fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> (V
                 .collect(),
         )
     });
-    let name = r.getReadName();
     // Move each field into the snapshot once. Nesting an existing Value
     // in json! would serialize every element of its arrays again.
     let mut read = json!({});
-    read["name"] = Value::from(name);
+    read["name"] = checked_read(r.tryGetReadName(), Value::from);
     read["nameLength"] = checked(r.getReadNameLength(), Value::from);
     read["pairedName"] = Value::from(r.getPairedReadName());
     read["length"] = Value::from(r.getReadLength());
-    let bases = r.getReadBases().map(<[u8]>::to_vec);
+    let bases = match r.tryGetReadBases() {
+        Ok(bytes) => bytes.map(<[u8]>::to_vec),
+        Err(error) => {
+            read["basesError"] =
+                json!({"error":error.className(),"message":error.getMessageOrNull()});
+            None
+        }
+    };
     read["string"] = checked_read(r.getReadString(), Value::from);
-    let qualities = r.getBaseQualities().map(<[u8]>::to_vec);
+    let qualities = match r.tryGetBaseQualities() {
+        Ok(bytes) => bytes.map(<[u8]>::to_vec),
+        Err(error) => {
+            read["qualitiesError"] =
+                json!({"error":error.className(),"message":error.getMessageOrNull()});
+            None
+        }
+    };
     read["quality"] = checked_read(r.getBaseQualityString(), Value::from);
     read["original"] = checked_read(r.getOriginalBaseQualities(), |q| {
         q.as_deref().map_or(Value::Null, signed)
@@ -847,10 +863,10 @@ function wrapRecord(x,header,deferred,readArray) {
         return 0;
     }
     const record={
-        getHeader:()=>h,getReadName:()=>{observe(5);return r.name;},getReadNameLength:nameLength,
-        getPairedReadName:()=>{observe(5);return r.pairedName;},
-        getReadLength:()=>{observe(6);return r.length;},getReadBases:()=>{observe(7);return bases===undefined?(bases=readArray(false)):bases;},
-        getReadString:readString,getBaseQualities:()=>{observe(8);return qualities===undefined?(qualities=readArray(true)):qualities;},
+        getHeader:()=>h,getReadName:()=>{observe(5);return checkedRead(r.name,11);},getReadNameLength:nameLength,
+        getPairedReadName:()=>{observe(5);checkedRead(r.name,11);return r.pairedName;},
+        getReadLength:()=>{observe(6);return r.length;},getReadBases:()=>{observe(7);checkedRead(r.basesError,12);return bases===undefined?(bases=readArray(false)):bases;},
+        getReadString:readString,getBaseQualities:()=>{observe(8);checkedRead(r.qualitiesError,13);return qualities===undefined?(qualities=readArray(true)):qualities;},
         getBaseQualityString:qualityString,getOriginalBaseQualities:originalQualities,
         getReferenceName:()=>l.name,getReferenceIndex:()=>samChecked(l.index),getContig:()=>l.contig,
         getMateReferenceName:()=>l.mateName,getMateReferenceIndex:()=>samChecked(l.mateIndex),
