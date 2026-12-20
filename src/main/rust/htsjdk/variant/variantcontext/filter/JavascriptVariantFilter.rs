@@ -169,6 +169,15 @@ fn sample_reader(v: &VariantContext) -> NativeFunction {
                 Ok(rows) => rows.unwrap_or_default(),
                 Err(e) => return sample_error(e.into(), context),
             };
+            if let Some(key) = args.first().and_then(JsValue::as_string) {
+                // Keep the first matching index, just like the adapter's indexOf.
+                // An unpaired surrogate cannot match a Rust sample name.
+                let index = key.to_std_string().ok().and_then(|name| {
+                    rows.iter()
+                        .position(|g| g.getSampleName() == Some(name.as_str()))
+                });
+                return Ok(JsValue::from(index.map_or(-1, |i| i as i32)));
+            }
             let value = if let Some(index) = args.first().and_then(JsValue::as_number) {
                 if index.fract() != 0.0 || index < 0.0 || index >= rows.len() as f64 {
                     return sample_error(
@@ -311,7 +320,7 @@ function wrapRecord(v,header,read){
     // through GenotypesContext, which decodes first and throws on bad indices.
     const lookup=k=>{
         if(typeof k==='number')return k>=v.count?null:at(k);
-        const i=samples().indexOf(k);
+        const i=names===undefined && typeof k==='string' ? read(k) : samples().indexOf(k);
         return i<0?null:at(i);
     };
     const view=()=>{
