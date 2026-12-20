@@ -154,10 +154,16 @@ impl<'a> FactorySAMFileWriter<'a> {
         self.inner.setSortOrderChecking(check)
     }
     pub fn close(&mut self) -> Result<()> {
+        // A second close must not publish a digest after the first failed.
+        let digest = self.digest.take();
         self.inner.close()?;
         self.worker_closed = self.asynchronous;
-        if let Some(digest) = self.digest.take() {
-            digest.0.borrow_mut().close()?;
+        if let Some(digest) = digest {
+            // SAM wraps the underlying exception's full description.
+            digest
+                .0
+                .borrow_mut()
+                .close_with_context(self.format == Format::SAM_TYPE)?;
         }
         Ok(())
     }
@@ -415,9 +421,7 @@ impl SAMFileWriterFactory {
         let abandon = matches!(format, Format::BAM_TYPE | Format::SAM_TYPE);
         self.dispatch(header, format, abandon, move |header| {
             let (output, digest) = settings.output(&path, format)?;
-            let mut writer = settings.stream(header, presorted, format, output, Some(&path))?;
-            writer.digest = digest;
-            Ok(writer)
+            settings.stream(header, presorted, format, output, Some((&path, digest)))
         })
     }
     pub fn makeSAMWriterToStream(
@@ -673,8 +677,9 @@ impl Settings {
         presorted: bool,
         format: Format,
         output: impl Write + 'a,
-        path: Option<&Path>,
+        file: Option<(&Path, Option<Digest>)>,
     ) -> Result<FactorySAMFileWriter<'a>> {
+        let (path, digest) = file.map_or((None, None), |(path, digest)| (Some(path), digest));
         if format == Format::SAM_TYPE {
             let flags = if self.flags == SamFlagField::NONE {
                 Defaults::SAM_FLAG_FIELD_FORMAT
@@ -687,10 +692,15 @@ impl Settings {
                 SAMTextWriter::withFlagField(output, flags)?
             };
             self.initialize(&mut writer, header, presorted)?;
-            Ok(FactorySAMFileWriter::new(writer, format))
+            let mut result = FactorySAMFileWriter::new(writer, format);
+            result.digest = digest;
+            Ok(result)
         } else {
             let mut writer =
                 BAMFileWriter::withDeflaterFactory(output, path, self.level, self.deflater)?;
+            if let Some(digest) = digest {
+                writer.setOutputCloseAction(move || digest.0.borrow_mut().close());
+            }
             self.initialize(&mut writer, header, presorted)?;
             if self.create_index
                 && path.is_some_and(regular)
