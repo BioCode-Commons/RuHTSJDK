@@ -1,6 +1,6 @@
 # Replacing JEXL in RuGATK
 
-**Contract v0.3 · Numeric variant predicates · Draft for integration**
+**Contract v0.4 · Numeric variant predicates · Draft for integration**
 
 RuHTSJDK compiles named numeric predicates over `POS`, `QUAL`, `N_ALLELES`, `DP` and `GQ`. It evaluates each predicate against a site and an optional sample. RuGATK parses arguments, traverses records and decides whether a match selects a record or adds a filter. RuGATK also owns filter labels and output formatting.
 
@@ -248,6 +248,21 @@ Follow [initialization and splitting](https://github.com/broadinstitute/gatk/blo
 - Build the site projection from the same input view as the Java call. Exclude pending builder changes. In allele-specific mode project each trimmed, biallelic view before combining filters. The split builder creates a fresh record with absent INFO fields, missing QUAL (−10) and no genotypes. Do not copy those fields from the original record.
 - RuGATK owns previous filters, PASS versus unfiltered status, genotype conversion and header rendering. Preserve these distinctions when writing the output.
 
+#### Header descriptions and sample fields
+
+Keep the original expression text beside the compiled predicate. GATK 4.7.0.0 [builds both filter descriptions](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/tools/walkers/filters/VariantFiltration.java#L253-L284) using the site inversion flag. Apply the following rules when rendering the VCF.
+
+| Option | Site decision in `FILTER` | Sample decision in `FT` | Descriptions in both `##FILTER` lines |
+| --- | --- | --- | --- |
+| Neither | Original | Original | Original expressions |
+| `--invert-genotype-filter-expression` | Original | Inverted | Original expressions |
+| `--invert-filter-expression` | Inverted | Original | Prefix each expression with `Inverse of: ` |
+| Both | Inverted | Inverted | Prefix each expression with `Inverse of: ` |
+
+The prefix includes one trailing space. Keep each filter ID unchanged. Never feed the displayed description back into the expression compiler.
+
+For an input without existing sample filters, declare `FT` in the header when genotype filters are configured. Omit `FT` from a record's `FORMAT` when no genotype is filtered. If any genotype is filtered, write the applicable filter names for that sample and `PASS` for passing called samples. Keep the genotype and its original attributes unless another option changes them.
+
 ### Additional callers
 
 | Caller | Required adaptation | Integration status |
@@ -257,4 +272,4 @@ Follow [initialization and splitting](https://github.com/broadinstitute/gatk/blo
 
 ## 5. Migrating a caller
 
-Pin the RuHTSJDK source revision and the contract revision together. Enable the adapter for one caller and one supported expression profile at a time. Keep the existing path for unported tools. A capability check must reject unsupported syntax before creating output. When a required field type is only known during traversal, propagate any conversion error and discard incomplete output.
+Pin the RuHTSJDK source revision and the contract revision together. Enable the adapter for one caller and one supported expression profile at a time. Keep the existing path for unported tools. A capability check must reject unsupported syntax before creating output. If evaluating a record fails during traversal, propagate the failure through the caller's error handler. Preserve the [GATK writer lifecycle](https://github.com/broadinstitute/gatk/blob/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/engine/GATKTool.java). Run the caller's close path for an open writer and preserve the resulting files, including any header, completed records and index sidecars. Do not unconditionally delete a partially written VCF or publish it as a successful result. Keep exception mapping and exit status specific to the tool.
