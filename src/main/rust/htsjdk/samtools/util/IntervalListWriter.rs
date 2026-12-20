@@ -30,29 +30,13 @@ use super::{
     super::{SAMFileHeader, SAMTextHeaderCodec},
     Interval,
 };
-use flate2::{write::GzEncoder, Compression};
 use std::{
-    fs::File,
     io::{self, BufWriter, Write},
     path::Path,
 };
 
-enum Destination {
-    Plain(BufWriter<File>),
-    Gzip(Box<BufWriter<GzEncoder<File>>>),
-}
-
-impl Destination {
-    fn writer(&mut self) -> &mut dyn Write {
-        match self {
-            Self::Plain(w) => w,
-            Self::Gzip(w) => w,
-        }
-    }
-}
-
 pub struct IntervalListWriter {
-    out: Option<Destination>,
+    out: Option<BufWriter<super::IOUtilOutput>>,
 }
 
 impl IntervalListWriter {
@@ -64,28 +48,14 @@ impl IntervalListWriter {
         path: impl AsRef<Path>,
         header: impl Into<Option<&'a SAMFileHeader>>,
     ) -> io::Result<Self> {
-        let path = path.as_ref();
-        let file = File::create(path)?;
-        let mut out = if Self::gzip(path) {
-            Destination::Gzip(Box::new(BufWriter::with_capacity(
-                128 * 1024,
-                GzEncoder::new(file, Compression::new(5)),
-            )))
-        } else {
-            Destination::Plain(BufWriter::with_capacity(128 * 1024, file))
-        };
+        let file = super::IOUtil::openFileForWriting(path).map_err(|e| {
+            io::Error::new(e.getCause().map_or(io::ErrorKind::Other, io::Error::kind), e)
+        })?;
+        let mut out = BufWriter::with_capacity(128 * 1024, file);
         if let Some(header) = header.into() {
-            SAMTextHeaderCodec::new().encode(&mut out.writer(), header)?;
+            SAMTextHeaderCodec::new().encode(&mut out, header)?;
         }
         Ok(Self { out: Some(out) })
-    }
-
-    pub(super) fn gzip(path: &Path) -> bool {
-        path.file_name().is_some_and(|n| {
-            [".gz", ".gzip", ".bfq"]
-                .iter()
-                .any(|suffix| n.to_string_lossy().ends_with(*suffix))
-        })
     }
 
     fn closed() -> io::Error {
@@ -93,7 +63,7 @@ impl IntervalListWriter {
     }
 
     pub fn write(&mut self, interval: &Interval) -> io::Result<()> {
-        let writer = self.out.as_mut().ok_or_else(Self::closed)?.writer();
+        let writer = self.out.as_mut().ok_or_else(Self::closed)?;
         let contig = interval.getContig().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -113,14 +83,9 @@ impl IntervalListWriter {
 
     /// Explicit close reports buffered write errors and finalizes the gzip trailer.
     pub fn close(&mut self) -> io::Result<()> {
-        self.out
-            .as_mut()
-            .ok_or_else(Self::closed)?
-            .writer()
-            .flush()?;
-        if let Some(Destination::Gzip(mut w)) = self.out.take() {
-            w.get_mut().try_finish()?;
-        }
+        let mut out = self.out.take().ok_or_else(Self::closed)?;
+        out.flush()?;
+        out.get_mut().close()?;
         Ok(())
     }
 }
