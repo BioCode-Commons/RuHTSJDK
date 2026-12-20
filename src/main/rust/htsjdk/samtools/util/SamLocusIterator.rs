@@ -201,7 +201,7 @@ impl LocusModel for LocusInfo {
         let scores = if quality == 0 {
             None
         } else {
-            record.getBaseQualities()
+            record.tryGetBaseQualities()?
         };
         for block in record.getAlignmentBlocks()? {
             for i in 0..block.getLength() {
