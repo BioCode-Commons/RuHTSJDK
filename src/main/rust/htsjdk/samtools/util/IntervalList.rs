@@ -38,10 +38,8 @@ use super::{
     Locatable, OverlapDetector,
 };
 use crate::htsjdk::tribble::{IntervalList::IntervalListCodec, MutableFeature};
-use flate2::read::MultiGzDecoder;
 use std::{
     collections::{HashMap, HashSet},
-    fs::File,
     io::{self, Read},
     iter::Peekable,
     path::Path,
@@ -310,14 +308,10 @@ impl IntervalList {
 
     pub fn fromPath(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let input = File::open(path).map_err(|e| {
-            io::Error::new(e.kind(), format!("Error opening file: {}", path.display()))
+        let input = super::IOUtil::openFileForReading(path).map_err(|e| {
+            io::Error::new(e.getCause().map_or(io::ErrorKind::Other, io::Error::kind), e)
         })?;
-        if IntervalListWriter::gzip(path) {
-            Self::fromReader(MultiGzDecoder::new(input))
-        } else {
-            Self::fromReader(input)
-        }
+        Self::fromReader(input)
     }
 
     pub fn fromName(header: SAMFileHeader, sequence_name: &str) -> Result<Self, String> {
@@ -343,7 +337,10 @@ impl IntervalList {
         let mut read = || {
             reader
                 .readLine()
-                .map_err(|e| io::Error::new(e.kind(), "Error parsing interval list."))
+                .map_err(|e| io::Error::new(
+                    e.kind(),
+                    super::super::SAMException::withMessageAndCause("Error parsing interval list.", e),
+                ))
         };
         let mut text = String::with_capacity(4096);
         let mut line = read()?;

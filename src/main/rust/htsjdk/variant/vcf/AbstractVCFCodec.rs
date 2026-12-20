@@ -1027,7 +1027,17 @@ macro_rules! codec_traits {
         }
         impl crate::htsjdk::tribble::AsciiFeatureCodec for $name {
             fn decodeLine(&mut self, line: &str) -> std::io::Result<Option<Self::Record>> {
-                self.0.decode(line).map_err(std::io::Error::other)
+                self.0.decode(line).map_err(|error| {
+                    // Preserve the concrete error so the feature reader can
+                    // add the input URI at both the first and later records.
+                    if error.className() == "htsjdk.tribble.TribbleException" {
+                        std::io::Error::other(crate::htsjdk::tribble::TribbleException::new(
+                            error.to_string(),
+                        ))
+                    } else {
+                        std::io::Error::other(error)
+                    }
+                })
             }
             fn readActualHeader(
                 &mut self,
