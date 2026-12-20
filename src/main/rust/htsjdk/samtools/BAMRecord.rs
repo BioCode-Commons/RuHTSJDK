@@ -631,27 +631,9 @@ impl BAMRecord {
         Ok(self.intoRetainedRecord())
     }
 
-    /// Leave CIGAR and tags pending unless a filter or validation needed them.
-    /// A caller can replace the CIGAR before the first access to a CG tag.
-    pub(super) fn intoReaderRecord(mut self) -> Result<SAMRecord> {
-        self.getReadName()?;
-        if let Some(bytes) = self.original.as_deref().filter(|_| !self.cigar_decoded) {
-            bytes
-                .get(self.name_size as usize..self.basesOffset() as usize)
-                .ok_or(SAMTagCodecError::IndexOutOfBounds)?;
-        }
-        // A shallow copy made before the first base or quality getter must
-        // decode that field independently. Bounds failures still use the
-        // checked BAM accessors before conversion to the optional SAM APIs.
-        if let Some(data) = self.original.as_deref() {
-            let end = i64::from(self.basesOffset())
-                + (i64::from(self.read_length) + 1) / 2
-                + i64::from(self.read_length);
-            if self.read_length < 0 || self.basesOffset() < 0 || end > data.len() as i64 {
-                self.getReadBases()?;
-                self.getBaseQualities()?;
-            }
-        }
+    /// Transfer the frame without forcing fields that a coordinate-only
+    /// filter does not need. Strict validation and eager reads happen earlier.
+    pub(super) fn intoReaderRecord(self) -> Result<SAMRecord> {
         let offset = (!self.attributes_decoded).then(|| self.tagOffset());
         let mut record = self.intoRetainedRecord();
         if let Some(offset) = offset {
@@ -673,6 +655,8 @@ impl BAMRecord {
             bases_offset,
             self.read_length,
             self.read_length_valid,
+            self.name_length_valid,
+            self.stale,
         );
         if self.cigar_length_valid {
             self.record.retainCigarCount(self.cigar_count);
