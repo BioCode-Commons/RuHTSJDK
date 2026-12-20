@@ -595,6 +595,9 @@ use std::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SAMRecordError {
+    StringIndex(String),
+    NegativeArraySize(String),
+    TruncatedCigar,
     IllegalArgument(String),
     IllegalState(String),
     NullPointer(String),
@@ -607,6 +610,9 @@ pub enum SAMRecordError {
 impl SAMRecordError {
     pub fn className(&self) -> &'static str {
         match self {
+            Self::StringIndex(_) => "java.lang.StringIndexOutOfBoundsException",
+            Self::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
+            Self::TruncatedCigar => "java.lang.IndexOutOfBoundsException",
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
             Self::IllegalState(_) => "java.lang.IllegalStateException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
@@ -620,7 +626,10 @@ impl SAMRecordError {
 
     pub fn getMessage(&self) -> &str {
         match self {
-            Self::IllegalArgument(s)
+            Self::TruncatedCigar => "java.lang.IndexOutOfBoundsException",
+            Self::StringIndex(s)
+            | Self::NegativeArraySize(s)
+            | Self::IllegalArgument(s)
             | Self::IllegalState(s)
             | Self::NullPointer(s)
             | Self::ClassCast(s)
@@ -632,6 +641,7 @@ impl SAMRecordError {
     }
     pub fn getMessageOrNull(&self) -> Option<&str> {
         match self {
+            Self::TruncatedCigar => None,
             Self::Attribute(error) => error.getMessageOrNull(),
             _ => Some(self.getMessage()),
         }
@@ -914,6 +924,7 @@ struct RecoveredFields {
 #[derive(Clone, Debug)]
 struct RetainedBAM {
     original: Arc<BAMVariableData>,
+    name_length_valid: bool,
     stale: bool,
     recovered: Option<Box<RecoveredFields>>,
     // eagerDecode takes &self. Keep its state local to this shallow clone.
@@ -1119,6 +1130,29 @@ impl SAMRecord {
         }
     }
 
+    fn pendingBAM(&self) -> Option<&BAMVariableData> {
+        self.retained_bam
+            .as_ref()
+            .filter(|raw| raw.eager.get().is_none())
+            .map(|raw| raw.original.as_ref())
+    }
+
+    /// The optional getters retain their original signatures. Checked access
+    /// distinguishes absent SAM data from a damaged deferred BAM field.
+    pub fn tryGetReadName(&self) -> RecordResult<Option<&str>> {
+        let name = self.getReadName();
+        if name.is_none() {
+            if let Some(raw) = self.pendingBAM() {
+                return Err(RecordError::StringIndex(format!(
+                    "offset 0, count {}, length {}",
+                    i32::from(raw.name_size) - 1,
+                    raw.bytes.len()
+                )));
+            }
+        }
+        Ok(name)
+    }
+
     pub fn getReadName(&self) -> Option<&str> {
         self.name.as_deref().or_else(|| {
             let raw = self.retained_bam.as_ref()?;
@@ -1140,9 +1174,15 @@ impl SAMRecord {
         if let Some(cache) = self.reset_bam_field(value.is_none()) {
             cache.name.take();
         }
+        if let Some(raw) = &mut self.retained_bam {
+            raw.name_length_valid = false;
+        }
         self.name = value.map(str::to_owned);
     }
     pub fn getReadNameLength(&self) -> RecordResult<i32> {
+        if let Some(raw) = self.retained_bam.as_ref().filter(|b| b.name_length_valid) {
+            return Ok(i32::from(raw.original.name_size) - 1);
+        }
         // SAMRecord.getReadNameLength reads the field directly. It does
         // not trigger BAMRecord's lazy read-name getter after a null setter.
         self.name
@@ -1205,6 +1245,23 @@ impl SAMRecord {
                 .as_ref()
         })
     }
+    pub fn tryGetReadBases(&self) -> RecordResult<Option<&[u8]>> {
+        let bases = self.getReadBases();
+        if bases.is_none() {
+            if let Some(raw) = self.pendingBAM() {
+                if raw.read_length < 0 {
+                    return Err(RecordError::NegativeArraySize(raw.read_length.to_string()));
+                }
+                let bad = (raw.bases_offset as usize).max(raw.bytes.len());
+                return Err(RecordError::Index(format!(
+                    "Index {bad} out of bounds for length {}",
+                    raw.bytes.len()
+                )));
+            }
+        }
+        Ok(bases)
+    }
+
     pub fn getReadBases(&self) -> Option<&[u8]> {
         self.base_buffer().map(|v| RecordBytes::current(v))
     }
@@ -1244,7 +1301,7 @@ impl SAMRecord {
         self.getReadBases().map_or(0, |s| s.len() as i32)
     }
     pub fn getReadString(&self) -> RecordResult<String> {
-        match self.getReadBases() {
+        match self.tryGetReadBases()? {
             None => Err(RecordError::NullPointer(
                 "Cannot read the array length because \"readBases\" is null".into(),
             )),
@@ -1287,6 +1344,26 @@ impl SAMRecord {
                 .as_ref()
         })
     }
+    pub fn tryGetBaseQualities(&self) -> RecordResult<Option<&[u8]>> {
+        let qualities = self.getBaseQualities();
+        if qualities.is_none() {
+            if let Some(raw) = self.pendingBAM() {
+                if raw.read_length < 0 {
+                    return Err(RecordError::NegativeArraySize(raw.read_length.to_string()));
+                }
+                let end = raw
+                    .bases_offset
+                    .wrapping_add(raw.read_length.wrapping_add(1) / 2)
+                    .wrapping_add(raw.read_length);
+                return Err(RecordError::Index(format!(
+                    "arraycopy: last source index {end} out of bounds for byte[{}]",
+                    raw.bytes.len()
+                )));
+            }
+        }
+        Ok(qualities)
+    }
+
     pub fn getBaseQualities(&self) -> Option<&[u8]> {
         self.quality_buffer().map(|v| RecordBytes::current(v))
     }
@@ -1329,7 +1406,7 @@ impl SAMRecord {
         Ok(())
     }
     pub fn getBaseQualityString(&self) -> RecordResult<Option<String>> {
-        match self.getBaseQualities() {
+        match self.tryGetBaseQualities()? {
             None => Ok(None),
             Some([]) => Ok(Some(Self::NULL_QUALS_STRING.into())),
             Some(q) => encode_phred(q).map(Some),
@@ -1467,6 +1544,7 @@ impl SAMRecord {
             raw.recovered.as_deref_mut()
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn retainBAM(
         &mut self,
         bytes: Option<Vec<u8>>,
@@ -1475,6 +1553,8 @@ impl SAMRecord {
         bases_offset: i32,
         read_length: i32,
         read_length_valid: bool,
+        name_length_valid: bool,
+        stale: bool,
     ) {
         self.bam_read_length = read_length_valid.then_some(read_length);
         self.retained_bam = bytes.map(|bytes| RetainedBAM {
@@ -1485,10 +1565,12 @@ impl SAMRecord {
                 bases_offset,
                 read_length,
             }),
-            stale: attributes_size < 0,
+            name_length_valid,
+            stale,
             // Each pending field gets its own lazy cache per shallow copy.
             // Already-decoded fields keep sharing their Arc on clone.
-            recovered: (self.bases.is_none() || self.qualities.is_none()).then(Box::default),
+            recovered: (self.name.is_none() || self.bases.is_none() || self.qualities.is_none())
+                .then(Box::default),
             eager: OnceLock::new(),
         });
     }
@@ -1497,16 +1579,17 @@ impl SAMRecord {
         self.bam_cigar_count = Some(count);
     }
 
-    // The reader checked the range before retaining these immutable bytes.
-    // Setters for other fields can make the block stale for writing without
-    // changing either original offset or invalidating the CIGAR itself.
-    fn wireCigarWords(&self) -> Option<&[u8]> {
-        self.bam_cigar_count?;
-        let raw = self.retained_bam.as_ref()?;
+    // A cached CIGAR count does not imply the frame contains the words.
+    fn wireCigarWords(&self) -> RecordResult<Option<&[u8]>> {
+        let (Some(_), Some(raw)) = (self.bam_cigar_count, &self.retained_bam) else {
+            return Ok(None);
+        };
         let original = &raw.original;
         original
             .bytes
             .get(original.name_size as usize..original.bases_offset as usize)
+            .map(Some)
+            .ok_or(RecordError::TruncatedCigar)
     }
 
     fn replaceCigar(&mut self) {
@@ -1918,7 +2001,7 @@ impl SAMRecord {
         }
         // Decoding failures leave the wire data available for another
         // attempt. Validation starts after the decoded CIGAR is installed.
-        let decoded = if let Some(words) = self.wireCigarWords() {
+        let decoded = if let Some(words) = self.wireCigarWords()? {
             let wire = super::BinaryCigarCodec::decodeBytes(words)
                 .map_err(RecordError::IllegalArgument)?;
             if words.len() == 8 && super::BAMRecord::isSentinelCigar(&wire, self.getReadLength()) {
@@ -2110,7 +2193,7 @@ impl SAMRecord {
         } else {
             self.getMateReferenceName()
         };
-        let name = self.getReadName().unwrap_or("null");
+        let name = self.tryGetReadName()?.unwrap_or("null");
         let cigar = self.tryGetCigarString()?.unwrap_or("null");
         // Resolve fields in SAM order. Write ordinary byte fields straight
         // into the line, preserving the existing null and error behavior.
@@ -2165,9 +2248,9 @@ impl SAMRecord {
 
     pub fn deepCopy(&self) -> RecordResult<Self> {
         let mut copy = Self::new(self.header.clone());
-        copy.name = self.getReadName().map(str::to_owned);
+        copy.name = self.tryGetReadName()?.map(str::to_owned);
         let mut bases = self
-            .getReadBases()
+            .tryGetReadBases()?
             .ok_or_else(|| {
                 RecordError::NullPointer(
                     "Cannot read the array length because \"original\" is null".into(),
@@ -2181,7 +2264,7 @@ impl SAMRecord {
         }
         copy.setReadBasesArray(bases);
         copy.setBaseQualitiesArray(
-            self.getBaseQualities()
+            self.tryGetBaseQualities()?
                 .ok_or_else(|| {
                     RecordError::NullPointer(
                         "Cannot read the array length because \"baseQualities\" is null".into(),
@@ -2207,12 +2290,12 @@ impl SAMRecord {
     }
 
     pub fn eagerDecode(&self) -> RecordResult<()> {
-        let _ = self.getReadName();
+        let _ = self.tryGetReadName()?;
         self.getCigarOrNull()?;
         self.getCigarString();
         if let Some(raw) = &self.retained_bam {
-            let _ = self.getReadBases();
-            let _ = self.getBaseQualities();
+            let _ = self.tryGetReadBases()?;
+            let _ = self.tryGetBaseQualities()?;
             self.tryGetBinaryAttributes()?;
             let _ = raw.eager.set(());
         }
@@ -2363,7 +2446,7 @@ impl ValidationInput for &SAMRecord {
         self
     }
     fn diagnosticReadName(&mut self) -> RecordResult<Option<&str>> {
-        Ok(self.getReadName())
+        self.tryGetReadName()
     }
     fn cigarLength(&self) -> RecordResult<i32> {
         self.getCigarLength()
@@ -2376,7 +2459,7 @@ impl ValidationInput for &SAMRecord {
         self.getReadLength()
     }
     fn qualities(&mut self) -> RecordResult<Option<&[u8]>> {
-        Ok(self.getBaseQualities())
+        self.tryGetBaseQualities()
     }
     fn cigarReadLength(&mut self) -> RecordResult<i32> {
         Ok(self.getCigar()?.getReadLength())
@@ -2796,11 +2879,11 @@ impl SAMRecord {
             })?;
             quals.reverse();
         } else {
-            let mut bases=self.getReadBases().ok_or_else(||RecordError::NullPointer(
+            let mut bases=self.tryGetReadBases()?.ok_or_else(||RecordError::NullPointer(
                 "Cannot invoke \"[B.clone()\" because the return value of \"htsjdk.samtools.SAMRecord.getReadBases()\" is null".into()))?.to_vec();
             reverse_complement(&mut bases);
             self.setReadBasesArray(bases);
-            let mut quals=self.getBaseQualities().ok_or_else(||RecordError::NullPointer(
+            let mut quals=self.tryGetBaseQualities()?.ok_or_else(||RecordError::NullPointer(
                 "Cannot invoke \"[B.clone()\" because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?.to_vec();
             quals.reverse();
             self.setBaseQualitiesArray(quals);
