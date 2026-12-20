@@ -67,7 +67,11 @@ impl PairInfoMapError {
         match self {
             Self::IllegalArgument(s) | Self::IllegalState(s) | Self::Duplicate(s) => Some(s),
             Self::NoSuchElement | Self::UnsupportedOperation => None,
-            Self::Io(_) => Some("Error loading new map from disk."),
+            Self::Io(error) => error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<super::SAMException>())
+                .and_then(super::SAMException::getMessage)
+                .or(Some("Error loading new map from disk.")),
         }
     }
 }
@@ -167,7 +171,7 @@ fn directory() -> io::Result<PathBuf> {
                 return Ok(path);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(super::util::IOUtil::tempPathFailure(&path, e)),
         }
     }
 }
@@ -180,7 +184,15 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             .map_err(PairInfoMapError::IllegalArgument)?;
         Ok(Self {
             registered: Default::default(),
-            dir: directory()?,
+            dir: directory().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    super::SAMException::withMessageAndCause(
+                        "Exception creating temporary directory.",
+                        error,
+                    ),
+                )
+            })?,
             streams,
             codec,
             active: None,
@@ -226,7 +238,10 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             let count = count.ok_or_else(|| {
                 PairInfoMapError::IllegalState(format!("null numRecords for {}", path.display()))
             })?;
-            let mut input = BufReader::new(File::open(&path)?);
+            let mut input = BufReader::new(
+                File::open(&path)
+                    .map_err(|e| super::util::IOUtil::fileStreamOpenFailure(&path, e))?,
+            );
             for _ in 0..count {
                 let (key, value) = self.codec.decode(&mut input)?;
                 if self.resident.items.contains_key(&key) {
@@ -312,7 +327,8 @@ fn no_stream() -> PairInfoMapError {
 }
 impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
     fn drop(&mut self) {
-        let _ = self.streams.finalizeAll();
+        // A codec can fail before the new part gets its first count.
+        self.streams.discard_all();
         if fs::remove_dir_all(&self.dir)
             .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true)
         {

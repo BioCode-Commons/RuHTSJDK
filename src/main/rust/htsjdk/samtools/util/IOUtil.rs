@@ -487,6 +487,51 @@ impl IOUtil {
         Ok(())
     }
 
+    // Files.createTempFile and Files.createTempDirectory preserve the attempted
+    // path, even when the entry itself never existed. Keep errno as the source.
+    pub(crate) fn tempPathFailure(path: &Path, error: io::Error) -> io::Error {
+        let class = match error.kind() {
+            io::ErrorKind::PermissionDenied => "AccessDeniedException",
+            io::ErrorKind::NotFound => "NoSuchFileException",
+            io::ErrorKind::AlreadyExists => "FileAlreadyExistsException",
+            _ => "FileSystemException",
+        };
+        let mut message = format!("java.nio.file.{class}: {}", path.display());
+        if class == "FileSystemException" {
+            message.push_str(": ");
+            message.push_str(Self::osReason(&error).as_str());
+        }
+        io::Error::new(
+            error.kind(),
+            super::RuntimeIOException::withMessageAndCause(message, error),
+        )
+    }
+
+    fn osReason(error: &io::Error) -> String {
+        let text = error.to_string();
+        match error.raw_os_error() {
+            Some(n) => text
+                .strip_suffix(&format!(" (os error {n})"))
+                .unwrap_or(&text)
+                .to_owned(),
+            None => text,
+        }
+    }
+
+    // FileInputStream and FileOutputStream use FileNotFoundException even for
+    // permission failures. The map's outer exception describes the operation.
+    pub(crate) fn fileStreamOpenFailure(path: &Path, error: io::Error) -> io::Error {
+        let message = format!(
+            "java.io.FileNotFoundException: {} ({})",
+            path.display(),
+            Self::osReason(&error)
+        );
+        io::Error::new(
+            error.kind(),
+            super::RuntimeIOException::withMessageAndCause(message, error),
+        )
+    }
+
     pub(crate) fn nonWritableFileUri(path: &Path) -> Option<String> {
         (path.exists() && !access(path, true)).then(|| uri(path))
     }
@@ -1299,13 +1344,13 @@ fn access(path: &Path, write: bool) -> bool {
         .is_ok_and(|m| !write || !m.permissions().readonly())
 }
 #[cfg(unix)]
-fn available_space(path: &Path) -> io::Result<i64> {
+pub(super) fn available_space(path: &Path) -> io::Result<i64> {
     let info = rustix::fs::statvfs(path)?;
     let bytes = u128::from(info.f_bavail) * u128::from(info.f_frsize);
     Ok(i64::try_from(bytes).unwrap_or(i64::MAX))
 }
 #[cfg(not(unix))]
-fn available_space(_: &Path) -> io::Result<i64> {
+pub(super) fn available_space(_: &Path) -> io::Result<i64> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Supply a space provider on this platform",

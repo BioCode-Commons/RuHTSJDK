@@ -29,7 +29,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    sorting_collection::{Merge, Spill},
+    sorting_collection::{Merge, Spill, SpillFormat},
     SortingCollectionCodec, SortingError,
 };
 use std::{
@@ -115,6 +115,7 @@ impl SortingLongCollection {
             &self.directories,
             &self.values,
             &mut LongCodec,
+            SpillFormat::PlainLongs,
         )?);
         self.values.clear();
         Ok(())

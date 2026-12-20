@@ -44,33 +44,39 @@ type Stream = BufWriter<File>;
 struct Pending {
     opened: Option<Stream>,
     failure: Option<io::Error>,
+    discard: bool,
 }
 
 struct Functor(Rc<RefCell<Pending>>);
 
-impl ResourceLimitedMapFunctor<PathBuf, Stream> for Functor {
-    fn makeValue(&mut self, _file: &PathBuf) -> Stream {
-        self.0
-            .borrow_mut()
-            .opened
-            .take()
-            .expect("A cache miss prepares an append stream")
+impl ResourceLimitedMapFunctor<PathBuf, Option<Stream>> for Functor {
+    fn makeValue(&mut self, _file: &PathBuf) -> Option<Stream> {
+        self.0.borrow_mut().opened.take()
     }
 
-    fn finalizeValue(&mut self, file: &PathBuf, stream: &mut Stream) {
-        if let Err(error) = stream.flush() {
-            self.0.borrow_mut().failure.get_or_insert_with(|| {
-                io::Error::new(
-                    error.kind(),
-                    format!("Exception closing FileOutputStream for {}", file.display()),
-                )
-            });
+    fn finalizeValue(&mut self, file: &PathBuf, value: &mut Option<Stream>) {
+        let mut stream = value.take().expect("open append stream");
+        let mut pending = self.0.borrow_mut();
+        if !pending.discard {
+            if let Err(error) = stream.flush() {
+                pending.failure.get_or_insert_with(|| {
+                    io::Error::new(
+                        error.kind(),
+                        super::super::SAMException::withMessageAndCause(
+                            format!("Exception closing FileOutputStream for {}", file.display()),
+                            error,
+                        ),
+                    )
+                });
+            }
         }
+        // Avoid a second write on drop after a failed flush or cancellation.
+        drop(stream.into_parts());
     }
 }
 
 pub struct FileAppendStreamLRUCache {
-    cache: ResourceLimitedMap<PathBuf, Stream, Functor>,
+    cache: ResourceLimitedMap<PathBuf, Option<Stream>, Functor>,
     pending: Rc<RefCell<Pending>>,
 }
 
@@ -89,21 +95,34 @@ impl FileAppendStreamLRUCache {
             let open = || OpenOptions::new().create(true).append(true).open(&file);
             // HTSJDK retries once after asking the VM to release unused
             // handles. Rust closes unused files when their owners are dropped.
-            let handle = open()
-                .or_else(|_| open())
-                .map_err(|e| io::Error::new(e.kind(), format!("{}not found", file.display())))?;
+            let handle = open().or_else(|_| open()).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    super::super::SAMException::withMessageAndCause(
+                        format!("{}not found", file.display()),
+                        super::IOUtil::fileStreamOpenFailure(&file, e),
+                    ),
+                )
+            })?;
             self.pending.borrow_mut().opened = Some(BufWriter::with_capacity(128 * 1024, handle));
         }
         let stream = self.cache.get(file);
         if let Some(error) = self.pending.borrow_mut().failure.take() {
             return Err(error);
         }
-        Ok(stream)
+        Ok(stream.and_then(Option::as_mut))
     }
 
     /// Transfer ownership without flushing or closing the stream.
     pub fn remove(&mut self, file: impl AsRef<Path>) -> Option<BufWriter<File>> {
-        self.cache.remove(&file.as_ref().to_owned())
+        self.cache.remove(&file.as_ref().to_owned()).flatten()
+    }
+
+    /// Abandon every cached temporary part, including an incomplete first record.
+    pub(crate) fn discard_all(&mut self) {
+        self.pending.borrow_mut().discard = true;
+        self.cache.finalizeAll();
+        self.pending.borrow_mut().discard = false;
     }
 
     pub fn containsKey(&self, file: impl AsRef<Path>) -> bool {
