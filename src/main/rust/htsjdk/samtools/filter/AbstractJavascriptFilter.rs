@@ -34,6 +34,7 @@ use serde_json::Value;
 use std::{cell::RefCell, fs::File, io::Read, path::Path, rc::Rc};
 
 type Result<T> = std::result::Result<T, Error>;
+type SampleReader = (boa_engine::NativeFunction, fn(&JsValue) -> Option<Error>);
 
 /// Observe whether a lazy field was used. When preparing the field failed,
 /// also track whether that exact exception escaped the predicate. Catching
@@ -161,12 +162,31 @@ impl AbstractJavascriptFilter {
         record: Value,
         deferred: Option<&mut DeferredGetter<'_>>,
     ) -> Result<bool> {
+        self.evaluate(record, deferred, None)
+    }
+
+    pub(crate) fn accept_with_samples(
+        &self,
+        record: Value,
+        samples: boa_engine::NativeFunction,
+        recover: fn(&JsValue) -> Option<Error>,
+    ) -> Result<bool> {
+        self.evaluate(record, None, Some((samples, recover)))
+    }
+
+    fn evaluate(
+        &self,
+        record: Value,
+        deferred: Option<&mut DeferredGetter<'_>>,
+        samples: Option<SampleReader>,
+    ) -> Result<bool> {
         let mut context = self.context.try_borrow_mut().map_err(error)?;
         let raw = JsValue::from_json(&record, &mut context).map_err(error)?;
         let mut args = [raw, self.header.clone(), JsValue::undefined()];
         // Only an adapter tracking getter calls receives the third
         // argument. Keep the marker local to this call, outside globals.
         let mut observation = None;
+        let recover = samples.as_ref().map(|(_, recover)| *recover);
         let count = if let Some(status) = deferred {
             let failure = status
                 .class
@@ -185,6 +205,9 @@ impl AbstractJavascriptFilter {
                 .get(js_string!("failure"), &mut context)
                 .map_err(error)?;
             observation = Some((status, state, marker));
+            3
+        } else if let Some((read, _)) = samples {
+            args[2] = read.to_js_function(context.realm()).into();
             3
         } else {
             2
@@ -221,6 +244,12 @@ impl AbstractJavascriptFilter {
                         .as_number()
                         .map(|key| key as u32);
                 }
+            }
+        }
+        // Only recover a native error if the same object escaped the script.
+        if let (Some(recover), Err(e)) = (recover, &evaluation) {
+            if let Some(cause) = e.as_opaque().and_then(recover) {
+                return Err(cause);
             }
         }
         let value = evaluation.map_err(error)?;

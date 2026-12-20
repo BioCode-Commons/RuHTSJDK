@@ -1167,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "boa_engine",
+ "boa_gc",
  "bzip2",
  "crc32fast",
  "flate2",

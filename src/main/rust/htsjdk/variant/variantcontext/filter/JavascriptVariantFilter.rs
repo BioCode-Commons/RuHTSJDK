@@ -37,7 +37,9 @@ use crate::htsjdk::{
     samtools::{filter::AbstractJavascriptFilter, util::RuntimeScriptException as Error},
     variant::vcf::VCFHeader,
 };
+use boa_engine::{JsValue, NativeFunction};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::{io::Read, path::Path};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -62,13 +64,23 @@ impl JavascriptVariantFilter {
         "variant"
     }
     pub fn tryTest(&self, record: &VariantContext) -> Result<bool> {
-        self.0.accept(record_data(record))
+        self.0.accept_with_samples(
+            record_data(record),
+            sample_reader(record),
+            recover_sample_error,
+        )
     }
 }
 impl VariantContextFilter for JavascriptVariantFilter {
     fn test(&self, record: &VariantContext) -> std::result::Result<bool, VariantContextError> {
-        self.tryTest(record)
-            .map_err(|e| VariantContextError::new("java.lang.RuntimeException", e.to_string()))
+        self.tryTest(record).map_err(|e| {
+            e.getCause()
+                .and_then(|cause| cause.downcast_ref::<VariantContextError>())
+                .cloned()
+                .unwrap_or_else(|| {
+                    VariantContextError::new("java.lang.RuntimeException", e.to_string())
+                })
+        })
     }
 }
 
@@ -115,6 +127,66 @@ fn genotype(g: &Genotype) -> Value {
         "text":g.getGenotypeString(),"display":g.getGenotypeStringWithReferenceState(false),
         "attrs":attributes(&g.getExtendedAttributes()),"hetNonRef":g.isHetNonRef()})
 }
+// A script may retain a variant or a bound getter across calls. Keep that
+// record's own immutable native genotypes alive, without rooting the realm.
+// GenotypesContext is Send + Sync and contains no Boa garbage-collected values.
+#[derive(boa_gc::Trace, boa_gc::Finalize)]
+struct Samples(#[unsafe_ignore_trace] Option<Arc<super::super::GenotypesContext>>);
+
+// Keep the typed error on the thrown object, including when a script saves
+// it for a later call. VariantContextError contains only owned strings.
+#[derive(boa_gc::Trace, boa_gc::Finalize)]
+struct SampleFailure(#[unsafe_ignore_trace] VariantContextError);
+impl boa_engine::object::JsData for SampleFailure {}
+fn recover_sample_error(value: &JsValue) -> Option<Error> {
+    let object = value.as_object()?;
+    let failure = object.downcast_ref::<SampleFailure>()?;
+    Some(Error::withCause(failure.0.clone()))
+}
+fn sample_error(
+    e: VariantContextError,
+    context: &mut boa_engine::Context,
+) -> boa_engine::JsResult<JsValue> {
+    let object = boa_engine::JsObject::from_proto_and_data(None, SampleFailure(e.clone()));
+    object.set(
+        boa_engine::js_string!("name"),
+        boa_engine::JsString::from(e.className()),
+        true,
+        context,
+    )?;
+    object.set(
+        boa_engine::js_string!("message"),
+        boa_engine::JsString::from(e.to_string()),
+        true,
+        context,
+    )?;
+    Err(boa_engine::JsError::from_opaque(object.into()))
+}
+fn sample_reader(v: &VariantContext) -> NativeFunction {
+    NativeFunction::from_copy_closure_with_captures(
+        |_, args, samples, context| {
+            let rows = match samples.0.as_ref().map(|g| g.getGenotypes()).transpose() {
+                Ok(rows) => rows.unwrap_or_default(),
+                Err(e) => return sample_error(e.into(), context),
+            };
+            let value = if let Some(index) = args.first().and_then(JsValue::as_number) {
+                if index.fract() != 0.0 || index < 0.0 || index >= rows.len() as f64 {
+                    return sample_error(
+                        VariantContextError::bounds(index as i32, rows.len()),
+                        context,
+                    );
+                }
+                rows.get(index as usize)
+                    .map_or(Value::Null, |g| genotype(g))
+            } else {
+                Value::Array(rows.iter().map(|g| json!(g.getSampleName())).collect())
+            };
+            JsValue::from_json(&value, context)
+        },
+        Samples(v.genotypes.clone()),
+    )
+}
+
 fn record_data(v: &VariantContext) -> Value {
     let mut filters: Vec<_> = v.getFilters().iter().collect();
     filters.sort_unstable();
@@ -146,23 +218,11 @@ fn record_data(v: &VariantContext) -> Value {
         hasLog10PError,
         hasGenotypes
     );
-    let mut rows = Vec::new();
-    let mut failure = None;
-    for i in 0..v.getNSamples() {
-        match v.getGenotypeByIndex(i) {
-            Ok(Some(g)) => rows.push(genotype(g)),
-            Ok(None) => rows.push(Value::Null),
-            Err(e) => {
-                failure = Some(e.to_string());
-                break;
-            }
-        }
-    }
     json!({"contig":v.getContig(),"start":v.getStart(),"end":v.getEnd(),"id":v.getID(),
         "source":v.getSource(),"type":v.getType().name(),"flags":flags,"filters":filters,
         "qual":v.getPhredScaledQual(),"error":v.getLog10PError(),"attrs":attributes(v.getAttributes()),
         "alleles":v.getAlleles().iter().map(allele).collect::<Vec<_>>(),
-        "count":v.getNSamples(),"samples":rows,"failure":failure})
+        "count":v.getNSamples()})
 }
 
 const ADAPTER: &str = r#"
@@ -192,9 +252,9 @@ function wrapAllele(a){
 }
 function attrs(a){
     const keys=Object.keys(a);
-    const map=javaMap(a);
+    let map;
     const has=k=>keys.includes(String(k));
-    const get=(k,d=null)=>has(k)?map[k]:d;
+    const get=(k,d=null)=>has(k)?a[k]:d;
     const number=(v,integer)=>{
         if((integer && !/^[+-]?\d+$/.test(String(v))) || (typeof v==='string'&&!v.trim()))
             throw new TypeError('Invalid numeric attribute');
@@ -204,7 +264,7 @@ function attrs(a){
         return n;
     };
     const list=k=>{const v=get(k);return javaList(v==null?[]:Array.isArray(v)?v:[v]);};
-    return {hasAttribute:has,getAttribute:get,getAttributes:()=>map,getAttributeAsList:list,
+    return {hasAttribute:has,getAttribute:get,getAttributes:()=>map??(map=javaMap(a)),getAttributeAsList:list,
       getAttributeAsString:(k,d)=>get(k)==null?d:String(get(k)),
       getAttributeAsInt:(k,d)=>get(k)==null?d:number(get(k),true),
       getAttributeAsDouble:(k,d)=>get(k)==null?d:number(get(k),false),
@@ -214,10 +274,12 @@ function attrs(a){
 }
 function wrapGenotype(g){
     if(g==null)return null;
-    const a=javaList(g.alleles.map(wrapAllele)),type=g.type;
+    let alleles;
+    const type=g.type;
+    const list=()=>alleles??(alleles=javaList(g.alleles.map(wrapAllele)));
     const ext=attrs(g.attrs);
     return {getSampleName:()=>g.sample,getType:()=>enumValue(type),getDP:()=>g.dp,getGQ:()=>g.gq,
-      getAD:()=>g.ad,getPL:()=>g.pl,getAllele:i=>a.get(i),getAlleles:()=>a,getPloidy:()=>a.length,
+      getAD:()=>g.ad,getPL:()=>g.pl,getAllele:i=>list().get(i),getAlleles:list,getPloidy:()=>g.alleles.length,
       hasDP:()=>g.dp!==-1,hasGQ:()=>g.gq!==-1,hasPL:()=>g.pl!=null,hasAD:()=>g.ad!=null,
       getFilters:()=>g.filters,isFiltered:()=>g.filters!=null,isPhased:()=>g.phase,
       isHet:()=>type==='HET',isHetNonRef:()=>g.hetNonRef,isHomRef:()=>type==='HOM_REF',
@@ -228,29 +290,55 @@ function wrapGenotype(g){
       getExtendedAttributes:ext.getAttributes,hasExtendedAttribute:ext.hasAttribute,
       getExtendedAttribute:ext.getAttribute};
 }
-function wrapRecord(v,header){
-    const alleles=javaList(v.alleles.map(wrapAllele)),alt=javaList(alleles.slice(1));
-    const filters=javaList(v.filters);
+function wrapRecord(v,header,read){
+    // Most predicates use only scalar fields. Build collection wrappers once,
+    // on first access, sharing each allele across the two views.
+    let alleles, alt, filters;
+    const all=()=>{
+        if(!alleles){
+            alleles=javaList(v.alleles.map(wrapAllele));
+            alt=javaList(alleles.slice(1));
+        }
+        return alleles;
+    };
+    const alternates=()=>{all();return alt;};
+    const filterList=()=>filters??(filters=javaList(v.filters));
     const cached=[];
+    let names, genotypes;
+    const samples=()=>names??(names=read());
+    const at=i=>cached[i]??(cached[i]=wrapGenotype(read(i)));
+    // VariantContext checks only the upper bound. A negative integer goes
+    // through GenotypesContext, which decodes first and throws on bad indices.
     const lookup=k=>{
-        if(v.failure!==null)throw new Error(v.failure);
-        const i=typeof k==='number'?k:v.samples.findIndex(x=>x&&x.sample===k);
-        if(i<0||i>=v.count)return null;
-        if(!cached[i])cached[i]=wrapGenotype(v.samples[i]);
-        return cached[i];
+        if(typeof k==='number')return k>=v.count?null:at(k);
+        const i=samples().indexOf(k);
+        return i<0?null:at(i);
+    };
+    const view=()=>{
+        if(genotypes)return genotypes;
+        // Preserve raw FORMAT text for size-only calls. Neither creating the
+        // list nor asking its length needs sample names or genotype objects.
+        const index=k=>typeof k==='string' && k!=='' && String(+k)===k && Number.isInteger(+k) && +k>=0 && +k<v.count;
+        const a=javaList(new Proxy(new Array(v.count),{
+            get:(target,k,receiver)=>index(k)?at(+k):Reflect.get(target,k,receiver),
+            has:(target,k)=>index(k)||Reflect.has(target,k)
+        }));
+        a.get=k=>typeof k==='number'?at(k):lookup(k);
+        genotypes=a;
+        return a;
     };
     const result=Object.assign(attrs(v.attrs),{
         getContig:()=>v.contig,getStart:()=>v.start,getEnd:()=>v.end,getID:()=>v.id,
-        getSource:()=>v.source,getType:()=>enumValue(v.type),getFilters:()=>filters,
-        getFiltersMaybeNull:()=>v.flags.filtersWereApplied?filters:null,
+        getSource:()=>v.source,getType:()=>enumValue(v.type),getFilters:filterList,
+        getFiltersMaybeNull:()=>v.flags.filtersWereApplied?filterList():null,
         getPhredScaledQual:()=>v.qual,getLog10PError:()=>v.error,
-        getNAlleles:()=>alleles.length,getAlleles:()=>alleles,getReference:()=>alleles[0],
-        getAlternateAlleles:()=>alt,getAlternateAllele:i=>alt.get(i),
-        getAlleleIndex:a=>alleles.findIndex(x=>x.equals(a)),hasAllele:a=>alleles.some(x=>x.equals(a)),
+        getNAlleles:()=>v.alleles.length,getAlleles:all,getReference:()=>all()[0],
+        getAlternateAlleles:alternates,getAlternateAllele:i=>alternates().get(i),
+        getAlleleIndex:a=>all().findIndex(x=>x.equals(a)),hasAllele:a=>all().some(x=>x.equals(a)),
         getNSamples:()=>v.count,getGenotype:lookup,hasGenotype:k=>lookup(k)!=null,
-        getGenotypes:()=>javaList(v.samples.map((_,i)=>lookup(i))),
-        getSampleNames:()=>javaList(v.samples.map(g=>g.sample)),
-        getSampleNamesOrderedByName:()=>javaList(v.samples.map(g=>g.sample).sort())
+        getGenotypes:view,
+        getSampleNames:()=>javaList(samples().slice()),
+        getSampleNamesOrderedByName:()=>javaList(samples().slice().sort())
     });
     for(const key of Object.keys(v.flags))result[key]=()=>v.flags[key];
     return result;
