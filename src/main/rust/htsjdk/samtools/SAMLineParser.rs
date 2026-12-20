@@ -413,20 +413,33 @@ impl Line<'_> {
         // StringUtil.split discards exactly one empty trailing token and
         // ignores tokens past the capacity of the Java field array.
         let mut fields = self.line.split_terminator('\t').take(MAX_FIELDS);
-        let count = fields.clone().count();
-        if count < REQUIRED {
-            return Err(self.fatal("Not enough fields"));
+        let mut required = [""; REQUIRED];
+        for field in &mut required {
+            *field = fields
+                .next()
+                .ok_or_else(|| self.fatal("Not enough fields"))?;
         }
-        if count == MAX_FIELDS {
-            self.problem("Too many fields in SAM text record.")?;
-        }
-        for (i, value) in fields.clone().enumerate() {
-            if value.is_empty() {
-                self.problem(&format!("Empty field at position {i} (zero-based)"))?;
+        // Check the field limit before reporting empty columns, as in Java.
+        // SILENT ignores both diagnostics, but still honors the same field cap.
+        if self.parser.stringency != ValidationStringency::SILENT {
+            let mut count = REQUIRED;
+            let mut has_empty = required.contains(&"");
+            for value in fields.clone() {
+                count += 1;
+                has_empty |= value.is_empty();
+            }
+            if count == MAX_FIELDS {
+                self.problem("Too many fields in SAM text record.")?;
+            }
+            if has_empty {
+                for (i, value) in required.iter().copied().chain(fields.clone()).enumerate() {
+                    if value.is_empty() {
+                        self.problem(&format!("Empty field at position {i} (zero-based)"))?;
+                    }
+                }
             }
         }
-        let [qname, flag, rname, pos, mapq, cigar, mrnm, mpos, isize, bases, qualities]: [&str;
-            REQUIRED] = std::array::from_fn(|_| fields.next().unwrap_or_default());
+        let [qname, flag, rname, pos, mapq, cigar, mrnm, mpos, isize, bases, qualities] = required;
         let p = self.parser;
         let mut r = (p.factory)(p.header.clone());
         r.setValidationStringency(p.stringency);
