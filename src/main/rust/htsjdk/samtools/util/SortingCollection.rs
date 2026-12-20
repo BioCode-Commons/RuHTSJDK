@@ -111,7 +111,9 @@ pub(super) struct Spill(PathBuf);
 
 impl Drop for Spill {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::remove_file(&self.0).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true) {
+            super::nio::DeleteOnExitPathHook::forgetRemoved(&self.0);
+        }
     }
 }
 
@@ -130,7 +132,10 @@ impl Spill {
             let id = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let path = directory.join(format!("sortingcollection.{pid}.{id}.tmp"));
             match options.open(&path) {
-                Ok(file) => return Ok((Self(path), file)),
+                Ok(file) => {
+                    let _ = super::nio::DeleteOnExitPathHook::add(&path);
+                    return Ok((Self(path), file));
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -351,18 +356,28 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
     }
 
     pub fn add(&mut self, record: T) -> Result<(), SortingError> {
+        self.addChecked(record, || Ok(()))
+    }
+
+    pub(crate) fn addChecked<E: From<SortingError>>(
+        &mut self,
+        record: T,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.done {
             return Err(SortingError::IllegalStateException(Some(
                 "Cannot add after calling doneAdding()",
-            )));
+            ))
+            .into());
         }
         if self.started {
             return Err(SortingError::IllegalStateException(Some(
                 "Cannot add after calling iterator()",
-            )));
+            ))
+            .into());
         }
         if self.records.len() == self.limit {
-            self.spillToDisk()?;
+            self.spillChecked(check)?;
             if self.sample {
                 let size = std::mem::size_of::<T>();
                 self.last_sample = Some((self.limit.saturating_mul(size), size));
@@ -372,17 +387,25 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         Ok(())
     }
     pub fn doneAdding(&mut self) -> Result<(), SortingError> {
+        self.doneAddingChecked(|| Ok(()))
+    }
+
+    pub(crate) fn doneAddingChecked<E: From<SortingError>>(
+        &mut self,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.cleaned {
             return Err(SortingError::IllegalStateException(Some(
                 "Cannot call doneAdding() after cleanup() was called.",
-            )));
+            ))
+            .into());
         }
         if self.done {
             return Ok(());
         }
         if !self.files.is_empty() {
             if !self.records.is_empty() {
-                self.spillToDisk()?;
+                self.spillChecked(check)?;
             }
             self.records = VecDeque::new();
         }
@@ -404,17 +427,29 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
     }
 
     pub fn spillToDisk(&mut self) -> Result<(), SortingError> {
+        self.spillChecked(|| Ok(()))
+    }
+
+    fn spillChecked<E: From<SortingError>>(
+        &mut self,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.cleaned || self.consumed || (self.done && !self.files.is_empty()) {
             return Err(SortingError::IllegalStateException(Some(
                 "Records no longer available for spilling.",
-            )));
+            ))
+            .into());
         }
         self.sort();
+        // Fallible SAM comparators record the first error while sorting.
+        // Propagate it before creating the temporary file or encoding records.
+        check()?;
         let file = Spill::write(
             &self.directories,
             self.records.make_contiguous(),
             &mut self.codec,
-        )?;
+        )
+        .map_err(SortingError::from)?;
         self.files.push(file);
         self.records.clear();
         Ok(())
