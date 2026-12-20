@@ -10,8 +10,9 @@ use super::{
 use std::{
     io,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
+        Arc,
     },
     thread::{self, JoinHandle},
 };
@@ -29,6 +30,7 @@ pub struct AsyncSAMFileWriter {
     sender: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<Result<()>>>,
     header: Option<SAMFileHeader>,
+    cancel_on_drop: Option<Arc<AtomicBool>>,
 }
 fn closed() -> SAMWriterError {
     SAMWriterError::Sorting(SortingError::RuntimeIOException(io::Error::new(
@@ -52,6 +54,15 @@ impl AsyncSAMFileWriter {
         W: SAMFileWriter + 'static,
         F: FnOnce() -> Result<W> + Send + 'static,
     {
+        Self::withFactoryPolicy(factory, queueSize, false)
+    }
+    // Only factory-owned BAM files need to distinguish caller abandonment
+    // from explicit close. Stream writers keep the usual drain-on-drop policy.
+    pub(super) fn withFactoryPolicy<W, F>(factory: F, queueSize: i32, abandon: bool) -> Result<Self>
+    where
+        W: SAMFileWriter + 'static,
+        F: FnOnce() -> Result<W> + Send + 'static,
+    {
         if queueSize <= 0 {
             // The factory constructs the synchronous writer, including
             // header output, before the async wrapper allocates its queue.
@@ -62,18 +73,27 @@ impl AsyncSAMFileWriter {
         let (sender, receiver) = mpsc::sync_channel(queueSize as usize);
         let (ready, init) = mpsc::sync_channel(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let cancel_on_drop = abandon.then(|| Arc::new(AtomicBool::new(false)));
+        let flag = cancel_on_drop.clone();
         let worker = thread::Builder::new()
             .name(format!("SAMFileWriterThread-{id}"))
             .spawn(move || -> Result<()> {
+                let cancelled = || {
+                    flag.as_ref()
+                        .is_some_and(|value| value.load(Ordering::Acquire))
+                };
                 let mut out = factory()?;
                 let header = out
                     .getFileHeader()
                     .map(SAMFileHeader::tryClone)
                     .transpose()?;
                 if ready.send(header).is_err() {
-                    return out.close();
+                    return if abandon { Ok(()) } else { out.close() };
                 }
                 for command in receiver {
+                    if cancelled() {
+                        return Ok(());
+                    }
                     match command {
                         Command::Add(record) => out.addAlignment(*record)?,
                         Command::Check(value, reply) => {
@@ -82,7 +102,11 @@ impl AsyncSAMFileWriter {
                         Command::Progress(progress) => out.setProgressLogger(progress),
                     }
                 }
-                out.close()
+                if cancelled() {
+                    Ok(())
+                } else {
+                    out.close()
+                }
             })?;
         let header = match init.recv() {
             Ok(header) => header,
@@ -94,6 +118,7 @@ impl AsyncSAMFileWriter {
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
+            cancel_on_drop,
             header,
         })
     }
@@ -158,6 +183,11 @@ impl AsyncSAMFileWriter {
 }
 impl Drop for AsyncSAMFileWriter {
     fn drop(&mut self) {
+        if let Some(flag) = &self.cancel_on_drop {
+            // Signal before disconnecting, even when there is no free slot
+            // to enqueue a command. Joining also waits for in-flight writes.
+            flag.store(true, Ordering::Release);
+        }
         let _ = self.close();
     }
 }

@@ -31,9 +31,29 @@ use super::{
     GenomicIndexUtil, SAMException,
 };
 use std::{
-    io::{self, Write},
+    fs::File,
+    io::{self, BufWriter, Write},
     path::Path,
 };
+
+// Only completed references and explicit close flush a BAI. On early
+// return, do not publish a buffered header or incomplete reference.
+struct IndexFile(Option<BufWriter<File>>);
+impl Write for IndexFile {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.as_mut().expect("open index").write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_mut().expect("open index").flush()
+    }
+}
+impl Drop for IndexFile {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            drop(writer.into_parts());
+        }
+    }
+}
 
 pub struct BinaryBAMIndexWriter<'a> {
     codec: BinaryCodec<'a>,
@@ -47,7 +67,7 @@ impl<'a> BinaryBAMIndexWriter<'a> {
     }
     pub fn fromFile(nRef: i32, path: impl AsRef<Path>) -> Result<Self, SAMException> {
         let path = path.as_ref();
-        BinaryCodec::open(path, true)
+        BinaryCodec::open_output(path, |writer| IndexFile(Some(writer)))
             .and_then(|codec| Self::start(nRef, codec))
             .map_err(|e| {
                 SAMException::withMessageAndCause(

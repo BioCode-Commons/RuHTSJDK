@@ -34,7 +34,8 @@ use super::{
         structure::CRAMEncodingStrategy,
     },
     util::{
-        zip::DeflaterFactory, BlockCompressedOutputStream as Bgzf, Md5CalculatingOutputStream,
+        zip::DeflaterFactory, BlockCompressedOutputStream as Bgzf,
+        BlockCompressedStreamConstants as BgzfConstants, Md5CalculatingOutputStream,
         ProgressLoggerInterface, RuntimeIOException, SortingError,
     },
     AsyncSAMFileWriter, BAMFileWriter, CRAMFileWriter, Defaults, SAMAttributeError, SAMException,
@@ -340,6 +341,7 @@ impl SAMFileWriterFactory {
         &self,
         header: Arc<SAMFileHeader>,
         format: Format,
+        abandon: bool,
         operation: impl FnOnce(Arc<SAMFileHeader>) -> Result<FactorySAMFileWriter<'static>>
             + Send
             + 'static,
@@ -352,7 +354,11 @@ impl SAMFileWriterFactory {
         let shared_header = (header.getAttribute(SAMFileHeader::SORT_ORDER_TAG)
             == Some(header.getSortOrder().name()))
         .then(|| Arc::clone(&header));
-        let worker = AsyncSAMFileWriter::withFactory(move || operation(header), self.0.queue)?;
+        let worker = AsyncSAMFileWriter::withFactoryPolicy(
+            move || operation(header),
+            self.0.queue,
+            abandon,
+        )?;
         let mut writer = FactorySAMFileWriter::new(worker, format);
         writer.asynchronous = true;
         writer.shared_header = shared_header;
@@ -406,7 +412,7 @@ impl SAMFileWriterFactory {
         let mut settings = self.0.clone();
         settings.level = level;
         let path = path.to_owned();
-        self.dispatch(header, format, move |header| {
+        self.dispatch(header, format, format == Format::BAM_TYPE, move |header| {
             let (output, digest) = settings.output(&path, format)?;
             let mut writer = settings.stream(header, presorted, format, output, Some(&path))?;
             writer.digest = digest;
@@ -420,7 +426,7 @@ impl SAMFileWriterFactory {
         output: impl Write + Send + 'static,
     ) -> Result<FactorySAMFileWriter<'static>> {
         let settings = self.0.clone();
-        self.dispatch(header.into(), Format::SAM_TYPE, move |header| {
+        self.dispatch(header.into(), Format::SAM_TYPE, false, move |header| {
             settings.stream(header, presorted, Format::SAM_TYPE, output, None)
         })
     }
@@ -431,7 +437,7 @@ impl SAMFileWriterFactory {
         output: impl Write + Send + 'static,
     ) -> Result<FactorySAMFileWriter<'static>> {
         let settings = self.0.clone();
-        self.dispatch(header.into(), Format::BAM_TYPE, move |header| {
+        self.dispatch(header.into(), Format::BAM_TYPE, false, move |header| {
             settings.stream(header, presorted, Format::BAM_TYPE, output, None)
         })
     }
@@ -546,6 +552,69 @@ impl SAMFileWriterFactory {
     }
 }
 
+// A BAM path receives one BGZF member at a time from send_block. Java's
+// buffered file commits data only on overflow, flush or explicit close.
+struct BufferedBamFile {
+    output: Option<BufWriter<File>>,
+    offset: usize,
+}
+
+impl Write for BufferedBamFile {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let out = self.output.as_mut().expect("open BAM file");
+        let total = self.offset + data.len();
+        // When a whole member fits, a single write has the same effect. On
+        // overflow match writeGzipBlock's field boundaries: the next header
+        // can reach disk even though the payload is still buffered. The EOF
+        // marker is always written in one call after an explicit flush.
+        let end = if total <= BgzfConstants::EMPTY_GZIP_BLOCK.len()
+            || (data.len() < out.capacity() && data.len() <= out.capacity() - out.buffer().len())
+        {
+            total
+        } else {
+            let footer = total - BgzfConstants::BLOCK_FOOTER_LENGTH;
+            [
+                1,
+                2,
+                3,
+                4,
+                8,
+                9,
+                10,
+                12,
+                13,
+                14,
+                16,
+                BgzfConstants::BLOCK_HEADER_LENGTH,
+                footer,
+                footer + 4,
+            ]
+            .into_iter()
+            .find(|&end| end > self.offset)
+            .unwrap_or(total)
+        };
+        let written = out.write(&data[..end - self.offset])?;
+        self.offset += written;
+        if self.offset == total {
+            self.offset = 0;
+        }
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.as_mut().expect("open BAM file").flush()
+    }
+}
+
+impl Drop for BufferedBamFile {
+    fn drop(&mut self) {
+        // Dropping a BufWriter normally flushes it, publishing an extra
+        // prefix if a caller abandoned the writer after a parse failure.
+        if let Some(out) = self.output.take() {
+            drop(out.into_parts());
+        }
+    }
+}
+
 impl Settings {
     fn check_borrowed(&self) -> Result<()> {
         if self.asynchronous {
@@ -563,7 +632,12 @@ impl Settings {
             "Error opening file: "
         };
         let file = create(path, context)?;
-        let output: Output = if format != Format::SAM_TYPE && self.buffer > 0 {
+        let output: Output = if format == Format::BAM_TYPE && self.buffer > 0 {
+            Box::new(BufferedBamFile {
+                output: Some(BufWriter::with_capacity(self.buffer as usize, file)),
+                offset: 0,
+            })
+        } else if format == Format::CRAM_TYPE && self.buffer > 0 {
             Box::new(BufWriter::with_capacity(self.buffer as usize, file))
         } else {
             Box::new(file)
