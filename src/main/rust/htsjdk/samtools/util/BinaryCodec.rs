@@ -29,6 +29,7 @@
 //! effects, including counting streams and seekable inputs.
 #![allow(non_snake_case)]
 
+use super::super::FileTruncatedException;
 use super::{RuntimeEOFException, RuntimeIOException, StringUtil};
 use crate::htsjdk::samtools::cram::io::CramInput;
 use crate::htsjdk::samtools::seekablestream::SeekableStream;
@@ -217,6 +218,29 @@ impl<'a> BinaryCodec<'a> {
         format!("{message}; BinaryCodec in {mode}mode; {source}")
     }
 
+    // A short header, a truncated BGZF body and logical EOF can all have
+    // ErrorKind::UnexpectedEof. The typed error preserves the Java distinction.
+    pub(crate) fn read_exception_class(error: &io::Error) -> Option<&'static str> {
+        let cause = error.get_ref()?;
+        if let Some(e) = cause.downcast_ref::<FileTruncatedException>() {
+            return Some(e.getClassName());
+        }
+        if let Some(e) = cause.downcast_ref::<RuntimeIOException>() {
+            return Some(e.getClassName());
+        }
+        cause
+            .downcast_ref::<RuntimeEOFException>()
+            .map(|e| e.getClassName())
+    }
+
+    fn read_failure(&self, error: io::Error) -> io::Error {
+        // BinaryCodec.readBytesOrFewer only wraps checked IOExceptions.
+        if Self::read_exception_class(&error).is_some() {
+            return error;
+        }
+        io_failure(self.diagnostic("Read error"), error)
+    }
+
     fn eof(&self, message: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -352,7 +376,7 @@ impl<'a> BinaryCodec<'a> {
             return reader
                 .0
                 .read_range(buffer, offset, length)
-                .map_err(|e| io_failure(self.diagnostic("Read error"), e));
+                .map_err(|e| self.read_failure(e));
         }
         let range = checked_range(buffer.len(), offset, length)?;
         let bytes = &mut buffer[range];
@@ -365,7 +389,7 @@ impl<'a> BinaryCodec<'a> {
                 Ok(0) => return Ok(-1),
                 Ok(n) => return Ok(n as i32),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(io_failure(self.diagnostic("Read error"), e)),
+                Err(e) => return Err(self.read_failure(e)),
             }
         }
     }
@@ -401,7 +425,7 @@ impl<'a> BinaryCodec<'a> {
             let byte = reader
                 .0
                 .read_byte()
-                .map_err(|e| io_failure(self.diagnostic("Read error"), e))?;
+                .map_err(|e| self.read_failure(e))?;
             if byte == -1 {
                 return Err(self.eof("Premature EOF"));
             }
