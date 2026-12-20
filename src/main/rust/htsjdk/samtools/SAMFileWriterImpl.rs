@@ -30,7 +30,7 @@
 use super::{
     util::{ProgressLoggerInterface, SortingCollection, SortingCollectionCodec},
     BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord, SAMRecordError,
-    SAMSortOrderChecker, SAMWriterError, SortOrder,
+    SAMRecordCoordinateComparator, SAMSortOrderChecker, SAMWriterError, SortOrder,
 };
 use std::{
     io::{self, Read, Write},
@@ -150,6 +150,7 @@ pub struct SAMFileWriterImpl<S = ()> {
     closed: bool,
     presorted: bool,
     checker: Option<SAMSortOrderChecker>,
+    previous_position: Option<(i32, i32)>,
 }
 
 impl SAMFileWriterImpl {
@@ -175,6 +176,7 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             closed: false,
             presorted: false,
             checker: None,
+            previous_position: None,
         }
     }
     pub fn getWriter(&mut self) -> &mut S {
@@ -212,6 +214,7 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         let enabled = check
             && self.presorted
             && !matches!(self.order, Some(SortOrder::unsorted | SortOrder::unknown));
+        self.previous_position = None;
         self.checker = enabled.then(|| SAMSortOrderChecker::new(self.order));
         Ok(())
     }
@@ -288,8 +291,23 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         }
         if order != SortOrder::unsorted {
             if let Some(checker) = self.checker.as_mut() {
-                if !checker.isSorted(alignment.clone())? {
-                    // isSorted updates the predecessor even on failure, so
+                // After strict header binding both indices are resolved. Only
+                // the reference and start matter for coordinate file order.
+                // A failed header write can leave a headerless predecessor
+                // in the checker. Preserve that comparison and its error.
+                let sorted = if order == SortOrder::coordinate
+                    && self.header.is_some()
+                    && checker.getPreviousRecord().is_none()
+                {
+                    let pos = (alignment.getReferenceIndex()?, alignment.getAlignmentStart());
+                    self.previous_position.replace(pos).is_none_or(|prev| {
+                        SAMRecordCoordinateComparator::compare_positions(prev, pos) <= 0
+                    })
+                } else {
+                    checker.isSorted(alignment.clone())?
+                };
+                if !sorted {
+                    // Both paths update the predecessor even on failure, so
                     // the original diagnostic contains the current key twice.
                     let key = checker
                         .getSortKey(alignment)?
