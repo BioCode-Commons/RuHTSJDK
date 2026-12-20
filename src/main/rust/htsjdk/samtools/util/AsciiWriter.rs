@@ -34,6 +34,7 @@ pub struct AsciiWriter<W: Write> {
     buffer: Vec<u8>,
     // Bytes already accepted by the underlying writer during this drain.
     written: usize,
+    drain_on_drop: bool,
 }
 
 impl<W: Write> AsciiWriter<W> {
@@ -42,7 +43,13 @@ impl<W: Write> AsciiWriter<W> {
             output: Some(output),
             buffer: Vec::with_capacity(BUFFER_SIZE),
             written: 0,
+            drain_on_drop: true,
         }
+    }
+
+    /// Preserve the last flush boundary if a file writer is abandoned.
+    pub(in crate::htsjdk::samtools) fn discard_pending_on_drop(&mut self) {
+        self.drain_on_drop = false;
     }
 
     fn drain(&mut self) -> io::Result<()> {
@@ -100,6 +107,34 @@ impl<W: Write> AsciiWriter<W> {
         self.append_bytes(std::iter::once(ch as u8))
     }
 
+    /// Copy a field into the current buffer, draining at the same boundaries
+    /// as writeString. The caller validates Phred scores before adding 33.
+    pub(in crate::htsjdk::samtools) fn write_field<const OFFSET: u8>(
+        &mut self,
+        mut field: &[u8],
+    ) -> io::Result<()> {
+        if self.output.is_none() {
+            return Err(closed());
+        }
+        while !field.is_empty() {
+            if self.buffer.len() == BUFFER_SIZE {
+                self.drain()?;
+            }
+            let n = field.len().min(BUFFER_SIZE - self.buffer.len());
+            let (part, rest) = field.split_at(n);
+            if OFFSET == 0 {
+                self.buffer.extend_from_slice(part);
+            } else {
+                self.buffer.extend(part.iter().map(|&b| b + OFFSET));
+            }
+            if self.buffer.len() == BUFFER_SIZE {
+                self.drain()?;
+            }
+            field = rest;
+        }
+        Ok(())
+    }
+
     fn append_bytes(&mut self, bytes: impl Iterator<Item = u8>) -> io::Result<()> {
         if self.output.is_none() {
             return Err(closed());
@@ -123,7 +158,7 @@ fn closed() -> io::Error {
 
 impl<W: Write> Drop for AsciiWriter<W> {
     fn drop(&mut self) {
-        if self.output.is_some() && !self.buffer.is_empty() {
+        if self.drain_on_drop && self.output.is_some() && !self.buffer.is_empty() {
             let _ = self.drain();
         }
     }
