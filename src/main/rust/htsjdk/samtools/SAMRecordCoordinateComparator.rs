@@ -34,6 +34,16 @@ impl SAMRecordCoordinateComparator {
     pub const fn new() -> Self {
         Self
     }
+
+    pub(super) fn compare_positions(a: (i32, i32), b: (i32, i32)) -> i32 {
+        match (a.0, b.0) {
+            (-1, -1) => 0,
+            (-1, _) => 1,
+            (_, -1) => -1,
+            (l, r) if l != r => l.wrapping_sub(r),
+            _ => a.1.wrapping_sub(b.1),
+        }
+    }
 }
 
 impl SAMRecordComparator for SAMRecordCoordinateComparator {
@@ -43,13 +53,10 @@ impl SAMRecordComparator for SAMRecordCoordinateComparator {
                 "Records must have non-null SAMFileHeaders to be compared".into(),
             ));
         }
-        Ok(match (a.getReferenceIndex()?, b.getReferenceIndex()?) {
-            (-1, -1) => 0,
-            (-1, _) => 1,
-            (_, -1) => -1,
-            (l, r) if l != r => l.wrapping_sub(r),
-            _ => a.getAlignmentStart().wrapping_sub(b.getAlignmentStart()),
-        })
+        Ok(Self::compare_positions(
+            (a.getReferenceIndex()?, a.getAlignmentStart()),
+            (b.getReferenceIndex()?, b.getAlignmentStart()),
+        ))
     }
 
     fn compare(&self, a: &SAMRecord, b: &SAMRecord) -> Result<i32, SAMRecordError> {

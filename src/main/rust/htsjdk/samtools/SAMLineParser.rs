@@ -388,7 +388,12 @@ impl Line<'_> {
             }
             // getReadString() renders an empty sequence as one asterisk.
             let length = r.getReadLength().max(1) as usize;
-            if length != qualities.encode_utf16().count() {
+            let quality_length = if qualities.is_ascii() {
+                qualities.len()
+            } else {
+                qualities.encode_utf16().count()
+            };
+            if length != quality_length {
                 self.problem("length(QUAL) != length(SEQ)")?;
             }
         }

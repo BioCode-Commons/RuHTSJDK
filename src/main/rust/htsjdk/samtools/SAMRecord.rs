@@ -666,6 +666,11 @@ fn encode_phred(data: &[u8]) -> RecordResult<String> {
 }
 
 fn decode_phred(text: &str) -> RecordResult<Vec<u8>> {
+    // Valid SAM qualities have a one-byte representation. Leave unusual
+    // input to the UTF-16 path so it reports the first bad Java code unit.
+    if text.bytes().all(|ch| (33..=126).contains(&ch)) {
+        return Ok(text.bytes().map(|ch| ch - 33).collect());
+    }
     text.encode_utf16()
         .map(|ch| {
             if (33..=126).contains(&ch) {
@@ -2105,20 +2110,49 @@ impl SAMRecord {
         } else {
             self.getMateReferenceName()
         };
-        let mut result = format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.getReadName().unwrap_or("null"),
+        let name = self.getReadName().unwrap_or("null");
+        let cigar = self.tryGetCigarString()?.unwrap_or("null");
+        // Resolve fields in SAM order. Write ordinary byte fields straight
+        // into the line, preserving the existing null and error behavior.
+        let bases = self.getReadBases();
+        let sequence = match bases {
+            Some([]) => Self::NULL_SEQUENCE_STRING,
+            Some(seq) if seq.is_ascii() => std::str::from_utf8(seq).unwrap(),
+            _ => &self.getReadString()?,
+        };
+        let qualities = self.getBaseQualities();
+        let mut result = String::with_capacity(
+            name.len()
+                + self.reference.name.len()
+                + cigar.len()
+                + mate.len()
+                + sequence.len()
+                + qualities.map_or(0, <[u8]>::len)
+                + 48,
+        );
+        use std::fmt::Write;
+        write!(
+            result,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t",
+            name,
             self.flags,
             self.reference.name,
             self.start,
             self.mapq,
-            self.tryGetCigarString()?.unwrap_or("null"),
+            cigar,
             mate,
             self.mate_start,
             self.insert_size,
-            self.getReadString()?,
-            self.getBaseQualityString()?.as_deref().unwrap_or("null")
-        );
+            sequence
+        )
+        .expect("writing to a String is infallible");
+        match qualities {
+            Some([]) => result.push_str(Self::NULL_QUALS_STRING),
+            Some(q) if q.iter().all(|&b| b <= 93) => {
+                result.extend(q.iter().map(|&b| char::from(b + 33)));
+            }
+            _ => result.push_str(self.getBaseQualityString()?.as_deref().unwrap_or("null")),
+        }
         for tag in self.textTags()? {
             result.push('\t');
             result.push_str(&tag);
