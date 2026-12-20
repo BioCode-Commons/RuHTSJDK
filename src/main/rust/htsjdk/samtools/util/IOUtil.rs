@@ -487,6 +487,10 @@ impl IOUtil {
         Ok(())
     }
 
+    pub(crate) fn nonWritableFileUri(path: &Path) -> Option<String> {
+        (path.exists() && !access(path, true)).then(|| uri(path))
+    }
+
     pub fn openFileForReading(path: impl AsRef<Path>) -> Result<Box<dyn Read>> {
         let path = path.as_ref();
         if Self::hasGzipFileExtension(path) {
