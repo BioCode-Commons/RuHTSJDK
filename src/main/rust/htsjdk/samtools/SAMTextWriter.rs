@@ -75,6 +75,15 @@ impl<W: Write> SAMFileWriterImpl<SAMTextOutput<W>> {
             flags: field(flags.into())?,
         }))
     }
+    pub(super) fn with_file_output(stream: W, flags: SamFlagField) -> Self {
+        let mut writer = AsciiWriter::new(stream);
+        writer.discard_pending_on_drop();
+        Self::withSink(SAMTextOutput {
+            writer: Writer::Ascii(writer),
+            filename: None,
+            flags,
+        })
+    }
     pub fn fromWriter(writer: W) -> Self {
         Self::withSink(SAMTextOutput {
             writer: Writer::Text(Some(writer)),
@@ -192,9 +201,26 @@ impl<W: Write> SAMTextOutput<W> {
         self.tab()?;
         self.writeString(&r.getInferredInsertSize().to_string())?;
         self.tab()?;
-        self.writeString(&r.getReadString()?)?;
-        self.tab()?;
-        self.required(r.getBaseQualityString()?.as_deref())?;
+        if let Writer::Ascii(writer) = &mut self.writer {
+            // bytesToString maps each byte to the same UTF-16 value. The
+            // ASCII writer would immediately take the low byte again.
+            match r.getReadBases() {
+                Some([]) => writer.writeString(SAMRecord::NULL_SEQUENCE_STRING)?,
+                Some(bases) => writer.write_field::<0>(bases)?,
+                None => writer.writeString(&r.getReadString()?)?,
+            }
+            writer.writeChar(9)?;
+            // Validate the entire field before writing any part of it.
+            match r.getBaseQualities() {
+                Some([]) => writer.writeString(SAMRecord::NULL_QUALS_STRING)?,
+                Some(q) if q.iter().all(|&b| b <= 93) => writer.write_field::<33>(q)?,
+                _ => self.required(r.getBaseQualityString()?.as_deref())?,
+            }
+        } else {
+            self.writeString(&r.getReadString()?)?;
+            self.tab()?;
+            self.required(r.getBaseQualityString()?.as_deref())?;
+        }
         let codec = TextTagCodec::new();
         if let Some(head) = r.tryGetBinaryAttributes().map_err(SAMRecordError::from)? {
             for tag in head.iter() {
