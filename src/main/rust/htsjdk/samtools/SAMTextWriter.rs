@@ -174,7 +174,7 @@ impl<W: Write> SAMTextOutput<W> {
         Ok(self.writeString(value)?)
     }
     fn writeAlignmentNoNewline(&mut self, r: &SAMRecord) -> Result<()> {
-        self.required(r.getReadName())?;
+        self.required(r.tryGetReadName()?)?;
         self.tab()?;
         self.writeString(&self.flags.format(r.getFlags())?)?;
         self.tab()?;
