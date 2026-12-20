@@ -80,11 +80,15 @@ type Result<T> = std::result::Result<T, Error>;
 impl BAMFileReaderError {
     pub fn className(&self) -> &'static str {
         match self {
-            Self::Io(e) if e.to_string() == "Invalid BAM file header" => "java.io.IOException",
-            Self::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                "htsjdk.samtools.util.RuntimeEOFException"
-            }
-            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Io(e) => BinaryCodec::read_exception_class(e).unwrap_or_else(|| {
+                if e.to_string() == "Invalid BAM file header" {
+                    "java.io.IOException"
+                } else if e.kind() == io::ErrorKind::UnexpectedEof {
+                    "htsjdk.samtools.util.RuntimeEOFException"
+                } else {
+                    "htsjdk.samtools.util.RuntimeIOException"
+                }
+            }),
             Self::Record(e) => e.className(),
             Self::Header(e) => e.className(),
             Self::Index(e) => e.className(),

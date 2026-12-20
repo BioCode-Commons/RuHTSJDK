@@ -29,7 +29,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{RuntimeEOFException, RuntimeIOException, StringUtil},
+    util::{BinaryCodec, StringUtil},
     BinaryCigarCodec, BinaryTagCodec, Cigar, CigarOperator, SAMAttributeError, SAMAttributeKey,
     SAMBinaryTagAndValue, SAMFileHeader, SAMRecord, SAMRecordError, SAMTag, SAMTagAndValue,
     SAMTagCodecError, SAMTagValue, ValidationStringency,
@@ -52,13 +52,8 @@ impl BAMRecordError {
             Self::Record(e) => e.className(),
             Self::Tag(e) => e.className(),
             Self::Io(e) => {
-                if let Some(cause) = e.get_ref() {
-                    if let Some(e) = cause.downcast_ref::<RuntimeEOFException>() {
-                        return e.getClassName();
-                    }
-                    if let Some(e) = cause.downcast_ref::<RuntimeIOException>() {
-                        return e.getClassName();
-                    }
+                if let Some(class) = BinaryCodec::read_exception_class(e) {
+                    return class;
                 }
                 match e.kind() {
                     io::ErrorKind::InvalidInput => "java.lang.IllegalArgumentException",
