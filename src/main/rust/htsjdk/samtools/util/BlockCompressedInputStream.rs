@@ -32,6 +32,7 @@ use super::{
 use crate::htsjdk::samtools::{
     cram::io::{CramInput, InputStreamUtils},
     seekablestream::{SeekableFileStream, SeekablePathStream, SeekableStream},
+    FileTruncatedException,
 };
 use std::{
     cell::RefCell,
@@ -250,11 +251,11 @@ impl State<'_> {
                 length as i32,
                 io::Error::new(
                     ErrorKind::UnexpectedEof,
-                    format!(
+                    FileTruncatedException::withMessage(format!(
                         "{}{}",
                         BlockCompressedInputStream::PREMATURE_END_MSG,
                         self.source.name()
-                    ),
+                    )),
                 ),
             ));
         }
