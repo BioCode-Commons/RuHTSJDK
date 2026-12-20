@@ -39,7 +39,7 @@ use super::{
 use crate::htsjdk::samtools::{
     cram::io::CramInput,
     seekablestream::{SeekableFileStream, SeekablePathStream, SeekableStream},
-    DefaultSettings, Defaults, FileTruncatedException,
+    DefaultSettings, Defaults,
 };
 use std::{
     cell::RefCell,
@@ -80,19 +80,10 @@ impl Block {
             }
             Ok(())
         })();
-        let exception = result.err().map(|e| {
+        let exception = result.err();
+        if exception.is_some() {
             data.clear();
-            if e.kind() == ErrorKind::UnexpectedEof
-                && e.to_string().starts_with(Bgzf::PREMATURE_END_MSG)
-            {
-                io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    FileTruncatedException::withMessage(e.to_string()),
-                )
-            } else {
-                e
-            }
-        });
+        }
         Self {
             start,
             next: input.getFilePointer(),
