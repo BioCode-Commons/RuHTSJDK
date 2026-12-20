@@ -29,8 +29,8 @@
 
 use super::{
     util::{ProgressLoggerInterface, SortingCollection, SortingCollectionCodec},
-    BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord, SAMRecordError,
-    SAMRecordCoordinateComparator, SAMSortOrderChecker, SAMWriterError, SortOrder,
+    BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord,
+    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMWriterError, SortOrder,
 };
 use std::{
     io::{self, Read, Write},
@@ -115,9 +115,8 @@ impl Sorter {
     }
     fn add(&mut self, record: SAMRecord) -> Result<()> {
         Self::check(&self.failure)?;
-        let added = self.records.add(record);
-        Self::check(&self.failure)?;
-        Ok(added?)
+        self.records
+            .addChecked(record, || Self::check(&self.failure))
     }
     fn drain(
         &mut self,
@@ -125,6 +124,8 @@ impl Sorter {
         progress: &mut Option<Box<dyn ProgressLoggerInterface + Send>>,
     ) -> Result<()> {
         Self::check(&self.failure)?;
+        self.records
+            .doneAddingChecked(|| Self::check(&self.failure))?;
         let iter = self.records.iterator();
         Self::check(&self.failure)?;
         for item in iter? {
@@ -299,7 +300,10 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
                     && self.header.is_some()
                     && checker.getPreviousRecord().is_none()
                 {
-                    let pos = (alignment.getReferenceIndex()?, alignment.getAlignmentStart());
+                    let pos = (
+                        alignment.getReferenceIndex()?,
+                        alignment.getAlignmentStart(),
+                    );
                     self.previous_position.replace(pos).is_none_or(|prev| {
                         SAMRecordCoordinateComparator::compare_positions(prev, pos) <= 0
                     })
