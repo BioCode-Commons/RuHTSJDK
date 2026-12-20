@@ -51,6 +51,10 @@ An unsorted merge can affect ties in a later query-name sort. HTSJDK uses JVM ob
 
 Matching query names alone do not imply a tie. Pairing, strand, secondary and supplementary flags, and the `HI` tag can distinguish records. If tie order matters, give both sorting writers the same pre-merged stream.
 
+When duplicate candidates have equal scores, their input order can affect which read Picard's `MarkDuplicates` keeps. Two runs can report the same duplicate counts and retain reads with different bases. This can happen even when each read has a distinct name and no `ZI` tag. In a stream with one record per name, every name already forms a complete group. Setting `ASSUME_SORT_ORDER=queryname` tells Picard to use that grouping without reordering the reads. Synthetic examples demonstrate this possibility but do not establish how often it occurs in real data.
+
+For coordinate-based duplicate marking, merge in coordinate order or run `SortSam` with `SORT_ORDER=coordinate` before `MarkDuplicates`. Coordinate sorting can resolve ties between distinct names. Records that still compare equal can retain their incoming order. For reproducible comparisons, start with the same ordered stream and check the identities and bases of the retained reads as well as the duplicate metrics.
+
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 
 When rebuilding a multi-reference index, HTSJDK 5.0.0 and RuHTSJDK calculate a mapped span as `end - start`. A query at the last aligned base can miss a read when that base falls in the next index bin. Keep a verified CRAI with its matching CRAM and compare boundary queries against a sequential scan after rebuilding the index.
