@@ -532,6 +532,10 @@ impl<'a> BlockCompressedInputStream<'a> {
 
     /// Seek by a compressed block address in bits 16..63 and an offset in bits 0..15.
     pub fn seek(&mut self, position: i64) -> io::Result<()> {
+        self.seek_with_cache(position, true)
+    }
+
+    pub(super) fn seek_with_cache(&mut self, position: i64, reuse_current: bool) -> io::Result<()> {
         let state = self.state.get_mut();
         let file = match &mut state.source {
             Source::Closed => return Err(io::Error::other(Self::CANNOT_SEEK_CLOSED_STREAM_MSG)),
@@ -540,8 +544,11 @@ impl<'a> BlockCompressedInputStream<'a> {
         };
         let address = Pointer::getBlockAddress(position);
         let within = Pointer::getBlockOffset(position) as usize;
-        let available = if let Some(block) = state.current.as_ref().filter(|b| b.address == address)
-        {
+        let cached = state
+            .current
+            .as_ref()
+            .filter(|b| reuse_current && b.address == address);
+        let available = if let Some(block) = cached {
             block.bytes.len()
         } else {
             file.seek(address)?;
