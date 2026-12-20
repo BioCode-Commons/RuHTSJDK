@@ -57,7 +57,9 @@ impl IntervalListCodec {
 
     /// Decode a single line. Unknown references are skipped with a warning.
     pub fn decode(&self, line: &str) -> io::Result<Option<Interval>> {
-        self.decodeWithWarnings(line, |message| eprintln!("{message}"))
+        self.decodeWithWarnings(line, |message| {
+            crate::htsjdk::samtools::util::Log::getInstance("IntervalListCodec").warn([message]);
+        })
     }
 
     /// Capture warnings independently of the application's logging backend.
