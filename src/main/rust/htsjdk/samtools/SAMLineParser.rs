@@ -381,7 +381,13 @@ impl Line<'_> {
         {
             self.problem("Invalid character in read bases")?;
         }
-        r.setReadString(bases);
+        if bases == SAMRecord::NULL_SEQUENCE_STRING {
+            // The parser calls setReadBases for the sentinel. A factory can
+            // supply a BAM record whose original read length is cached.
+            r.setReadBases(Vec::new());
+        } else {
+            r.setReadString(bases);
+        }
         if qualities != "*" {
             if bases == "*" {
                 self.problem("QUAL should not be specified if SEQ is not specified")?;
