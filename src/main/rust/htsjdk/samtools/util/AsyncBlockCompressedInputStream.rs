@@ -134,7 +134,10 @@ impl Worker {
                             }
                         }
                         Request::Seek(position, ack) => {
-                            let _ = ack.send(input.seek(position));
+                            // The caller handles seeks within its current block. This
+                            // decoder may still hold an empty block from a discarded
+                            // read, so a cross-block seek must reload the member.
+                            let _ = ack.send(input.seek_with_cache(position, false));
                         }
                     }
                 }
