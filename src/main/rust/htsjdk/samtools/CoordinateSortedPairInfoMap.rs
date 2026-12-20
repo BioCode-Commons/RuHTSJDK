@@ -135,7 +135,10 @@ impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
     }
 }
 
+use super::util::nio::DeleteOnExitPathHook;
+
 pub struct CoordinateSortedPairInfoMap<K, V, C> {
+    registered: std::collections::HashSet<i32>,
     dir: PathBuf,
     streams: FileAppendStreamLRUCache,
     codec: C,
@@ -159,7 +162,10 @@ fn directory() -> io::Result<PathBuf> {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         match builder.create(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                let _ = DeleteOnExitPathHook::add(&path);
+                return Ok(path);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -173,6 +179,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         let streams = FileAppendStreamLRUCache::new(maxOpenFiles)
             .map_err(PairInfoMapError::IllegalArgument)?;
         Ok(Self {
+            registered: Default::default(),
             dir: directory()?,
             streams,
             codec,
@@ -198,6 +205,9 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             }
             if !self.resident.items.is_empty() {
                 let output = self.streams.get(&path)?.ok_or_else(no_stream)?;
+                if self.registered.insert(previous) {
+                    let _ = DeleteOnExitPathHook::add(&path);
+                }
                 for (name, value) in self.resident.entries() {
                     self.codec.encode(output, name, value)?;
                 }
@@ -227,7 +237,9 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
                 self.resident.insert(key, value);
             }
             drop(input);
-            fs::remove_file(path)?;
+            fs::remove_file(&path)?;
+            self.registered.remove(&index);
+            DeleteOnExitPathHook::forgetRemoved(&path);
         } else if count.is_some_and(|n| n > 0) {
             return Err(PairInfoMapError::IllegalState(format!(
                 "Non-zero numRecords but {} does not exist",
@@ -246,7 +258,10 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             self.resident.insert(key, record);
         } else {
             let path = self.file(index);
-            let writer = self.streams.get(path)?.ok_or_else(no_stream)?;
+            let writer = self.streams.get(&path)?.ok_or_else(no_stream)?;
+            if self.registered.insert(index) {
+                let _ = DeleteOnExitPathHook::add(&path);
+            }
             self.codec.encode(writer, &key, &record)?;
             let count = self.counts.items.get(&index).map_or(0, |(_, count)| *count);
             self.counts.insert(index, count.wrapping_add(1));
@@ -298,7 +313,14 @@ fn no_stream() -> PairInfoMapError {
 impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
     fn drop(&mut self) {
         let _ = self.streams.finalizeAll();
-        let _ = fs::remove_dir_all(&self.dir);
+        if fs::remove_dir_all(&self.dir)
+            .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true)
+        {
+            for index in &self.registered {
+                DeleteOnExitPathHook::forgetRemoved(&self.dir.join(format!("{index}.tmp")));
+            }
+            DeleteOnExitPathHook::forgetRemoved(&self.dir);
+        }
     }
 }
 
