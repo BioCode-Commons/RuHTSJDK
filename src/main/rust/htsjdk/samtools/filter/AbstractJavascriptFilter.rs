@@ -154,15 +154,16 @@ impl AbstractJavascriptFilter {
     /// In particular, a truthy object, a string, or a nonzero number other
     /// than one after truncation is not a match.
     pub fn accept(&self, record: Value) -> Result<bool> {
-        self.accept_with_getter(record, None)
+        self.evaluate(record, None, None)
     }
 
     pub(super) fn accept_with_getter(
         &self,
         record: Value,
-        deferred: Option<&mut DeferredGetter<'_>>,
+        deferred: &mut DeferredGetter<'_>,
+        read_arrays: boa_engine::NativeFunction,
     ) -> Result<bool> {
-        self.evaluate(record, deferred, None)
+        self.evaluate(record, Some((deferred, read_arrays)), None)
     }
 
     pub(crate) fn accept_with_samples(
@@ -177,17 +178,22 @@ impl AbstractJavascriptFilter {
     fn evaluate(
         &self,
         record: Value,
-        deferred: Option<&mut DeferredGetter<'_>>,
+        deferred: Option<(&mut DeferredGetter<'_>, boa_engine::NativeFunction)>,
         samples: Option<SampleReader>,
     ) -> Result<bool> {
         let mut context = self.context.try_borrow_mut().map_err(error)?;
         let raw = JsValue::from_json(&record, &mut context).map_err(error)?;
-        let mut args = [raw, self.header.clone(), JsValue::undefined()];
-        // Only an adapter tracking getter calls receives the third
-        // argument. Keep the marker local to this call, outside globals.
+        let mut args = [
+            raw,
+            self.header.clone(),
+            JsValue::undefined(),
+            JsValue::undefined(),
+        ];
+        // The SAM adapter receives a deferred getter marker and a reader
+        // for this record's byte arrays. Neither is exposed as a global.
         let mut observation = None;
         let recover = samples.as_ref().map(|(_, recover)| *recover);
-        let count = if let Some(status) = deferred {
+        let count = if let Some((status, read_arrays)) = deferred {
             let failure = status
                 .class
                 .map(|name| serde_json::json!({"name": name, "message": status.message}));
@@ -205,7 +211,8 @@ impl AbstractJavascriptFilter {
                 .get(js_string!("failure"), &mut context)
                 .map_err(error)?;
             observation = Some((status, state, marker));
-            3
+            args[3] = read_arrays.to_js_function(context.realm()).into();
+            4
         } else if let Some((read, _)) = samples {
             args[2] = read.to_js_function(context.realm()).into();
             3
