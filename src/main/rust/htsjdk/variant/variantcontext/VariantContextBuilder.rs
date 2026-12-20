@@ -547,15 +547,6 @@ impl VariantContextBuilder {
             self.attributes_modifiable = false;
             self.filters_modifiable = false;
         }
-        if let Some(g) = self.genotypes.as_mut().filter(|g| g.isMutable()) {
-            if let Some(unique) = Arc::get_mut(g) {
-                unique.immutable();
-            } else {
-                let mut copy = GenotypesContext::copy(g)?;
-                copy.immutable();
-                *g = Arc::new(copy);
-            }
-        }
         VariantContext::build(self)
     }
 }

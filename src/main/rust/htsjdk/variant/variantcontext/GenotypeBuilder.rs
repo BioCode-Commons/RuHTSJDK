@@ -97,6 +97,22 @@ impl GenotypeBuilder {
             initial_attribute_map_size: 5,
         }
     }
+    // One template per FORMAT column. Only immutable data is shared by calls.
+    pub(crate) fn for_sample(&self, sample: Arc<str>) -> Self {
+        let mut template = self.template.clone();
+        template.sample = Some(sample);
+        Self {
+            template,
+            initial_attribute_map_size: self.initial_attribute_map_size,
+        }
+    }
+    pub(crate) fn shared_alleles(&mut self, alleles: Arc<[Allele]>) {
+        self.template.alleles = alleles;
+        self.template.kind = OnceLock::new();
+    }
+    pub(crate) fn into_genotype(self) -> Genotype {
+        self.template
+    }
     pub fn withName(sampleName: impl Into<String>) -> Self {
         let mut builder = Self::new();
         builder.name(sampleName);

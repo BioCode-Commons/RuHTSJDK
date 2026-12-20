@@ -26,8 +26,9 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{ProgressLoggerInterface, SortingError},
-    BAMRecordError, SAMFileHeader, SAMHeaderError, SAMRecord, SAMRecordError, SamFlagFieldError,
+    util::{ProgressLoggerInterface, RuntimeIOException, SortingError},
+    BAMRecordError, SAMException, SAMFileHeader, SAMHeaderError, SAMRecord, SAMRecordError,
+    SamFlagFieldError,
 };
 use std::{fmt, io};
 
@@ -51,7 +52,13 @@ impl SAMWriterError {
             Self::Flag(e) => e.className(),
             Self::Binary(e) => e.className(),
             Self::Sorting(e) => e.className(),
-            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Io(e) => e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<SAMException>())
+                .map_or(
+                    "htsjdk.samtools.util.RuntimeIOException",
+                    SAMException::getClassName,
+                ),
         }
     }
     pub fn getMessage(&self) -> Option<String> {
@@ -73,6 +80,13 @@ impl fmt::Display for SAMWriterError {
             Self::Flag(e) => fmt::Display::fmt(e, f),
             Self::Binary(e) => fmt::Display::fmt(e, f),
             Self::Sorting(e) => fmt::Display::fmt(e, f),
+            Self::Io(e)
+                if e.get_ref().is_some_and(|inner| {
+                    inner.is::<RuntimeIOException>() || inner.is::<SAMException>()
+                }) =>
+            {
+                fmt::Display::fmt(e, f)
+            }
             Self::Io(e) => write!(f, "java.io.IOException: {e}"),
         }
     }

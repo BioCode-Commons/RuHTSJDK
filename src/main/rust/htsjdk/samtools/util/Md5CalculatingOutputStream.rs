@@ -93,14 +93,20 @@ impl<W: Write> Md5CalculatingOutputStream<W> {
     }
 
     pub fn close(&mut self) -> io::Result<()> {
+        self.close_with_context(false)
+    }
+
+    pub(crate) fn close_with_context(&mut self, qualify_error: bool) -> io::Result<()> {
         if let Some(close) = self.close_action {
             close(self.output()?)?;
         } else if let Some(output) = self.output.as_mut() {
             output.flush()?;
             self.output = None;
         }
-        self.digest
-            .finish("Calling close on Md5CalculatingOutputStream twice!")
+        self.digest.finish(
+            "Calling close on Md5CalculatingOutputStream twice!",
+            qualify_error,
+        )
     }
 
     pub fn flush(&mut self) -> io::Result<()> {

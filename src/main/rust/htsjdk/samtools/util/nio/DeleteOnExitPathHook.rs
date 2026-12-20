@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 use super::super::Log;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -16,8 +16,9 @@ use std::{
 
 #[derive(Default)]
 struct Paths {
-    seen: HashSet<OsString>,
-    order: Vec<PathBuf>,
+    seen: HashMap<OsString, u64>,
+    order: BTreeMap<u64, PathBuf>,
+    next: u64,
 }
 type Registry = Mutex<Option<Paths>>;
 static GLOBAL: LazyLock<Registry> = LazyLock::new(|| Mutex::new(Some(Paths::default())));
@@ -25,8 +26,11 @@ static GLOBAL: LazyLock<Registry> = LazyLock::new(|| Mutex::new(Some(Paths::defa
 fn register(paths: &Registry, path: &Path) -> Result<(), &'static str> {
     let mut lock = paths.lock().unwrap_or_else(|p| p.into_inner());
     let entries = lock.as_mut().ok_or("Shutdown in progress")?;
-    if entries.seen.insert(path.as_os_str().to_owned()) {
-        entries.order.push(path.to_owned());
+    if !entries.seen.contains_key(path.as_os_str()) {
+        let id = entries.next;
+        entries.next += 1;
+        entries.seen.insert(path.as_os_str().to_owned(), id);
+        entries.order.insert(id, path.to_owned());
     }
     Ok(())
 }
@@ -34,7 +38,7 @@ fn register(paths: &Registry, path: &Path) -> Result<(), &'static str> {
 fn finish(paths: &Registry) {
     let entries = paths.lock().unwrap_or_else(|p| p.into_inner()).take();
     let Some(entries) = entries else { return };
-    for path in entries.order.into_iter().rev() {
+    for path in entries.order.into_values().rev() {
         // Do not follow directory symlinks or descend into unexpected files.
         let result = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             fs::remove_dir(&path)
@@ -58,6 +62,17 @@ impl DeleteOnExitPathHook {
     /// their original position, as in Java's LinkedHashSet.
     pub fn add(path: impl AsRef<Path>) -> Result<(), &'static str> {
         register(&GLOBAL, path.as_ref())
+    }
+
+    /// A spill that was removed normally must not remove a later file at
+    /// the same path. Unregister in logarithmic time even for large sorts.
+    pub(crate) fn forgetRemoved(path: &Path) {
+        let mut lock = GLOBAL.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(paths) = lock.as_mut() {
+            if let Some(id) = paths.seen.remove(path.as_os_str()) {
+                paths.order.remove(&id);
+            }
+        }
     }
 
     /// Stop accepting registrations before beginning file removal.

@@ -34,7 +34,10 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     fmt,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,13 +83,13 @@ impl std::error::Error for GenotypesContextError {}
 
 #[derive(Default)]
 struct Offsets {
-    named: HashMap<String, i32>,
+    named: Arc<HashMap<String, i32>>,
     unnamed: Option<i32>,
 }
 impl Offsets {
     fn put(&mut self, key: Option<&str>, i: i32) {
         if let Some(name) = key {
-            self.named.insert(name.to_owned(), i);
+            Arc::make_mut(&mut self.named).insert(name.to_owned(), i);
         } else {
             self.unnamed = Some(i);
         }
@@ -99,7 +102,7 @@ impl Offsets {
     }
     fn remove(&mut self, key: Option<&str>) {
         if let Some(name) = key {
-            self.named.remove(name);
+            Arc::make_mut(&mut self.named).remove(name);
         } else {
             self.unnamed = None;
         }
@@ -110,7 +113,7 @@ impl Offsets {
 struct State {
     items: Vec<Arc<Genotype>>,
     offsets: OnceLock<Offsets>,
-    ordered: OnceLock<Vec<Option<String>>>,
+    ordered: OnceLock<Arc<Vec<Option<String>>>>,
 }
 impl State {
     fn resolved(data: LazyData) -> Self {
@@ -118,10 +121,10 @@ impl State {
         Self {
             items: data.genotypes,
             offsets: OnceLock::from(Offsets {
-                named: data.sampleNameToOffset,
+                named: Arc::new(data.sampleNameToOffset),
                 unnamed: None,
             }),
-            ordered: OnceLock::from(names),
+            ordered: OnceLock::from(Arc::new(names)),
         }
     }
     fn offsets(&self) -> &Offsets {
@@ -156,7 +159,7 @@ pub struct GenotypesContext {
     pending: Mutex<Option<Pending>>,
     max_ploidy: OnceLock<i32>,
     count: i32,
-    immutable: bool,
+    immutable: AtomicBool,
 }
 
 // HTSJDK initializes both the maximum ploidy and the genotype-type counters
@@ -196,7 +199,7 @@ static EMPTY: GenotypesContext = GenotypesContext {
     pending: Mutex::new(None),
     max_ploidy: OnceLock::new(),
     count: 0,
-    immutable: true,
+    immutable: AtomicBool::new(true),
 };
 impl GenotypesContext {
     pub const serialVersionUID: i64 = 1;
@@ -207,7 +210,7 @@ impl GenotypesContext {
             state: OnceLock::from(state),
             pending: Mutex::new(None),
             max_ploidy: OnceLock::new(),
-            immutable: false,
+            immutable: AtomicBool::new(false),
         }
     }
     pub(super) fn deferred(
@@ -223,7 +226,7 @@ impl GenotypesContext {
                 parse: Box::new(parse),
             })),
             count,
-            immutable: false,
+            immutable: AtomicBool::new(false),
         }
     }
     /// No parser is invoked by size, isEmpty, immutable or isLazyWithData.
@@ -294,6 +297,22 @@ impl GenotypesContext {
             }
         }
     }
+    /// A VCF header has one stable sample order and one lookup table across
+    /// records. A later edit detaches the map and invalidates the order.
+    pub(crate) fn with_shared_lookup(
+        items: Vec<Arc<Genotype>>,
+        named: Arc<HashMap<String, i32>>,
+        ordered: Arc<Vec<Option<String>>>,
+    ) -> Self {
+        Self::loaded(State {
+            items,
+            offsets: OnceLock::from(Offsets {
+                named,
+                unnamed: None,
+            }),
+            ordered: OnceLock::from(ordered),
+        })
+    }
     pub fn createWithLookup(
         genotypes: Vec<Arc<Genotype>>,
         sampleNameToOffset: HashMap<String, i32>,
@@ -312,14 +331,19 @@ impl GenotypesContext {
         Self::fromOptionalGenotypes(toCopy.map(<[_]>::to_vec))
     }
     pub fn immutable(&mut self) -> &mut Self {
-        self.immutable = true;
+        self.freeze();
         self
     }
+    // Builder copies share the same collection. Freezing only changes the
+    // access flag, never the lazy payload or its decode state.
+    pub(super) fn freeze(&self) {
+        self.immutable.store(true, Ordering::Relaxed);
+    }
     pub fn isMutable(&self) -> bool {
-        !self.immutable
+        !self.immutable.load(Ordering::Relaxed)
     }
     pub fn checkImmutability(&self) -> Result<(), Error> {
-        if self.immutable {
+        if !self.isMutable() {
             Err(Error::UnsupportedOperation(Some(
                 "GenotypeMap is currently immutable, but a mutator method was invoked on it".into(),
             )))
@@ -540,7 +564,7 @@ impl GenotypesContext {
                 .map(|g| g.getSampleName().map(str::to_owned))
                 .collect();
             failure = order_sample_names(&mut names).err();
-            names
+            Arc::new(names)
         });
         failure.map_or(Ok(names.as_slice()), Err)
     }

@@ -32,8 +32,8 @@ use crate::htsjdk::samtools::{
 };
 use md5::{Digest, Md5};
 use std::{
-    fs,
-    io::{self, Read},
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -64,14 +64,66 @@ impl Md5Digest {
             .ok_or_else(|| io::Error::other(before_close))
     }
 
-    pub(super) fn finish(&mut self, repeated_close: &'static str) -> io::Result<()> {
+    pub(super) fn finish(
+        &mut self,
+        repeated_close: &'static str,
+        qualify_error: bool,
+    ) -> io::Result<()> {
         if self.hash.is_some() {
             return Err(io::Error::other(repeated_close));
         }
         let bytes = std::mem::take(&mut self.state).finalize();
         let hash = self.hash.insert(format!("{bytes:x}"));
         if let Some(path) = &self.file {
-            fs::write(path, hash.as_bytes())?;
+            // Opening a path raises a specific NIO exception. A failure on an
+            // already open descriptor only reports the I/O reason to Java.
+            let failure = |e: io::Error, opening: bool| {
+                let kind = e.kind();
+                let reason = e.to_string();
+                let reason = reason
+                    .split_once(" (os error ")
+                    .map_or(reason.as_str(), |v| v.0);
+                let (class, message) = match (opening, kind) {
+                    (false, _) => ("java.io.IOException", reason.to_owned()),
+                    (true, io::ErrorKind::NotFound) => (
+                        "java.nio.file.NoSuchFileException",
+                        path.display().to_string(),
+                    ),
+                    (true, io::ErrorKind::PermissionDenied) => (
+                        "java.nio.file.AccessDeniedException",
+                        path.display().to_string(),
+                    ),
+                    _ => (
+                        "java.nio.file.FileSystemException",
+                        format!("{}: {reason}", path.display()),
+                    ),
+                };
+                let message = if qualify_error {
+                    format!("{class}: {message}")
+                } else {
+                    message
+                };
+                // Keep the attempted path and original OS error in the cause chain.
+                let cause = if opening {
+                    e
+                } else {
+                    io::Error::new(
+                        kind,
+                        super::RuntimeIOException::withMessageAndCause(
+                            format!("{}: {e}", path.display()),
+                            e,
+                        ),
+                    )
+                };
+                io::Error::new(
+                    kind,
+                    super::RuntimeIOException::withMessageAndCause(message, cause),
+                )
+            };
+            File::create(path)
+                .map_err(|e| failure(e, true))?
+                .write_all(hash.as_bytes())
+                .map_err(|e| failure(e, false))?;
         }
         Ok(())
     }
@@ -138,7 +190,8 @@ impl<'a> Md5CalculatingInputStream<'a> {
 
     pub fn close(&mut self) -> io::Result<()> {
         self.input.close_input()?;
-        self.digest.finish("MD5InputStream is already closed!")
+        self.digest
+            .finish("MD5InputStream is already closed!", false)
     }
 
     pub const fn markSupported(&self) -> bool {
