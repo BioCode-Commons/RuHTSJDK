@@ -56,7 +56,7 @@ impl AsyncSAMFileWriter {
     {
         Self::withFactoryPolicy(factory, queueSize, false)
     }
-    // Only factory-owned BAM files need to distinguish caller abandonment
+    // Factory-owned SAM and BAM files need to distinguish caller abandonment
     // from explicit close. Stream writers keep the usual drain-on-drop policy.
     pub(super) fn withFactoryPolicy<W, F>(factory: F, queueSize: i32, abandon: bool) -> Result<Self>
     where
