@@ -47,6 +47,10 @@ The SAM and variant JavaScript filters use Boa to evaluate trusted ECMAScript ex
 
 See the numeric JEXL contract for direct evaluation against a variant and optional genotype. Both filter implementations operate without Java or a JVM.
 
+An unsorted merge can affect ties in a later query-name sort. HTSJDK uses JVM object identity hashes to interleave the inputs. RuHTSJDK derives a stable key from the input index and the record's position in that input. The sorting writer preserves the incoming order of records that compare equal under `SAMRecordQueryNameComparator::compare`. Tied records can therefore appear in a different order even when all fields and duplicate counts match.
+
+Matching query names alone do not imply a tie. Pairing, strand, secondary and supplementary flags, and the `HI` tag can distinguish records. If tie order matters, give both sorting writers the same pre-merged stream.
+
 RuHTSJDK uses a stable native hash for each CRAM reference type. In a multi-reference slice, match spans and BAI entries by reference ID. Raw traversal order may vary across runtimes. Unplaced BAI entries come last. Containers sort the entries before serialization.
 
 When rebuilding a multi-reference index, HTSJDK 5.0.0 and RuHTSJDK calculate a mapped span as `end - start`. A query at the last aligned base can miss a read when that base falls in the next index bin. Keep a verified CRAI with its matching CRAM and compare boundary queries against a sequential scan after rebuilding the index.
