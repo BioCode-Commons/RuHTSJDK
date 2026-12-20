@@ -101,19 +101,26 @@ impl<'a> BinaryCodec<'a> {
     pub fn open(path: impl AsRef<Path>, writing: bool) -> io::Result<Self> {
         const CAPACITY: usize = 128 * 1024;
         let path = path.as_ref();
-        let name = path.file_name().map(|s| s.to_string_lossy().into_owned());
-        let failure = |e| io_failure(format!("Error opening: {}", path.display()), e);
         if writing {
-            let file = File::create(path).map_err(failure)?;
-            let mut codec = Self::fromOutputStream(BufWriter::with_capacity(CAPACITY, file));
-            codec.output_name = name;
-            Ok(codec)
+            Self::open_output(path, std::convert::identity)
         } else {
-            let file = File::open(path).map_err(failure)?;
+            let file = File::open(path)
+                .map_err(|e| io_failure(format!("Error opening: {}", path.display()), e))?;
             let mut codec = Self::fromInputStream(BufReader::with_capacity(CAPACITY, file));
-            codec.input_name = name;
+            codec.input_name = path.file_name().map(|s| s.to_string_lossy().into_owned());
             Ok(codec)
         }
+    }
+
+    pub(crate) fn open_output<W: Write + 'a>(
+        path: &Path,
+        wrap: impl FnOnce(BufWriter<File>) -> W,
+    ) -> io::Result<Self> {
+        let file = File::create(path)
+            .map_err(|e| io_failure(format!("Error opening: {}", path.display()), e))?;
+        let mut codec = Self::fromOutputStream(wrap(BufWriter::with_capacity(128 * 1024, file)));
+        codec.output_name = path.file_name().map(|s| s.to_string_lossy().into_owned());
+        Ok(codec)
     }
 
     /// Plain Rust readers expose only bulk reads. Use fromCramInput to
