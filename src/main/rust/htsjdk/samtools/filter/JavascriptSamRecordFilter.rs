@@ -124,7 +124,7 @@ impl JavascriptSamRecordFilter {
             escaped: false,
             failed_getter: None,
         };
-        let mut data = record_data(&shadow, header, record.getValidationStringency());
+        let (mut data, arrays) = record_data(&shadow, header, record.getValidationStringency());
         // isUnsignedArrayAttribute inspects the current list without
         // initializing the BAM tag cache. Its null-list error is independent
         // of the requested tag, even if decoding would produce many tags.
@@ -145,7 +145,9 @@ impl JavascriptSamRecordFilter {
             })),
             "initialSize":record.getAttributesBinarySize()
         });
-        let outcome = self.engine.accept_with_getter(data, Some(&mut status));
+        let outcome = self
+            .engine
+            .accept_with_getter(data, &mut status, arrays.reader());
         // A caught signedness error may be rethrown after another getter
         // has populated the list. Resolve its cause at the original state.
         let unsigned_before = status
@@ -354,8 +356,8 @@ fn header_data(h: &SAMFileHeader) -> Value {
         "programs":programs,"groups":groups
     })
 }
-fn signed(bytes: &[u8]) -> Vec<i8> {
-    bytes.iter().map(|&b| b as i8).collect()
+fn signed(bytes: &[u8]) -> Value {
+    Value::Array(bytes.iter().map(|&b| Value::from(b as i8)).collect())
 }
 // JSON cannot distinguish a nonfinite float from null. Only typed float
 // fields use these strings. A normal SAM string with the same spelling
@@ -382,10 +384,10 @@ fn tag_data(value: &Tag) -> Value {
         Tag::Float(v) => float_data(*v),
         Tag::Character(c) => json!(String::from_utf16_lossy(&[*c])),
         Tag::String(s) => json!(s),
-        Tag::ByteArray(a) => json!(signed(&a.toVec())),
-        Tag::ShortArray(a) => json!(a.toVec()),
-        Tag::IntArray(a) => json!(a.toVec()),
-        Tag::FloatArray(a) => Value::Array(a.toVec().into_iter().map(float_data).collect()),
+        Tag::ByteArray(a) => a.read(signed),
+        Tag::ShortArray(a) => a.read(|v| json!(v)),
+        Tag::IntArray(a) => a.read(|v| json!(v)),
+        Tag::FloatArray(a) => a.read(|v| Value::Array(v.iter().copied().map(float_data).collect())),
     }
 }
 fn cigar_data(cigar: &Cigar) -> Value {
@@ -413,7 +415,36 @@ fn cigar_data(cigar: &Cigar) -> Value {
         "padded":cigar.getPaddedReferenceLength(),"left":cigar.isLeftClipped(),"right":cigar.isRightClipped(),"elements":elements
     })
 }
-fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> Value {
+// Scripts can retain getters across calls. Own the immutable byte snapshots
+// and create a normal, signed JavaScript array only on the first read.
+#[derive(boa_gc::Trace, boa_gc::Finalize)]
+struct ReadArrays {
+    bases: Option<Vec<u8>>,
+    qualities: Option<Vec<u8>>,
+}
+
+impl ReadArrays {
+    fn reader(self) -> boa_engine::NativeFunction {
+        use boa_engine::{object::builtins::JsArray, JsValue, NativeFunction};
+        NativeFunction::from_copy_closure_with_captures(
+            |_, args, arrays, context| {
+                let bytes = if args.first().and_then(JsValue::as_boolean) == Some(true) {
+                    &arrays.qualities
+                } else {
+                    &arrays.bases
+                };
+                let Some(bytes) = bytes else {
+                    return Ok(JsValue::null());
+                };
+                let values = bytes.iter().map(|&b| JsValue::from(i32::from(b as i8)));
+                Ok(JsArray::from_iter(values, context).into())
+            },
+            self,
+        )
+    }
+}
+
+fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> (Value, ReadArrays) {
     let attrs = r
         .getBinaryAttributes()
         .into_iter()
@@ -427,12 +458,12 @@ fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> Va
                 Tag::Float(value) => Some((*value as i64).to_string()),
                 _ => None,
             };
-            json!([
-                key,
+            Value::Array(vec![
+                Value::from(key),
                 tag_data(node.value()),
-                node.value().className(),
-                node.isUnsignedArray(),
-                as_long
+                Value::from(node.value().className()),
+                Value::from(node.isUnsignedArray()),
+                Value::from(as_long),
             ])
         })
         .collect::<Vec<_>>();
@@ -460,11 +491,19 @@ fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> Va
         )
     });
     let name = r.getReadName();
-    let read = json!({
-        "name":name,"nameLength":checked(r.getReadNameLength(),Value::from),"pairedName":r.getPairedReadName(),
-        "length":r.getReadLength(),"bases":r.getReadBases().map(signed),"string":checked_read(r.getReadString(),Value::from),
-        "qualities":r.getBaseQualities().map(signed),"quality":checked_read(r.getBaseQualityString(),|q|json!(q)),
-        "original":checked_read(r.getOriginalBaseQualities(),|q|json!(q.as_deref().map(signed)))
+    // Move each field into the snapshot once. Nesting an existing Value
+    // in json! would serialize every element of its arrays again.
+    let mut read = json!({});
+    read["name"] = Value::from(name);
+    read["nameLength"] = checked(r.getReadNameLength(), Value::from);
+    read["pairedName"] = Value::from(r.getPairedReadName());
+    read["length"] = Value::from(r.getReadLength());
+    let bases = r.getReadBases().map(<[u8]>::to_vec);
+    read["string"] = checked_read(r.getReadString(), Value::from);
+    let qualities = r.getBaseQualities().map(<[u8]>::to_vec);
+    read["quality"] = checked_read(r.getBaseQualityString(), Value::from);
+    read["original"] = checked_read(r.getOriginalBaseQualities(), |q| {
+        q.as_deref().map_or(Value::Null, signed)
     });
     let location = json!({
         "name":r.getReferenceName(),"index":checked(r.getReferenceIndex(),Value::from),"contig":r.getContig(),
@@ -473,14 +512,22 @@ fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> Va
         "start":r.getAlignmentStart(),"end":checked(r.getAlignmentEnd(),Value::from),
         "left":checked(r.getUnclippedStart(),Value::from),"right":checked(r.getUnclippedEnd(),Value::from)
     });
-    json!({
-        "header":header,"read":read,"location":location,"flags":r.getFlags(),"samFlags":flags,
-        "quality":r.getMappingQuality(),"cigar":cigar,
-        "cigarText":checked(r.tryGetCigarString(),|v|json!(v)),
-        "cigarLength":checked(r.getCigarLength(),Value::from),"blocks":blocks,
-        "validation":[policy.name(),policy.ordinal()],
-        "attrs":attrs,"attributesSize":r.getAttributesBinarySize(),"text":checked(r.getSAMString(),Value::from)
-    })
+    let mut data = json!({});
+    data["header"] = header;
+    data["read"] = read;
+    data["location"] = location;
+    data["flags"] = Value::from(r.getFlags());
+    data["samFlags"] = Value::Array(flags);
+    data["quality"] = Value::from(r.getMappingQuality());
+    data["cigar"] = cigar;
+    data["cigarText"] = checked(r.tryGetCigarString(), Value::from);
+    data["cigarLength"] = checked(r.getCigarLength(), Value::from);
+    data["blocks"] = blocks;
+    data["validation"] = json!([policy.name(), policy.ordinal()]);
+    data["attrs"] = Value::Array(attrs);
+    data["attributesSize"] = Value::from(r.getAttributesBinarySize());
+    data["text"] = checked(r.getSAMString(), Value::from);
+    (data, ReadArrays { bases, qualities })
 }
 
 // These wrappers receive plain data values. No record or header text is
@@ -490,13 +537,14 @@ function samChecked(x) {
     if (x && typeof x === 'object' && Object.prototype.hasOwnProperty.call(x,'error')) throw new Error(x.error);
     return x;
 }
-function samBean(object) {
+function samBean(object,aliases) {
     for (const key of Object.keys(object)) {
         const fn=object[key];
         if (typeof fn!=='function' || fn.length!==0) continue;
         const name=key.replace(/^(get|is)(?=[A-Z])/,'');
         if (name===key) continue;
         const property=/^[A-Z]{2}/.test(name)?name:name.charAt(0).toLowerCase()+name.slice(1);
+        if (aliases) { aliases[aliases.length++]=key; aliases[aliases.length++]=property; }
         if (!(property in object)) Object.defineProperty(object,property,{get:fn});
     }
     return object;
@@ -625,7 +673,12 @@ function samCigar(c) {
         containsOperator:op=>elements.some(e=>e.getOperator()===op),toString:()=>c.text
     });
 }
-function wrapRecord(x,header,deferred) {
+// Every record below has the same methods. Resolve JavaBean names once
+// per filter. Getters still belong to the individual record and must
+// capture its own data, including any deferred access errors.
+let recordAliases;
+function wrapRecord(x,header,deferred,readArray) {
+    let bases,qualities;
     const h=x.header===true?header:x.header===null?null:wrapHeader(x.header);
     const r=x.read,l=x.location,flags=x.flags;
     const paired=mask=>{
@@ -796,8 +849,8 @@ function wrapRecord(x,header,deferred) {
     const record={
         getHeader:()=>h,getReadName:()=>{observe(5);return r.name;},getReadNameLength:nameLength,
         getPairedReadName:()=>{observe(5);return r.pairedName;},
-        getReadLength:()=>{observe(6);return r.length;},getReadBases:()=>{observe(7);return r.bases;},
-        getReadString:readString,getBaseQualities:()=>{observe(8);return r.qualities;},
+        getReadLength:()=>{observe(6);return r.length;},getReadBases:()=>{observe(7);return bases===undefined?(bases=readArray(false)):bases;},
+        getReadString:readString,getBaseQualities:()=>{observe(8);return qualities===undefined?(qualities=readArray(true)):qualities;},
         getBaseQualityString:qualityString,getOriginalBaseQualities:originalQualities,
         getReferenceName:()=>l.name,getReferenceIndex:()=>samChecked(l.index),getContig:()=>l.contig,
         getMateReferenceName:()=>l.mateName,getMateReferenceIndex:()=>samChecked(l.mateIndex),
@@ -837,6 +890,17 @@ function wrapRecord(x,header,deferred) {
         getSignedIntArrayAttribute:k=>get(k,'[I',false),getUnsignedIntArrayAttribute:k=>get(k,'[I',true),
         getFloatArrayAttribute:k=>get(k,'[F'),getSAMString:samText,toString:samText
     };
-    return samBean(record);
+    if (!recordAliases) {
+        const aliases=Object.create(null);
+        aliases.length=0;
+        samBean(record,aliases);
+        recordAliases=aliases;
+    } else {
+        for (let i=0;i<recordAliases.length;i+=2) {
+            const property=recordAliases[i+1];
+            if (!(property in record)) Object.defineProperty(record,property,{get:record[recordAliases[i]]});
+        }
+    }
+    return record;
 }
 "#;
