@@ -281,6 +281,11 @@ impl VariantContext {
                 list(input)
             )));
         }
+        // HTSJDK freezes the original context after checking the ID and
+        // alleles, before validating the completed record.
+        if let Some(genotypes) = &b.genotypes {
+            genotypes.freeze();
+        }
         let vc = Self {
             common,
             contig,
