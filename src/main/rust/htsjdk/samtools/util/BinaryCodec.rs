@@ -29,7 +29,7 @@
 //! effects, including counting streams and seekable inputs.
 #![allow(non_snake_case)]
 
-use super::super::FileTruncatedException;
+use super::super::{FileTruncatedException, SAMFormatException};
 use super::{RuntimeEOFException, RuntimeIOException, StringUtil};
 use crate::htsjdk::samtools::cram::io::CramInput;
 use crate::htsjdk::samtools::seekablestream::SeekableStream;
@@ -232,6 +232,9 @@ impl<'a> BinaryCodec<'a> {
         if let Some(e) = cause.downcast_ref::<FileTruncatedException>() {
             return Some(e.getClassName());
         }
+        if let Some(e) = cause.downcast_ref::<SAMFormatException>() {
+            return Some(e.getClassName());
+        }
         if let Some(e) = cause.downcast_ref::<RuntimeIOException>() {
             return Some(e.getClassName());
         }
@@ -429,10 +432,7 @@ impl<'a> BinaryCodec<'a> {
     pub fn readByte(&mut self) -> io::Result<i8> {
         self.require_read()?;
         if let Some(Input::Cram(reader)) = self.input.as_mut() {
-            let byte = reader
-                .0
-                .read_byte()
-                .map_err(|e| self.read_failure(e))?;
+            let byte = reader.0.read_byte().map_err(|e| self.read_failure(e))?;
             if byte == -1 {
                 return Err(self.eof("Premature EOF"));
             }
