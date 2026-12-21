@@ -35,27 +35,37 @@ use super::{
 };
 use crate::htsjdk::{
     samtools::{filter::AbstractJavascriptFilter, util::RuntimeScriptException as Error},
-    variant::vcf::VCFHeader,
+    variant::vcf::{VCFHeader, VCFHeaderLineError},
 };
 use boa_engine::{JsValue, NativeFunction};
 use serde_json::{json, Value};
-use std::sync::Arc;
-use std::{io::Read, path::Path};
+use std::{io::Read, path::Path, rc::Rc};
 
 type Result<T> = std::result::Result<T, Error>;
 
-pub struct JavascriptVariantFilter(AbstractJavascriptFilter);
+pub struct JavascriptVariantFilter {
+    engine: AbstractJavascriptFilter,
+    header: Rc<VCFHeader>,
+}
 impl JavascriptVariantFilter {
     pub const DEFAULT_HEADER_KEY: &'static str = "header";
+    fn bind(engine: AbstractJavascriptFilter, header: &VCFHeader) -> Self {
+        Self {
+            engine,
+            header: Rc::new(header.clone()),
+        }
+    }
     pub fn new(script: &str, header: &VCFHeader) -> Result<Self> {
-        AbstractJavascriptFilter::new(script, header_data(header), "variant", ADAPTER).map(Self)
+        AbstractJavascriptFilter::new(script, header_data(header), "variant", ADAPTER)
+            .map(|engine| Self::bind(engine, header))
     }
     pub fn fromReader(reader: impl Read, header: &VCFHeader) -> Result<Self> {
         AbstractJavascriptFilter::fromReader(reader, header_data(header), "variant", ADAPTER)
-            .map(Self)
+            .map(|engine| Self::bind(engine, header))
     }
     pub fn fromFile(path: impl AsRef<Path>, header: &VCFHeader) -> Result<Self> {
-        AbstractJavascriptFilter::fromFile(path, header_data(header), "variant", ADAPTER).map(Self)
+        AbstractJavascriptFilter::fromFile(path, header_data(header), "variant", ADAPTER)
+            .map(|engine| Self::bind(engine, header))
     }
     pub fn getHeaderKey(&self) -> &'static str {
         Self::DEFAULT_HEADER_KEY
@@ -64,9 +74,9 @@ impl JavascriptVariantFilter {
         "variant"
     }
     pub fn tryTest(&self, record: &VariantContext) -> Result<bool> {
-        self.0.accept_with_samples(
+        self.engine.accept_with_samples(
             record_data(record),
-            record_reader(record),
+            record_reader(record, self.header.clone()),
             recover_sample_error,
         )
     }
@@ -84,6 +94,29 @@ impl VariantContextFilter for JavascriptVariantFilter {
     }
 }
 
+fn sequence_dictionary(h: &VCFHeader) -> std::result::Result<Value, VCFHeaderLineError> {
+    Ok(match h.getSequenceDictionary()? {
+        None => Value::Null,
+        Some(d) => json!({
+            "length": d.getReferenceLength(),
+            "sequences": d.getSequences().iter().map(|s|json!([
+                s.getSequenceName(), s.getSequenceIndex(), s.getSequenceLength(), s.getAssembly()
+            ])).collect::<Vec<_>>()
+        }),
+    })
+}
+fn metadata(h: &VCFHeader) -> Value {
+    h.getMetaDataInInputOrder()
+        .into_iter()
+        .map(|line| {
+            let text = line
+                .toString()
+                .map(Value::String)
+                .unwrap_or_else(|e| json!({"error":e.className(), "message":e.getMessage()}));
+            json!([line.getKey(), line.getValue(), line.getID(), text])
+        })
+        .collect()
+}
 fn header_data(h: &VCFHeader) -> Value {
     json!({
         "contigs":h.getContigLines().into_iter().map(|c|json!([c.getID(),c.getContigIndex()])).collect::<Vec<_>>(),
@@ -133,11 +166,9 @@ fn genotype(g: &Genotype) -> Value {
 #[derive(boa_gc::Trace, boa_gc::Finalize)]
 struct RecordData {
     #[unsafe_ignore_trace]
-    samples: Option<Arc<super::super::GenotypesContext>>,
+    variant: VariantContext,
     #[unsafe_ignore_trace]
-    alleles: Vec<Allele>,
-    #[unsafe_ignore_trace]
-    attributes: Value,
+    header: Rc<VCFHeader>,
 }
 
 // Keep the typed error on the thrown object, including when a script saves
@@ -169,20 +200,50 @@ fn sample_error(
     )?;
     Err(boa_engine::JsError::from_opaque(object.into()))
 }
-fn record_reader(v: &VariantContext) -> NativeFunction {
+fn record_reader(v: &VariantContext, header: Rc<VCFHeader>) -> NativeFunction {
     NativeFunction::from_copy_closure_with_captures(
         |_, args, data, context| {
-            // Only the adapter passes a second argument. Keep both reads
-            // independent of lazy genotype decoding and sample-name lookup.
+            // Only the adapter passes a second argument. In particular a
+            // sample named "het" must still go through name lookup.
+            let v = &data.variant;
             if let Some(field) = args.get(1).and_then(JsValue::as_string) {
                 if field == boa_engine::js_string!("alleles") {
-                    let alleles = Value::Array(data.alleles.iter().map(allele).collect());
+                    let alleles = Value::Array(v.getAlleles().iter().map(allele).collect());
                     return JsValue::from_json(&alleles, context);
                 }
-                return JsValue::from_json(&data.attributes, context);
+                if field == boa_engine::js_string!("attributes") {
+                    return JsValue::from_json(&attributes(v.getAttributes()), context);
+                }
+                if field == boa_engine::js_string!("metadata") {
+                    return JsValue::from_json(&metadata(&data.header), context);
+                }
+                if field == boa_engine::js_string!("dictionary") {
+                    return match sequence_dictionary(&data.header) {
+                        Ok(d) => JsValue::from_json(&d, context),
+                        Err(e) => sample_error(
+                            VariantContextError::new(e.className(), e.getMessage()),
+                            context,
+                        ),
+                    };
+                }
+                // Use the native methods only on demand. The genotype counts
+                // include filtered samples, whereas the chromosome count does not.
+                let count = if field == boa_engine::js_string!("het") {
+                    v.getHetCount()
+                } else if field == boa_engine::js_string!("noCall") {
+                    v.getNoCallCount()
+                } else if field == boa_engine::js_string!("calledChr") {
+                    v.getCalledChrCount()
+                } else {
+                    return Ok(JsValue::undefined());
+                };
+                return match count {
+                    Ok(n) => Ok(JsValue::from(n)),
+                    Err(e) => sample_error(e, context),
+                };
             }
-            let rows = match data.samples.as_ref().map(|g| g.getGenotypes()).transpose() {
-                Ok(rows) => rows.unwrap_or_default(),
+            let rows = match v.getGenotypes().getGenotypes() {
+                Ok(rows) => rows,
                 Err(e) => return sample_error(e.into(), context),
             };
             if let Some(key) = args.first().and_then(JsValue::as_string) {
@@ -209,9 +270,8 @@ fn record_reader(v: &VariantContext) -> NativeFunction {
             JsValue::from_json(&value, context)
         },
         RecordData {
-            samples: v.genotypes.clone(),
-            alleles: v.getAlleles().to_vec(),
-            attributes: attributes(v.getAttributes()),
+            variant: v.clone(),
+            header,
         },
     )
 }
@@ -277,11 +337,45 @@ const ADAPTER: &str = concat!(
 function enumValue(name) {
     return {name:()=>name,toString:()=>name,equals:x=>x!=null&&String(x)===name};
 }
+// Every record reader shares the same header snapshot. Defer decoding
+// header projections (and any malformed contig error) until requested.
+let readHeader;
+function headerValue(x) {
+    if(x!=null && x.error!==undefined){
+        const err=new Error(x.message);
+        err.name=x.error;
+        throw err;
+    }
+    return x;
+}
+function sequenceDictionary(d) {
+    if(d==null)return null;
+    const sequences=javaList(d.sequences.map(([name,index,length,assembly])=>({
+        getSequenceName:()=>name,getSequenceLength:()=>length,getSequenceIndex:()=>index,
+        getAssembly:()=>assembly,getContig:()=>name,getStart:()=>1,getEnd:()=>length
+    })));
+    const byName=new Map(sequences.map(s=>[s.getSequenceName(),s]));
+    return {size:()=>sequences.length,isEmpty:()=>sequences.length===0,
+        getSequences:()=>sequences,getReferenceLength:()=>d.length,
+        getSequence:k=>(typeof k==='number'?sequences[k]:byName.get(k))??null,
+        getSequenceIndex:name=>byName.get(name)?.getSequenceIndex()??-1};
+}
+function metadataLine([key,value,id,text]) {
+    const line={getKey:()=>key,getValue:()=>value,toString:()=>headerValue(text)};
+    if(id!=null)line.getID=()=>id;
+    return line;
+}
 function wrapHeader(h) {
+    let metadata,dictionary;
     const contigs=javaList(h.contigs.map(([id,index])=>({getID:()=>id,getContigIndex:()=>index})));
     const samples=javaList(h.samples);
     const obj={getContigLines:()=>contigs,getGenotypeSamples:()=>samples,
       getNGenotypeSamples:()=>samples.length,hasGenotypingData:()=>samples.length!==0,
+      getMetaDataInInputOrder:()=>metadata??(metadata=javaList(readHeader(undefined,'metadata').map(metadataLine))),
+      getSequenceDictionary:()=>{
+          if(dictionary===undefined)dictionary=sequenceDictionary(readHeader(undefined,'dictionary'));
+          return dictionary;
+      },
       getColumnCount:()=>h.columns,samplesWereAlreadySorted:()=>h.sorted};
     for(const [kind,entries] of [['Info',h.infos],['Format',h.formats],['Filter',h.filters]]){
         const list=javaList(entries.map(id=>({getID:()=>id})));
@@ -344,9 +438,10 @@ function wrapGenotype(g){
       getExtendedAttribute:ext.getAttribute};
 }
 function wrapRecord(v,header,read){
+    readHeader=read;
     // Most predicates use only scalar fields. Build collection wrappers once,
     // on first access, sharing each allele across the two views.
-    let alleles, alt, filters;
+    let alleles, alt, filters, calledChr;
     const all=()=>{
         if(!alleles){
             alleles=javaList(read(undefined,'alleles').map(wrapAllele));
@@ -396,6 +491,11 @@ function wrapRecord(v,header,read){
         getAlleleIndex:a=>all().findIndex(x=>x.equals(a)),hasAllele:a=>all().some(x=>x.equals(a)),
         getNSamples:()=>v.count,getGenotype:lookup,hasGenotype:k=>lookup(k)!=null,
         getGenotypes:view,
+        getHetCount:()=>read(undefined,'het'),getNoCallCount:()=>read(undefined,'noCall'),
+        getCalledChrCount:function(){
+            if(arguments.length!==0)throw new TypeError('Only getCalledChrCount() without arguments is supported');
+            return calledChr??(calledChr=read(undefined,'calledChr'));
+        },
         getSampleNames:()=>javaList(samples().slice()),
         getSampleNamesOrderedByName:()=>javaList(samples().slice().sort()),
 "#,
