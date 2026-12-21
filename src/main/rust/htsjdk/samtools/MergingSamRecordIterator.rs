@@ -27,8 +27,8 @@
 //! One record per nonempty input participates in a fallible priority queue.
 //! Coordinate, query-name and duplicate order use HTSJDK's full comparisons.
 //! For unsorted input Java uses identityHashCode, which varies by JVM. The
-//! native default uses a stable key per source and ordinal instead. Supply
-//! withIdentityHash to control that key. Neither order is a sorting promise.
+//! native default uses a stable key per source and ordinal instead. Use
+//! `preserveInputOrder` for concatenation or `withIdentityHash` for custom keys.
 #![allow(non_snake_case)]
 
 use super::{
@@ -62,7 +62,8 @@ pub struct MergingSamRecordIterator<'a> {
     merger: SamFileHeaderMerger,
     order: SortOrder,
     compare: Option<Box<dyn SAMRecordComparator + Send + Sync>>,
-    identity: HashKey<'a>,
+    // None selects the input index itself, without narrowing it to an i32.
+    identity: Option<HashKey<'a>>,
     pending: Vec<(Option<usize>, Start<'a>)>,
     sources: Vec<Source<'a>>,
     heap: Vec<usize>,
@@ -75,7 +76,7 @@ impl<'a> MergingSamRecordIterator<'a> {
             merger: merger.header_view(),
             order,
             compare: order.getComparatorInstance(),
-            identity: Box::new(native_key),
+            identity: Some(Box::new(native_key)),
             pending: Vec::new(),
             sources: Vec::new(),
             heap: Vec::new(),
@@ -100,7 +101,7 @@ impl<'a> MergingSamRecordIterator<'a> {
         key: impl Fn(usize, u64, &SAMRecord) -> i32 + 'a,
     ) -> Result<Self> {
         let mut result = Self::empty(merger);
-        result.identity = Box::new(key);
+        result.identity = Some(Box::new(key));
         for (header, records) in iterators {
             let index = result.check(&header, assume_sorted)?;
             result.pending.push((index, Box::new(move || Ok(records))));
@@ -149,7 +150,7 @@ impl<'a> MergingSamRecordIterator<'a> {
         key: impl Fn(usize, u64, &SAMRecord) -> i32 + 'a,
     ) -> Result<Self> {
         let mut result = Self::empty(merger);
-        result.identity = Box::new(key);
+        result.identity = Some(Box::new(key));
         let set = merger.retained.as_mut().ok_or_else(|| {
             SAMRecordError::NullPointer(
                 r#"Cannot invoke "java.util.Collection.size()" because "readers" is null"#.into(),
@@ -168,6 +169,25 @@ impl<'a> MergingSamRecordIterator<'a> {
                 .push((index, Box::new(move || Ok(open(reader)?))));
         }
         Ok(result)
+    }
+    /// For an unsorted merge, emit the remaining records in caller-supplied
+    /// input order, preserving the order within each input. This overrides any
+    /// identity key. Sorted merges continue to use their normal comparator.
+    ///
+    /// Call before consuming records to give a stable downstream sort the same
+    /// tie order as concatenating the inputs. Use the same input order on both
+    /// sides of a comparison: an independent Java unsorted merge may interleave
+    /// equal-scoring duplicate candidates differently. This does not group or
+    /// sort records by name or coordinate.
+    #[must_use]
+    pub fn preserveInputOrder(mut self) -> Self {
+        if self.order == SortOrder::unsorted {
+            self.identity = None;
+            // Explicit iterators already have a head record in the heap.
+            // Sorting its unique source indices also restores the min-heap.
+            self.heap.sort_unstable();
+        }
+        self
     }
     fn check(&self, header: &SAMFileHeader, assume_sorted: bool) -> Result<Option<usize>> {
         // Membership uses LinkedHashSet equality. Subsequent group
@@ -210,7 +230,9 @@ impl<'a> MergingSamRecordIterator<'a> {
         let source = &mut self.sources[index];
         if let Some(record) = source.records.next().transpose()? {
             if self.order == SortOrder::unsorted {
-                source.key = (self.identity)(index, source.ordinal, &record);
+                if let Some(key) = &self.identity {
+                    source.key = key(index, source.ordinal, &record);
+                }
             }
             source.ordinal = source.ordinal.wrapping_add(1);
             source.next = Some(record);
@@ -237,7 +259,11 @@ impl<'a> MergingSamRecordIterator<'a> {
         let l = &self.sources[left];
         let r = &self.sources[right];
         if self.order == SortOrder::unsorted {
-            return Ok(l.key.wrapping_sub(r.key));
+            return Ok(if self.identity.is_some() {
+                l.key.wrapping_sub(r.key)
+            } else {
+                left.cmp(&right) as i32
+            });
         }
         // An input enters the heap only after receiving a record.
         let a = l.next.as_ref().expect("queued record");

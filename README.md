@@ -47,9 +47,11 @@ The SAM and variant JavaScript filters use Boa to evaluate trusted ECMAScript ex
 
 See the numeric JEXL contract for direct evaluation against a variant and optional genotype. Both filter implementations operate without Java or a JVM.
 
-An unsorted merge can affect ties in a later query-name sort. HTSJDK uses JVM object identity hashes to interleave the inputs. RuHTSJDK derives a stable key from the input index and the record's position in that input. The sorting writer preserves the incoming order of records that compare equal under `SAMRecordQueryNameComparator::compare`. Tied records can therefore appear in a different order even when all fields and duplicate counts match.
+An unsorted merge can affect ties in a later query-name sort. HTSJDK uses JVM object identity hashes to interleave the inputs. By default, RuHTSJDK derives a stable key from the input index and the record's position in that input. The sorting writer preserves the incoming order of records that compare equal under `SAMRecordQueryNameComparator::compare`. Tied records can therefore appear in a different order even when all fields and duplicate counts match.
 
-Matching query names alone do not imply a tie. Pairing, strand, secondary and supplementary flags, and the `HI` tag can distinguish records. If tie order matters, give both sorting writers the same pre-merged stream.
+Matching query names alone do not imply a tie. Pairing, strand, secondary and supplementary flags, and the `HI` tag can distinguish records. If tie order matters, call `preserveInputOrder()` on the unsorted `MergingSamRecordIterator` before reading. It emits each input in turn, in the order supplied by the caller. It leaves coordinate, query-name and duplicate merges unchanged.
+
+For a reproducible comparison, supply both sorting writers with the same ordered stream. An independent Java unsorted merge can still interleave the inputs differently. Concatenation alone does not group reads by name or sort by coordinate.
 
 When duplicate candidates have equal scores, their input order can affect which read Picard's `MarkDuplicates` keeps. Two runs can report the same duplicate counts and retain reads with different bases. This can happen even when each read has a distinct name and no `ZI` tag. In a stream with one record per name, every name already forms a complete group. Setting `ASSUME_SORT_ORDER=queryname` tells Picard to use that grouping without reordering the reads. Synthetic examples demonstrate this possibility but do not establish how often it occurs in real data.
 
