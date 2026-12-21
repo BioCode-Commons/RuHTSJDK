@@ -468,7 +468,7 @@ impl ReferenceSequenceFileFactory {
             .find(|ext| filename.ends_with(*ext))
             .ok_or_else(|| {
                 let absolute = std::env::current_dir().unwrap_or_default().join(path);
-                SAMException::withMessage(format!(
+                SAMException::illegalArgument(format!(
                     "File is not a supported reference file type: {}",
                     absolute.display()
                 ))

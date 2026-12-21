@@ -62,7 +62,7 @@ impl SamReaderError {
             Self::Htsget(e) => e.className(),
             Self::Prefetch(e) => e.className(),
             Self::Index(e) => e.className(),
-            Self::Indexing(_) => "htsjdk.samtools.SAMException",
+            Self::Indexing(e) => e.getClassName(),
             Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
             Self::Record(e) => e.className(),
             Self::Header(e) => e.className(),

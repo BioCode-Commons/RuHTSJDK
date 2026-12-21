@@ -64,7 +64,7 @@ pub struct FastaSequenceFile<'a> {
 
 fn open(path: &Path) -> Result<Lines<'static>, SAMException> {
     let input = File::open(path).map_err(|err| {
-        SAMException::withMessageAndCause(format!("Cannot open file: {}", path.display()), err)
+        SAMException::withMessageAndCause(format!("Error opening file: {}", path.display()), err)
     })?;
     let reader: Box<dyn Read> = if path.to_string_lossy().ends_with(".gz") {
         Box::new(MultiGzDecoder::new(input))
