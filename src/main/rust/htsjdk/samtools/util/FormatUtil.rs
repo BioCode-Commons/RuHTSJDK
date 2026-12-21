@@ -149,19 +149,33 @@ impl FormatUtil {
         if value == f64::NEG_INFINITY {
             return "-?".into();
         }
+        if value.abs() >= (1u64 << 33) as f64 {
+            let mut text = large_decimal(value.abs());
+            if value.is_sign_negative() {
+                text.insert(0, '-');
+            }
+            return text;
+        }
+        // Java evaluates the leading 5 in 5.0E-7 before discarding its
+        // trailing zero when rounding to the first displayed millionth.
+        if value.abs() == 0.0000005 {
+            return if value.is_sign_negative() {
+                "-0.000001"
+            } else {
+                "0.000001"
+            }
+            .into();
+        }
         // A binary64 number exactly halfway between two millionths must be
         // an odd multiple of 1/128. Resolve these ties toward zero.
         let scaled = value.abs() * 128.0;
-        let mut text =
-            if scaled < (1u64 << 53) as f64 && scaled.fract() == 0.0 && scaled as u64 & 1 == 1 {
-                let units = (scaled as u128 * 15_625) / 2;
-                let sign = if value.is_sign_negative() { "-" } else { "" };
-                format!("{sign}{}.{:06}", units / 1_000_000, units % 1_000_000)
-            } else if value.abs() >= (1u64 << 53) as f64 {
-                return value.to_string();
-            } else {
-                format!("{value:.6}")
-            };
+        let mut text = if scaled.fract() == 0.0 && scaled as u64 & 1 == 1 {
+            let units = (scaled as u128 * 15_625) / 2;
+            let sign = if value.is_sign_negative() { "-" } else { "" };
+            format!("{sign}{}.{:06}", units / 1_000_000, units % 1_000_000)
+        } else {
+            format!("{value:.6}")
+        };
         while text.ends_with('0') {
             text.pop();
         }
@@ -439,4 +453,103 @@ fn hex_bits(token: &str, negative: bool, fraction: u32, exponent: u32) -> Option
         lower + u64::from(round)
     };
     Some(sign | ((((e.max(min) + bias - 1) as u64) << fraction) + rounded))
+}
+
+// At 2^33 the spacing between binary64 values exceeds one millionth.
+// Java 17's decimal digits then fit within the six-place limit, so printing
+// six places from the exact binary fraction would expose spurious digits.
+fn large_decimal(x: f64) -> String {
+    let bits = x.to_bits();
+    let exponent = (bits >> 52) as i32 - 1023;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    if exponent <= 62 && x.fract() == 0.0 {
+        // The signed-long conversion discards whole decimal places based
+        // on a quarter of the binary spacing, then rounds the remainder.
+        let quarter = 1_u64 << (exponent - 54).max(0);
+        let unit = 10_u64.pow(quarter.ilog10());
+        return ((x as u64 + unit / 2) / unit * unit).to_string();
+    }
+    if exponent >= 136 {
+        // At least 41 integer digits and at most 17 significant digits
+        // imply 24 trailing zeros. A binary midpoint cannot be divisible
+        // by 5^24 since its odd part has at most 54 bits. Only powers of
+        // two still need Java's symmetric treatment of unequal gaps.
+        return if fraction == 0 {
+            power_of_two_decimal(x)
+        } else {
+            x.to_string()
+        };
+    }
+
+    // Scale the exact value and half-spacing into the same units as the
+    // leading decimal digit. The smaller gap bounds both sides at 2^n.
+    let significand = fraction | (1_u64 << 52);
+    let extra = i32::from(fraction == 0);
+    // JDK 17 estimates the decimal exponent by linearizing log10 at
+    // 1.5. The estimate determines which signed arithmetic path it takes.
+    let normalized = f64::from_bits((1023_u64 << 52) | fraction);
+    let mut place = ((normalized - 1.5) * 0.289529654
+        + 0.176091259
+        + f64::from(exponent) * std::f64::consts::LOG10_2)
+        .floor() as i32;
+    let shift = exponent - 53 - extra - place;
+    let mut margin = 1_u128 << shift.max(0);
+    let divisor = 5_u128.pow(place as u32) << (-shift).max(0);
+    let mut rem = (u128::from(significand) << (1 + extra)) * margin;
+    let mut digits = 0_u64;
+    loop {
+        digits = digits * 10 + (rem / divisor) as u64;
+        rem %= divisor;
+        let lower = rem < margin;
+        // Java's signed-long loop tests 10*(remainder + margin) before
+        // comparing to the upper bound. A signed overflow changes the test.
+        let limit = i64::MAX as u128 / 10;
+        let upper = if divisor <= limit {
+            margin > limit || (rem + margin <= limit && divisor - rem < margin)
+        } else {
+            divisor - rem <= margin
+        };
+        if lower || upper {
+            if upper && (!lower || 2 * rem > divisor || (2 * rem == divisor && digits % 2 == 1)) {
+                digits += 1;
+            }
+            let mut text = digits.to_string();
+            if place < 0 {
+                text.insert(text.len() - (-place) as usize, '.');
+            } else {
+                text.extend(std::iter::repeat_n('0', place as usize));
+            }
+            return text;
+        }
+        place -= 1;
+        rem *= 10;
+        margin *= 10;
+    }
+}
+
+// For an exact power at or above 2^136 the half-spacing to its predecessor is
+// 2^(exponent-54). Compare decimal tails as integers to avoid overflowing
+// fixed-width arithmetic. At most 17 leading digits are needed.
+fn power_of_two_decimal(x: f64) -> String {
+    let exact = format!("{x:.0}");
+    let radius = format!("{:.0}", x / (1_u64 << 54) as f64);
+    let mut complement: Vec<u8> = exact.bytes().map(|b| b'9' - b + b'0').collect();
+    // The last digit of a positive integral power of two is never zero.
+    *complement.last_mut().unwrap() += 1;
+    for n in 1..=17 {
+        let up = exact.as_bytes()[n] >= b'5';
+        let tail = if up {
+            &complement[n..]
+        } else {
+            &exact.as_bytes()[n..]
+        };
+        let start = tail.iter().position(|&b| b != b'0').unwrap_or(tail.len());
+        let error = &tail[start..];
+        if (error.len(), error) < (radius.len(), radius.as_bytes()) {
+            let mut text = (exact[..n].parse::<u64>().unwrap() + u64::from(up)).to_string();
+            text.extend(std::iter::repeat_n('0', tail.len()));
+            return text;
+        }
+    }
+    exact
 }

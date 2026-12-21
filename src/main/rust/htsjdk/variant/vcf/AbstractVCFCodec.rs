@@ -405,6 +405,16 @@ impl AbstractVCFCodec {
         &mut self,
         source: &mut dyn LineIterator,
     ) -> Result<Arc<VCFHeader>, Error> {
+        self.read_header(source, std::convert::identity)
+    }
+
+    // Feature readers need the original stream error, including its kind.
+    // The public codec API instead reports all failures as VCFCodecError.
+    pub(super) fn read_header<E: From<io::Error>>(
+        &mut self,
+        source: &mut dyn LineIterator,
+        codec_error: impl Fn(Error) -> E,
+    ) -> Result<Arc<VCFHeader>, E> {
         let mut lines = Vec::new();
         let mut found = None;
         while source.hasNext()? {
@@ -417,7 +427,9 @@ impl AbstractVCFCodec {
                 if let Some((key, value)) = data.trim_end_matches('=').split_once('=') {
                     if !value.contains('=') && Version::isFormatString(key) {
                         let mut version = Version::toHeaderVersion(value).ok_or_else(|| {
-                            Error::header(format!("{value} is not a supported version"))
+                            codec_error(Error::header(format!(
+                                "{value} is not a supported version"
+                            )))
                         })?;
                         if !self.legacy {
                             self.version = Some(version);
@@ -433,7 +445,7 @@ impl AbstractVCFCodec {
                         };
                         if !supported {
                             let family = if self.legacy { 3 } else { 4 };
-                            return Err(Error::header(format!("This codec is strictly for VCFv{family} and does not support {value}")));
+                            return Err(codec_error(Error::header(format!("This codec is strictly for VCFv{family} and does not support {value}"))));
                         }
                         found = Some(version);
                     }
@@ -441,15 +453,19 @@ impl AbstractVCFCodec {
                 lines.push(source.nextLine()?);
             } else if line.starts_with('#') {
                 let version = found.ok_or_else(|| {
-                    Error::header("We never saw a header line specifying VCF version")
+                    codec_error(Error::header(
+                        "We never saw a header line specifying VCF version",
+                    ))
                 })?;
                 lines.push(source.nextLine()?);
-                return self.parseHeaderFromLines(&lines, version);
+                return self
+                    .parseHeaderFromLines(&lines, version)
+                    .map_err(codec_error);
             } else {
                 break;
             }
         }
-        Err(Error::header("We never saw the required CHROM header line (starting with one #) for the input VCF file"))
+        Err(codec_error(Error::header("We never saw the required CHROM header line (starting with one #) for the input VCF file")))
     }
 
     pub fn parseFilters(&self, field: &str) -> Result<Option<Vec<String>>, Error> {
@@ -1102,10 +1118,7 @@ macro_rules! codec_traits {
                 &mut self,
                 source: &mut dyn crate::htsjdk::tribble::readers::LineIterator,
             ) -> std::io::Result<Option<Self::Header>> {
-                self.0
-                    .readActualHeader(source)
-                    .map(Some)
-                    .map_err(std::io::Error::other)
+                self.0.read_header(source, std::io::Error::other).map(Some)
             }
         }
         impl crate::htsjdk::tribble::NameAwareCodec for $name {
