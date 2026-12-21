@@ -34,7 +34,9 @@ use super::{
     AbstractFeatureReader, CloseableTribbleIterator, EmptyIterator, FeatureCodec,
     FeatureCodecHeader, FeatureReader, Tribble, TribbleException,
 };
-use crate::htsjdk::samtools::util::{CloseableIterator, FileExtensions, IteratorError, Locatable};
+use crate::htsjdk::samtools::util::{
+    CloseableIterator, FileExtensions, IteratorError, Locatable, RuntimeIOException,
+};
 use flate2::read::MultiGzDecoder;
 use std::{
     fs::File,
@@ -60,7 +62,28 @@ impl<I: Index> Lookup for I {
     }
 }
 
-type Input<'a> = PositionalBufferedStream<Box<dyn Read + 'a>>;
+struct Input<'a>(PositionalBufferedStream<Box<dyn Read + 'a>>);
+
+impl Read for Input<'_> {
+    // HTSJDK fills the codec's request across gzip members. If a refill
+    // fails, the codec must not see the prefix of that failed read.
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let len = dst.len().min(i32::MAX as usize);
+        let n = self.0.readRange(dst, 0, len).map_err(|error| {
+            // A short gzip trailer gives a bare EOF. Keep any more specific
+            // diagnostics supplied by the underlying reader intact.
+            if error.kind() == io::ErrorKind::UnexpectedEof && error.get_ref().is_none() {
+                io::Error::new(
+                    error.kind(),
+                    RuntimeIOException::withMessageAndCause("java.io.EOFException", error),
+                )
+            } else {
+                error
+            }
+        })?;
+        Ok(n.max(0) as usize)
+    }
+}
 
 fn open(path: &str, header: bool) -> io::Result<Input<'static>> {
     let file = ParsingUtils::openInputStream(path)?;
@@ -77,6 +100,7 @@ fn open(path: &str, header: bool) -> io::Result<Input<'static>> {
         stream,
         if compressed && !header { 1000 } else { 512_000 },
     )
+    .map(Input)
 }
 
 pub struct TribbleIndexedFeatureReader<C: FeatureCodec> {
@@ -259,7 +283,7 @@ impl<C: FeatureCodec> FeatureReader for TribbleIndexedFeatureReader<C> {
         let mut input = open(&self.path, false)?;
         // Header parsing may initialize a stateful codec. Replaying readHeader
         // here would reset it. Skip only the bytes recorded by the codec.
-        input.skip(self.header.getHeaderEnd())?;
+        input.0.skip(self.header.getHeaderEnd())?;
         Ok(Box::new(TribbleFeatureIterator::whole(
             &self.path,
             &mut self.codec,
@@ -299,7 +323,7 @@ impl<'a> Query<'a> {
             // view leaves the parent file available for the next seek.
             let bytes: Box<dyn Read + 'a> = Box::new(file.take(size as u64));
             return PositionalBufferedStream::withBufferSize(bytes, size.min(2_000_000) as i32)
-                .map(Some);
+                .map(|stream| Some(Input(stream)));
         }
         Ok(None)
     }

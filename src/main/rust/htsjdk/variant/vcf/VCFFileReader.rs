@@ -28,7 +28,7 @@
 use super::{VCFCodec, VCFCodecError, VCFConstants, VCFHeader, VCFReader};
 use crate::htsjdk::{
     samtools::{
-        util::{file_uri, FileExtensions, Interval, IntervalList},
+        util::{file_uri, FileExtensions, Interval, IntervalList, RuntimeIOException},
         SAMSequenceDictionary,
     },
     tribble::{AbstractFeatureReader, CloseableTribbleIterator, FeatureReader, TribbleException},
@@ -49,7 +49,10 @@ fn translate(error: io::Error, context: &str) -> io::Error {
     // VCFFileReader catches IOException only. Preserve runtime codec and
     // Tribble diagnostics already attached by the underlying reader.
     if error.get_ref().is_some_and(|cause| {
-        cause.is::<TribbleException>() || cause.is::<VCFCodecError>() || cause.is::<BCF2Error>()
+        cause.is::<RuntimeIOException>()
+            || cause.is::<TribbleException>()
+            || cause.is::<VCFCodecError>()
+            || cause.is::<BCF2Error>()
     }) {
         error
     } else {
