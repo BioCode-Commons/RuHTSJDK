@@ -323,13 +323,7 @@ impl BAMRecord {
                                 data.len()
                             ))
                         })?;
-                    let mut bases = Vec::with_capacity(n + 1);
-                    for &b in bytes {
-                        bases.push(Self::BASES[(b >> 4) as usize]);
-                        bases.push(Self::BASES[(b & 15) as usize]);
-                    }
-                    bases.truncate(n);
-                    bases
+                    super::SAMUtils::unpackBases(bytes, n)
                 };
                 self.record.setReadBases(bases);
             }
@@ -600,6 +594,30 @@ impl BAMRecord {
         self.getReadBases()?;
         self.getBaseQualities()?;
         self.decodeAttributes()
+    }
+    // An eager query must report malformed records before filtering. Read the
+    // name and CIGAR normally, including the long-CIGAR hook. Only plain,
+    // complete frames can postpone allocating bases, qualities and tags.
+    pub(super) fn canDeferEagerFields(&mut self) -> Result<bool> {
+        if self.stale || self.cigar_decoded || self.attributes_decoded || self.read_length < 0 {
+            return Ok(false);
+        }
+        self.getReadName()?;
+        self.getCigarOrNull()?;
+        if self.attributes_decoded {
+            return Ok(false);
+        }
+        let Some(data) = self.getVariableBinaryRepresentation() else {
+            return Ok(false);
+        };
+        // A decoded CIGAR guarantees that basesOffset is in bounds. Compute
+        // the remaining length without Java's signed offset wraparound.
+        let n = i64::from(self.read_length);
+        let end = i64::from(self.basesOffset()) + (n + 1) / 2 + n;
+        if data.len() > i32::MAX as usize || end > data.len() as i64 {
+            return Ok(false);
+        }
+        Ok(BinaryTagCodec::completeScalarTags(&data[end as usize..]))
     }
     pub fn eagerDecode(&mut self) -> Result<()> {
         self.decodeAll()?;

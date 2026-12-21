@@ -885,13 +885,9 @@ impl BAMVariableData {
         }
         let offset = usize::try_from(self.bases_offset).ok()?;
         let packed = self.bytes.get(offset..)?.get(..length.div_ceil(2))?;
-        let mut bases = Vec::with_capacity(length + 1);
-        for &byte in packed {
-            bases.push(super::BAMRecord::BASES[(byte >> 4) as usize]);
-            bases.push(super::BAMRecord::BASES[(byte & 15) as usize]);
-        }
-        bases.truncate(length);
-        Some(RecordBytes::new(bases))
+        Some(RecordBytes::new(super::SAMUtils::unpackBases(
+            packed, length,
+        )))
     }
 
     fn qualities(&self) -> Option<Arc<RecordBytes>> {

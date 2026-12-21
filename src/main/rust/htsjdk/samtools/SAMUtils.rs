@@ -225,14 +225,19 @@ impl SAMUtils {
         if start == packed.len() || input.len() < n.div_ceil(2) {
             return Err(Failure::bounds(packed.len() as i32, packed.len()));
         }
-        let mut out = Vec::with_capacity(n);
-        for &b in &input[..n / 2] {
-            out.extend_from_slice(&PAIRS[b as usize]);
-        }
-        if n & 1 != 0 {
-            out.push(PAIRS[input[n / 2] as usize][0]);
-        }
-        Ok(out)
+        Ok(Self::unpackBases(&input[..n.div_ceil(2)], n))
+    }
+    // The caller has validated the range and supplied exactly the packed
+    // bytes. Decode both nibbles at once, dropping any final padding nibble.
+    pub(super) fn unpackBases(packed: &[u8], length: usize) -> Vec<u8> {
+        debug_assert_eq!(packed.len(), length.div_ceil(2));
+        let mut bases = packed
+            .iter()
+            .map(|&b| PAIRS[b as usize])
+            .collect::<Vec<_>>()
+            .into_flattened();
+        bases.truncate(length);
+        bases
     }
     pub fn normalizeBases(bases: &mut [u8]) {
         for b in bases {

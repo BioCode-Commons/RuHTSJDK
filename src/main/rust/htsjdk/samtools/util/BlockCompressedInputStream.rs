@@ -511,7 +511,7 @@ impl<'a> BlockCompressedInputStream<'a> {
         let mut line = Vec::new();
         loop {
             let bytes = state.remaining();
-            if let Some(i) = bytes.iter().position(|&b| matches!(b, b'\r' | b'\n')) {
+            if let Some(i) = memchr::memchr2(b'\r', b'\n', bytes) {
                 let cr = bytes[i] == b'\r';
                 line.extend_from_slice(&bytes[..i]);
                 state.offset += i + 1;

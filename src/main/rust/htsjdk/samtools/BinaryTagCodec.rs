@@ -203,6 +203,31 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Ok(())
     }
 
+    // Check the same field boundaries as readTags without allocating a list
+    // for an alignment that an interval filter may immediately discard.
+    // Return false for every case requiring the full decoder.
+    pub(super) fn completeScalarTags(input: &[u8]) -> bool {
+        let mut bytes = Bytes(input);
+        while !bytes.0.is_empty() {
+            let Ok([a, b, kind]) = bytes.fixed::<3>() else {
+                return false;
+            };
+            if [a, b] == *b"CG" {
+                return false;
+            }
+            let valid = match kind {
+                b'Z' => bytes.stringBytes().is_ok(),
+                b'A' | b'c' | b'C' => bytes.take(1).is_ok(),
+                b's' | b'S' => bytes.take(2).is_ok(),
+                b'i' | b'I' | b'f' => bytes.take(4).is_ok(),
+                _ => false,
+            };
+            if !valid {
+                return false;
+            }
+        }
+        true
+    }
     /// All unsigned scalar values decoded from four bytes fit into a u32, so
     /// the Java range check cannot emit a validation warning.
     pub fn readTags(
@@ -218,27 +243,44 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                 .get(start..start + length)
                 .ok_or(Error::IndexOutOfBounds)?,
         );
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut tail = None;
-        let mut detached = false;
+        if bytes.0.is_empty() {
+            return Ok(None);
+        }
+        // A BAM writer normally emits tags in binary tag order. Link these
+        // directly, without staging or moving the decoded values in a Vec.
+        let mut first = bytes.node()?;
+        let mut last = &mut first;
         while !bytes.0.is_empty() {
-            let tag = i16::from_le_bytes(bytes.fixed()?);
-            let kind = bytes.byte()?;
-            let entry = if kind == b'B' {
-                bytes.array()?
-            } else {
-                TagValueAndUnsignedArrayFlag::signed(bytes.scalar(kind)?)
-            };
-            let node = Node::decoded(tag, entry.value, entry.isUnsignedArray);
-            if tail.is_none_or(|last| tag > last) {
+            let node = bytes.node()?;
+            if node.tag() <= last.tag() {
+                return Self::unordered(first, node, bytes);
+            }
+            last = last.append(node);
+        }
+        Ok(Some(first))
+    }
+
+    fn unordered(mut first: Node, next: Node, mut bytes: Bytes<'_>) -> Result<Option<Node>, Error> {
+        let mut nodes = Vec::new();
+        while let Some(rest) = first.takeNext() {
+            nodes.push(first);
+            first = rest;
+        }
+        let mut tail = first.tag();
+        nodes.push(first);
+        let mut detached = false;
+        let mut node = next;
+        loop {
+            let tag = node.tag();
+            if tag > tail {
                 if !detached {
                     nodes.push(node);
                 }
-                tail = Some(tag);
+                tail = tag;
             } else {
                 // Java replaces an equal tail through head.insert but keeps
                 // the old tail reference. Later appends to it are unreachable.
-                if tail == Some(tag) {
+                if tail == tag {
                     detached = true;
                 }
                 match nodes.binary_search_by_key(&tag, Node::tag) {
@@ -246,6 +288,10 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                     Err(i) => nodes.insert(i, node),
                 }
             }
+            if bytes.0.is_empty() {
+                break;
+            }
+            node = bytes.node()?;
         }
         Ok(nodes
             .into_iter()
@@ -256,6 +302,16 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
 
 struct Bytes<'a>(&'a [u8]);
 impl<'a> Bytes<'a> {
+    fn node(&mut self) -> Result<Node, Error> {
+        let tag = i16::from_le_bytes(self.fixed()?);
+        let kind = self.byte()?;
+        let entry = if kind == b'B' {
+            self.array()?
+        } else {
+            TagValueAndUnsignedArrayFlag::signed(self.scalar(kind)?)
+        };
+        Ok(Node::decoded(tag, entry.value, entry.isUnsignedArray))
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
         let (value, rest) = self.0.split_at_checked(n).ok_or(Error::BufferUnderflow)?;
         self.0 = rest;
@@ -268,10 +324,13 @@ impl<'a> Bytes<'a> {
         Ok(self.take(1)?[0])
     }
     fn string(&mut self) -> Result<String, Error> {
+        Ok(StringUtil::bytesToString(self.stringBytes()?))
+    }
+    fn stringBytes(&mut self) -> Result<&'a [u8], Error> {
         let n = self.0.iter().position(|&x| x == 0).ok_or_else(|| {
             Error::Format("Null-terminated string tag value is not null terminated.".to_owned())
         })?;
-        Ok(StringUtil::bytesToString(&self.take(n + 1)?[..n]))
+        Ok(&self.take(n + 1)?[..n])
     }
     fn scalar(&mut self, kind: u8) -> Result<Value, Error> {
         Ok(match kind {

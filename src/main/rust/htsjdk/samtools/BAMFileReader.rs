@@ -1078,6 +1078,8 @@ pub struct BAMFileIterator<'reader, 'input> {
     filter: Option<Box<dyn BAMIteratorFilter>>,
     next: Option<BAMRecord>,
     underlying: Option<BAMRecord>,
+    underlying_chunk: Option<Chunk>,
+    deferred_eager: bool,
     ordinal: i64,
     empty: bool,
     closed: bool,
@@ -1101,6 +1103,8 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             filter,
             next: None,
             underlying: None,
+            underlying_chunk: None,
+            deferred_eager: false,
             ordinal: 0,
             empty,
             closed: false,
@@ -1127,7 +1131,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 self.limit = end;
             }
         }
-        let start = stream.getFilePointer();
+        let start = self.reader.source.as_ref().map(|_| stream.getFilePointer());
         let filename = self.reader.input_file_name.as_deref();
         let decoded = match stream {
             BamInput::Sync(input) => self.codec.decodeFromBGZF(input, filename),
@@ -1136,17 +1140,26 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         let Some(mut record) = decoded? else {
             return Ok(None);
         };
-        let end = stream.getFilePointer();
         self.ordinal = self.ordinal.wrapping_add(1);
         record.setValidationStringency(self.reader.stringency);
-        if let Some(reader) = self.reader.source.as_ref() {
-            let span = BAMFileSpan::fromChunk(Chunk::new(start, end));
-            record.setFileSource(Arc::new(SAMFileSource::new(
-                Some(reader.clone()),
-                Some(span),
-            )));
+        if let Some(start) = start {
+            let chunk = Chunk::new(start, stream.getFilePointer());
+            if self.filter.is_some() {
+                // The internal interval filters and validation do not use
+                // source metadata. Save the offsets and allocate a file span
+                // only when this lookahead becomes a visible record.
+                self.underlying_chunk = Some(chunk);
+            } else {
+                self.attach_source(&mut record, chunk);
+            }
         }
         Ok(Some(record))
+    }
+    fn attach_source(&self, record: &mut BAMRecord, chunk: Chunk) {
+        record.setFileSource(Arc::new(SAMFileSource::new(
+            self.reader.source.clone(),
+            Some(BAMFileSpan::fromChunk(chunk)),
+        )));
     }
     // Java installs the decoded record before validation. A read or factory
     // failure retains the previous lookahead, while a validation failure
@@ -1159,6 +1172,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             &mut self.next
         };
         let previous = std::mem::replace(slot, decoded);
+        self.deferred_eager = false;
         let Some(record) = slot.as_mut() else {
             return Ok(previous);
         };
@@ -1176,7 +1190,14 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             }
         }
         if self.reader.eager {
-            record.eagerDecode()?;
+            // Preserve errors in the input lookahead, even if the filter will
+            // reject the record. Only defer infallible materialization.
+            self.deferred_eager = self.filter.is_some()
+                && policy == ValidationStringency::SILENT
+                && record.canDeferEagerFields()?;
+            if !self.deferred_eager {
+                record.eagerDecode()?;
+            }
         }
         Ok(previous)
     }
@@ -1187,6 +1208,8 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         // A filtered iterator has its own lookahead. Update it only when
         // the wrapped iterator and the filter both completed successfully.
         while self.underlying.is_some() {
+            let chunk = self.underlying_chunk;
+            let deferred_eager = self.deferred_eager;
             let Some(mut record) = self.advance_input()? else {
                 break;
             };
@@ -1194,7 +1217,15 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 break;
             };
             match filter.compareToBAMFilter(&mut record)? {
-                FilteringIteratorState::MATCHES_FILTER => return Ok(self.next.replace(record)),
+                FilteringIteratorState::MATCHES_FILTER => {
+                    if deferred_eager {
+                        record.eagerDecode()?;
+                    }
+                    if let Some(chunk) = chunk {
+                        self.attach_source(&mut record, chunk);
+                    }
+                    return Ok(self.next.replace(record));
+                }
                 FilteringIteratorState::STOP_ITERATION => break,
                 FilteringIteratorState::CONTINUE_ITERATION => {}
             }

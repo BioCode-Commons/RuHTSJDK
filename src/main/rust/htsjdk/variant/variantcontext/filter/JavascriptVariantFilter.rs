@@ -66,7 +66,7 @@ impl JavascriptVariantFilter {
     pub fn tryTest(&self, record: &VariantContext) -> Result<bool> {
         self.0.accept_with_samples(
             record_data(record),
-            sample_reader(record),
+            record_reader(record),
             recover_sample_error,
         )
     }
@@ -128,10 +128,17 @@ fn genotype(g: &Genotype) -> Value {
         "attrs":attributes(&g.getExtendedAttributes()),"hetNonRef":g.isHetNonRef()})
 }
 // A script may retain a variant or a bound getter across calls. Keep that
-// record's own immutable native genotypes alive, without rooting the realm.
-// GenotypesContext is Send + Sync and contains no Boa garbage-collected values.
+// record's native data alive without rooting the realm. Each snapshot contains
+// only owned Rust values, no Boa garbage-collected values.
 #[derive(boa_gc::Trace, boa_gc::Finalize)]
-struct Samples(#[unsafe_ignore_trace] Option<Arc<super::super::GenotypesContext>>);
+struct RecordData {
+    #[unsafe_ignore_trace]
+    samples: Option<Arc<super::super::GenotypesContext>>,
+    #[unsafe_ignore_trace]
+    alleles: Vec<Allele>,
+    #[unsafe_ignore_trace]
+    attributes: Value,
+}
 
 // Keep the typed error on the thrown object, including when a script saves
 // it for a later call. VariantContextError contains only owned strings.
@@ -162,10 +169,19 @@ fn sample_error(
     )?;
     Err(boa_engine::JsError::from_opaque(object.into()))
 }
-fn sample_reader(v: &VariantContext) -> NativeFunction {
+fn record_reader(v: &VariantContext) -> NativeFunction {
     NativeFunction::from_copy_closure_with_captures(
-        |_, args, samples, context| {
-            let rows = match samples.0.as_ref().map(|g| g.getGenotypes()).transpose() {
+        |_, args, data, context| {
+            // Only the adapter passes a second argument. Keep both reads
+            // independent of lazy genotype decoding and sample-name lookup.
+            if let Some(field) = args.get(1).and_then(JsValue::as_string) {
+                if field == boa_engine::js_string!("alleles") {
+                    let alleles = Value::Array(data.alleles.iter().map(allele).collect());
+                    return JsValue::from_json(&alleles, context);
+                }
+                return JsValue::from_json(&data.attributes, context);
+            }
+            let rows = match data.samples.as_ref().map(|g| g.getGenotypes()).transpose() {
                 Ok(rows) => rows.unwrap_or_default(),
                 Err(e) => return sample_error(e.into(), context),
             };
@@ -192,49 +208,72 @@ fn sample_reader(v: &VariantContext) -> NativeFunction {
             };
             JsValue::from_json(&value, context)
         },
-        Samples(v.genotypes.clone()),
+        RecordData {
+            samples: v.genotypes.clone(),
+            alleles: v.getAlleles().to_vec(),
+            attributes: attributes(v.getAttributes()),
+        },
     )
 }
 
+// Keep the original JSON key order for scripts enumerating variant methods.
+// Only one integer per record crosses the JS boundary for these boolean fields.
+macro_rules! variant_flags {
+    ($($name:ident),+ $(,)?) => {
+        const _: () = assert!([$(stringify!($name)),+].len() <= u32::BITS as usize);
+
+        // Generate own methods from the same list so names and bit positions
+        // cannot drift apart. Scripts can retain individual bound methods.
+        macro_rules! flag_methods {
+            () => { concat!($(stringify!($name), ":flag(),",)+) };
+        }
+        fn flag_bits(v: &VariantContext) -> u32 {
+            [$(v.$name()),+].into_iter().enumerate()
+                .fold(0, |mask, (i, value)| mask | (u32::from(value) << i))
+        }
+    };
+}
+variant_flags!(
+    emptyID,
+    filtersWereApplied,
+    hasGenotypes,
+    hasID,
+    hasLog10PError,
+    hasSymbolicAlleles,
+    isBiallelic,
+    isComplexIndel,
+    isFiltered,
+    isFullyDecoded,
+    isIndel,
+    isMNP,
+    isMixed,
+    isNotFiltered,
+    isPointEvent,
+    isReferenceBlock,
+    isSNP,
+    isSimpleDeletion,
+    isSimpleIndel,
+    isSimpleInsertion,
+    isStructuralIndel,
+    isSymbolic,
+    isSymbolicOrSV,
+    isVariant,
+);
+
 fn record_data(v: &VariantContext) -> Value {
-    let mut filters: Vec<_> = v.getFilters().iter().collect();
-    filters.sort_unstable();
-    let mut flags = serde_json::Map::new();
-    macro_rules! flags{($($name:ident),*)=>{$(flags.insert(stringify!($name).to_owned(),json!(v.$name()));)*};}
-    flags!(
-        hasID,
-        emptyID,
-        isFullyDecoded,
-        isBiallelic,
-        isSNP,
-        isVariant,
-        isPointEvent,
-        isIndel,
-        isSimpleInsertion,
-        isSimpleDeletion,
-        isSimpleIndel,
-        isComplexIndel,
-        isSymbolic,
-        isStructuralIndel,
-        isSymbolicOrSV,
-        isMNP,
-        isMixed,
-        isReferenceBlock,
-        hasSymbolicAlleles,
-        filtersWereApplied,
-        isFiltered,
-        isNotFiltered,
-        hasLog10PError,
-        hasGenotypes
-    );
+    let filters = v.getFiltersMaybeNull().map(|set| {
+        let mut names: Vec<_> = set.iter().collect();
+        names.sort_unstable();
+        names
+    });
     json!({"contig":v.getContig(),"start":v.getStart(),"end":v.getEnd(),"id":v.getID(),
-        "source":v.getSource(),"type":v.getType().name(),"flags":flags,"filters":filters,
-        "qual":v.getPhredScaledQual(),"error":v.getLog10PError(),"attrs":attributes(v.getAttributes()),
-        "alleles":v.getAlleles().iter().map(allele).collect::<Vec<_>>(),
+        "source":v.getSource(),"type":v.getType().name(),"flags":flag_bits(v),"filters":filters,
+        "qual":v.getPhredScaledQual(),"error":v.getLog10PError(),"alleleCount":v.getAlleles().len(),
         "count":v.getNSamples()})
 }
 
-const ADAPTER: &str = r#"
+const ADAPTER: &str = concat!(
+    r#"
 function enumValue(name) {
     return {name:()=>name,toString:()=>name,equals:x=>x!=null&&String(x)===name};
 }
@@ -259,10 +298,15 @@ function wrapAllele(a){
       equals:b=>b!=null && typeof b.getDisplayString==='function' &&
         b.getDisplayString()===a.display && b.isReference()===a.ref};
 }
-function attrs(a){
-    const keys=Object.keys(a);
-    let map;
-    const has=k=>keys.includes(String(k));
+function attrs(a,read){
+    let keys, map;
+    const data=()=>{
+        if(a==null)a=read(undefined,'attributes');
+        // Take the key snapshot before a script can change the returned map.
+        if(!keys)keys=Object.keys(a);
+        return a;
+    };
+    const has=k=>{if(!keys)data();return keys.includes(String(k));};
     const get=(k,d=null)=>has(k)?a[k]:d;
     const number=(v,integer)=>{
         if((integer && !/^[+-]?\d+$/.test(String(v))) || (typeof v==='string'&&!v.trim()))
@@ -273,7 +317,7 @@ function attrs(a){
         return n;
     };
     const list=k=>{const v=get(k);return javaList(v==null?[]:Array.isArray(v)?v:[v]);};
-    return {hasAttribute:has,getAttribute:get,getAttributes:()=>map??(map=javaMap(a)),getAttributeAsList:list,
+    return {hasAttribute:has,getAttribute:get,getAttributes:()=>map??(map=javaMap(data())),getAttributeAsList:list,
       getAttributeAsString:(k,d)=>get(k)==null?d:String(get(k)),
       getAttributeAsInt:(k,d)=>get(k)==null?d:number(get(k),true),
       getAttributeAsDouble:(k,d)=>get(k)==null?d:number(get(k),false),
@@ -305,13 +349,13 @@ function wrapRecord(v,header,read){
     let alleles, alt, filters;
     const all=()=>{
         if(!alleles){
-            alleles=javaList(v.alleles.map(wrapAllele));
+            alleles=javaList(read(undefined,'alleles').map(wrapAllele));
             alt=javaList(alleles.slice(1));
         }
         return alleles;
     };
     const alternates=()=>{all();return alt;};
-    const filterList=()=>filters??(filters=javaList(v.filters));
+    const filterList=()=>filters??(filters=javaList(v.filters??[]));
     const cached=[];
     let names, genotypes;
     const samples=()=>names??(names=read());
@@ -336,20 +380,28 @@ function wrapRecord(v,header,read){
         genotypes=a;
         return a;
     };
-    const result=Object.assign(attrs(v.attrs),{
+    let bit=0;
+    const flag=()=>{
+        const mask=1<<bit++;
+        return ()=>(v.flags & mask)!==0;
+    };
+    return {
+        ...attrs(null,read),
         getContig:()=>v.contig,getStart:()=>v.start,getEnd:()=>v.end,getID:()=>v.id,
         getSource:()=>v.source,getType:()=>enumValue(v.type),getFilters:filterList,
-        getFiltersMaybeNull:()=>v.flags.filtersWereApplied?filterList():null,
+        getFiltersMaybeNull:()=>v.filters==null?null:filterList(),
         getPhredScaledQual:()=>v.qual,getLog10PError:()=>v.error,
-        getNAlleles:()=>v.alleles.length,getAlleles:all,getReference:()=>all()[0],
+        getNAlleles:()=>v.alleleCount,getAlleles:all,getReference:()=>all()[0],
         getAlternateAlleles:alternates,getAlternateAllele:i=>alternates().get(i),
         getAlleleIndex:a=>all().findIndex(x=>x.equals(a)),hasAllele:a=>all().some(x=>x.equals(a)),
         getNSamples:()=>v.count,getGenotype:lookup,hasGenotype:k=>lookup(k)!=null,
         getGenotypes:view,
         getSampleNames:()=>javaList(samples().slice()),
-        getSampleNamesOrderedByName:()=>javaList(samples().slice().sort())
-    });
-    for(const key of Object.keys(v.flags))result[key]=()=>v.flags[key];
-    return result;
+        getSampleNamesOrderedByName:()=>javaList(samples().slice().sort()),
+"#,
+    flag_methods!(),
+    r#"
+    };
 }
-"#;
+"#
+);

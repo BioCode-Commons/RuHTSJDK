@@ -418,19 +418,57 @@ fn cigar_data(cigar: &Cigar) -> Value {
         "padded":cigar.getPaddedReferenceLength(),"left":cigar.isLeftClipped(),"right":cigar.isRightClipped(),"elements":elements
     })
 }
-// Scripts can retain getters across calls. Own the immutable byte snapshots
-// and create a normal, signed JavaScript array only on the first read.
+// A saved getter must keep its record, even after the predicate advances.
+// These snapshots contain only native Rust values, never Boa objects.
+// Build the JS arrays and maps only when the adapter requests them.
 #[derive(boa_gc::Trace, boa_gc::Finalize)]
 struct ReadArrays {
     bases: Option<Vec<u8>>,
     qualities: Option<Vec<u8>>,
+    flags: i32,
+    #[unsafe_ignore_trace]
+    attributes: Value,
+    #[unsafe_ignore_trace]
+    cigar: Value,
+    #[unsafe_ignore_trace]
+    blocks: Value,
 }
 
 impl ReadArrays {
+    fn sam_flags(&self) -> Value {
+        let values = SAMFlag::values()
+            .iter()
+            .copied()
+            .filter(|f| f.isSet(self.flags))
+            .map(|f| {
+                json!([
+                    f.name(),
+                    f.ordinal(),
+                    f.intValue(),
+                    f.getLabel(),
+                    f.getDescription()
+                ])
+            })
+            .collect::<Vec<_>>();
+        Value::Array(values)
+    }
+
     fn reader(self) -> boa_engine::NativeFunction {
         use boa_engine::{object::builtins::JsArray, JsValue, NativeFunction};
         NativeFunction::from_copy_closure_with_captures(
             |_, args, arrays, context| {
+                if let Some(field) = args.first().and_then(JsValue::as_string) {
+                    let value = if field == boa_engine::js_string!("attributes") {
+                        &arrays.attributes
+                    } else if field == boa_engine::js_string!("cigar") {
+                        &arrays.cigar
+                    } else if field == boa_engine::js_string!("blocks") {
+                        &arrays.blocks
+                    } else {
+                        return JsValue::from_json(&arrays.sam_flags(), context);
+                    };
+                    return JsValue::from_json(value, context);
+                }
                 let bytes = if args.first().and_then(JsValue::as_boolean) == Some(true) {
                     &arrays.qualities
                 } else {
@@ -467,20 +505,6 @@ fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> (V
                 Value::from(node.value().className()),
                 Value::from(node.isUnsignedArray()),
                 Value::from(as_long),
-            ])
-        })
-        .collect::<Vec<_>>();
-    let flags = SAMFlag::values()
-        .iter()
-        .copied()
-        .filter(|f| f.isSet(r.getFlags()))
-        .map(|f| {
-            json!([
-                f.name(),
-                f.ordinal(),
-                f.intValue(),
-                f.getLabel(),
-                f.getDescription()
             ])
         })
         .collect::<Vec<_>>();
@@ -533,17 +557,23 @@ fn record_data(r: &SAMRecord, header: Value, policy: ValidationStringency) -> (V
     data["read"] = read;
     data["location"] = location;
     data["flags"] = Value::from(r.getFlags());
-    data["samFlags"] = Value::Array(flags);
     data["quality"] = Value::from(r.getMappingQuality());
-    data["cigar"] = cigar;
     data["cigarText"] = checked(r.tryGetCigarString(), Value::from);
     data["cigarLength"] = checked(r.getCigarLength(), Value::from);
-    data["blocks"] = blocks;
     data["validation"] = json!([policy.name(), policy.ordinal()]);
-    data["attrs"] = Value::Array(attrs);
     data["attributesSize"] = Value::from(r.getAttributesBinarySize());
     data["text"] = checked(r.getSAMString(), Value::from);
-    (data, ReadArrays { bases, qualities })
+    (
+        data,
+        ReadArrays {
+            bases,
+            qualities,
+            flags: r.getFlags(),
+            attributes: Value::Array(attrs),
+            cigar,
+            blocks,
+        },
+    )
 }
 
 // These wrappers receive plain data values. No record or header text is
@@ -779,17 +809,23 @@ function wrapRecord(x,header,deferred,readArray) {
             default: return v;
         }
     }
-    const tagIndex=Object.create(null);
-    const attrs=javaList(x.attrs.map(a=>{
-        if(a[2]==='java.lang.Float')a[1]=floatValue(a[1]);
-        else if(a[2]==='[F')a[1]=a[1].map(floatValue);
-        tagIndex[a[0]]=a;
-        return {tag:a[0],value:a[1]};
-    }));
+    let tagIndex, attrs;
+    function attributes(){
+        if(attrs)return attrs;
+        tagIndex=Object.create(null);
+        attrs=javaList(readArray('attributes').map(a=>{
+            if(a[2]==='java.lang.Float')a[1]=floatValue(a[1]);
+            else if(a[2]==='[F')a[1]=a[1].map(floatValue);
+            tagIndex[a[0]]=a;
+            return {tag:a[0],value:a[1]};
+        }));
+        return attrs;
+    }
     function tag(key){
         if (typeof key==='number')key=String.fromCharCode(key&255,(key>>>8)&255);
         if (typeof key!=='string' || key.length!==2) throw new Error('Invalid SAM tag');
         readTags();
+        attributes();
         return tagIndex[key]||null;
     }
     const get=(key,kind,sign)=>{
@@ -816,7 +852,7 @@ function wrapRecord(x,header,deferred,readArray) {
         // the first ordinary tag read, without touching a deferred list.
         const before=!deferred.accessed;
         const code=((before?5:6)<<16)|(key.charCodeAt(1)<<8)|key.charCodeAt(0);
-        if ((before && x.lazy.tagsPending) || attrs.length===0) {
+        if ((before && x.lazy.tagsPending) || attributes().length===0) {
             const error=x.lazy.nullList;
             rejectGetter(code,error.name,error.message);
         }
@@ -845,7 +881,8 @@ function wrapRecord(x,header,deferred,readArray) {
         }
         return value;
     };
-    let cigar,blocks,samFlags;
+    let cigar,rawBlocks,blocks,samFlags;
+    const blockData=()=>rawBlocks??(rawBlocks=samChecked(readArray('blocks')));
     const validation=samEnum(x.validation[0],x.validation[1]);
     function alignmentEnd(){
         if (!(flags&4)) readCigar();
@@ -855,7 +892,7 @@ function wrapRecord(x,header,deferred,readArray) {
         if(position===0 || (reverse&&position<0))return 0;
         readCigar();
         let last=0;
-        for(const b of samChecked(x.blocks)){
+        for(const b of blockData()){
             const start=b[reverse?1:0],other=b[reverse?0:1],end=(start+b[2]-1)|0;
             if(position<=end)return position<start?(previous?last:0):(other+position-start)|0;
             last=(other+b[2]-1)|0;
@@ -884,17 +921,17 @@ function wrapRecord(x,header,deferred,readArray) {
         getValidationStringency:()=>validation,
         getCigarString:()=>{readCigar(4);return samChecked(x.cigarText);},
         getCigarLength:()=>{readCigar(3);return samChecked(x.cigarLength);},
-        getCigar:()=>{readCigar();return cigar===undefined?(cigar=samCigar(samChecked(x.cigar))):cigar;},
-        getAlignmentBlocks:()=>{readCigar();return blocks||(blocks=javaList(samChecked(x.blocks).map(b=>samBean({
+        getCigar:()=>{readCigar();return cigar===undefined?(cigar=samCigar(samChecked(readArray('cigar')))):cigar;},
+        getAlignmentBlocks:()=>{readCigar();return blocks||(blocks=javaList(blockData().map(b=>samBean({
             getReadStart:()=>b[0],getReferenceStart:()=>b[1],getLength:()=>b[2]
         }))));},
         getReferencePositionAtReadPosition:pos=>project(pos,false,false),
         getReadPositionAtReferencePosition:(pos,previous)=>project(pos,true,previous),
-        getSAMFlags:()=>samFlags||(samFlags=javaList(x.samFlags.map(f=>Object.assign(samEnum(f[0],f[1]),{
+        getSAMFlags:()=>samFlags||(samFlags=javaList(readArray('flags').map(f=>Object.assign(samEnum(f[0],f[1]),{
             intValue:()=>f[2],getLabel:()=>f[3],getDescription:()=>f[4],isSet:v=>!!(v&f[2]),isUnset:v=>!(v&f[2])
         })))),
         getReadGroup:()=>{const id=get('RG','java.lang.String');return h&&id!==null?h.getReadGroup(id):null;},
-        getAttributes:()=>{readTags();return attrs;},getAttribute:k=>get(k),hasAttribute:k=>tag(k)!==null,
+        getAttributes:()=>{readTags();return attributes();},getAttribute:k=>get(k),hasAttribute:k=>tag(k)!==null,
         getAttributesBinarySize:()=>deferred.accessed?x.attributesSize:x.lazy.initialSize,
         isUnsignedArrayAttribute:unsignedArray,
         getByteAttribute:k=>number(k,0,-128,127),getShortAttribute:k=>number(k,1,-32768,32767),

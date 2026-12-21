@@ -238,6 +238,13 @@ impl SAMBinaryTagAndValue {
             next: None,
         }
     }
+    pub(super) fn append(&mut self, node: Self) -> &mut Self {
+        debug_assert!(self.next.is_none() && node.next.is_none());
+        self.next.insert(Box::new(node))
+    }
+    pub(super) fn takeNext(&mut self) -> Option<Self> {
+        self.next.take().map(|node| *node)
+    }
     pub(super) fn prepend(mut self, tail: Option<Self>) -> Self {
         self.next = tail.map(Box::new);
         self

@@ -22,6 +22,7 @@
 
 use super::Positional;
 use crate::htsjdk::samtools::util::LocationAware;
+use std::borrow::Cow;
 use std::io::{self, Read};
 
 pub struct PositionalBufferedStream<R: Read> {
@@ -84,43 +85,51 @@ impl<R: Read> PositionalBufferedStream<R> {
     /// Consume one byte-oriented line in buffered spans. Each byte maps to
     /// the Java character of the same value, even in a valid UTF-8 sequence.
     pub(super) fn read_ascii_line(&mut self, length: &mut i32) -> io::Result<Option<String>> {
-        let mut line = String::new();
-        loop {
+        // A short line can borrow the current buffer. For a line spanning
+        // multiple fills, collect the bytes and decode once at the end.
+        let mut line = Vec::new();
+        let (bytes, terminator) = loop {
             self.refill()?;
             if self.eof {
                 if line.is_empty() {
                     return Ok(None);
                 }
-                *length = 0;
-                return Ok(Some(line));
+                break (Cow::Owned(line), None);
             }
             let available = &self.buffer[self.next..self.end];
-            let n = available
-                .iter()
-                .position(|&b| matches!(b, 10 | 13))
-                .unwrap_or(available.len());
-            let data = &available[..n];
-            // Extend the common ASCII path in one operation. On non-ASCII
-            // input, decoding UTF-8 would combine successive input bytes.
-            if data.is_ascii() {
-                line.push_str(std::str::from_utf8(data).expect("ASCII is valid UTF-8"));
-            } else {
-                line.extend(data.iter().copied().map(char::from));
-            }
-            let terminator = available.get(n).copied();
-            let consumed = n + usize::from(terminator.is_some());
+            let n = memchr::memchr2(b'\r', b'\n', available).unwrap_or(available.len());
+            let last = available.get(n).copied();
+            let consumed = n + usize::from(last.is_some());
             self.next += consumed;
             self.position = self.position.wrapping_add(consumed as i64);
-            if let Some(last) = terminator {
-                if last == 13 && self.peek()? == 10 {
-                    self.read()?;
-                    *length = 2;
-                } else {
-                    *length = 1;
-                }
-                return Ok(Some(line));
+            if line.is_empty() && last.is_some() {
+                break (Cow::Borrowed(&available[..n]), last);
             }
-        }
+            line.extend_from_slice(&available[..n]);
+            if last.is_some() {
+                break (Cow::Owned(line), last);
+            }
+        };
+        let text = if bytes.is_empty() {
+            String::new()
+        } else if bytes.is_ascii() {
+            String::from_utf8(bytes.into_owned()).expect("ASCII is valid UTF-8")
+        } else {
+            // Each high byte is an independent character, even when
+            // several bytes together would form a valid UTF-8 sequence.
+            let mut text = String::new();
+            text.extend(bytes.iter().copied().map(char::from));
+            text
+        };
+        *length = match terminator {
+            None => 0,
+            Some(b'\r') if self.peek()? == 10 => {
+                self.read()?;
+                2
+            }
+            Some(_) => 1,
+        };
+        Ok(Some(text))
     }
 
     pub fn getPosition(&self) -> i64 {

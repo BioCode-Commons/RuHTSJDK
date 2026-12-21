@@ -25,6 +25,7 @@ sha2 = "0.10.9"
 bzip2 = "0.6.1"
 lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std", "encoder", "xz"] }
 md-5 = "0.10.6"
+memchr = "2.8.4"
 crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 libdeflater = { version = "1.27.1", optional = true }
