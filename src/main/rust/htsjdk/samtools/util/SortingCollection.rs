@@ -42,6 +42,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
 
+#[path = "Java17RunSort.rs"]
+mod java17_run_sort;
+
 const BUFFER_SIZE: i32 = 128 * 1024;
 
 /// A separate clone is used per reader. Streams are borrowed for each call,
@@ -331,6 +334,7 @@ pub struct SortingCollection<T, C, F> {
     destructive: bool,
     consumed: bool,
     sample: bool,
+    java17_run_sort: bool,
     last_sample: Option<(usize, usize)>,
 }
 
@@ -403,6 +407,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             destructive: true,
             consumed: false,
             sample,
+            java17_run_sort: false,
             last_sample: None,
         })
     }
@@ -477,11 +482,32 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         self.destructive = destructive;
     }
 
-    fn sort(&mut self) {
+    /// Use the sequential JDK 17 object sort for each in-memory run.
+    ///
+    /// Select this before adding records when compatibility requires the
+    /// comparison sequence of a legacy comparator, such as Picard's wrapping
+    /// coordinate subtraction. The native default requires a total order.
+    /// A detected comparator contract violation returns IllegalArgumentException
+    /// and leaves that run in its original order. Temporary storage is linear
+    /// in the number of records and does not require cloning the records.
+    ///
+    /// JDK 17 uses this sequential path for up to 8192 records or a common
+    /// pool parallelism of one. Larger parallel sorts and the merge of multiple
+    /// spill files can give different orders for non-transitive comparisons.
+    #[must_use]
+    pub fn withJava17RunSort(mut self) -> Self {
+        self.java17_run_sort = true;
+        self
+    }
+
+    fn sort(&mut self) -> Result<(), SortingError> {
+        let records = self.records.make_contiguous();
         let compare = &self.compare;
-        self.records
-            .make_contiguous()
-            .sort_by(|a, b| compare(a, b).cmp(&0));
+        if self.java17_run_sort {
+            return java17_run_sort::sort(records, compare);
+        }
+        records.sort_by(|a, b| compare(a, b).cmp(&0));
+        Ok(())
     }
 
     pub fn spillToDisk(&mut self) -> Result<(), SortingError> {
@@ -498,7 +524,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             ))
             .into());
         }
-        self.sort();
+        self.sort()?;
         // Fallible SAM comparators record the first error while sorting.
         // Propagate it before creating the temporary file or encoding records.
         check()?;
@@ -531,7 +557,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                     "Cannot repeat destructive in-memory iteration.",
                 )));
             }
-            self.sort();
+            self.sort()?;
             if self.destructive {
                 Source::Consume(&mut self.records, &mut self.consumed)
             } else {
@@ -562,7 +588,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                     "Cannot repeat destructive in-memory iteration.",
                 )));
             }
-            self.sort();
+            self.sort()?;
             None
         } else {
             Some(Merge::open(&self.files, &self.codec, &self.compare)?)
