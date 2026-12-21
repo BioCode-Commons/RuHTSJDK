@@ -377,14 +377,17 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     }
 
     pub fn write(&self, output: impl Write) -> io::Result<()> {
-        self.write_sections(&mut BufWriter::new(output))
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::InvalidData {
-                    e
-                } else {
-                    io::Error::new(e.kind(), "Could not write metrics file.")
-                }
-            })
+        let mut writer = BufWriter::new(output);
+        self.write_sections(&mut writer).map_err(|e| {
+            // Java leaves unflushed bytes (e.g. a section separator) buffered on failure.
+            // Disassemble the writer so Drop cannot send those bytes to the destination.
+            let _ = writer.into_parts();
+            if e.kind() == io::ErrorKind::InvalidData {
+                e
+            } else {
+                io::Error::new(e.kind(), "Could not write metrics file.")
+            }
+        })
     }
 
     fn write_sections(&self, out: &mut impl Write) -> io::Result<()> {
