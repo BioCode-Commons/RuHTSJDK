@@ -43,6 +43,12 @@ impl CRAMLazyReferenceSource {
     }
 }
 impl CRAMReferenceSource for CRAMLazyReferenceSource {
+    fn regionError(&self, message: String) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::htsjdk::samtools::SAMRecordError::IllegalArgument(message),
+        )
+    }
     fn getReferenceBases(
         &mut self,
         sequence: &SAMSequenceRecord,

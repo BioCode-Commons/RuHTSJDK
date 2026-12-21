@@ -1105,12 +1105,17 @@ macro_rules! codec_traits {
                 self.0.decode(line).map_err(|error| {
                     // Preserve the concrete error so the feature reader can
                     // add the input URI at both the first and later records.
-                    if error.className() == "htsjdk.tribble.TribbleException" {
-                        std::io::Error::other(crate::htsjdk::tribble::TribbleException::new(
-                            error.to_string(),
-                        ))
-                    } else {
-                        std::io::Error::other(error)
+                    use crate::htsjdk::tribble::TribbleException;
+                    match error.className() {
+                        "htsjdk.tribble.TribbleException" => {
+                            std::io::Error::other(TribbleException::new(error.to_string()))
+                        }
+                        "htsjdk.tribble.TribbleException$InternalCodecException" => {
+                            std::io::Error::other(TribbleException::internalCodecException(
+                                error.to_string(),
+                            ))
+                        }
+                        _ => std::io::Error::other(error),
                     }
                 })
             }

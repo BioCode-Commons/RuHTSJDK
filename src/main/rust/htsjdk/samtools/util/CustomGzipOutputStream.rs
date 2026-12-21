@@ -6,16 +6,19 @@ use std::io::{self, Write};
 
 /// Bound individual compressed-output writes by the requested buffer size.
 struct Output<W> {
-    sink: W,
+    sink: Option<W>,
     size: usize,
 }
 
 impl<W: Write> Write for Output<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.sink.write(&data[..data.len().min(self.size)])
+        match &mut self.sink {
+            Some(sink) => sink.write(&data[..data.len().min(self.size)]),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.sink.flush()
+        self.sink.as_mut().ok_or(io::ErrorKind::BrokenPipe)?.flush()
     }
 }
 
@@ -48,12 +51,14 @@ impl<W: Write> CustomGzipOutputStream<W> {
             }
         };
         let sink = Output {
-            sink: output,
+            sink: Some(output),
             size: buffer_size as usize,
         };
         let mut encoder = GzEncoder::new(sink, level);
         // GZIPOutputStream emits a header during construction.
-        let accepted = encoder.write(&[])?;
+        let accepted = encoder.write(&[]).inspect_err(|_| {
+            encoder.get_mut().sink.take();
+        })?;
         debug_assert_eq!(accepted, 0);
         Ok(Self {
             encoder: Some(encoder),
@@ -102,10 +107,22 @@ impl<W: Write> CustomGzipOutputStream<W> {
     /// Write the trailer and keep the underlying stream open.
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
-            self.encoder()?.try_finish()?;
+            if let Err(error) = self.encoder()?.try_finish() {
+                self.abort();
+                return Err(error);
+            }
             self.finished = true;
         }
         Ok(())
+    }
+
+    /// Release the sink without emitting pending data or a gzip trailer.
+    pub fn abort(&mut self) {
+        if let Some(mut encoder) = self.encoder.take() {
+            // Both flate2 layers may try to finish on drop. Disconnect
+            // the sink before either destructor runs.
+            encoder.get_mut().sink.take();
+        }
     }
 
     pub fn close(&mut self) -> io::Result<()> {

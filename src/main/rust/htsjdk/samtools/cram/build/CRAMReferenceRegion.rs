@@ -164,32 +164,48 @@ impl<'a> CRAMReferenceRegion<'a> {
         length: i32,
         warn: impl FnOnce(&str),
     ) -> Result<(), String> {
+        self.fetchRegion(index, start, length, warn)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn fetchRegion(
+        &mut self,
+        index: i32,
+        start: i32,
+        length: i32,
+        warn: impl FnOnce(&str),
+    ) -> std::io::Result<()> {
+        fn invalid(message: impl Into<String>) -> std::io::Error {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+        }
         if index < 0 {
-            return Err("reference index must be non-negative".into());
+            return Err(invalid("reference index must be non-negative"));
         }
         if start < 0 {
-            return Err("start must be >= 0".into());
+            return Err(invalid("start must be >= 0"));
         }
         if index == self.index && start == self.start && length == self.length {
             return Ok(());
         }
         if index != self.index {
-            self.set_current(index)?;
+            self.set_current(index).map_err(invalid)?;
         }
-        let record=self.record.ok_or("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because \"this.sequenceRecord\" is null")?;
+        let record=self.record.ok_or("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because \"this.sequenceRecord\" is null").map_err(invalid)?;
         let name = record.getSequenceName().unwrap_or("null");
         if start >= record.getSequenceLength() {
-            return Err(format!(
+            return Err(invalid(format!(
                 "Requested start {start} is beyond the sequence length {name}"
-            ));
+            )));
         }
         self.bases = self
             .source
-            .getReferenceBasesByRegion(record, start, length)?;
-        let bases = self
-            .bases
-            .as_deref()
-            .ok_or_else(|| format!("Failure getting reference bases for sequence {name}"))?;
+            .getReferenceBasesByRegion(record, start, length)
+            .map_err(|message| self.source.regionError(message))?;
+        let bases = self.bases.as_deref().ok_or_else(|| {
+            invalid(format!(
+                "Failure getting reference bases for sequence {name}"
+            ))
+        })?;
         let n = bases.len() as i32;
         if n < length {
             warn(&format!("The bases of length {n} returned by the reference source do not satisfy the requested fragment length {}",start.wrapping_add(length)));

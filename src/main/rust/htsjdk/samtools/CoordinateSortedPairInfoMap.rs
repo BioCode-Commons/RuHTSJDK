@@ -58,7 +58,14 @@ impl PairInfoMapError {
         match self {
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
             Self::IllegalState(_) => "java.lang.IllegalStateException",
-            Self::Duplicate(_) | Self::Io(_) => "htsjdk.samtools.SAMException",
+            Self::Duplicate(_) => "htsjdk.samtools.SAMException",
+            Self::Io(error) => error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<super::SAMException>())
+                .map_or(
+                    "htsjdk.samtools.SAMException",
+                    super::SAMException::getClassName,
+                ),
             Self::NoSuchElement => "java.util.NoSuchElementException",
             Self::UnsupportedOperation => "java.lang.UnsupportedOperationException",
         }
@@ -141,6 +148,10 @@ impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
 
 use super::util::nio::DeleteOnExitPathHook;
 
+// Java starts at this index with a null map. Once loaded, even this
+// index may have a real resident partition.
+const INVALID_SEQUENCE_INDEX: i32 = -2;
+
 pub struct CoordinateSortedPairInfoMap<K, V, C> {
     registered: std::collections::HashSet<i32>,
     dir: PathBuf,
@@ -216,7 +227,11 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
                 )));
             }
             if !self.resident.items.is_empty() {
-                let output = self.streams.get(&path)?.ok_or_else(no_stream)?;
+                let mut missing = MissingOutput;
+                let output: &mut dyn Write = match self.streams.get(&path)? {
+                    Some(stream) => stream,
+                    None => &mut missing,
+                };
                 if self.registered.insert(previous) {
                     let _ = DeleteOnExitPathHook::add(&path);
                 }
@@ -264,6 +279,9 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         Ok(())
     }
     pub fn put(&mut self, index: i32, key: K, record: V) -> Result<(), PairInfoMapError> {
+        if self.active.is_none() && index == INVALID_SEQUENCE_INDEX {
+            return Err(null_pointer(r#"Cannot invoke "java.util.Map.containsKey(Object)" because "this.mapInRam" is null"#).into());
+        }
         if self.active == Some(index) {
             if self.resident.items.contains_key(&key) {
                 return Err(PairInfoMapError::IllegalArgument(format!(
@@ -273,7 +291,11 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             self.resident.insert(key, record);
         } else {
             let path = self.file(index);
-            let writer = self.streams.get(&path)?.ok_or_else(no_stream)?;
+            let mut missing = MissingOutput;
+            let writer: &mut dyn Write = match self.streams.get(&path)? {
+                Some(stream) => stream,
+                None => &mut missing,
+            };
             if self.registered.insert(index) {
                 let _ = DeleteOnExitPathHook::add(&path);
             }
@@ -284,6 +306,12 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         Ok(())
     }
     pub fn remove(&mut self, index: i32, key: &K) -> Result<Option<V>, PairInfoMapError> {
+        if self.active.is_none() && index == INVALID_SEQUENCE_INDEX {
+            return Err(null_pointer(
+                r#"Cannot invoke "java.util.Map.remove(Object)" because "this.mapInRam" is null"#,
+            )
+            .into());
+        }
         self.load(index)?;
         Ok(self.resident.remove(key))
     }
@@ -310,7 +338,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             .map(|(index, _)| *index)
             .collect();
         let capacity = (indices.len() * 4 / 3 + 1).max(16).next_power_of_two();
-        indices.extend(self.active);
+        indices.extend(self.active.filter(|&index| index != INVALID_SEQUENCE_INDEX));
         indices.sort_by_key(|index| bucket(index, capacity));
         let mut iter = PairInfoIterator {
             map: self,
@@ -322,8 +350,24 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         Ok(iter)
     }
 }
-fn no_stream() -> PairInfoMapError {
-    PairInfoMapError::IllegalState("No open file available for pair information".to_owned())
+fn null_pointer(message: &str) -> io::Error {
+    io::Error::other(super::SAMException::nullPointer(message))
+}
+
+// A zero-capacity cache evicts the stream immediately. Let the codec run
+// and fail at the first write, just as a DataOutputStream wrapping null does.
+struct MissingOutput;
+impl Write for MissingOutput {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(null_pointer(
+            r#"Cannot invoke "java.io.OutputStream.write(byte[], int, int)" because "this.out" is null"#,
+        ))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(null_pointer(
+            r#"Cannot invoke "java.io.OutputStream.flush()" because "this.out" is null"#,
+        ))
+    }
 }
 impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
     fn drop(&mut self) {
