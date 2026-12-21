@@ -340,7 +340,10 @@ fn header_data(h: &SAMFileHeader) -> Value {
     })).collect::<Vec<_>>();
     let groups=h.getReadGroups().iter().map(|g|json!({
         "id":g.getId(),"attrs":g.getAttributes(),"text":g.getSAMString(),"barcodes":g.getBarcodes(),
-        "median":checked(g.getPredictedMedianInsertSize(),|v|json!(v))
+        "median":checked(g.getPredictedMedianInsertSize(),|v|json!(v)),
+        "runDate":checked(g.getRunDate(), |date| date.map_or(Value::Null, |d| {
+            json!({"millis":d.getTime(),"text":d.toString()})
+        }))
     })).collect::<Vec<_>>();
     let programs = h
         .getProgramRecords()
@@ -598,6 +601,19 @@ function samBean(object,aliases) {
 function samEnum(name,ordinal,display) {
     return {name:()=>name,ordinal:()=>ordinal,toString:()=>display||name,equals:function(x){return this===x;}};
 }
+// As in SAMReadGroupRecord, surface a malformed DT only on access and
+// return a fresh object for each successful read. Keep the native ISO text.
+function samRunDate(value) {
+    const date=samChecked(value);
+    if(date==null)return null;
+    const time=date.millis;
+    return samBean({
+        getTime:()=>time,toString:()=>date.text,
+        equals:d=>d!=null && typeof d.getTime==='function' && time===d.getTime(),
+        before:d=>time<d.getTime(),after:d=>time>d.getTime(),
+        compareTo:d=>Math.sign(time-d.getTime())
+    });
+}
 function samHeaderFields(obj,fields) {
     const attributes=Object.create(null);
     const entries=javaList(fields.attrs.map(p=>{
@@ -672,6 +688,7 @@ function wrapHeader(x) {
             getFlowOrder:()=>group.getAttribute('FO'),getKeySequence:()=>group.getAttribute('KS'),
             getSequencingCenter:()=>group.getAttribute('CN'),getDescription:()=>group.getAttribute('DS'),
             getProgramGroup:()=>group.getAttribute('PG'),getPlatformModel:()=>group.getAttribute('PM'),
+            getRunDate:()=>samRunDate(g.runDate),
             getPredictedMedianInsertSize:()=>samChecked(g.median)
         },g);
         return group;

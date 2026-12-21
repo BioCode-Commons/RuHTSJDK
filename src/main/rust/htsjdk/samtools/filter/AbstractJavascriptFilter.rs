@@ -281,6 +281,16 @@ function javaList(a) {
     });
     method(a,'contains',x=>a.includes(x));
     method(a,'toArray',()=>a.slice());
+    // Count the backing list without materializing lazy sequence or genotype
+    // wrappers. A terminal operation consumes this stream, not the list.
+    method(a,'stream',()=>{
+        let consumed=false;
+        return {count:()=>{
+            if(consumed)throw new Error('stream has already been operated upon or closed');
+            consumed=true;
+            return a.length;
+        }};
+    });
     method(a,'iterator',()=>{let i=0;return {hasNext:()=>i<a.length,next:()=>a.get(i++)};});
     method(a,'toString',()=>'['+a.join(', ')+']');
     return a;
