@@ -37,8 +37,11 @@ use super::{
 use std::{io, path::Path};
 
 pub struct IndexedFastaSequenceFile<'a>(Indexed<'a>);
-struct Plain<S>(S);
-impl<S: SeekableStream> Positioned for Plain<S> {
+struct Plain<S, const FILE_CHANNEL: bool>(S);
+impl<S: SeekableStream, const FILE_CHANNEL: bool> Positioned for Plain<S, FILE_CHANNEL> {
+    fn uses_file_channel(&self) -> bool {
+        FILE_CHANNEL
+    }
     fn read_at(&mut self, position: i64, output: &mut [u8]) -> io::Result<usize> {
         let old = self.0.position()?;
         let result = self
@@ -93,7 +96,7 @@ impl IndexedFastaSequenceFile<'static> {
             )));
         }
         let stream = SeekableFileStream::new(path).map_err(failure)?;
-        Indexed::create(metadata, index, Plain(stream)).map(Self)
+        Indexed::create(metadata, index, Plain::<_, true>(stream)).map(Self)
     }
     pub fn canCreateIndexedFastaReader(path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
@@ -112,7 +115,7 @@ impl<'a> IndexedFastaSequenceFile<'a> {
         Self(Indexed::from_stream(
             Metadata::fromSource(source, dictionary),
             index,
-            Plain(stream),
+            Plain::<_, false>(stream),
         ))
     }
 }

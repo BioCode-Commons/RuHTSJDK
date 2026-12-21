@@ -115,6 +115,13 @@ impl SAMException {
             ..Self::default()
         }
     }
+    pub(crate) fn illegalArgument(message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some("java.lang.IllegalArgumentException"),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
     pub(crate) fn nullPointer(message: impl Into<String>) -> Self {
         Self {
             class_name: Some("java.lang.NullPointerException"),

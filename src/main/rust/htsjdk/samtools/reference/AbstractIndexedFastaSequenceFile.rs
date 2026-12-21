@@ -37,6 +37,9 @@ use std::{
 };
 
 pub(super) trait Positioned {
+    fn uses_file_channel(&self) -> bool {
+        false
+    }
     fn read_at(&mut self, position: i64, output: &mut [u8]) -> io::Result<usize>;
     fn close(&mut self) -> io::Result<()>;
 }
@@ -180,6 +183,11 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
                 .and_then(|n| n.checked_add(column))
                 .and_then(|n| n.checked_add(entry.getLocation()))
                 .ok_or_else(|| SAMException::withMessage("FASTA index offset overflow"))?;
+            // FileChannel.read rejects a negative byte position before I/O.
+            // A nonpositive coordinate can still point into the FASTA header.
+            if offset < 0 && self.channel.uses_file_channel() {
+                return Err(SAMException::illegalArgument("Negative position"));
+            }
             let count = self.channel.read_at(offset, &mut buffer).map_err(failure)?;
             if count == 0 {
                 return Err(failure(io::Error::from(io::ErrorKind::UnexpectedEof)));
