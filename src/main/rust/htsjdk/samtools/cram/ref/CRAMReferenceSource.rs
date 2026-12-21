@@ -4,6 +4,12 @@
 use crate::htsjdk::samtools::SAMSequenceRecord;
 
 pub trait CRAMReferenceSource {
+    /// Preserve the source's failure type when a slice requests a region.
+    /// Existing sources report retrieval failures as invalid data.
+    fn regionError(&self, message: String) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    }
+
     fn getReferenceBases(
         &mut self,
         sequence: &SAMSequenceRecord,

@@ -119,6 +119,12 @@ enum Output {
 /// An explicitly closable output stream. Closing a gzip stream writes its trailer.
 pub struct IOUtilOutput(Option<Output>);
 impl IOUtilOutput {
+    /// Release the output without completing a partial gzip member.
+    pub fn abort(&mut self) {
+        if let Some(Output::Gzip(mut gzip)) = self.0.take() {
+            gzip.abort();
+        }
+    }
     fn writer(&mut self) -> io::Result<&mut dyn Write> {
         match self.0.as_mut() {
             Some(Output::File(f)) => Ok(f),

@@ -403,14 +403,12 @@ impl Slice {
         let start = self.alignment.getAlignmentStart().wrapping_sub(1);
         if header.isReferenceRequired() {
             if reference.isMappedSingleRef() {
-                region
-                    .fetchReferenceBasesByRegionWithWarning(
-                        reference.getReferenceContextID(),
-                        start,
-                        self.alignment.getAlignmentSpan(),
-                        &mut warn,
-                    )
-                    .map_err(invalid)?;
+                region.fetchRegion(
+                    reference.getReferenceContextID(),
+                    start,
+                    self.alignment.getAlignmentSpan(),
+                    &mut warn,
+                )?;
                 self.validateReferenceBasesWithWarning(region, &mut warn)?;
             }
         } else if let Some(block) = self.getEmbeddedReferenceBlock() {
@@ -456,14 +454,7 @@ impl Slice {
             if header.isReferenceRequired() && reference.isMultiRef() && !record.isUnknownBases() {
                 let start = record.getAlignmentStart().wrapping_sub(1);
                 let span = record.getAlignmentEnd().wrapping_sub(start);
-                region
-                    .fetchReferenceBasesByRegionWithWarning(
-                        record.getReferenceIndex(),
-                        start,
-                        span,
-                        &mut warn,
-                    )
-                    .map_err(invalid)?;
+                region.fetchRegion(record.getReferenceIndex(), start, span, &mut warn)?;
             }
             let matrix=header.getSubstitutionMatrix().ok_or_else(||invalid(
                 "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.base(byte, byte)\" because \"substitutionMatrix\" is null"

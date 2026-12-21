@@ -30,12 +30,25 @@
 #![allow(non_snake_case)]
 
 use super::super::{FileTruncatedException, SAMFormatException};
-use super::{RuntimeEOFException, RuntimeIOException, StringUtil};
+use super::{IOUtilOutput, RuntimeEOFException, RuntimeIOException, StringUtil};
 use crate::htsjdk::samtools::cram::io::CramInput;
 use crate::htsjdk::samtools::seekablestream::SeekableStream;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+
+enum Output<'a> {
+    Stream(Box<dyn Write + 'a>),
+    File(IOUtilOutput),
+}
+
+impl Drop for Output<'_> {
+    fn drop(&mut self) {
+        if let Self::File(file) = self {
+            file.abort();
+        }
+    }
+}
 
 enum Input<'a> {
     Bytes(&'a [u8]),
@@ -81,7 +94,7 @@ impl CramInput for BorrowedSeekable<'_> {
 #[derive(Default)]
 pub struct BinaryCodec<'a> {
     input: Option<Input<'a>>,
-    output: Option<Box<dyn Write + 'a>>,
+    output: Option<Output<'a>>,
     input_name: Option<String>,
     output_name: Option<String>,
     writing: bool,
@@ -149,6 +162,17 @@ impl<'a> BinaryCodec<'a> {
         codec
     }
 
+    /// Keep the file's explicit close operation. Call [Self::close] on
+    /// success to finish gzip and report any trailer errors. Dropping or
+    /// replacing an unclosed output preserves only bytes already emitted.
+    pub fn fromIOUtilOutput(output: IOUtilOutput) -> Self {
+        let mut codec = Self::new();
+        codec.setIOUtilOutput(output);
+        codec
+    }
+
+    /// Generic writers are flushed on close. For gzip files opened by
+    /// IOUtil, use [Self::fromIOUtilOutput] to retain close and abort semantics.
     pub fn fromOutputStream(output: impl Write + 'a) -> Self {
         let mut codec = Self::new();
         codec.setOutputStream(output);
@@ -175,8 +199,14 @@ impl<'a> BinaryCodec<'a> {
         self.writing = false;
     }
 
+    /// Install a file with the same lifecycle as [Self::fromIOUtilOutput].
+    pub fn setIOUtilOutput(&mut self, output: IOUtilOutput) {
+        self.output = Some(Output::File(output));
+        self.writing = true;
+    }
+
     pub fn setOutputStream(&mut self, output: impl Write + 'a) {
-        self.output = Some(Box::new(output));
+        self.output = Some(Output::Stream(Box::new(output)));
         self.writing = true;
     }
 
@@ -189,7 +219,10 @@ impl<'a> BinaryCodec<'a> {
     }
 
     pub fn getOutputStream(&mut self) -> Option<&mut (dyn Write + 'a)> {
-        self.output.as_deref_mut()
+        match self.output.as_mut()? {
+            Output::Stream(stream) => Some(&mut **stream),
+            Output::File(file) => Some(file),
+        }
     }
 
     pub fn setInputFileName(&mut self, name: Option<&str>) {
@@ -554,7 +587,11 @@ impl<'a> BinaryCodec<'a> {
     pub fn close(&mut self) -> io::Result<()> {
         if self.writing {
             if let Some(writer) = self.output.as_mut() {
-                writer.flush().map_err(|e| io_failure(e.to_string(), e))?;
+                match writer {
+                    Output::Stream(stream) => stream.flush(),
+                    Output::File(file) => file.close(),
+                }
+                .map_err(|e| io_failure(e.to_string(), e))?;
                 self.output = None;
             }
         } else if let Some(Input::Cram(reader)) = self.input.as_mut() {

@@ -302,21 +302,36 @@ impl<'a> CRAMIterator<'a> {
             if !self.containerMatchesQuery(&container) {
                 continue;
             }
-            self.records = self.source.with(|source| {
-                let mut region = CRAMReferenceRegion::resume(
-                    source,
-                    self.sam.getSequenceDictionary(),
-                    self.fragment.take(),
-                );
-                let decoded = container.getSAMRecords(
-                    self.policy.unwrap_or(ValidationStringency::SILENT),
-                    &mut region,
-                    &mut self.cache,
-                    self.sam.clone(),
-                );
-                self.fragment = Some(region.into_cache());
-                decoded
-            })??;
+            self.records = self
+                .source
+                .with(|source| {
+                    let mut region = CRAMReferenceRegion::resume(
+                        source,
+                        self.sam.getSequenceDictionary(),
+                        self.fragment.take(),
+                    );
+                    let decoded = container.getSAMRecords(
+                        self.policy.unwrap_or(ValidationStringency::SILENT),
+                        &mut region,
+                        &mut self.cache,
+                        self.sam.clone(),
+                    );
+                    self.fragment = Some(region.into_cache());
+                    decoded
+                })?
+                .map_err(|error| {
+                    // A missing required reference is a caller error. Neither
+                    // corrupt records nor ordinary I/O failures have this marker.
+                    if error.kind() == io::ErrorKind::InvalidInput {
+                        if let Some(super::SAMRecordError::IllegalArgument(message)) = error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<super::SAMRecordError>())
+                        {
+                            return SamReaderError::illegal_argument(message.clone());
+                        }
+                    }
+                    SamReaderError::Io(error)
+                })?;
             self.cursor = 0;
         }
         Ok(!self.done && self.cursor < self.records.len())
