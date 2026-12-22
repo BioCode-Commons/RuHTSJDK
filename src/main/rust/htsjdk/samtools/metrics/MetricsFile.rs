@@ -34,11 +34,12 @@ use super::{Header, MetricBase, MetricField, StringHeader, VersionHeader};
 use crate::htsjdk::samtools::util::{
     BufferedLineReader, FormatType, FormatUtil, FormatValue, Histogram, HistogramKey, StringUtil,
 };
+use crate::htsjdk::samtools::SAMException;
 use flate2::read::MultiGzDecoder;
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, BufWriter, Read, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -364,6 +365,8 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     }
 
     /// FileWriter uses plain text regardless of the filename suffix.
+    /// An incompatible row returns InvalidInput with a SAMException carrying
+    /// the Java IllegalArgumentException class. See [MetricBase::withInheritedFields].
     pub fn writeFile(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         let file = File::create(path).map_err(|e| {
@@ -377,12 +380,20 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     }
 
     pub fn write(&self, output: impl Write) -> io::Result<()> {
-        let mut writer = BufWriter::new(output);
+        let mut writer = MetricWriter::new(output);
         self.write_sections(&mut writer).map_err(|e| {
-            // Java leaves unflushed bytes (e.g. a section separator) buffered on failure.
-            // Disassemble the writer so Drop cannot send those bytes to the destination.
-            let _ = writer.into_parts();
-            if e.kind() == io::ErrorKind::InvalidData {
+            // The last full Java buffer may have ended on a high surrogate.
+            // If serialization stops here, its UTF-8 encoding ends with '?'.
+            if writer.split_pair {
+                let _ = writer.dest.write_all(b"?");
+            }
+            if e.kind() == io::ErrorKind::InvalidData
+                || e.get_ref()
+                    .and_then(|cause| cause.downcast_ref::<SAMException>())
+                    .is_some_and(|cause| {
+                        cause.getClassName() == "java.lang.IllegalArgumentException"
+                    })
+            {
                 e
             } else {
                 io::Error::new(e.kind(), "Could not write metrics file.")
@@ -409,21 +420,35 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                 write_cell(out, &f.name, n + 1 == fields.len())?;
             }
             for row in &self.metrics {
-                for (n, field) in fields.iter().enumerate() {
-                    let source = row
-                        .fields()
-                        .get(n)
-                        .filter(|f| f.name == field.name)
-                        .or_else(|| row.fields().iter().find(|f| f.name == field.name))
-                        .ok_or_else(|| {
-                            invalid(format!(
-                                "Could not read property {} from class of type class {}",
-                                field.name,
-                                row.getClassName()
-                            ))
-                        })?;
-                    let value = formatter.format(&source.value);
-                    write_cell(out, checked(&value)?, n + 1 == fields.len())?;
+                let mut remaining = fields.len();
+                // Field.get checks its declaring class at access time. A row
+                // may inherit that field or hide it with another of the same name.
+                for (owner, columns) in first.declarations() {
+                    let Some(column) = columns.first() else {
+                        continue;
+                    };
+                    let (_, values) = row
+                        .declarations()
+                        .find(|(class, _)| *class == owner)
+                        .ok_or_else(|| self.incompatible_row(owner, column, row))?;
+                    for (n, field) in columns.iter().enumerate() {
+                        let source = values
+                            .get(n)
+                            .filter(|f| f.name == field.name)
+                            .or_else(|| values.iter().find(|f| f.name == field.name))
+                            .ok_or_else(|| {
+                                invalid(format!(
+                                    "Could not read property {} from class of type class {}",
+                                    field.name,
+                                    row.getClassName()
+                                ))
+                            })?;
+                        let value = formatter.format(&source.value);
+                        remaining -= 1;
+                        let text = StringUtil::assertCharactersNotInString(&value, &['\t', '\n'])
+                            .map_err(argument)?;
+                        write_cell(out, text, remaining == 0)?;
+                    }
                 }
             }
             out.flush()?;
@@ -432,6 +457,55 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
         self.print_histograms(out, &formatter)?;
         writeln!(out)?;
         out.flush()
+    }
+
+    fn incompatible_row(&self, owner: &str, field: &MetricField, row: &MetricBase) -> io::Error {
+        use FormatType as T;
+        use FormatValue as V;
+        let column = self
+            .schemas
+            .iter()
+            .find(|s| s.class == owner)
+            .and_then(|s| s.columns.iter().find(|c| c.name == field.name));
+        let kind = column.map_or_else(
+            || match &field.value {
+                V::Short(_) => T::Short,
+                V::Int(_) => T::Int,
+                V::Long(_) => T::Long,
+                V::Float(_) => T::Float,
+                V::Double(_) => T::Double,
+                V::Boolean(_) => T::Boolean,
+                V::Char(_) => T::Char,
+                V::String(_) => T::String,
+                V::File(_) => T::File,
+                V::Date(_) => T::Date,
+                V::Iso8601Date(_) => T::Iso8601Date,
+                V::Null | V::Object(_) | V::Enum(_) => T::Other("java.lang.Object"),
+            },
+            |c| c.kind,
+        );
+        let boxed = column.is_some_and(|c| c.nullable);
+        let primitive = |raw, class| if boxed { class } else { raw };
+        let ty = match kind {
+            T::Byte => primitive("byte", "java.lang.Byte"),
+            T::Short => primitive("short", "java.lang.Short"),
+            T::Int => primitive("int", "java.lang.Integer"),
+            T::Long => primitive("long", "java.lang.Long"),
+            T::Float => primitive("float", "java.lang.Float"),
+            T::Double => primitive("double", "java.lang.Double"),
+            T::Boolean => primitive("boolean", "java.lang.Boolean"),
+            T::Char => primitive("char", "java.lang.Character"),
+            T::String => "java.lang.String",
+            T::File => "java.io.File",
+            T::Date => "java.util.Date",
+            T::Iso8601Date => "htsjdk.samtools.util.Iso8601Date",
+            T::Enum { name, .. } | T::Other(name) => name,
+        };
+        argument(format!(
+            "Can not set {ty} field {owner}.{} to {}",
+            field.name,
+            row.getClassName()
+        ))
     }
 
     fn print_histograms(&self, out: &mut impl Write, formatter: &FormatUtil) -> io::Result<()> {
@@ -685,6 +759,84 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
         let a = Self::load(file1.as_ref(), schema, false)?;
         let b = Self::load(file2.as_ref(), schema, false)?;
         Ok(a.areMetricsEqual(&b) && (!histograms || a.areHistogramsEqual(&b)))
+    }
+}
+
+fn argument(message: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        SAMException::illegalArgument(message),
+    )
+}
+
+// Java's BufferedWriter transfers full 8192-character blocks, even when
+// a cell crosses a boundary. Only those blocks and explicitly flushed
+// sections are visible after an exception. Never flush on drop.
+struct MetricWriter<W> {
+    dest: W,
+    buffer: Vec<u8>,
+    units: usize,
+    split_pair: bool,
+}
+
+impl<W: Write> MetricWriter<W> {
+    const CAPACITY: usize = 8192;
+
+    fn new(dest: W) -> Self {
+        Self {
+            dest,
+            buffer: Vec::with_capacity(Self::CAPACITY),
+            split_pair: false,
+            units: 0,
+        }
+    }
+
+    fn drain(&mut self) -> io::Result<()> {
+        self.split_pair = false;
+        self.dest.write_all(&self.buffer)?;
+        self.buffer.clear();
+        self.units = 0;
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for MetricWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_ascii() {
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let n = rest.len().min(Self::CAPACITY - self.units);
+                self.buffer.extend_from_slice(&rest[..n]);
+                self.units += n;
+                if self.units == Self::CAPACITY {
+                    self.drain()?;
+                }
+                rest = &rest[n..];
+            }
+            return Ok(bytes.len());
+        }
+        // All fragments come from strings and the ASCII column separators.
+        let text = std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?;
+        for ch in text.chars() {
+            if self.units + ch.len_utf16() > Self::CAPACITY {
+                // Defer a supplementary character split across two UTF-16 buffers.
+                self.drain()?;
+                self.split_pair = true;
+                self.units = 1;
+            } else {
+                self.units += ch.len_utf16();
+            }
+            self.buffer
+                .extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            if self.units == Self::CAPACITY {
+                self.drain()?;
+            }
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.drain()?;
+        self.dest.flush()
     }
 }
 
