@@ -30,7 +30,7 @@ use super::{
     util::{JavaComparable, Locatable, StringUtil, TupleElement},
     SAMException,
 };
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 const LEGAL_RNAME_PATTERN: &str = "[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*";
 
@@ -66,7 +66,7 @@ fn hexadecimal(text: &str) -> Result<(bool, Vec<u8>), String> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SAMSequenceRecord {
-    name: Option<String>,
+    name: Option<Arc<str>>,
     length: i32,
     index: i32,
     attributes: Attributes,
@@ -96,7 +96,7 @@ impl SAMSequenceRecord {
             Self::validateSequenceName(s)?;
         }
         Ok(Self {
-            name: name.map(str::to_owned),
+            name: name.map(Arc::from),
             length,
             index: Self::UNAVAILABLE_SEQUENCE_INDEX,
             attributes: Attributes::default(),
@@ -107,6 +107,9 @@ impl SAMSequenceRecord {
     }
     pub fn getSequenceName(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+    pub(super) fn sharedSequenceName(&self) -> Option<&Arc<str>> {
+        self.name.as_ref()
     }
     pub fn getSequenceLength(&self) -> i32 {
         self.length
@@ -234,7 +237,7 @@ impl SAMSequenceRecord {
                 .is_some_and(|s| other.getAlternativeSequenceNames().contains(&s)))
     }
     pub fn hashCode(&self) -> i32 {
-        self.name.javaHashCode()
+        self.name.as_deref().map_or(0, TupleElement::javaHashCode)
     }
     pub fn truncateSequenceName(name: &str) -> &str {
         name.split([' ', '\t', '\n', '\x0b', '\x0c', '\r'])

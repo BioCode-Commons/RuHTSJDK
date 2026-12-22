@@ -106,6 +106,8 @@ A shallow copy of a SAM record shares array values. Each record has its own tag 
 
 For unordered BAM tag blocks of at most 256 bytes, the decoder inserts tags into the existing list. Larger unordered blocks use binary search. Both paths preserve the Java reader's behavior after replacing a duplicate tail tag, including errors in subsequent fields.
 
+Records share immutable reference and mate names with their sequence dictionary. A record keeps the resolved name if the header is removed. Strict header assignment retains aliases, while ordinary assignment resolves known aliases to canonical names.
+
 ## Source layout and compatibility
 
 Each port keeps the upstream package directory, class name and method spelling where Rust permits it. For example, `src/main/java/htsjdk/samtools/util/CoordMath.java` maps to `src/main/rust/htsjdk/samtools/util/CoordMath.rs`. Overloaded methods identify their Java signatures in source comments. Source correspondence alone does not establish functional equivalence.

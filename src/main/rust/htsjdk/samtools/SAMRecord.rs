@@ -756,18 +756,24 @@ fn decode_phred(text: &str) -> RecordResult<Vec<u8>> {
 /// equality and hashing, including after a lazy lookup of an unknown name.
 #[derive(Debug, Clone)]
 struct Reference {
-    name: String,
+    name: Arc<str>,
     index: OnceLock<i32>,
 }
 impl Default for Reference {
     fn default() -> Self {
         Self {
-            name: SAMRecord::NO_ALIGNMENT_REFERENCE_NAME.to_owned(),
+            name: Arc::clone(Self::unmapped()),
             index: OnceLock::new(),
         }
     }
 }
 impl Reference {
+    // Retain the resolved name when a record is detached from a header.
+    // An index alone cannot represent aliases or unresolved names.
+    fn unmapped() -> &'static Arc<str> {
+        static STAR: OnceLock<Arc<str>> = OnceLock::new();
+        STAR.get_or_init(|| Arc::from(SAMRecord::NO_ALIGNMENT_REFERENCE_NAME))
+    }
     fn set_index(&mut self, index: Option<i32>) {
         self.index = index.map(OnceLock::from).unwrap_or_default();
     }
@@ -785,12 +791,15 @@ impl Reference {
             None
         };
         let canonical = match ix {
-            Some(i) => SAMRecord::resolveNameFromIndex(i, h)?,
-            None => name,
+            Some(i) => Arc::clone(SAMRecord::sharedReferenceName(i, h)?),
+            None if name == self.name.as_ref() => {
+                self.set_index(ix);
+                return Ok(());
+            }
+            None => Arc::from(name),
         };
         self.set_index(ix);
-        self.name.clear();
-        self.name.push_str(canonical);
+        self.name = canonical;
         Ok(())
     }
 }
@@ -1155,7 +1164,7 @@ impl SAMRecord {
     ) -> RecordResult<Self> {
         let resolve = |index| -> RecordResult<Reference> {
             Ok(Reference {
-                name: Self::resolveNameFromIndex(index, header.as_deref())?.to_owned(),
+                name: Arc::clone(Self::sharedReferenceName(index, header.as_deref())?),
                 index: OnceLock::from(index),
             })
         };
@@ -1921,13 +1930,16 @@ impl SAMRecord {
         }
     }
     pub fn resolveNameFromIndex(index: i32, header: Option<&SAMFileHeader>) -> RecordResult<&str> {
+        Self::sharedReferenceName(index, header).map(AsRef::as_ref)
+    }
+    fn sharedReferenceName(index: i32, header: Option<&SAMFileHeader>) -> RecordResult<&Arc<str>> {
         if index == Self::NO_ALIGNMENT_REFERENCE_INDEX {
-            return Ok(Self::NO_ALIGNMENT_REFERENCE_NAME);
+            return Ok(Reference::unmapped());
         }
         header
             .ok_or_else(Self::missingHeader)?
             .getSequenceByIndex(index)
-            .and_then(|s| s.getSequenceName())
+            .and_then(|s| s.sharedSequenceName())
             .ok_or_else(|| {
                 RecordError::IllegalArgument(format!(
                     "Reference name for '{index}' not found in sequence dictionary."
@@ -1995,14 +2007,14 @@ impl SAMRecord {
         self.mate.index(self.getHeader())
     }
     pub fn setReferenceIndex(&mut self, index: i32) -> RecordResult<()> {
-        let name = Self::resolveNameFromIndex(index, self.header.as_deref())?;
-        self.reference.name = name.into();
+        let name = Self::sharedReferenceName(index, self.header.as_deref())?;
+        self.reference.name = Arc::clone(name);
         self.reference.set_index(Some(index));
         Ok(())
     }
     pub fn setMateReferenceIndex(&mut self, index: i32) -> RecordResult<()> {
-        let name = Self::resolveNameFromIndex(index, self.header.as_deref())?;
-        self.mate.name = name.into();
+        let name = Self::sharedReferenceName(index, self.header.as_deref())?;
+        self.mate.name = Arc::clone(name);
         self.mate.set_index(Some(index));
         Ok(())
     }
@@ -2297,7 +2309,7 @@ impl SAMRecord {
 
 impl SAMRecord {
     pub fn getSAMString(&self) -> RecordResult<String> {
-        let mate = if self.reference.name == self.mate.name && self.reference.name != "*" {
+        let mate = if self.reference.name == self.mate.name && self.reference.name.as_ref() != "*" {
             "="
         } else {
             self.getMateReferenceName()
@@ -2529,7 +2541,7 @@ impl Reference {
         self.index
             .get()
             .is_some_and(|&i| i != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX)
-            || self.name != SAMRecord::NO_ALIGNMENT_REFERENCE_NAME
+            || self.name.as_ref() != SAMRecord::NO_ALIGNMENT_REFERENCE_NAME
     }
 }
 
@@ -2638,7 +2650,7 @@ impl SAMRecord {
         };
         let seq = match reference.index.get() {
             Some(&index) => header.getSequenceByIndex(index),
-            None => header.getSequence(reference.name.as_str()),
+            None => header.getSequence(reference.name.as_ref()),
         };
         match seq {
             None => report!(
