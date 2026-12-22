@@ -38,9 +38,9 @@ use super::{
         HistogramKey, QualityEncodingDetector, SamQualityRecord, SequenceUtil, SequenceUtilError,
     },
     BamIndexValidator, CoordinateSortedPairInfoMap, GenomicIndexUtil, IndexValidationStringency,
-    PairInfoCodec, PairInfoMapError, PlatformValue, SAMAttributeError, SAMException, SAMFileHeader,
-    SAMRecord, SAMRecordError, SAMSequenceDictionary, SAMTag, SAMTagValue, SAMUtils, SAMUtilsError,
-    SAMValidationError as Diagnostic, SAMValidationErrorSeverity as Severity,
+    PairInfoCodec, PairInfoMapError, PairInfoOrder, PlatformValue, SAMAttributeError, SAMException,
+    SAMFileHeader, SAMRecord, SAMRecordError, SAMSequenceDictionary, SAMTag, SAMTagValue, SAMUtils,
+    SAMUtilsError, SAMValidationError as Diagnostic, SAMValidationErrorSeverity as Severity,
     SAMValidationErrorType as Kind, SamInputResource, SamReader, SamReaderError, SortOrder,
     ValidationStringency,
 };
@@ -168,7 +168,31 @@ impl std::ops::Deref for ValidationMetrics {
     }
 }
 
-pub struct SamFileValidator<W> {
+/// Optional host services for a validation pass. Each mate map gets a fresh
+/// order. Text overrides apply only to diagnostics that are actually emitted.
+pub trait SamValidationHooks {
+    type Order: PairInfoOrder<String>;
+    fn pairOrder(&mut self) -> Self::Order;
+    fn startRecords(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn progress(&mut self, _record: &SAMRecord) -> io::Result<()> {
+        Ok(())
+    }
+    fn versionList(&mut self) -> io::Result<String> {
+        Ok(SAMFileHeader::ACCEPTABLE_VERSIONS.join(", "))
+    }
+    fn attributeText(&mut self, _value: &SAMTagValue) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+}
+impl SamValidationHooks for () {
+    type Order = ();
+    fn pairOrder(&mut self) {}
+}
+
+pub struct SamFileValidator<W, H = ()> {
+    hooks: H,
     out: W,
     max_temp_files: i32,
     histogram: Option<Histogram<Kind>>,
@@ -185,9 +209,15 @@ pub struct SamFileValidator<W> {
     quality_count: i32,
 }
 impl<W: Write> SamFileValidator<W> {
-    pub const MAX_QUALITY_NOT_STORED_ERRORS: i32 = 100;
     pub fn new(out: W, maxTempFiles: i32) -> Self {
+        Self::newWithHooks(out, maxTempFiles, ())
+    }
+}
+impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
+    pub const MAX_QUALITY_NOT_STORED_ERRORS: i32 = 100;
+    pub fn newWithHooks(out: W, maxTempFiles: i32, hooks: H) -> Self {
         Self {
+            hooks,
             out,
             max_temp_files: maxTempFiles,
             histogram: Some(Histogram::new()),
@@ -366,12 +396,13 @@ impl<W: Write> SamFileValidator<W> {
             .ok_or_else(|| Failure::sam("Missing SAM file header"))?;
         let order = header.getSortOrder();
         let mut pairs = if order == SortOrder::coordinate {
-            Pairs::Disk(Box::new(CoordinateSortedPairInfoMap::new(
+            Pairs::Disk(Box::new(CoordinateSortedPairInfoMap::newWithOrder(
                 self.max_temp_files,
                 Codec,
+                self.hooks.pairOrder(),
             )?))
         } else {
-            Pairs::Memory(BucketMap::new())
+            Pairs::Memory(BucketMap::new(), self.hooks.pairOrder())
         };
         let mut walker = reference.map(ReferenceSequenceFileWalker::new);
         let groups = self.validate_header(
@@ -380,6 +411,7 @@ impl<W: Write> SamFileValidator<W> {
         )?;
         {
             let mut iter = reader.iterator()?;
+            self.hooks.startRecords()?;
             let mut progress = 0;
             let result = self.records(
                 &mut iter,
@@ -438,7 +470,13 @@ impl<W: Write> SamFileValidator<W> {
         match header.getVersion() {
             None => self.report(Kind::MISSING_VERSION_NUMBER, "Header has no version number")?,
             Some(version) if !SAMFileHeader::ACCEPTABLE_VERSIONS.contains(&version) => {
-                self.report(Kind::INVALID_VERSION_NUMBER,&format!("Header version: {version} does not match any of the acceptable versions: {}",SAMFileHeader::ACCEPTABLE_VERSIONS.join(", ")))?;
+                let versions =
+                    if self.verbose && !self.ignored.contains(&Kind::INVALID_VERSION_NUMBER) {
+                        self.hooks.versionList()?
+                    } else {
+                        String::new()
+                    };
+                self.report(Kind::INVALID_VERSION_NUMBER,&format!("Header version: {version} does not match any of the acceptable versions: {versions}"))?;
             }
             _ => {}
         }
@@ -509,7 +547,7 @@ impl<W: Write> SamFileValidator<W> {
         &mut self,
         iter: &mut super::SamReadIterator<'_>,
         progress: &mut i64,
-        pairs: &mut Pairs,
+        pairs: &mut Pairs<H::Order>,
         mut walker: Option<&mut ReferenceSequenceFileWalker<'_>>,
         order: SortOrder,
         groups: &HashSet<String>,
@@ -596,6 +634,7 @@ impl<W: Write> SamFileValidator<W> {
                 self.add(Diagnostic::withRecordNumber(Kind::QUALITY_NOT_STORED,Some("QUAL field is set to * (unspecified quality scores), this is allowed by the SAM specification but many tools expect reads to include qualities "),record.getReadName(),number))?;
             }
             *progress = number;
+            self.hooks.progress(&record)?;
             if comparator.is_some() {
                 previous = Some(record);
             }
@@ -730,29 +769,49 @@ impl<W: Write> SamFileValidator<W> {
             }
         }
         if tags.contains("CG") {
-            let value = match record.getAttribute(SAMTag::CG)? {
-                None => "null".to_owned(),
-                // Native arrays have no JVM identity hash. Use their content hash
-                // for the otherwise opaque suffix of the diagnostic.
-                Some(v) if v.className().starts_with('[') => {
-                    format!("{}@{:x}", v.className(), v.hashCode() as u32)
-                }
-                Some(v) => super::TextTagCodec::new()
-                    .encode("CG", v)
-                    .map_err(Failure::sam)?
-                    .chars()
-                    .skip(5)
-                    .collect(),
-            };
+            let value = self.cg_text(record)?;
             self.add(Diagnostic::withRecordNumber(Kind::CG_TAG_FOUND_IN_ATTRIBUTES,Some(&format!("The CG Tag should only be used in BAM format to hold a large cigar. It was found containing the value: {value}")),name,number))?;
         }
         Ok(())
     }
-    fn mates(&mut self, record: &SAMRecord, number: i64, pairs: &mut Pairs) -> Result<()> {
+    fn cg_text(&mut self, record: &SAMRecord) -> Result<String> {
+        if !self.verbose || self.ignored.contains(&Kind::CG_TAG_FOUND_IN_ATTRIBUTES) {
+            return Ok(String::new());
+        }
+        let cg = record.getAttribute(SAMTag::CG)?;
+        if let Some(value) = cg {
+            if let Some(text) = self.hooks.attributeText(value)? {
+                return Ok(text);
+            }
+        }
+        Ok(match cg {
+            None => "null".to_owned(),
+            // Native arrays have no JVM identity hash. Use their content hash
+            // for the otherwise opaque suffix of the diagnostic.
+            Some(v) if v.className().starts_with('[') => {
+                format!("{}@{:x}", v.className(), v.hashCode() as u32)
+            }
+            Some(v) => super::TextTagCodec::new()
+                .encode("CG", v)
+                .map_err(Failure::sam)?
+                .chars()
+                .skip(5)
+                .collect(),
+        })
+    }
+    fn mates(
+        &mut self,
+        record: &SAMRecord,
+        number: i64,
+        pairs: &mut Pairs<H::Order>,
+    ) -> Result<()> {
         let name = record.getReadName().unwrap_or_default().to_owned();
         let index = record.getReferenceIndex()?;
         let prior = match pairs {
-            Pairs::Memory(map) => map.remove(&name),
+            Pairs::Memory(map, order) => {
+                order.update(&name, false)?;
+                map.remove(&name)
+            }
             Pairs::Disk(map) => map.remove(index, &name)?,
         };
         let current = PairEndInfo::new(record, number)?;
@@ -760,32 +819,39 @@ impl<W: Write> SamFileValidator<W> {
             self.validate_pair(&name, &first, &current)?;
         } else {
             match pairs {
-                Pairs::Memory(map) => map.insert(name, current),
+                Pairs::Memory(map, order) => {
+                    order.update(&name, true)?;
+                    map.insert(name, current)
+                }
                 Pairs::Disk(map) => map.put(current.mate.index, name, current)?,
             }
         }
         Ok(())
     }
-    fn unmatched(&mut self, pairs: Pairs) -> Result<()> {
-        let unmatched = match pairs {
-            Pairs::Memory(map) => map,
+    fn unmatched(&mut self, pairs: Pairs<H::Order>) -> Result<()> {
+        let (unmatched, mut order) = match pairs {
+            Pairs::Memory(map, order) => (map, order),
             Pairs::Disk(mut disk) => {
                 // A bad mate reference can place two ends into different partitions.
                 let mut pending = BucketMap::new();
+                let mut order = self.hooks.pairOrder();
                 let mut iter = disk.iterator()?;
                 for item in &mut iter {
                     let (name, end) = item?;
+                    order.update(&name, false)?;
                     if let Some(prior) = pending.remove(&name) {
                         self.validate_pair(&name, &prior, &end)?;
                     } else {
+                        order.update(&name, true)?;
                         pending.insert(name, end);
                     }
                 }
                 iter.close();
-                pending
+                (pending, order)
             }
         };
-        for (name, _) in unmatched.entries() {
+        let keys = order.keys(false)?;
+        for (name, _) in unmatched.ordered(keys.as_deref())? {
             self.add(Diagnostic::new(
                 Kind::MATE_NOT_FOUND,
                 Some("Mate not found for paired read"),
@@ -874,9 +940,9 @@ impl SamQualityRecord for Quality<'_> {
     }
 }
 
-enum Pairs {
-    Memory(BucketMap<String, PairEndInfo>),
-    Disk(Box<CoordinateSortedPairInfoMap<String, PairEndInfo, Codec>>),
+enum Pairs<O> {
+    Memory(BucketMap<String, PairEndInfo>, O),
+    Disk(Box<CoordinateSortedPairInfoMap<String, PairEndInfo, Codec, O>>),
 }
 #[derive(Clone)]
 struct PairEndInfo {

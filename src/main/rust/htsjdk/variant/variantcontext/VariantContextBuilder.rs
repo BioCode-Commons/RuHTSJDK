@@ -282,8 +282,10 @@ impl VariantContextBuilder {
             (hash ^ (hash >> 16)) as usize & (capacity - 1)
         });
     }
-    pub(super) fn info_order(&self) -> Vec<String> {
-        let mut keys = self.info_keys.clone();
+    fn info_order(&self) -> Vec<String> {
+        self.ordered_info_keys(self.info_keys.clone())
+    }
+    fn ordered_info_keys(&self, mut keys: Vec<String>) -> Vec<String> {
         if !keys.is_empty() {
             Self::order_buckets(&mut keys, self.info_capacity);
         }
@@ -547,7 +549,21 @@ impl VariantContextBuilder {
             self.attributes_modifiable = false;
             self.filters_modifiable = false;
         }
-        VariantContext::build(self)
+        VariantContext::build(self, self.attributes.clone(), self.info_order())
+    }
+
+    /// Consume a single-use builder without copying INFO values or key strings.
+    /// A mutable genotype collection shared with another builder stays mutable
+    /// there. Already immutable collections, including lazy ones, stay shared.
+    pub fn makeOwned(mut self) -> Result<VariantContext, Error> {
+        if let Some(g) = self.genotypes.as_mut() {
+            if g.isMutable() && Arc::get_mut(g).is_none() {
+                *g = Arc::new(GenotypesContext::copy(g)?);
+            }
+        }
+        let attributes = self.attributes.take();
+        let keys = std::mem::take(&mut self.info_keys);
+        VariantContext::build(&self, attributes, self.ordered_info_keys(keys))
     }
 }
 

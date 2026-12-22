@@ -152,7 +152,54 @@ use super::util::nio::DeleteOnExitPathHook;
 // index may have a real resident partition.
 const INVALID_SEQUENCE_INDEX: i32 = -2;
 
-pub struct CoordinateSortedPairInfoMap<K, V, C> {
+/// Optional external iteration order. Each instance follows one map's life.
+/// Observe puts (true) and removes (false), including misses and replacements.
+/// Return None for native traversal, or a permutation of the current keys.
+/// On a spill, keys(true) also clears the external resident map for reuse.
+/// The reference traversal includes the active index, even when empty.
+pub trait PairInfoOrder<K> {
+    fn update(&mut self, _key: &K, _put: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn keys(&mut self, _clear: bool) -> io::Result<Option<Vec<K>>> {
+        Ok(None)
+    }
+    fn updateReference(&mut self, _index: i32, _put: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn references(&mut self, _active: Option<i32>) -> io::Result<Option<Vec<i32>>> {
+        Ok(None)
+    }
+}
+impl<K> PairInfoOrder<K> for () {}
+
+fn check_order<K: Eq + Hash>(
+    keys: &[K],
+    len: usize,
+    contains: impl Fn(&K) -> bool,
+) -> io::Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(len);
+    if keys.len() != len || !keys.iter().all(|key| contains(key) && seen.insert(key)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid pair map iteration order",
+        ));
+    }
+    Ok(())
+}
+
+impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
+    pub(super) fn ordered<'a>(&'a self, keys: Option<&'a [K]>) -> io::Result<Vec<(&'a K, &'a V)>> {
+        let Some(keys) = keys else {
+            return Ok(self.entries());
+        };
+        check_order(keys, self.items.len(), |k| self.items.contains_key(k))?;
+        Ok(keys.iter().map(|key| (key, &self.items[key].1)).collect())
+    }
+}
+
+pub struct CoordinateSortedPairInfoMap<K, V, C, O = ()> {
+    order: O,
     registered: std::collections::HashSet<i32>,
     dir: PathBuf,
     streams: FileAppendStreamLRUCache,
@@ -191,9 +238,21 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
     CoordinateSortedPairInfoMap<K, V, C>
 {
     pub fn new(maxOpenFiles: i32, codec: C) -> Result<Self, PairInfoMapError> {
+        Self::newWithOrder(maxOpenFiles, codec, ())
+    }
+}
+impl<
+        K: Eq + Hash + TupleElement + fmt::Display,
+        V,
+        C: PairInfoCodec<K, V>,
+        O: PairInfoOrder<K>,
+    > CoordinateSortedPairInfoMap<K, V, C, O>
+{
+    pub fn newWithOrder(maxOpenFiles: i32, codec: C, order: O) -> Result<Self, PairInfoMapError> {
         let streams = FileAppendStreamLRUCache::new(maxOpenFiles)
             .map_err(PairInfoMapError::IllegalArgument)?;
         Ok(Self {
+            order,
             registered: Default::default(),
             dir: directory().map_err(|error| {
                 io::Error::new(
@@ -235,9 +294,11 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
                 if self.registered.insert(previous) {
                     let _ = DeleteOnExitPathHook::add(&path);
                 }
-                for (name, value) in self.resident.entries() {
+                let keys = self.order.keys(true)?;
+                for (name, value) in self.resident.ordered(keys.as_deref())? {
                     self.codec.encode(output, name, value)?;
                 }
+                self.order.updateReference(previous, true)?;
                 self.counts
                     .insert(previous, self.resident.items.len() as i32);
                 self.resident.items.clear();
@@ -248,6 +309,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         if let Some(mut writer) = self.streams.remove(&path) {
             writer.flush()?;
         }
+        self.order.updateReference(index, false)?;
         let count = self.counts.remove(&index);
         if path.try_exists()? {
             let count = count.ok_or_else(|| {
@@ -264,6 +326,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
                         "Value was put into PairInfoMap more than once.  {index}: {key}"
                     )));
                 }
+                self.order.update(&key, true)?;
                 self.resident.insert(key, value);
             }
             drop(input);
@@ -288,6 +351,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
                     "Putting value into PairInfoMap that already existed. {index}: {key}"
                 )));
             }
+            self.order.update(&key, true)?;
             self.resident.insert(key, record);
         } else {
             let path = self.file(index);
@@ -301,6 +365,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             }
             self.codec.encode(writer, &key, &record)?;
             let count = self.counts.items.get(&index).map_or(0, |(_, count)| *count);
+            self.order.updateReference(index, true)?;
             self.counts.insert(index, count.wrapping_add(1));
         }
         Ok(())
@@ -313,6 +378,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
             .into());
         }
         self.load(index)?;
+        self.order.update(key, false)?;
         Ok(self.resident.remove(key))
     }
     pub fn size(&self) -> i32 {
@@ -324,13 +390,7 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
     pub fn sizeInRam(&self) -> i32 {
         self.resident.items.len() as i32
     }
-    /// An exclusive borrow enforces the upstream prohibition on simultaneous
-    /// iteration, insertion or removal. Drop also closes the iterator.
-    pub fn iterator(&mut self) -> Result<PairInfoIterator<'_, K, V, C>, PairInfoMapError>
-    where
-        K: Clone,
-        V: Clone,
-    {
+    fn default_indices(&self) -> Vec<i32> {
         let mut indices: Vec<i32> = self
             .counts
             .entries()
@@ -340,6 +400,25 @@ impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
         let capacity = (indices.len() * 4 / 3 + 1).max(16).next_power_of_two();
         indices.extend(self.active.filter(|&index| index != INVALID_SEQUENCE_INDEX));
         indices.sort_by_key(|index| bucket(index, capacity));
+        indices
+    }
+    /// An exclusive borrow enforces the upstream prohibition on simultaneous
+    /// iteration, insertion or removal. Drop also closes the iterator.
+    pub fn iterator(&mut self) -> Result<PairInfoIterator<'_, K, V, C, O>, PairInfoMapError>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let indices = if let Some(keys) = self.order.references(self.active)? {
+            check_order(
+                &keys,
+                self.counts.items.len() + usize::from(self.active.is_some()),
+                |key| self.active == Some(*key) || self.counts.items.contains_key(key),
+            )?;
+            keys
+        } else {
+            self.default_indices()
+        };
         let mut iter = PairInfoIterator {
             map: self,
             indices: indices.into_iter(),
@@ -369,7 +448,7 @@ impl Write for MissingOutput {
         ))
     }
 }
-impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
+impl<K, V, C, O> Drop for CoordinateSortedPairInfoMap<K, V, C, O> {
     fn drop(&mut self) {
         // A codec can fail before the new part gets its first count.
         self.streams.discard_all();
@@ -384,23 +463,28 @@ impl<K, V, C> Drop for CoordinateSortedPairInfoMap<K, V, C> {
     }
 }
 
-pub struct PairInfoIterator<'a, K, V, C> {
-    map: &'a mut CoordinateSortedPairInfoMap<K, V, C>,
+pub struct PairInfoIterator<'a, K, V, C, O = ()> {
+    map: &'a mut CoordinateSortedPairInfoMap<K, V, C, O>,
     indices: std::vec::IntoIter<i32>,
     keys: std::vec::IntoIter<K>,
     closed: bool,
 }
-impl<K: Eq + Hash + Clone + TupleElement + fmt::Display, V: Clone, C: PairInfoCodec<K, V>>
-    PairInfoIterator<'_, K, V, C>
+impl<
+        K: Eq + Hash + Clone + TupleElement + fmt::Display,
+        V: Clone,
+        C: PairInfoCodec<K, V>,
+        O: PairInfoOrder<K>,
+    > PairInfoIterator<'_, K, V, C, O>
 {
     fn advance(&mut self) -> Result<(), PairInfoMapError> {
         for index in self.indices.by_ref() {
             self.map.load(index)?;
             if !self.map.resident.items.is_empty() {
+                let keys = self.map.order.keys(false)?;
                 self.keys = self
                     .map
                     .resident
-                    .entries()
+                    .ordered(keys.as_deref())?
                     .into_iter()
                     .map(|(key, _)| key.clone())
                     .collect::<Vec<_>>()
@@ -434,8 +518,12 @@ impl<K: Eq + Hash + Clone + TupleElement + fmt::Display, V: Clone, C: PairInfoCo
         Err(PairInfoMapError::UnsupportedOperation)
     }
 }
-impl<K: Eq + Hash + Clone + TupleElement + fmt::Display, V: Clone, C: PairInfoCodec<K, V>> Iterator
-    for PairInfoIterator<'_, K, V, C>
+impl<
+        K: Eq + Hash + Clone + TupleElement + fmt::Display,
+        V: Clone,
+        C: PairInfoCodec<K, V>,
+        O: PairInfoOrder<K>,
+    > Iterator for PairInfoIterator<'_, K, V, C, O>
 {
     type Item = Result<(K, V), PairInfoMapError>;
     fn next(&mut self) -> Option<Self::Item> {

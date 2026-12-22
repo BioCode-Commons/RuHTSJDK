@@ -26,8 +26,8 @@
 //! Input and output may start at arbitrary offsets in larger buffers.
 #![allow(non_snake_case)]
 use super::super::SAMFormatException;
-use super::zip::LibdeflateInflater;
-use super::{zip::InflaterFactory, BlockCompressedStreamConstants as C};
+use super::zip::{InflaterFactory, LibdeflateInflater, RejectedBlock};
+use super::{BlockCompressedStreamConstants as C, RuntimeIOException};
 use flate2::FlushDecompress;
 use std::{
     io::{self, ErrorKind},
@@ -39,11 +39,30 @@ pub struct BlockGunzipper {
     inflater: LibdeflateInflater,
     scratch: Vec<u8>,
     check_crcs: bool,
+    rejected: Option<RejectedBlock>,
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(
         ErrorKind::InvalidData,
         SAMFormatException::withMessage(message),
+    )
+}
+#[derive(Debug)]
+struct DataFormatException(String);
+impl std::fmt::Display for DataFormatException {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for DataFormatException {}
+
+fn data_error(message: String) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
+        RuntimeIOException::withMessageAndCause(
+            format!("java.util.zip.DataFormatException: {message}"),
+            DataFormatException(message),
+        ),
     )
 }
 fn bounds() -> io::Error {
@@ -63,6 +82,7 @@ impl BlockGunzipper {
             inflater: factory.makeInflater(true),
             scratch: Vec::new(),
             check_crcs: false,
+            rejected: factory.rejectedBlock(),
         }
     }
     pub fn setDefaultInflaterFactory(
@@ -129,7 +149,10 @@ impl BlockGunzipper {
         // the bytes the decoder reports and preserve the tail of a supplied
         // buffer even for an overstated member length.
         self.scratch.resize(expected, 0);
-        let written = self.inflate_member(compressed, expected)?;
+        let written = self.inflate_member(compressed, block)?;
+        if self.rejected.is_some() && written != expected {
+            return Err(invalid("Did not inflate expected amount"));
+        }
         output[..written].copy_from_slice(&self.scratch[..written]);
         if self.check_crcs && crc32fast::hash(output) != crc {
             return Err(invalid("CRC mismatch"));
@@ -137,7 +160,16 @@ impl BlockGunzipper {
         Ok(expected)
     }
 
-    fn inflate_member(&mut self, compressed: &[u8], expected: usize) -> io::Result<usize> {
+    fn inflate_member(&mut self, compressed: &[u8], block: &[u8]) -> io::Result<usize> {
+        let expected = self.scratch.len();
+        if let Some(rejected) = self.rejected {
+            if compressed.is_empty() {
+                return Err(data_error(rejected(block)));
+            }
+            if expected == 0 {
+                return Ok(0);
+            }
+        }
         // Caller-supplied inflaters and rejected members use the streaming
         // decoder for compatible diagnostics.
         #[cfg(feature = "libdeflate")]
@@ -147,15 +179,24 @@ impl BlockGunzipper {
         self.inflater.reset(false);
         let status = self
             .inflater
-            .decompress(compressed, &mut self.scratch, FlushDecompress::None)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+            .decompress(compressed, &mut self.scratch, FlushDecompress::None);
+        let written = self.inflater.total_out() as usize;
+        if let Some(rejected) = self.rejected {
+            // The reporting inflater stops at the requested length or the
+            // end of the member. Only a decode failure invokes the callback.
+            if written == expected || matches!(status, Ok(flate2::Status::StreamEnd)) {
+                return Ok(written);
+            }
+            return Err(data_error(rejected(block)));
+        }
+        let status = status.map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
         // HTSJDK 5.0.0's default LibdeflateInflater returns the requested
         // length for a completed member. If ISIZE was overstated the prefix
         // is decoded, the rest of the caller's destination remains unchanged
         // and an enabled CRC check covers the entire requested range.
-        if self.inflater.total_out() != expected as u64 && status != flate2::Status::StreamEnd {
+        if written != expected && status != flate2::Status::StreamEnd {
             return Err(invalid("Did not inflate expected amount"));
         }
-        Ok(self.inflater.total_out() as usize)
+        Ok(written)
     }
 }
