@@ -29,7 +29,11 @@ use flate2::Decompress;
 #[derive(Clone, Copy, Debug)]
 pub struct InflaterFactory {
     create: Option<fn(bool) -> Decompress>,
+    rejected: Option<RejectedBlock>,
 }
+/// Receives a complete BGZF member that the decoder could not decode.
+/// The returned text replaces the detail of the DataFormatException.
+pub type RejectedBlock = fn(&[u8]) -> String;
 impl Default for InflaterFactory {
     fn default() -> Self {
         Self::new()
@@ -37,12 +41,26 @@ impl Default for InflaterFactory {
 }
 impl InflaterFactory {
     pub const fn new() -> Self {
-        Self { create: None }
+        Self {
+            create: None,
+            rejected: None,
+        }
     }
     pub const fn withFactory(create: fn(bool) -> Decompress) -> Self {
         Self {
             create: Some(create),
+            rejected: None,
         }
+    }
+    /// Report the actual number of decoded bytes, as the Inflater of the
+    /// Intel GKL does, instead of the requested length: BlockGunzipper then
+    /// rejects an overstated ISIZE, and an understated one yields a prefix.
+    pub const fn reportingActualLength(mut self, rejected: RejectedBlock) -> Self {
+        self.rejected = Some(rejected);
+        self
+    }
+    pub(crate) fn rejectedBlock(&self) -> Option<RejectedBlock> {
+        self.rejected
     }
     pub fn makeInflater(&self, gzipCompatible: bool) -> LibdeflateInflater {
         match self.create {
