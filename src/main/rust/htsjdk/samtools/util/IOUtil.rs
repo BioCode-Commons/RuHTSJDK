@@ -862,19 +862,31 @@ impl IOUtil {
         Ok(None)
     }
     pub fn getDefaultTmpDir() -> PathBuf {
+        // File tests the raw property as a string, before the constructor
+        // normalizes separators. "/tmp/user/" therefore needs another "user".
         let base = env::temp_dir();
         let name = user_name();
-        if base.file_name().is_some_and(|n| n == name.as_os_str()) {
-            base
+        let suffix = Path::new(std::path::MAIN_SEPARATOR_STR).join(&name);
+        if base.as_os_str().is_empty() {
+            return suffix;
+        }
+        if base
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(suffix.as_os_str().as_encoded_bytes())
+        {
+            normalize_tmp_dir(base)
         } else {
-            base.join(name)
+            normalize_tmp_dir(base.join(name))
         }
     }
     pub fn getDefaultTmpDirPath() -> PathBuf {
-        // Path.endsWith("/" + user) is an absolute-path comparison.
-        let base = env::temp_dir();
+        // Path.endsWith("/" + user) compares the whole normalized path
+        // because the suffix is absolute. Literal "." components survive.
+        let base = normalize_tmp_dir(env::temp_dir());
         let name = user_name();
-        if base == Path::new("/").join(&name) {
+        let suffix = Path::new(std::path::MAIN_SEPARATOR_STR).join(&name);
+        if base.as_os_str() == suffix.as_os_str() {
             base
         } else {
             base.join(name)
@@ -1326,10 +1338,44 @@ fn remove_one(path: &Path) -> bool {
         fs::remove_file(path).is_ok()
     }
 }
+#[cfg(unix)]
+fn user_name() -> std::ffi::OsString {
+    use nix::unistd::{Uid, User};
+    use std::{ffi::OsString, sync::OnceLock};
+
+    // OpenJDK initializes user.name from the real uid, not the environment.
+    static NAME: OnceLock<OsString> = OnceLock::new();
+    NAME.get_or_init(|| {
+        User::from_uid(Uid::current())
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| OsString::from("?"), OsString::from)
+    })
+    .clone()
+}
+#[cfg(not(unix))]
 fn user_name() -> std::ffi::OsString {
     env::var_os("USER")
         .or_else(|| env::var_os("USERNAME"))
         .unwrap_or_default()
+}
+// Unix File and Path fold repeated slashes and remove a trailing slash,
+// without resolving "." or ".." or consulting the filesystem.
+fn normalize_tmp_dir(path: PathBuf) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = path.into_os_string().into_vec();
+        bytes.dedup_by(|a, b| *a == b'/' && *b == b'/');
+        if bytes.len() > 1 && bytes.last() == Some(&b'/') {
+            bytes.pop();
+        }
+        std::ffi::OsString::from_vec(bytes).into()
+    }
+    #[cfg(not(unix))]
+    path
 }
 #[cfg(unix)]
 fn access(path: &Path, write: bool) -> bool {
