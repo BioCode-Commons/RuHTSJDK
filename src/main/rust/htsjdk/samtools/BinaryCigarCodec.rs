@@ -39,10 +39,13 @@ pub enum ByteOrder {
 impl BinaryCigarCodec {
     /// Keep the Java int bit pattern even when the top length bit is set.
     pub fn encode(cigar: &Cigar) -> Vec<i32> {
+        Self::words(cigar).collect()
+    }
+
+    pub(super) fn words(cigar: &Cigar) -> impl Iterator<Item = i32> + '_ {
         cigar
             .iterator()
             .map(|e| (e.getLength() << 4) | e.getOperator().enumToBinary())
-            .collect()
     }
 
     /// Java `decode(int[])`.

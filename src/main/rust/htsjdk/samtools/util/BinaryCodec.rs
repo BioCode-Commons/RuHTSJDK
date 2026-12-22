@@ -368,12 +368,19 @@ impl<'a> BinaryCodec<'a> {
         write_length: bool,
         append_null: bool,
     ) -> io::Result<()> {
-        let bytes: Vec<u8> = value.encode_utf16().map(|ch| ch as u8).collect();
+        // ASCII already has exactly one low byte per Java char.
+        let encoded;
+        let bytes = if value.is_ascii() {
+            value.as_bytes()
+        } else {
+            encoded = value.encode_utf16().map(|ch| ch as u8).collect::<Vec<_>>();
+            encoded.as_slice()
+        };
         if write_length {
             let n = java_length(bytes.len())?;
             self.writeInt(n.wrapping_add(i32::from(append_null)))?;
         }
-        self.writeBytes(&bytes)?;
+        self.writeBytes(bytes)?;
         if append_null {
             self.writeByte(0)?;
         }

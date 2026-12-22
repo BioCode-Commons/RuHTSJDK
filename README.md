@@ -98,6 +98,12 @@ assert!(region.overlaps(Some(&window)));
 assert_eq!(region.getIntersectionLength(&window), Ok(1));
 ```
 
+## BAM encoding and record copies
+
+The BAM writer streams CIGAR words directly and packs reads of up to 256 bases in a fixed-size buffer. Longer reads use a separate allocation. Both paths check the entire sequence before writing its packed bytes. ASCII names and string tags use the original bytes. Other strings retain Java's UTF-16 length and low-byte conversion.
+
+A shallow copy of a SAM record shares array values. Each record has its own tag list when a caller inspects the nodes or changes the list. Read-only lookups can share the decoded representation until then. A deep copy also copies the arrays.
+
 ## Source layout and compatibility
 
 Each port keeps the upstream package directory, class name and method spelling where Rust permits it. For example, `src/main/java/htsjdk/samtools/util/CoordMath.java` maps to `src/main/rust/htsjdk/samtools/util/CoordMath.rs`. Overloaded methods identify their Java signatures in source comments. Source correspondence alone does not establish functional equivalence.

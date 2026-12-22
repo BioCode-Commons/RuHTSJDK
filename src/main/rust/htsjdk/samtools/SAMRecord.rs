@@ -173,9 +173,51 @@ impl DeferredTags {
         })
     }
 }
+// A shallow SAMRecord clone has independent tag nodes but shares array
+// values. Delay the linked-list copy while callers only read field values.
+// The protected node getters must also expose distinct, stable identities.
+#[derive(Debug)]
+struct TagList {
+    nodes: Arc<Node>,
+    copy: Option<OnceLock<Box<Node>>>,
+}
+impl Clone for TagList {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            copy: Some(OnceLock::new()),
+        }
+    }
+}
+impl TagList {
+    fn new(head: Node) -> Self {
+        Self {
+            nodes: Arc::new(head),
+            copy: None,
+        }
+    }
+    fn exposed(&self) -> &Node {
+        match &self.copy {
+            Some(view) => view.get_or_init(|| Box::new(self.nodes.copy())),
+            None => &self.nodes,
+        }
+    }
+    fn edits(&mut self) -> &mut Node {
+        if let Some(view) = self.copy.take().and_then(OnceLock::into_inner) {
+            self.nodes = Arc::from(view);
+        }
+        Arc::make_mut(&mut self.nodes)
+    }
+    fn into_head(self) -> Node {
+        match self.copy.and_then(OnceLock::into_inner) {
+            Some(view) => *view,
+            None => Arc::unwrap_or_clone(self.nodes),
+        }
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct SAMRecordAttributes {
-    attributes: Option<Node>,
+    attributes: Option<TagList>,
     deferred: Option<Box<DeferredTags>>,
     // The CIGAR can consume a CG tag supplied either on disk or by a
     // setter. Some(None) means CG was the only tag.
@@ -264,13 +306,13 @@ impl SAMRecordAttributes {
     }
     pub fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
         Self {
-            attributes,
+            attributes: attributes.map(TagList::new),
             deferred: None,
             without_cg: OnceLock::new(),
         }
     }
     pub fn setAttributes(&mut self, attributes: Option<Node>) {
-        self.attributes = attributes;
+        self.attributes = attributes.map(TagList::new);
         self.deferred = None;
         self.without_cg.take();
     }
@@ -283,7 +325,7 @@ impl SAMRecordAttributes {
     }
     fn originalTags(&self) -> Result<Option<&Node>, &Error> {
         match &self.deferred {
-            None => Ok(self.attributes.as_ref()),
+            None => Ok(self.attributes.as_ref().map(|list| list.nodes.as_ref())),
             Some(tags) => match tags.decode() {
                 Ok(nodes) => Ok(nodes.as_ref()),
                 Err(_) if tags.reported.get().is_some() => Ok(None),
@@ -310,6 +352,12 @@ impl SAMRecordAttributes {
     /// decoded before parsing them. After the first failure, later access
     /// observes the previously empty attribute list.
     pub fn tryGetBinaryAttributes(&self) -> Result<Option<&Node>, Error> {
+        if self.deferred.is_none() && self.without_cg.get().is_none() {
+            return Ok(self.attributes.as_ref().map(TagList::exposed));
+        }
+        self.checkedTags()
+    }
+    fn checkedTags(&self) -> Result<Option<&Node>, Error> {
         if let Some(list) = self.without_cg.get() {
             return Ok(list.as_deref());
         }
@@ -333,11 +381,14 @@ impl SAMRecordAttributes {
     /// binary list. A pending error remains observable by the next checked
     /// getter, including getAttribute and getAttributes.
     pub fn getBinaryAttributes(&self) -> Option<&Node> {
+        if self.deferred.is_none() && self.without_cg.get().is_none() {
+            return self.attributes.as_ref().map(TagList::exposed);
+        }
         self.decoded().ok().flatten()
     }
     fn materialize(&mut self) -> Result<(), Error> {
         if let Some(list) = self.without_cg.take() {
-            self.attributes = list.map(|n| *n);
+            self.attributes = list.map(|n| TagList::new(*n));
             self.deferred = None;
             return Ok(());
         }
@@ -347,7 +398,7 @@ impl SAMRecordAttributes {
                 // The only unsuccessful decode reaching this branch was
                 // already reported by a previous checked getter.
                 self.attributes = match tags.decoded.into_inner() {
-                    Some(Ok(nodes)) => nodes,
+                    Some(Ok(nodes)) => nodes.map(TagList::new),
                     Some(Err(_)) => None,
                     None => unreachable!("checked getter initialized the tag cache"),
                 };
@@ -357,7 +408,7 @@ impl SAMRecordAttributes {
     }
     pub fn tryIntoBinaryAttributes(mut self) -> Result<Option<Node>, Error> {
         self.materialize()?;
-        Ok(self.attributes)
+        Ok(self.attributes.map(TagList::into_head))
     }
     /// Legacy option-only form. Use tryIntoBinaryAttributes when the source
     /// may contain malformed binary data.
@@ -389,7 +440,7 @@ impl SAMRecordAttributes {
     }
     fn find(&self, key: impl SAMAttributeKey) -> Result<Option<&Node>, Error> {
         let tag = key.binaryTag()?;
-        Ok(self.tryGetBinaryAttributes()?.and_then(|n| n.find(tag)))
+        Ok(self.checkedTags()?.and_then(|n| n.find(tag)))
     }
     pub fn hasAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
         Ok(self.find(key)?.is_some())
@@ -434,7 +485,11 @@ impl SAMRecordAttributes {
         let tag = key.binaryTag()?;
         self.materialize()?;
         let Some(value) = value else {
-            self.attributes = self.attributes.take().and_then(|head| head.remove(tag));
+            self.attributes = self
+                .attributes
+                .take()
+                .and_then(|head| head.into_head().remove(tag))
+                .map(TagList::new);
             return Ok(());
         };
         let node = if unsigned {
@@ -445,9 +500,10 @@ impl SAMRecordAttributes {
             Node::new(tag, value).map_err(Error::IllegalArgument)?
         };
         match &mut self.attributes {
-            None => self.attributes = Some(node),
+            None => self.attributes = Some(TagList::new(node)),
             Some(head) => {
-                head.insert(node)
+                head.edits()
+                    .insert(node)
                     .map_err(|e| Error::Runtime(e.to_owned()))?;
             }
         }
@@ -1229,7 +1285,7 @@ impl SAMRecord {
                     .get()?
                     .as_deref()
             })
-            .map(|s| s.encode_utf16().count() as i32)
+            .map(|s| if s.is_ascii() { s.len() } else { s.encode_utf16().count() } as i32)
             .ok_or_else(|| {
                 RecordError::NullPointer(
                     "Cannot invoke \"String.length()\" because \"this.mReadName\" is null".into(),

@@ -432,7 +432,7 @@ impl<'stream> BAMRecordCodec<'stream> {
             return Err(BAMRecordError::Runtime(format!("Mismatch between read length and quals length writing read {name}; read length: {read_len}; quals length: {}",qualities.len())));
         }
         binary.writeString(name, false, true)?;
-        for word in BinaryCigarCodec::encode(cigar) {
+        for word in BinaryCigarCodec::words(cigar) {
             binary.writeInt(word)?;
         }
         let bases = alignment.tryGetReadBases()?.ok_or_else(|| {
@@ -440,10 +440,27 @@ impl<'stream> BAMRecordCodec<'stream> {
                 "Cannot read the array length because \"readBases\" is null".into(),
             )
         })?;
-        let packed = pack_bases(bases, name)?;
-        binary.writeBytes(&packed)?;
+        // Preserve a single write after checking every base, including
+        // the final odd nibble. Only longer records need heap scratch.
+        const INLINE_BASES: usize = 256;
+        let mut inline = [0u8; INLINE_BASES / 2];
+        let mut large;
+        let size = bases.len().div_ceil(2);
+        let packed = if size <= inline.len() {
+            &mut inline[..size]
+        } else {
+            large = vec![0u8; size];
+            large.as_mut_slice()
+        };
+        pack_bases(bases, name, packed)?;
+        binary.writeBytes(packed)?;
         if qualities.is_empty() {
-            binary.writeBytes(&vec![0xff; read_len as usize])?;
+            const MISSING: [u8; INLINE_BASES] = [0xff; INLINE_BASES];
+            if let Some(bytes) = MISSING.get(..read_len as usize) {
+                binary.writeBytes(bytes)?;
+            } else {
+                binary.writeBytes(&vec![0xff; read_len as usize])?;
+            }
         } else {
             binary.writeBytes(qualities)?;
         }
@@ -470,9 +487,9 @@ const CODE: [u8; 256] = {
     code
 };
 
-fn pack_bases(bases: &[u8], name: &str) -> Result<Vec<u8>> {
-    let mut packed = Vec::with_capacity(bases.len().div_ceil(2));
-    for pair in bases.chunks(2) {
+fn pack_bases(bases: &[u8], name: &str, packed: &mut [u8]) -> Result<()> {
+    debug_assert_eq!(packed.len(), bases.len().div_ceil(2));
+    for (dst, pair) in packed.iter_mut().zip(bases.chunks(2)) {
         let hi = CODE[pair[0] as usize];
         let lo = pair.get(1).map_or(0, |&b| CODE[b as usize]);
         if hi == 0xff || lo == 0xff {
@@ -488,9 +505,9 @@ fn pack_bases(bases: &[u8], name: &str) -> Result<Vec<u8>> {
             ))
             .into());
         }
-        packed.push((hi << 4) | lo);
+        *dst = (hi << 4) | lo;
     }
-    Ok(packed)
+    Ok(())
 }
 
 impl SortingCollectionCodec<SAMRecord> for BAMRecordCodec<'_> {

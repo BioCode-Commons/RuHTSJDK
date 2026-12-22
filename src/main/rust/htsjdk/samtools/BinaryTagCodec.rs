@@ -128,6 +128,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     }
     pub fn getTagSize(value: &Value) -> Result<i32, Error> {
         let size = match value {
+            Value::String(text) if text.is_ascii() => (text.len() as i32).wrapping_add(1),
             Value::String(text) => (text.encode_utf16().count() as i32).wrapping_add(1),
             Value::ByteArray(a) => (a.len() as i32).wrapping_add(5),
             Value::ShortArray(a) => (a.len() as i32).wrapping_mul(2).wrapping_add(5),
