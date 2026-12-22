@@ -1036,13 +1036,15 @@ struct RetainedBAM {
 #[derive(Clone, Debug)]
 pub struct SAMRecord {
     header: Option<Arc<SAMFileHeader>>,
-    name: Option<String>,
+    // Names and cached CIGAR text are replaced as a whole. Boxed strings
+    // keep the same borrowed views without spare capacity in each record.
+    name: Option<Box<str>>,
     bases: Option<Arc<RecordBytes>>,
     qualities: Option<Arc<RecordBytes>>,
     reference: Reference,
     start: i32,
     mapq: i32,
-    cigar_text: OnceLock<String>,
+    cigar_text: OnceLock<Box<str>>,
     cigar: OnceLock<Cigar>,
     blocks: OnceLock<Vec<AlignmentBlock>>,
     flags: i32,
@@ -1150,7 +1152,7 @@ impl SAMRecord {
             Reference::default(),
             Some(Arc::default()),
             Some(Arc::default()),
-            OnceLock::from(Self::NO_ALIGNMENT_CIGAR.to_owned()),
+            OnceLock::from(Box::<str>::from(Self::NO_ALIGNMENT_CIGAR)),
         )
     }
 
@@ -1189,9 +1191,9 @@ impl SAMRecord {
             Reference::default(),
             self.base_buffer().cloned(),
             self.qualityBuffer(),
-            OnceLock::from(Self::NO_ALIGNMENT_CIGAR.to_owned()),
+            OnceLock::from(Box::<str>::from(Self::NO_ALIGNMENT_CIGAR)),
         );
-        record.name = self.getReadName().map(str::to_owned);
+        record.name = self.getReadName().map(Box::from);
         record
     }
 
@@ -1201,7 +1203,7 @@ impl SAMRecord {
         mate: Reference,
         bases: Option<Arc<RecordBytes>>,
         qualities: Option<Arc<RecordBytes>>,
-        cigar_text: OnceLock<String>,
+        cigar_text: OnceLock<Box<str>>,
     ) -> Self {
         Self {
             header,
@@ -1275,7 +1277,7 @@ impl SAMRecord {
         if let Some(raw) = &mut self.retained_bam {
             raw.name_length_valid = false;
         }
-        self.name = value.map(str::to_owned);
+        self.name = value.map(Box::from);
     }
     pub fn getReadNameLength(&self) -> RecordResult<i32> {
         if let Some(raw) = self.retained_bam.as_ref().filter(|b| b.name_length_valid) {
@@ -2085,7 +2087,7 @@ impl SAMRecord {
         self.replaceCigar();
         self.cigar_text = text
             .into()
-            .map(|s| OnceLock::from(s.to_owned()))
+            .map(|s| OnceLock::from(Box::<str>::from(s)))
             .unwrap_or_default();
         self.cigar.take();
     }
@@ -2100,8 +2102,8 @@ impl SAMRecord {
         }
         Ok(self.getCigarOrNull()?.map(|cigar| {
             self.cigar_text
-                .get_or_init(|| TextCigarCodec::encode(cigar))
-                .as_str()
+                .get_or_init(|| TextCigarCodec::encode(cigar).into_boxed_str())
+                .as_ref()
         }))
     }
     pub fn setCigar(&mut self, cigar: impl Into<Option<Cigar>>) {
@@ -2369,7 +2371,7 @@ impl SAMRecord {
 
     pub fn deepCopy(&self) -> RecordResult<Self> {
         let mut copy = Self::new(self.header.clone());
-        copy.name = self.tryGetReadName()?.map(str::to_owned);
+        copy.name = self.tryGetReadName()?.map(Box::from);
         let mut bases = self
             .tryGetReadBases()?
             .ok_or_else(|| {
