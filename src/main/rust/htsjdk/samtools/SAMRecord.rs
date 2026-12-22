@@ -817,14 +817,51 @@ impl fmt::Debug for RecordBytes {
     }
 }
 
+/// A fixed-length byte array shared with a record's bases, qualities or both.
+/// Cloning the handle shares the array. Attaching a different handle to a
+/// field detaches that field alone.
+///
+/// A BAM writer can reuse the original encoded bytes after a direct array
+/// edit, just as in HTSJDK. When editing a handle obtained from a decoded
+/// record, reattach it with [SAMRecord::setReadBasesBuffer] or
+/// [SAMRecord::setBaseQualitiesBuffer] before writing that record to BAM.
+#[derive(Clone, Debug)]
+pub struct SAMRecordBuffer(Arc<RecordBytes>);
+
+impl SAMRecordBuffer {
+    /// Takes ownership of the allocation. An empty vector represents a
+    /// distinct zero-length array, as in [SAMRecord::setReadBasesArray].
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(RecordBytes::from_array(bytes))
+    }
+
+    /// Reads the latest published bytes. This slice remains a snapshot
+    /// if another handle edits the buffer.
+    pub fn as_slice(&self) -> &[u8] {
+        RecordBytes::current(&self.0)
+    }
+
+    /// Edits bytes without changing the array length. Drop the guard before
+    /// reading the changes or starting another edit through any alias.
+    pub fn edit(&mut self) -> SAMRecordBufferMut<'_> {
+        RecordBytes::edit(&mut self.0)
+    }
+}
+
+impl From<Vec<u8>> for SAMRecordBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
 enum BufferEdit<'a> {
     Exclusive(&'a mut [u8]),
     Shared(&'a mut Arc<RecordBytes>, Vec<u8>),
 }
 
 /// Mutable access to a record's bases or qualities. Drop this guard to make
-/// the edited bytes visible to shallow clones. When the record is unshared,
-/// the guard edits its allocation directly.
+/// the edited bytes visible to shallow clones and [SAMRecordBuffer] handles.
+/// An unshared buffer is edited directly.
 pub struct SAMRecordBufferMut<'a>(BufferEdit<'a>);
 
 impl Deref for SAMRecordBufferMut<'_> {
@@ -1261,6 +1298,11 @@ impl SAMRecord {
     pub fn getReadBases(&self) -> Option<&[u8]> {
         self.base_buffer().map(|v| RecordBytes::current(v))
     }
+    /// Returns a shared handle to the read bases, including edits made
+    /// through other handles. A null array has no handle.
+    pub fn getReadBasesBuffer(&self) -> Option<SAMRecordBuffer> {
+        self.base_buffer().cloned().map(SAMRecordBuffer)
+    }
     pub fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.bases.is_none() {
             self.bases = self.base_buffer().cloned();
@@ -1282,6 +1324,11 @@ impl SAMRecord {
     }
     pub fn setReadBasesArray(&mut self, value: impl Into<Option<Vec<u8>>>) {
         self.replace_bases(value.into().map(RecordBytes::from_array));
+    }
+    /// Attaches the read bases without copying them. Pass a clone to
+    /// keep a handle. Passing `None` is equivalent to `setReadBasesArray(None)`.
+    pub fn setReadBasesBuffer(&mut self, value: impl Into<Option<SAMRecordBuffer>>) {
+        self.replace_bases(value.into().map(|buffer| buffer.0));
     }
     fn replace_bases(&mut self, value: Option<Arc<RecordBytes>>) {
         if let Some(cache) = self.reset_bam_field(value.is_none()) {
@@ -1363,6 +1410,11 @@ impl SAMRecord {
     pub fn getBaseQualities(&self) -> Option<&[u8]> {
         self.quality_buffer().map(|v| RecordBytes::current(v))
     }
+    /// Returns a shared handle to the base qualities, including edits made
+    /// through other handles. A null array has no handle.
+    pub fn getBaseQualitiesBuffer(&self) -> Option<SAMRecordBuffer> {
+        self.quality_buffer().cloned().map(SAMRecordBuffer)
+    }
     pub fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.qualities.is_none() {
             self.qualities = self.quality_buffer().cloned();
@@ -1384,6 +1436,11 @@ impl SAMRecord {
     }
     pub fn setBaseQualitiesArray(&mut self, value: impl Into<Option<Vec<u8>>>) {
         self.replace_qualities(value.into().map(RecordBytes::from_array));
+    }
+    /// Attaches the base qualities without copying them. Pass a clone to
+    /// keep a handle. Passing `None` is equivalent to `setBaseQualitiesArray(None)`.
+    pub fn setBaseQualitiesBuffer(&mut self, value: impl Into<Option<SAMRecordBuffer>>) {
+        self.replace_qualities(value.into().map(|buffer| buffer.0));
     }
     fn replace_qualities(&mut self, value: Option<Arc<RecordBytes>>) {
         if let Some(cache) = self.reset_bam_field(value.is_none()) {

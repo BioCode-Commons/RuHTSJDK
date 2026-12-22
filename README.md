@@ -63,6 +63,20 @@ Use `SAMTextHeaderCodec` to read a header before passing the remaining lines to 
 
 A shallow `SAMRecord` clone shares its read and quality arrays, array-valued tags and any existing transient cache. Assigning a replacement array detaches that field. Drop the guard returned by `getReadBasesMut` or `getBaseQualitiesMut` to publish edits to shallow copies. A borrowed slice keeps its old view until you read the field again. Use `deepCopy` for independent buffers. Its header is shared and the copy has no file source.
 
+A caller can keep a `SAMRecordBuffer` and attach a clone with `setReadBasesBuffer` or `setBaseQualitiesBuffer`. Both fields can share the same array. A new empty buffer represents a distinct zero-length array.
+
+```rust
+use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMRecordBuffer};
+
+let mut record = SAMRecord::new(None);
+let mut bases = SAMRecordBuffer::new(vec![b'A']);
+record.setReadBasesBuffer(bases.clone());
+bases.edit()[0] = b'C'; // The record now reads C.
+record.getReadBasesMut().unwrap()[0] = b'G'; // bases.as_slice() now reads G.
+```
+
+Use `getReadBasesBuffer` or `getBaseQualitiesBuffer` to share an existing array. Finish each edit before starting another through a different handle. As in HTSJDK, BAM writers can reuse the original encoded bytes after a direct array edit. Reattach the edited handle with the corresponding setter before writing a decoded record to BAM.
+
 The prefetch iterator preserves record order and the order of errors reported by a reader. Closing it waits for any active source read to return. Map traversal can depend on the runtime for keys with many identical hashes. Rely on key and value equality for unordered maps.
 
 Temporary sort files use Snappy when available and otherwise use uncompressed streams. They are private to the running sort. Compressed streams are compared after decoding, including byte order, length and content. The MD5 stream wrappers implement file checksums for compatibility.

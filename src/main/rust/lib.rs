@@ -918,8 +918,8 @@ pub mod htsjdk {
         };
         pub(crate) use sam_record::RecordBytes;
         pub use sam_record::{
-            SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBufferMut,
-            SAMRecordError, SAMTagAndValue,
+            SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBuffer,
+            SAMRecordBufferMut, SAMRecordError, SAMTagAndValue,
         };
         pub use sam_record_comparator::SAMRecordComparator;
         pub use sam_record_coordinate_comparator::SAMRecordCoordinateComparator;
