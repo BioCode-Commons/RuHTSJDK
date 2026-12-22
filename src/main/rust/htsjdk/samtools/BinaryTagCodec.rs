@@ -254,11 +254,44 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         while !bytes.0.is_empty() {
             let node = bytes.node()?;
             if node.tag() <= last.tag() {
+                // Small tag blocks are common. Keep their existing nodes
+                // instead of taking the prefix apart and allocating it again.
+                if length <= 256 {
+                    let tail = last.tag();
+                    return Self::insertRemaining(first, tail, node, bytes);
+                }
                 return Self::unordered(first, node, bytes);
             }
             last = last.append(node);
         }
         Ok(Some(first))
+    }
+
+    // The byte limit bounds the number of linear insertions. Use the
+    // existing binary search path for larger unordered blocks.
+    fn insertRemaining(
+        mut head: Node,
+        mut tail: i16,
+        mut node: Node,
+        mut bytes: Bytes<'_>,
+    ) -> Result<Option<Node>, Error> {
+        let mut detached = false;
+        loop {
+            let tag = node.tag();
+            // An equal tail is replaced in the list. HTSJDK keeps the
+            // discarded tail as its append target, so later appends to it
+            // remain unreachable. Decode them anyway to retain errors.
+            if tag <= tail || !detached {
+                head.insert(node)
+                    .expect("a freshly decoded tag has no successor");
+            }
+            detached |= tag == tail;
+            tail = tail.max(tag);
+            if bytes.0.is_empty() {
+                return Ok(Some(head));
+            }
+            node = bytes.node()?;
+        }
     }
 
     fn unordered(mut first: Node, next: Node, mut bytes: Bytes<'_>) -> Result<Option<Node>, Error> {

@@ -104,6 +104,8 @@ The BAM writer streams CIGAR words directly and packs reads of up to 256 bases i
 
 A shallow copy of a SAM record shares array values. Each record has its own tag list when a caller inspects the nodes or changes the list. Read-only lookups can share the decoded representation until then. A deep copy also copies the arrays.
 
+For unordered BAM tag blocks of at most 256 bytes, the decoder inserts tags into the existing list. Larger unordered blocks use binary search. Both paths preserve the Java reader's behavior after replacing a duplicate tail tag, including errors in subsequent fields.
+
 ## Source layout and compatibility
 
 Each port keeps the upstream package directory, class name and method spelling where Rust permits it. For example, `src/main/java/htsjdk/samtools/util/CoordMath.java` maps to `src/main/rust/htsjdk/samtools/util/CoordMath.rs`. Overloaded methods identify their Java signatures in source comments. Source correspondence alone does not establish functional equivalence.
