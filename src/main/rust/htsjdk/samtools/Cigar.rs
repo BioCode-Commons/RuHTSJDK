@@ -30,9 +30,42 @@ use super::{
 };
 use std::{fmt, slice, sync::Arc};
 
+// Most BAM records contain one CIGAR word. Keep that word in the
+// space normally occupied by the vector and allocate only on a second
+// append. Empty vectors do not allocate. The public view stays a slice.
+#[derive(Clone, PartialEq, Eq)]
+enum Elements {
+    Single(CigarElement),
+    List(Vec<CigarElement>),
+}
+impl Default for Elements {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+impl std::ops::Deref for Elements {
+    type Target = [CigarElement];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(element) => slice::from_ref(element),
+            Self::List(list) => list,
+        }
+    }
+}
+impl std::hash::Hash for Elements {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self[..].hash(state);
+    }
+}
+impl fmt::Debug for Elements {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self[..].fmt(f)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Cigar {
-    elements: Vec<CigarElement>,
+    elements: Elements,
 }
 
 impl Cigar {
@@ -42,6 +75,10 @@ impl Cigar {
 
     /// Java `Cigar(List<CigarElement>)`.
     pub fn fromCigarElements(elements: Vec<CigarElement>) -> Self {
+        let elements = match elements.as_slice() {
+            &[only] => Elements::Single(only),
+            _ => Elements::List(elements),
+        };
         Self { elements }
     }
 
@@ -59,7 +96,15 @@ impl Cigar {
     }
 
     pub fn add(&mut self, element: CigarElement) {
-        self.elements.push(element)
+        match &mut self.elements {
+            Elements::List(list) if list.is_empty() => self.elements = Elements::Single(element),
+            Elements::Single(first) => {
+                let mut list = Vec::with_capacity(4);
+                list.extend_from_slice(&[*first, element]);
+                self.elements = Elements::List(list);
+            }
+            Elements::List(list) => list.push(element),
+        }
     }
     pub fn numCigarElements(&self) -> i32 {
         self.elements.len() as i32
@@ -109,7 +154,7 @@ impl Cigar {
         use SAMValidationErrorType::{ADJACENT_INDEL_IN_CIGAR, INVALID_CIGAR as INVALID};
         const SOFT: &str =
             "Soft clipping CIGAR operator can only be inside of hard clipping operator";
-        let elements = &self.elements;
+        let elements = self.getCigarElements();
         let n = elements.len();
         if n == 0 {
             return None;

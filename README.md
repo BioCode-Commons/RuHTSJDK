@@ -100,6 +100,8 @@ assert_eq!(region.getIntersectionLength(&window), Ok(1));
 
 ## BAM encoding and record copies
 
+A CIGAR with one operation stores its element inline. Decoding that word from a BAM byte buffer and cloning the resulting CIGAR require no element allocation. Appending a second operation moves the elements into a vector in their original order. The public slice, equality, hashing and debug formatting are unchanged.
+
 The BAM writer streams CIGAR words directly and packs reads of up to 256 bases in a fixed-size buffer. Longer reads use a separate allocation. Both paths check the entire sequence before writing its packed bytes. ASCII names and string tags use the original bytes. Other strings retain Java's UTF-16 length and low-byte conversion.
 
 A shallow copy of a SAM record shares array values. Each record has its own tag list when a caller inspects the nodes or changes the list. Read-only lookups can share the decoded representation until then. A deep copy also copies the arrays.
