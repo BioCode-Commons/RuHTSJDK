@@ -109,10 +109,11 @@ fn sort_parts<T: Copy + Send, F: Fn(&T, &T) -> std::cmp::Ordering + Sync>(
     gran: usize,
     cmp: &F,
     workers: usize,
+    leaf: &(impl Fn(&mut [T], &F) + Sync),
 ) {
     let n = items.len();
     if n <= gran {
-        items.sort_by(cmp);
+        leaf(items, cmp);
         return;
     }
     let half = n / 2;
@@ -123,8 +124,9 @@ fn sort_parts<T: Copy + Send, F: Fn(&T, &T) -> std::cmp::Ordering + Sync>(
     let (b0, b1) = b.split_at_mut(quarter);
     let (u0, u1) = u.split_at_mut(quarter);
     let (v0, v1) = v.split_at_mut(quarter);
-    let sort =
-        |data: &mut [T], buf: &mut [T]| sort_parts(data, buf, gran, cmp, (workers / 4).max(1));
+    let sort = |data: &mut [T], buf: &mut [T]| {
+        sort_parts(data, buf, gran, cmp, (workers / 4).max(1), leaf)
+    };
     if workers >= 4 && n >= 16384 {
         std::thread::scope(|scope| {
             scope.spawn(|| sort(a0, u0));
@@ -156,20 +158,30 @@ pub(crate) fn sort_projected<T: Copy + Send>(
     items: &mut [T],
     cmp: impl Fn(&T, &T) -> std::cmp::Ordering + Sync,
 ) {
+    sort_projected_with_leaf(items, cmp, |part, compare| part.sort_by(compare));
+}
+
+// The leaf must compute exactly the stable order of the comparator.
+// Reuse the same JDK partition tree even for already ordered runs.
+pub(crate) fn sort_projected_with_leaf<T: Copy + Send, F: Fn(&T, &T) -> Ordering + Sync>(
+    items: &mut [T],
+    cmp: F,
+    leaf: impl Fn(&mut [T], &F) + Sync,
+) {
     const MIN: usize = 8192;
     let n = items.len();
     if n <= MIN {
-        items.sort_by(cmp);
+        leaf(items, &cmp);
         return;
     }
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     if cpus <= 2 {
-        items.sort_by(cmp);
+        leaf(items, &cmp);
         return;
     }
     let gran = MIN.max(n / (4 * (cpus - 1)));
     let mut scratch = items.to_vec();
-    sort_parts(items, &mut scratch, gran, &cmp, cpus.min(32));
+    sort_parts(items, &mut scratch, gran, &cmp, cpus.min(32), &leaf);
 }
 
 const BUFFER_SIZE: i32 = 128 * 1024;

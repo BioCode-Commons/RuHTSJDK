@@ -557,8 +557,15 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         let mut previous: Option<SAMRecord> = None;
         for result in iter {
             let mut record = result?;
-            let quality = record.getBaseQualityString()?.unwrap_or_default();
-            detector.addSamRecord(&Quality(&quality))?;
+            let quality_missing = match record.tryGetBaseQualities()? {
+                // One actual Phred 9 also encodes as "*" in the Java check.
+                Some(scores) if detector.observe_valid_phred(scores) => scores == [b'*' - 33],
+                _ => {
+                    let text = record.getBaseQualityString()?.unwrap_or_default();
+                    detector.addSamRecord(&Quality(&text))?;
+                    text == "*"
+                }
+            };
             let number = progress.wrapping_add(1);
             if let Some(errors) = record.isValid()? {
                 for mut error in errors {
@@ -630,7 +637,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             // The counter advances for every record, including records with stored qualities.
             let count = self.quality_count;
             self.quality_count = self.quality_count.wrapping_add(1);
-            if count < Self::MAX_QUALITY_NOT_STORED_ERRORS && quality == "*" {
+            if count < Self::MAX_QUALITY_NOT_STORED_ERRORS && quality_missing {
                 self.add(Diagnostic::withRecordNumber(Kind::QUALITY_NOT_STORED,Some("QUAL field is set to * (unspecified quality scores), this is allowed by the SAM specification but many tools expect reads to include qualities "),record.getReadName(),number))?;
             }
             *progress = number;
@@ -747,6 +754,29 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
     }
     fn tags(&mut self, record: &SAMRecord, number: i64) -> Result<()> {
         let name = record.getReadName();
+        // A strictly increasing list of valid binary keys has no duplicates.
+        // Avoid allocating a tag vector, cloning every value and building a
+        // set on the normal path. Keep the full checked conversion before
+        // any diagnostic on unusual input, including invalid tag numbers.
+        let mut last = -1;
+        let mut ordinary = true;
+        if let Some(head) = record.tryGetBinaryAttributes()? {
+            for node in head.iter() {
+                let key = node.tag();
+                if key <= last
+                    || key == i16::MAX
+                    || key == SAMTag::CG.getBinaryTag()
+                    || matches!(node.value(), SAMTagValue::Long(_))
+                {
+                    ordinary = false;
+                    break;
+                }
+                last = key;
+            }
+        }
+        if ordinary {
+            return Ok(());
+        }
         let attributes = record.getAttributes()?;
         let mut tags = HashSet::with_capacity(attributes.len());
         for attribute in &attributes {

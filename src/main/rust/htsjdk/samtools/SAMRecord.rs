@@ -1260,6 +1260,34 @@ impl SAMRecord {
         Ok(name)
     }
 
+    // Sorting an unchanged BAM row does not need an owned name. For ASCII
+    // the raw bytes compare exactly as the decoded Java string. Keep the
+    // normal getter authoritative for edits, malformed and cached fields.
+    pub(super) fn ascii_sort_name(&self) -> Option<&[u8]> {
+        let name = self
+            .retained_bam
+            .as_ref()
+            .filter(|raw| {
+                self.name.is_none()
+                    && raw.name_length_valid
+                    && !raw.stale
+                    && raw.eager.get().is_none()
+                    && raw
+                        .recovered
+                        .as_ref()
+                        .is_some_and(|r| r.name.get().is_none())
+            })
+            .and_then(|raw| {
+                let size = usize::try_from(raw.original.name_size).ok()?;
+                raw.original.bytes.get(..size)?.strip_suffix(&[0])
+            });
+        name.filter(|s| s.is_ascii()).or_else(|| {
+            self.getReadName()
+                .map(str::as_bytes)
+                .filter(|s| s.is_ascii())
+        })
+    }
+
     pub fn getReadName(&self) -> Option<&str> {
         self.name.as_deref().or_else(|| {
             let raw = self.retained_bam.as_ref()?;

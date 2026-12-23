@@ -83,7 +83,12 @@ struct SpillCodec {
 }
 impl SortingCollectionCodec<SAMRecord> for SpillCodec {
     fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
-        if self.mate_spill {
+        // An unchanged BAM payload follows the same checked encoder, but
+        // the temporary run can accept the fixed fields as a single write.
+        // Keep the general path for edited or synthesized records.
+        if self.mate_spill
+            || (self.defer_payload && value.getVariableBinaryRepresentation().is_some())
+        {
             return BAMRecordCodec::encode_mate_spill(value, stream, &self.header);
         }
         BAMRecordCodec::encode_spill(value, stream, &self.header)
@@ -171,13 +176,12 @@ impl Sorter {
     // Sort compact keys instead of repeatedly moving entire SAM records.
     // Header binding has resolved both reference indices. The checked
     // comparator remains authoritative for exceptional or non-ASCII keys.
-    fn coordinate_key(r: &SAMRecord) -> Option<(u64, &str)> {
-        let (Ok(reference), Some(name)) = (r.getReferenceIndex(), r.getReadName()) else {
+    fn coordinate_key(r: &SAMRecord) -> Option<(u64, &[u8])> {
+        let (Ok(reference), Some(name)) = (r.getReferenceIndex(), r.ascii_sort_name()) else {
             return None;
         };
         if reference < -1
             || r.getAlignmentStart() < 0
-            || !name.is_ascii()
             || r.getHeader().is_none()
             || r.getMateReferenceIndex().is_err()
         {
@@ -216,11 +220,29 @@ impl Sorter {
             let (pos, name) = Self::coordinate_key(r)?;
             keys.push((pos, name, i));
         }
-        super::util::sort_projected(&mut keys, |a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(b.1))
-                .then_with(|| Self::coordinate_tie(&rows[a.2], &rows[b.2]))
-        });
+        super::util::sort_projected_with_leaf(
+            &mut keys,
+            |a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| Self::coordinate_tie(&rows[a.2], &rows[b.2]))
+            },
+            |part, cmp| {
+                // The low bit is the strand. A coordinate-sorted file may
+                // still have arbitrary order within each position. Limit
+                // this shortcut to a stable leaf so JDK partition boundaries
+                // and the merge order of fully equal keys remain unchanged.
+                if part.windows(2).all(|pair| pair[0].0 >> 1 <= pair[1].0 >> 1) {
+                    for group in part.chunk_by_mut(|a, b| a.0 >> 1 == b.0 >> 1) {
+                        if group.len() > 1 {
+                            group.sort_by(cmp);
+                        }
+                    }
+                } else {
+                    part.sort_by(cmp);
+                }
+            },
+        );
         Some(keys.into_iter().map(|(_, _, from)| from).collect())
     }
 
@@ -263,7 +285,7 @@ impl Sorter {
         }
         let mut keys = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
-            let name = row.getReadName().filter(|n| n.is_ascii())?;
+            let name = row.ascii_sort_name()?;
             let pair = if row.getReadPairedFlag() {
                 match (row.getFirstOfPairFlag(), row.getSecondOfPairFlag()) {
                     (Ok(true), Ok(false)) => 0u8,
@@ -288,7 +310,7 @@ impl Sorter {
                 None
             })
         };
-        let compare = |a: &(&str, u8, usize), b: &(&str, u8, usize)| {
+        let compare = |a: &(&[u8], u8, usize), b: &(&[u8], u8, usize)| {
             a.0.cmp(b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| hi(a.2).cmp(&hi(b.2)))
@@ -298,10 +320,9 @@ impl Sorter {
             // therefore preserves the Java UTF-16 comparison. Zero padding
             // can only turn a difference into a tie. Compare the complete
             // original key on every tie, including short names and NULs.
-            let first = keys[0].0.as_bytes();
+            let first = keys[0].0;
             let mut common = first.len();
-            for &(name, _, _) in &keys[1..] {
-                let other = name.as_bytes();
+            for &(other, _, _) in &keys[1..] {
                 common = common.min(other.len());
                 if first[..common] != other[..common] {
                     common = first[..common]
@@ -313,7 +334,7 @@ impl Sorter {
             }
             let mut prefixes = Vec::with_capacity(keys.len());
             for &(name, _, index) in &keys {
-                let suffix = &name.as_bytes()[common..];
+                let suffix = &name[common..];
                 let mut prefix = [0u8; 12];
                 let len = suffix.len().min(prefix.len());
                 prefix[..len].copy_from_slice(&suffix[..len]);

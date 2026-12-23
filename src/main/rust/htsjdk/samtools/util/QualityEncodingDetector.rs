@@ -99,6 +99,23 @@ impl QualityEncodingDetector {
         }
     }
 
+    // Phred + 33 is monotonic over valid SAM scores. Reduce the raw bytes
+    // first, and leave the detector untouched if the caller must use the
+    // checked SAM string conversion to report the first invalid score.
+    pub(in crate::htsjdk::samtools) fn observe_valid_phred(&mut self, scores: &[u8]) -> bool {
+        let mut low = u8::MAX;
+        let mut high = u8::MIN;
+        for &q in scores {
+            low = low.min(q);
+            high = high.max(q);
+        }
+        if high > 93 || scores.is_empty() {
+            return false;
+        }
+        self.observe([low + 33, high + 33]);
+        true
+    }
+
     pub fn add(&mut self, record: &FastqRecord) -> io::Result<()> {
         let qualities = record.getBaseQualityString().ok_or_else(||
             io::Error::new(io::ErrorKind::InvalidData, "Cannot invoke \"String.getBytes()\" because the return value of \"htsjdk.samtools.fastq.FastqRecord.getBaseQualityString()\" is null")
