@@ -205,6 +205,14 @@ impl fmt::Display for SamReaderType {
 // it on the same iterator so opening errors, lookahead failures and closure
 // happen at their usual stages. Other readers retain ordinary next semantics.
 trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
+    fn reserve_output_tags(&mut self, _bytes: usize) {}
+    fn advance_end(
+        &mut self,
+        _pending: &mut Option<CompactReadEnd>,
+    ) -> Option<Result<ReadEndInput>> {
+        self.next()
+            .map(|r| r.map(|row| ReadEndInput::Full(Box::new(row))))
+    }
     fn validate_next(&mut self) -> Result<()> {
         self.next().transpose().map(|_| ())
     }
@@ -257,6 +265,30 @@ impl CloseableIterator for Materialize<'_, '_> {
 }
 
 impl ReadBackend for Materialize<'_, '_> {
+    fn reserve_output_tags(&mut self, bytes: usize) {
+        self.0.reserve_output_tags(bytes);
+    }
+    fn advance_end(
+        &mut self,
+        pending: &mut Option<CompactReadEnd>,
+    ) -> Option<Result<ReadEndInput>> {
+        if pending.is_none() && !self.hasNext() {
+            return None;
+        }
+        let prev = pending.take();
+        let row = match self.0.advance_read_end(pending) {
+            Err(e) => return Some(Err(e.into())),
+            Ok(r) => r,
+        };
+        if let Some(p) = prev {
+            return Some(Ok(ReadEndInput::Compact(p)));
+        }
+        row.map(|r| {
+            r.intoReaderRecord()
+                .map(|s| ReadEndInput::Full(Box::new(s)))
+                .map_err(|e| SamReaderError::from(BAMFileReaderError::from(e)))
+        })
+    }
     fn validate_next(&mut self) -> Result<()> {
         let _ = self.0.next().transpose()?;
         Ok(())
@@ -269,7 +301,63 @@ pub struct SamReadIterator<'r> {
     inner: Box<dyn ReadBackend + 'r>,
     checker: Option<SAMSortOrderChecker>,
 }
+/// Fields for the single-use sum-of-qualities pass. The compact case is
+/// a primary mapped pair on one reference with a valid RG and no PG.
+pub struct CompactReadEnd {
+    pub reference: i32,
+    pub coordinate: i32,
+    pub score: i16,
+    pub reverse: bool,
+    pub first: bool,
+    pub key: String,
+    pub group_len: usize,
+}
+pub enum ReadEndInput {
+    Compact(CompactReadEnd),
+    Full(Box<SAMRecord>),
+}
+/// Owning the underlying iterator prevents interleaving ordinary iteration
+/// with a pending compact lookahead.
+pub struct ReadEndIterator<'r> {
+    records: SamReadIterator<'r>,
+    pending: Option<CompactReadEnd>,
+    project: bool,
+}
+impl ReadEndIterator<'_> {
+    pub fn hasNext(&mut self) -> bool {
+        self.pending.is_some() || self.records.hasNext()
+    }
+    pub fn close(&mut self) {
+        self.pending = None;
+        self.records.close();
+    }
+}
+impl Iterator for ReadEndIterator<'_> {
+    type Item = Result<ReadEndInput>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.project {
+            self.records.inner.advance_end(&mut self.pending)
+        } else {
+            self.records
+                .next()
+                .map(|r| r.map(|s| ReadEndInput::Full(Box::new(s))))
+        }
+    }
+}
 impl<'r> SamReadIterator<'r> {
+    /// Allocation hint for private streaming BAM transformations. Other
+    /// formats and frames already decoded by lookahead need no changes.
+    pub fn reserve_output_tags(&mut self, bytes: usize) {
+        self.inner.reserve_output_tags(bytes);
+    }
+    pub fn into_read_ends(self, project: bool) -> ReadEndIterator<'r> {
+        let project = project && self.checker.is_none();
+        ReadEndIterator {
+            records: self,
+            pending: None,
+            project,
+        }
+    }
     pub fn new(inner: impl CloseableIterator<Item = Result<SAMRecord>> + 'r) -> Self {
         Self {
             inner: Box::new(Plain(inner)),

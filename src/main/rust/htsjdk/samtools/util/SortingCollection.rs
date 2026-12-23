@@ -39,7 +39,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
 };
 
 #[path = "Java17RunSort.rs"]
@@ -350,11 +354,118 @@ impl Spill {
     }
 }
 
+// Optional read-ahead for private, independently decodable runs. Only
+// complete records cross the channel. Errors take the place of the record
+// that failed, so the ordinary heap still decides when they are observed.
+type RunReader<T> =
+    Box<dyn Fn(&mut Option<TempInputStream<File>>) -> Option<ReadAhead<T>> + Send + Sync>;
+type Batch<T> = Vec<io::Result<T>>;
+
+struct ReadAhead<T> {
+    rows: std::vec::IntoIter<io::Result<T>>,
+    receive: Option<Mutex<mpsc::Receiver<Batch<T>>>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl<T> ReadAhead<T> {
+    fn start<D>(
+        input: &mut Option<TempInputStream<File>>,
+        decode: Arc<D>,
+        bytes: fn(&T) -> usize,
+    ) -> Option<Self>
+    where
+        T: Send + 'static,
+        D: Fn(&mut dyn Read) -> io::Result<Option<T>> + Send + Sync + 'static,
+    {
+        // Keep the stream on the caller until the worker is ready.
+        let (give, take) = mpsc::sync_channel::<TempInputStream<File>>(0);
+        let (send, receive) = mpsc::sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("bam-sort-read".into())
+            .spawn(move || {
+                let Ok(mut stream) = take.recv() else { return };
+                loop {
+                    let mut batch = Vec::with_capacity(128);
+                    let mut used = 0usize;
+                    while batch.len() < 128 && used < 128 * 1024 {
+                        match decode(&mut stream) {
+                            Ok(Some(row)) => {
+                                used = used.saturating_add(bytes(&row));
+                                batch.push(Ok(row));
+                            }
+                            end => {
+                                if let Err(error) = end {
+                                    batch.push(Err(error));
+                                }
+                                if !batch.is_empty() {
+                                    let _ = send.send(batch);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    // Rendezvous bounds each run to one batch in use and one in preparation.
+                    if send.send(batch).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        if let Err(error) = give.send(input.take()?) {
+            *input = Some(error.0);
+            let _ = worker.join();
+            return None;
+        }
+        Some(Self {
+            rows: Vec::new().into_iter(),
+            receive: Some(Mutex::new(receive)),
+            worker: Some(worker),
+        })
+    }
+    fn read(&mut self) -> io::Result<Option<T>> {
+        if let Some(row) = self.rows.next() {
+            return row.map(Some);
+        }
+        let Some(receive) = &mut self.receive else {
+            return Ok(None);
+        };
+        let Ok(batch) = receive.get_mut().unwrap_or_else(|e| e.into_inner()).recv() else {
+            if let Some(worker) = self.worker.take() {
+                worker
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p));
+            }
+            return Ok(None);
+        };
+        self.rows = batch.into_iter();
+        self.rows.next().transpose()
+    }
+}
+impl<T> Drop for ReadAhead<T> {
+    fn drop(&mut self) {
+        // Release a possibly blocked sender before joining on early close.
+        drop(self.receive.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+enum RunSource<T, C> {
+    Direct(TempInputStream<File>, C),
+    Ahead(Box<ReadAhead<T>>),
+}
+impl<T, C: SortingCollectionCodec<T>> RunSource<T, C> {
+    fn read(&mut self) -> io::Result<Option<T>> {
+        match self {
+            Self::Direct(stream, codec) => codec.decode(stream),
+            Self::Ahead(reader) => reader.read(),
+        }
+    }
+}
 struct Run<T, C> {
     id: usize,
     head: T,
-    stream: TempInputStream<File>,
-    codec: C,
+    source: RunSource<T, C>,
 }
 
 /// A min-heap avoids requiring Ord or materializing all records to merge.
@@ -368,7 +479,21 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
         prototype: &C,
         compare: &impl Fn(&T, &T) -> i32,
     ) -> io::Result<Self> {
+        Self::open_with(files, prototype, compare, None)
+    }
+    fn open_with(
+        files: &[Spill],
+        prototype: &C,
+        compare: &impl Fn(&T, &T) -> i32,
+        reader: Option<&RunReader<T>>,
+    ) -> io::Result<Self> {
         let mut heap = Vec::with_capacity(files.len());
+        // A small number of substantial runs can overlap independent
+        // decompression with merging. A large fan-in stays synchronous.
+        let reader = reader.filter(|_| {
+            let cpus = thread::available_parallelism().map_or(1, usize::from);
+            cpus >= 3 && files.len() <= cpus.saturating_sub(1).min(6)
+        });
         // Bound aggregate buffering even with many spill files.
         let capacity = ((64 * 1024 * 1024 / files.len().max(1)).min(BUFFER_SIZE as usize)) as i32;
         for (id, file) in files.iter().enumerate() {
@@ -383,13 +508,15 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
             };
             let mut codec = prototype.clone();
             codec.setInputStream(&mut stream)?;
-            if let Some(head) = codec.decode(&mut stream)? {
-                heap.push(Run {
-                    id,
-                    head,
-                    stream,
-                    codec,
-                });
+            let mut stream = Some(stream);
+            let mut source = match reader.and_then(|open| open(&mut stream)) {
+                Some(worker) => RunSource::Ahead(Box::new(worker)),
+                None => {
+                    RunSource::Direct(stream.expect("synchronous run retains its input"), codec)
+                }
+            };
+            if let Some(head) = source.read()? {
+                heap.push(Run { id, head, source });
             }
         }
         let mut merge = Self { heap };
@@ -428,7 +555,7 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
             .heap
             .first_mut()
             .ok_or(SortingError::NoSuchElementException)?;
-        let result = match first.codec.decode(&mut first.stream) {
+        let result = match first.source.read() {
             Ok(Some(next)) => Ok(std::mem::replace(&mut first.head, next)),
             Ok(None) => Ok(self.heap.swap_remove(0).head),
             Err(error) => {
@@ -477,6 +604,7 @@ pub struct SortingCollection<T, C, F> {
     java17_run_sort: bool,
     custom_sort: Option<fn(&mut [T], &F)>,
     run_order: Option<RunOrder<T>>,
+    run_reader: Option<RunReader<T>>,
     last_sample: Option<(usize, usize)>,
 }
 
@@ -552,6 +680,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             java17_run_sort: false,
             custom_sort: None,
             run_order: None,
+            run_reader: None,
             last_sample: None,
         })
     }
@@ -698,6 +827,25 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         self.run_order = Some(order);
     }
 
+    pub(crate) fn spill_codec_mut(&mut self) -> &mut C {
+        &mut self.codec
+    }
+
+    pub(crate) fn prefetch_runs(
+        &mut self,
+        decode: impl Fn(&mut dyn Read) -> io::Result<Option<T>> + Send + Sync + 'static,
+        bytes: fn(&T) -> usize,
+    ) where
+        T: Send + 'static,
+    {
+        if self.limit >= 32_768 {
+            let decode = Arc::new(decode);
+            self.run_reader = Some(Box::new(move |input| {
+                ReadAhead::start(input, decode.clone(), bytes)
+            }));
+        }
+    }
+
     fn sort(&mut self) -> Result<(), SortingError> {
         if let Some(order) = self.sorted_sources()? {
             apply_order(self.records.make_contiguous(), order);
@@ -787,7 +935,12 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                 Source::Retain(self.records.iter())
             }
         } else {
-            Source::Disk(Merge::open(&self.files, &self.codec, &self.compare)?)
+            Source::Disk(Merge::open_with(
+                &self.files,
+                &self.codec,
+                &self.compare,
+                self.run_reader.as_ref(),
+            )?)
         };
         Ok(SortingCollectionIterator {
             source,
@@ -814,7 +967,12 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             self.sort()?;
             None
         } else {
-            Some(Merge::open(&self.files, &self.codec, &self.compare)?)
+            Some(Merge::open_with(
+                &self.files,
+                &self.codec,
+                &self.compare,
+                self.run_reader.as_ref(),
+            )?)
         };
         Ok(OwnedIterator { merge, owner: self })
     }

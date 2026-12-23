@@ -59,6 +59,9 @@ impl InflaterFactory {
         self.rejected = Some(rejected);
         self
     }
+    pub(crate) fn supports_parallel_inflate(&self) -> bool {
+        cfg!(feature = "libdeflate") && self.create.is_none()
+    }
     pub(crate) fn rejectedBlock(&self) -> Option<RejectedBlock> {
         self.rejected
     }

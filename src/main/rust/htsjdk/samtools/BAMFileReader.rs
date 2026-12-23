@@ -390,6 +390,8 @@ pub struct BAMFileReader<'a> {
     map: bool,
     eager: bool,
     pub(super) decode_workers: usize,
+    pub(super) packed_serial_scan: bool,
+    pub(super) inflate_workers: usize,
     stringency: ValidationStringency,
     factory: Factory,
     source: Option<Source>,
@@ -644,6 +646,8 @@ impl<'a> BAMFileReader<'a> {
             cache: false,
             map: true,
             decode_workers: 0,
+            packed_serial_scan: false,
+            inflate_workers: 0,
             eager,
             stringency,
             factory,
@@ -1274,6 +1278,20 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         empty: bool,
     ) -> Result<Self> {
         let codec = BAMRecordCodec::withFactory(reader.header.clone(), reader.factory.clone());
+        // Keep the frame and all record allocations on the consuming
+        // thread. Only independent BGZF members cross a thread boundary.
+        if reader.inflate_workers > 0
+            && reader.stringency == ValidationStringency::SILENT
+            && reader.input_file_name.is_some()
+            && !empty
+            && pointers.is_none()
+            && filter.is_none()
+            && reader.source.is_none()
+        {
+            if let BamInput::Sync(stream) = &mut reader.stream {
+                stream.start_inflate(reader.inflate_workers);
+            }
+        }
         let decode_queue = if reader.decode_workers > 0
             && reader.stringency == ValidationStringency::SILENT
             && !empty
@@ -1311,6 +1329,101 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         }
         it.advance()?;
         Ok(it)
+    }
+    // Peek only within an already decompressed block. A miss consumes
+    // nothing, including on truncated, unusual or cross-block frames.
+    fn project_read_end(&mut self) -> Option<super::CompactReadEnd> {
+        if !self.reader.packed_serial_scan
+            || !self.reader.eager
+            || self.reader.stringency != ValidationStringency::SILENT
+            || self.reader.source.is_some()
+            || self.decode_queue.is_some()
+            || !self.reader.factory.supports_read_end_projection()
+        {
+            return None;
+        }
+        let header = self.reader.header.as_deref()?;
+        let BamInput::Sync(input) = &mut self.reader.stream else {
+            return None;
+        };
+        input.takeBuffered(|data| {
+            let (f, v, rest) = BAMRecordCodec::checked_frame(data)?;
+            let flags = u16::from_le_bytes([f[14], f[15]]);
+            // Exclude unmapped, secondary, supplementary and QC failures.
+            if flags & 0xb0d != 1
+                || !matches!(flags & 0xc0, 0x40 | 0x80)
+                || u16::from_le_bytes([f[12], f[13]]) != 1
+            {
+                return None;
+            }
+            let int = |i: usize| i32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
+            let reference = int(0);
+            if reference < 0 || int(20) != reference {
+                return None;
+            }
+            header.getSequenceByIndex(reference)?;
+            let len = usize::try_from(int(16)).ok()?;
+            let n = usize::from(f[8]);
+            let name = v.get(..n)?.strip_suffix(&[0])?;
+            if name.is_empty() || !name.is_ascii() || name.contains(&0) || len == 0 {
+                return None;
+            }
+            let word = u32::from_le_bytes(*v.get(n..)?.first_chunk::<4>()?);
+            if word & 15 != 0 || (word >> 4) as usize != len {
+                return None;
+            }
+            let (qual, tags) = v.get(n + 4 + len.div_ceil(2)..)?.split_at_checked(len)?;
+            if qual.first() == Some(&255) {
+                return None;
+            }
+            let (Some(group), None) = super::BinaryTagCodec::scalar_ids(tags)? else {
+                return None;
+            };
+            let id = header.getReadGroup(group)?.getReadGroupId()?;
+            if id != group {
+                return None;
+            }
+            let mut key = String::with_capacity(id.len() + name.len());
+            key.push_str(id);
+            key.push_str(std::str::from_utf8(name).ok()?);
+            let reverse = flags & 16 != 0;
+            let coordinate = int(4).wrapping_add(if reverse { len as i32 } else { 1 });
+            let score = super::DuplicateScoringStrategy::sum_quality_score(qual);
+            Some((
+                data.len() - rest.len(),
+                super::CompactReadEnd {
+                    reference,
+                    coordinate,
+                    reverse,
+                    first: flags & 64 != 0,
+                    score,
+                    key,
+                    group_len: id.len(),
+                },
+            ))
+        })
+    }
+
+    pub(super) fn advance_read_end(
+        &mut self,
+        pending: &mut Option<super::CompactReadEnd>,
+    ) -> Result<Option<BAMRecord>> {
+        if self.filter.is_some() || self.pointers.is_some() || !self.reader.packed_serial_scan {
+            return self.nextRecord();
+        }
+        // Advance before exposing the predecessor. An invalid next record
+        // must fail at exactly the same point as ordinary eager iteration.
+        if let Some(projected) = self.project_read_end() {
+            self.ordinal = self.ordinal.wrapping_add(1);
+            *pending = Some(projected);
+            Ok(self.next.take())
+        } else {
+            self.advance_input()
+        }
+    }
+
+    pub(super) fn reserve_output_tags(&mut self, bytes: usize) {
+        self.codec.output_reserve = bytes.min(64);
     }
     fn read_record(&mut self) -> Result<Option<BAMRecord>> {
         let stream = &mut self.reader.stream;
@@ -1399,7 +1512,17 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             self.deferred_eager = self.filter.is_some()
                 && policy == ValidationStringency::SILENT
                 && record.canDeferEagerFields()?;
-            if !self.deferred_eager {
+            // A private single-pass reader can validate the same packed
+            // fields as DecodeQueue without constructing a worker or reading
+            // ahead. Never relax public eager iteration or region queries.
+            let packed = self.reader.packed_serial_scan
+                && self.filter.is_none()
+                && self.pointers.is_none()
+                && self.reader.source.is_none()
+                && policy == ValidationStringency::SILENT
+                && matches!(self.reader.stream, BamInput::Sync(_))
+                && record.can_defer_fields(true)?;
+            if !self.deferred_eager && !packed {
                 record.eagerDecode()?;
             }
         }

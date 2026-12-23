@@ -208,17 +208,60 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // binary tag order. A C below 128 is re-encoded as c by writeTag.
     pub(super) fn insert_missing_strings(
         input: &[u8],
-        mut edits: &[(i16, Option<&str>)],
+        edits: &[(i16, Option<&str>)],
         out: &mut Vec<u8>,
     ) -> Option<()> {
-        fn append(out: &mut Vec<u8>, (key, text): (i16, Option<&str>)) {
+        Self::merge_scalars::<false>(input, edits, out, None).map(|_| ())
+    }
+
+    // Mate replacement uses the same canonical integer widths as writeTag.
+    pub(super) fn replace_mate_tags(
+        input: &[u8],
+        cigar: Option<&str>,
+        quality: u8,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        let edits = [
+            (i16::from_le_bytes(*b"MC"), cigar),
+            (i16::from_le_bytes(*b"MQ"), None),
+        ];
+        Self::merge_scalars::<false>(input, &edits, out, Some(quality)).map(|_| ())
+    }
+
+    // Return the RG range in the staged tag buffer. Any previous program
+    // or duplicate type, even an empty string, requires normal processing.
+    pub(super) fn stage_program(
+        input: &[u8],
+        program: &str,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        let edits = [
+            (i16::from_le_bytes(*b"PG"), Some(program)),
+            (i16::from_le_bytes(*b"DT"), None),
+        ];
+        Self::merge_scalars::<true>(input, &edits, out, None)
+    }
+
+    fn merge_scalars<const GROUP: bool>(
+        input: &[u8],
+        mut edits: &[(i16, Option<&str>)],
+        out: &mut Vec<u8>,
+        mate_quality: Option<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        let mut group = None;
+        let mut count = 0;
+        let append = |out: &mut Vec<u8>, (key, text): (i16, Option<&str>)| {
+            if let Some(q) = mate_quality.filter(|_| key == i16::from_le_bytes(*b"MQ")) {
+                out.extend_from_slice(&[b'M', b'Q', if q < 128 { b'c' } else { b'C' }, q]);
+                return;
+            }
             if let Some(text) = text {
                 out.extend_from_slice(&key.to_le_bytes());
                 out.push(b'Z');
                 out.extend_from_slice(text.as_bytes());
                 out.push(0);
             }
-        }
+        };
         let mut tags = Bytes(input);
         let mut last = None;
         while !tags.0.is_empty() {
@@ -228,8 +271,14 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                 return None;
             }
             last = Some(key);
+            if GROUP {
+                count += 1;
+                if count > 16 || ([a, b] == *b"RG" && kind != b'Z') {
+                    return None;
+                }
+            }
             while let Some(&edit) = edits.first() {
-                if edit.0 == key {
+                if edit.0 == key && mate_quality.is_none() {
                     return None;
                 }
                 if edit.0 > key {
@@ -238,6 +287,14 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                 append(out, edit);
                 edits = &edits[1..];
             }
+            if mate_quality.is_some() && ([a, b] == *b"MC" || [a, b] == *b"MQ") {
+                match kind {
+                    b'Z' => tags.stringBytes().ok()?,
+                    b'c' | b'C' => tags.take(1).ok()?,
+                    _ => return None,
+                };
+                continue;
+            }
             match kind {
                 b'Z' => {
                     let text = tags.stringBytes().ok()?;
@@ -245,6 +302,9 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                         return None;
                     }
                     out.extend_from_slice(&[a, b, kind]);
+                    if GROUP && [a, b] == *b"RG" {
+                        group = Some(out.len()..out.len() + text.len());
+                    }
                     out.extend_from_slice(text);
                     out.push(0);
                 }
@@ -263,7 +323,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         for &edit in edits {
             append(out, edit)
         }
-        Some(())
+        Some(group)
     }
 
     // Only use the view for complete scalar lists with distinct keys.

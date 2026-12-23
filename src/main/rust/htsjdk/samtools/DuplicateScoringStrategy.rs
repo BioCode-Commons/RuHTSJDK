@@ -116,6 +116,20 @@ impl DuplicateScoringStrategy {
         Self::score(record, strategy, false, false)
     }
 
+    pub(super) fn sum_quality_score(qualities: &[u8]) -> i16 {
+        // Preserve the signed-byte comparison and integer narrowing in Java.
+        qualities
+            .iter()
+            .fold(0_i32, |sum, &q| {
+                if q as i8 >= 15 {
+                    sum.wrapping_add(i32::from(q))
+                } else {
+                    sum
+                }
+            })
+            .min(i32::from(i16::MAX / 2)) as i16
+    }
+
     fn score(
         record: &SAMRecord,
         strategy: ScoringStrategy,
@@ -144,14 +158,7 @@ impl DuplicateScoringStrategy {
                             "Cannot read the array length because \"<local2>\" is null".into(),
                         )
                     })?;
-                // The Java loop compares signed bytes, not unsigned Phred values.
-                capped(qualities.iter().fold(0_i32, |sum, &q| {
-                    if q as i8 >= 15 {
-                        sum.wrapping_add(i32::from(q))
-                    } else {
-                        sum
-                    }
-                }))
+                Self::sum_quality_score(qualities)
             }
             ScoringStrategy::TOTAL_MAPPED_REFERENCE_LENGTH => {
                 let mut length = if record.getReadUnmappedFlag() {

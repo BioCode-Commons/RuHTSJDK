@@ -154,9 +154,95 @@ impl Source<'_> {
     }
 }
 
+// The file cursor belongs exclusively to the reader. Workers only see
+// bounded, owned members and never invoke a caller's rejection callback.
+enum WireBlock {
+    Ready(DecompressedBlock),
+    Member(i64, usize, usize),
+}
+
+#[derive(Default)]
+struct InflateJob {
+    address: i64,
+    length: usize,
+    wire: Vec<u8>,
+    bytes: Vec<u8>,
+    exact: bool,
+}
+
+struct InflateLane {
+    submit: std::sync::mpsc::Sender<InflateJob>,
+    result: std::sync::mpsc::Receiver<InflateJob>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct InflateQueue {
+    lanes: Vec<InflateLane>,
+    spare: Vec<InflateJob>,
+    first: usize,
+    pending: usize,
+    deferred: Option<io::Result<WireBlock>>,
+}
+
+impl Drop for InflateQueue {
+    fn drop(&mut self) {
+        for InflateLane {
+            submit,
+            result,
+            worker,
+        } in self.lanes.drain(..)
+        {
+            drop(submit);
+            drop(result);
+            let _ = worker.join();
+        }
+    }
+}
+
+impl InflateQueue {
+    fn new(count: usize) -> Option<Box<Self>> {
+        let mut q = Box::<Self>::default();
+        for i in 0..count {
+            let (submit, input) = std::sync::mpsc::channel::<InflateJob>();
+            let (send, result) = std::sync::mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .name(format!("bgzf-inflate-{i}"))
+                .spawn(move || {
+                    #[cfg(feature = "libdeflate")]
+                    let mut decoder = super::zip::LibdeflateInflater::new(true);
+                    while let Ok(mut job) = input.recv() {
+                        job.exact = false;
+                        #[cfg(feature = "libdeflate")]
+                        {
+                            let deflate = &job.wire
+                                [C::BLOCK_HEADER_LENGTH..job.length - C::BLOCK_FOOTER_LENGTH];
+                            job.exact = matches!(
+                                decoder.nativeBlock(deflate, &mut job.bytes),
+                                Some(Ok(n)) if n == job.bytes.len()
+                            );
+                        }
+                        if send.send(job).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            q.lanes.push(InflateLane {
+                submit,
+                result,
+                worker,
+            });
+        }
+        Some(q)
+    }
+}
+
 struct State<'a> {
     source: Source<'a>,
     gunzipper: BlockGunzipper,
+    allow_inflate: bool,
+    inflate: Option<Box<InflateQueue>>,
     compressed: Vec<u8>,
     stream_offset: i64,
     current: Option<DecompressedBlock>,
@@ -194,7 +280,8 @@ impl State<'_> {
         Ok(())
     }
 
-    fn process_next_block(&mut self) -> io::Result<DecompressedBlock> {
+    fn read_member(&mut self) -> io::Result<WireBlock> {
+        use WireBlock::Ready;
         let address = self.stream_offset;
         self.compressed.resize(C::MAX_COMPRESSED_BLOCK_SIZE, 0);
         let header = match self
@@ -202,14 +289,14 @@ impl State<'_> {
             .read_bytes(&mut self.compressed, 0, C::BLOCK_HEADER_LENGTH)
         {
             Ok(n) => n,
-            Err(e) => return Ok(DecompressedBlock::withException(address, 0, e)),
+            Err(e) => return Ok(Ready(DecompressedBlock::withException(address, 0, e))),
         };
         self.stream_offset += header as i64;
         if header == 0 {
-            return Ok(DecompressedBlock::new(address, Vec::new(), 0));
+            return Ok(Ready(DecompressedBlock::new(address, Vec::new(), 0)));
         }
         if header != C::BLOCK_HEADER_LENGTH {
-            return Ok(DecompressedBlock::withException(
+            return Ok(Ready(DecompressedBlock::withException(
                 address,
                 header as i32,
                 io::Error::new(
@@ -220,11 +307,11 @@ impl State<'_> {
                         self.source.name()
                     ),
                 ),
-            ));
+            )));
         }
         let length = block_length(&self.compressed);
         if !(C::BLOCK_HEADER_LENGTH..=self.compressed.len()).contains(&length) {
-            return Ok(DecompressedBlock::withException(
+            return Ok(Ready(DecompressedBlock::withException(
                 address,
                 length as i32,
                 io::Error::new(
@@ -235,18 +322,18 @@ impl State<'_> {
                         self.source.name()
                     ),
                 ),
-            ));
+            )));
         }
         let body = match self
             .source
             .read_bytes(&mut self.compressed, header, length - header)
         {
             Ok(n) => n,
-            Err(e) => return Ok(DecompressedBlock::withException(address, 0, e)),
+            Err(e) => return Ok(Ready(DecompressedBlock::withException(address, 0, e))),
         };
         self.stream_offset += body as i64;
         if body != length - header {
-            return Ok(DecompressedBlock::withException(
+            return Ok(Ready(DecompressedBlock::withException(
                 address,
                 length as i32,
                 io::Error::new(
@@ -257,7 +344,7 @@ impl State<'_> {
                         self.source.name()
                     )),
                 ),
-            ));
+            )));
         }
 
         let size = i32::from_le_bytes(self.compressed[length - 4..length].try_into().unwrap());
@@ -282,18 +369,124 @@ impl State<'_> {
                 ),
             ));
         }
-        let mut bytes = self.current.take().map(|b| b.bytes).unwrap_or_default();
-        if bytes.len() != size as usize {
+        Ok(WireBlock::Member(address, length, size as usize))
+    }
+
+    fn inflate_serial(
+        current: &mut Option<DecompressedBlock>,
+        gunzipper: &mut BlockGunzipper,
+        wire: &[u8],
+        address: i64,
+        length: usize,
+        size: usize,
+    ) -> io::Result<DecompressedBlock> {
+        let mut bytes = current.take().map(|b| b.bytes).unwrap_or_default();
+        if bytes.len() != size {
             bytes.clear();
-            bytes.resize(size as usize, 0);
+            bytes.resize(size, 0);
         }
-        self.gunzipper
-            .unzipBlock(&mut bytes, &self.compressed, length)?;
+        gunzipper.unzipBlock(&mut bytes, wire, length)?;
         Ok(DecompressedBlock::new(address, bytes, length as i32))
+    }
+
+    fn finish_read(&mut self, member: WireBlock) -> io::Result<DecompressedBlock> {
+        match member {
+            WireBlock::Ready(block) => Ok(block),
+            WireBlock::Member(address, length, size) => Self::inflate_serial(
+                &mut self.current,
+                &mut self.gunzipper,
+                &self.compressed,
+                address,
+                length,
+                size,
+            ),
+        }
+    }
+
+    fn process_next_block(&mut self) -> io::Result<DecompressedBlock> {
+        let Some(mut queue) = self.inflate.take() else {
+            let member = self.read_member()?;
+            return self.finish_read(member);
+        };
+        let result = self.inflate_ahead(&mut queue);
+        self.inflate = Some(queue);
+        result
+    }
+
+    fn inflate_ahead(&mut self, q: &mut InflateQueue) -> io::Result<DecompressedBlock> {
+        // At most two members per lane. Stop scheduling at physical EOF,
+        // an empty member, a read error, or any non-standard framing.
+        while q.pending < q.lanes.len() * 2 && q.deferred.is_none() {
+            let member = self.read_member();
+            let (address, length, size) = match member {
+                Ok(WireBlock::Member(a, n, sz))
+                    if self.allow_inflate
+                        && (1..=65536).contains(&sz)
+                        && n > C::BLOCK_HEADER_LENGTH + C::BLOCK_FOOTER_LENGTH
+                        && self.compressed[..4] == C::GZIP_BLOCK_PREAMBLE[..4]
+                        && self.compressed[10..12] == C::GZIP_XLEN.to_le_bytes() =>
+                {
+                    (a, n, sz)
+                }
+                other => {
+                    q.deferred = Some(other);
+                    break;
+                }
+            };
+            let mut job = q.spare.pop().unwrap_or_default();
+            std::mem::swap(&mut job.wire, &mut self.compressed);
+            job.address = address;
+            job.length = length;
+            job.bytes.resize(size, 0);
+            let lane = (q.first + q.pending) % q.lanes.len();
+            if let Err(failed) = q.lanes[lane].submit.send(job) {
+                self.compressed = failed.0.wire;
+                self.allow_inflate = false;
+                q.deferred = Some(Ok(WireBlock::Member(address, length, size)));
+                break;
+            }
+            q.pending += 1;
+        }
+        if q.pending == 0 {
+            return self.finish_read(q.deferred.take().expect("empty read queue")?);
+        }
+        let mut job = q.lanes[q.first]
+            .result
+            .recv()
+            .map_err(|_| io::Error::other("BGZF worker disconnected"))?;
+        q.first = (q.first + 1) % q.lanes.len();
+        q.pending -= 1;
+        // Fall back in order for bad DEFLATE or ISIZE. The serial path
+        // retains the preceding destination tail on an overstated ISIZE,
+        // checks CRCs and performs any rejection callback exactly once.
+        let result = if job.exact && self.allow_inflate {
+            let old = self.current.take().map(|b| b.bytes).unwrap_or_default();
+            let bytes = std::mem::replace(&mut job.bytes, old);
+            Ok(DecompressedBlock::new(
+                job.address,
+                bytes,
+                job.length as i32,
+            ))
+        } else {
+            Self::inflate_serial(
+                &mut self.current,
+                &mut self.gunzipper,
+                &job.wire,
+                job.address,
+                job.length,
+                job.bytes.len(),
+            )
+        };
+        q.spare.push(job);
+        result
     }
 
     fn eof(&self) -> io::Result<bool> {
         if let (Source::File(file), Some(block)) = (&self.source, &self.current) {
+            if self.inflate.is_some() {
+                let remaining = file.length()? - block.next_address();
+                return Ok(remaining == 0 || remaining == C::EMPTY_GZIP_BLOCK.len() as i64);
+            }
             return Ok(file.eof()?
                 || file.length()? - block.next_address() == C::EMPTY_GZIP_BLOCK.len() as i64);
         }
@@ -329,6 +522,8 @@ impl<'a> BlockCompressedInputStream<'a> {
             state: RefCell::new(State {
                 source,
                 gunzipper: BlockGunzipper::withInflaterFactory(factory),
+                allow_inflate: factory.supports_parallel_inflate(),
+                inflate: None,
                 compressed: Vec::new(),
                 stream_offset: 0,
                 current: None,
@@ -412,7 +607,23 @@ impl<'a> BlockCompressedInputStream<'a> {
     }
 
     pub fn setCheckCrcs(&mut self, check: bool) {
-        self.state.get_mut().gunzipper.setCheckCrcs(check);
+        let state = self.state.get_mut();
+        state.gunzipper.setCheckCrcs(check);
+        if check {
+            state.allow_inflate = false;
+        }
+    }
+
+    /// Private opt-in for a disposable sequential local BAM iterator.
+    pub(in crate::htsjdk::samtools) fn start_inflate(&mut self, count: usize) -> bool {
+        let state = self.state.get_mut();
+        if count == 0 || !state.allow_inflate || !matches!(state.source, Source::File(_)) {
+            return false;
+        }
+        if state.inflate.is_none() {
+            state.inflate = InflateQueue::new(count);
+        }
+        state.inflate.is_some()
     }
 
     /// Number of unread bytes in the current block. If exhausted, load one block.
@@ -453,6 +664,7 @@ impl<'a> BlockCompressedInputStream<'a> {
             Source::Stream(stream) => stream.close_input()?,
             Source::Closed => {}
         }
+        state.inflate = None;
         state.source = Source::Closed;
         state.current = None;
         state.compressed = Vec::new();
@@ -552,6 +764,7 @@ impl<'a> BlockCompressedInputStream<'a> {
             block.bytes.len()
         } else {
             file.seek(address)?;
+            state.inflate = None;
             state.stream_offset = address;
             // Java's direct nextBlock call during seek bypasses the normal
             // deferred exception check before calling available().

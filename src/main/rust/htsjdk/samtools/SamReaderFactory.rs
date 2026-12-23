@@ -234,6 +234,15 @@ impl<'a> FactorySamReader<'a> {
             input.decode_workers = workers.min(31);
         }
     }
+    /// Use only for a private, read-only pass over a local BAM. The
+    /// validated lazy representation can retain the original variable bytes.
+    pub fn prepare_packed_bam_scan(&mut self, workers: usize) {
+        if let Reader::Bam(input) = &mut self.input {
+            input.packed_serial_scan = true;
+            input.inflate_workers = workers.min(4);
+            input.decode_workers = 0;
+        }
+    }
     pub fn isAsynchronous(&self) -> bool {
         match &self.input {
             Reader::Bam(input) => input.isAsynchronous(),

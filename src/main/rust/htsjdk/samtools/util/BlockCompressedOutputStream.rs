@@ -63,9 +63,9 @@ impl<'a> From<BlockCompressedOutputStream<'a>> for BgzfOutput<'a> {
     }
 }
 
-// Used only inside the private drain of an unindexed, sorted BAM. Each
-// worker owns a compressor, never the destination, digest or file position.
-// One outstanding member per lane bounds the number of live buffers.
+// Each worker owns a compressor, never the destination, digest or file
+// position. A stream shares its block budget across all lanes, including
+// completed members still waiting for an earlier member to be written.
 struct Member {
     raw: Vec<u8>,
     compressed: Vec<u8>,
@@ -88,6 +88,9 @@ struct DeflateLane {
     worker: std::thread::JoinHandle<()>,
 }
 struct OrderedMembers {
+    // Capacity is independent of worker count. Use the actual CPU quota
+    // and affinity of the writer at pool creation, once per stream.
+    block_limit: usize,
     lanes: Vec<DeflateLane>,
     first: usize,
     pending: usize,
@@ -109,7 +112,9 @@ impl Drop for OrderedMembers {
 }
 impl OrderedMembers {
     fn new(count: usize, level: i32, factory: DeflaterFactory) -> Option<Box<Self>> {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut q = Self {
+            block_limit: cores.saturating_mul(2),
             lanes: Vec::new(),
             first: 0,
             pending: 0,
@@ -178,7 +183,7 @@ impl OrderedMembers {
         Ok(member)
     }
     fn push(&mut self, out: &mut BlockCompressedOutputStream<'_>) -> io::Result<()> {
-        let mut member = if self.pending == self.lanes.len() {
+        let mut member = if self.pending >= self.block_limit {
             self.commit(out)?
         } else {
             Member::empty()
@@ -480,9 +485,88 @@ impl<'a> BlockCompressedOutputStream<'a> {
         Ok(())
     }
 
-    // Indexed output still commits each full member synchronously. Workers
-    // see only copies of upcoming input. They cannot write, advance a cursor
-    // or decide which error becomes observable.
+    // During a private indexed batch the encoder owns the uncompressed
+    // tail. Submit a completed block as soon as it is available. Only
+    // the consumer can advance the actual address or touch the sink.
+    pub(in crate::htsjdk::samtools) fn take_index_tail(&mut self) -> Option<Vec<u8>> {
+        // If the last accepted byte filled a block but its write failed,
+        // preserve the entire raw block and short-write cursor. The next
+        // actual write (or close) must see that deferred error in order.
+        if self.deferred_error.is_some() || self.block_len != 0 {
+            return None;
+        }
+        Some(std::mem::take(&mut self.raw))
+    }
+    pub(in crate::htsjdk::samtools) fn preview_limit(&self) -> usize {
+        self.preview.as_ref().map_or(1, |q| q.block_limit)
+    }
+    pub(in crate::htsjdk::samtools) fn queue_index_block(&mut self, block: &[u8]) -> bool {
+        let Some(q) = &mut self.preview else {
+            return false;
+        };
+        if q.pending >= q.block_limit {
+            return false;
+        }
+        let mut member = q.spare.pop().unwrap_or_else(Member::empty);
+        member.raw.clear();
+        member.raw.extend_from_slice(block);
+        let lane = (q.first + q.pending) % q.lanes.len();
+        if q.lanes[lane].submit.send(member).is_err() {
+            return false;
+        }
+        q.pending += 1;
+        true
+    }
+    // Bytes in the batch remain immutable up to the last submitted
+    // boundary. No speculative copy or comparison during index replay.
+    pub(in crate::htsjdk::samtools) fn index_position(
+        &mut self,
+        data: &[u8],
+        consumed: &mut usize,
+        end: usize,
+    ) -> io::Result<i64> {
+        const SIZE: usize = C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE;
+        self.check_open()?;
+        while end - *consumed >= SIZE {
+            let mut q = self.preview.take().expect("indexed compression");
+            let result = if q.pending != 0 {
+                q.commit(self).map(|member| q.spare.push(member))
+            } else {
+                // Oversized records can exceed the entire worker window.
+                self.raw
+                    .extend_from_slice(&data[*consumed..*consumed + SIZE]);
+                self.deflate_block()
+            };
+            self.preview = Some(q);
+            *consumed += SIZE;
+            if let Err(e) = result {
+                if self.raw.is_empty() {
+                    self.raw
+                        .extend_from_slice(&data[*consumed - SIZE..*consumed]);
+                }
+                // Write::write accepts the last byte of a full block.
+                // Raise its pending error on the next write or close.
+                if *consumed == end {
+                    self.deferred_error = Some(e);
+                    return Ok(self.getFilePointer());
+                }
+                return Err(e);
+            }
+        }
+        Ok((self.address << 16) | (end - *consumed) as i64)
+    }
+    pub(in crate::htsjdk::samtools) fn return_index_tail(
+        &mut self,
+        mut data: Vec<u8>,
+        consumed: usize,
+        end: usize,
+    ) {
+        if self.raw.is_empty() {
+            data.copy_within(consumed..end, 0);
+            data.truncate(end - consumed);
+            self.raw = data;
+        }
+    }
     pub(in crate::htsjdk::samtools) fn start_preview(&mut self, n: usize) -> bool {
         if n >= 2
             && self.members.is_none()
@@ -500,11 +584,21 @@ impl<'a> BlockCompressedOutputStream<'a> {
     }
     pub(in crate::htsjdk::samtools) fn preview_blocks(&mut self, mut data: &[u8]) {
         let Some(q) = &mut self.preview else { return };
-        if q.pending != 0 || self.block_len != 0 || self.deferred_error.is_some() {
+        if self.block_len != 0 || self.deferred_error.is_some() {
             return;
         }
+        // The same sorted window grows until replay begins. Skip members
+        // already submitted and account for the tail preceding this window.
         let mut prefix = &self.raw[..];
-        while q.pending < q.lanes.len() {
+        if q.pending != 0 {
+            let sent = q.pending * C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE - prefix.len();
+            let Some(remaining) = data.get(sent..) else {
+                return;
+            };
+            data = remaining;
+            prefix = &[];
+        }
+        while q.pending < q.block_limit {
             let n = C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE - prefix.len();
             if data.len() < n {
                 break;

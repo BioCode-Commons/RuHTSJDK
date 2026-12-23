@@ -46,6 +46,7 @@ pub struct BAMRecordCodec<'stream> {
     factory: Arc<dyn SAMRecordFactory + Send + Sync>,
     binary: BinaryCodec<'stream>,
     warned: bool,
+    pub(super) output_reserve: usize,
 }
 
 /// The factory and header are shared. A clone starts without an input or output.
@@ -68,6 +69,7 @@ impl<'stream> BAMRecordCodec<'stream> {
             factory,
             binary: BinaryCodec::new(),
             warned: false,
+            output_reserve: 0,
         }
     }
     pub fn setOutputStream(&mut self, output: impl Write + 'stream) {
@@ -147,12 +149,9 @@ impl<'stream> BAMRecordCodec<'stream> {
         Some((fixed, variable, rest))
     }
     pub(super) fn decode_fields(&self, fixed: &[u8; 32], variable: &[u8]) -> Result<BAMRecord> {
-        Self::from_fixed(
-            self.factory.as_ref(),
-            self.header.clone(),
-            fixed,
-            variable.to_vec(),
-        )
+        let mut bytes = Vec::with_capacity(variable.len() + self.output_reserve);
+        bytes.extend_from_slice(variable);
+        Self::from_fixed(self.factory.as_ref(), self.header.clone(), fixed, bytes)
     }
 
     fn from_fixed(
@@ -358,6 +357,29 @@ impl<'stream> BAMRecordCodec<'stream> {
         .map_err(io::Error::other)
     }
 
+    /// Write a private mate-sort frame. The destination is always an
+    /// internal temporary stream, so the validated 36-byte length and
+    /// fixed fields can be submitted together without a boxed writer.
+    pub fn encode_mate_spill(
+        value: &SAMRecord,
+        stream: &mut dyn Write,
+        header: &Arc<SAMFileHeader>,
+    ) -> io::Result<()> {
+        let cigar = value.getCigar().map_err(io::Error::other)?;
+        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
+            return Self::new(header.clone())
+                .encodeTo(&mut value.clone(), stream)
+                .map_err(io::Error::other);
+        }
+        Self::writeDecoded(
+            &mut BinaryCodec::borrowed_writer(stream),
+            &mut false,
+            value,
+            cigar,
+        )
+        .map_err(io::Error::other)
+    }
+
     // Check the length before reading the 32 fixed bytes of a temporary
     // sort record. On a short read, replay the prefix through the ordinary
     // decoder so even truncated fields retain their exact EOF diagnostics.
@@ -366,7 +388,7 @@ impl<'stream> BAMRecordCodec<'stream> {
         header: &Arc<SAMFileHeader>,
     ) -> Result<Option<BAMRecord>> {
         let factory = DefaultSAMRecordFactory::new();
-        let mut binary = BinaryCodec::fromInputStream(&mut *stream);
+        let mut binary = BinaryCodec::borrowed_reader(&mut *stream);
         let length = match binary.readInt() {
             Ok(v) => v,
             Err(e)
@@ -400,6 +422,15 @@ impl<'stream> BAMRecordCodec<'stream> {
             (length - BAMFileConstants::FIXED_BLOCK_SIZE) as usize,
         )?;
         Self::from_fixed(&factory, Some(header.clone()), &fixed, variable).map(Some)
+    }
+
+    /// Read a private, header-bound BAM sort run using the writer's checked
+    /// decoder. Never defer fields that could fail during eager decoding.
+    pub fn decode_query_spill(
+        stream: &mut dyn Read,
+        header: &Arc<SAMFileHeader>,
+    ) -> io::Result<Option<SAMRecord>> {
+        Self::decode_spill(stream, header, true)
     }
 
     pub(super) fn decode_spill(
@@ -513,6 +544,48 @@ impl<'stream> BAMRecordCodec<'stream> {
                     GenomicIndexUtil::BIN_GENOMIC_SPAN
                 );
                 *warned = true;
+            }
+        }
+        // Batch the fixed BAM fields only for a private BGZF writer or
+        // an in-memory record. Keep the original partial-write and checked
+        // conversion order for unresolved indices or out-of-range fields.
+        if binary.is_record_writer() {
+            if let (
+                Some((reference, mate)),
+                Ok(name),
+                Ok(mapq),
+                Ok(bin16),
+                Ok(count16),
+                Ok(flags),
+            ) = (
+                alignment.resolved_bam_indices(),
+                u8::try_from(name_len.wrapping_add(1) as i16),
+                u8::try_from(alignment.getMappingQuality() as i16),
+                u16::try_from(bin),
+                u16::try_from(count),
+                u16::try_from(alignment.getFlags()),
+            ) {
+                let mut fixed = [0u8; 36];
+                fixed[0..4].copy_from_slice(&block_size.to_le_bytes());
+                fixed[4..8].copy_from_slice(&reference.to_le_bytes());
+                fixed[8..12]
+                    .copy_from_slice(&alignment.getAlignmentStart().wrapping_sub(1).to_le_bytes());
+                fixed[12] = name;
+                fixed[13] = mapq;
+                fixed[14..16].copy_from_slice(&bin16.to_le_bytes());
+                fixed[16..18].copy_from_slice(&count16.to_le_bytes());
+                fixed[18..20].copy_from_slice(&flags.to_le_bytes());
+                fixed[20..24].copy_from_slice(&read_len.to_le_bytes());
+                fixed[24..28].copy_from_slice(&mate.to_le_bytes());
+                fixed[28..32].copy_from_slice(
+                    &alignment
+                        .getMateAlignmentStart()
+                        .wrapping_sub(1)
+                        .to_le_bytes(),
+                );
+                fixed[32..36].copy_from_slice(&alignment.getInferredInsertSize().to_le_bytes());
+                binary.writeBytes(&fixed)?;
+                return Ok(());
             }
         }
         binary.writeInt(block_size)?;

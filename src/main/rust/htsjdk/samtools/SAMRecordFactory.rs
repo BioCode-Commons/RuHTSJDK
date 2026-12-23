@@ -7,6 +7,10 @@ use std::sync::Arc;
 /// The fixed fields have already been unpacked, and both positions are
 /// one-based. The factory takes ownership of the variable portion of the record.
 pub trait SAMRecordFactory {
+    /// Custom factories must see every record, including failed conversions.
+    fn supports_read_end_projection(&self) -> bool {
+        false
+    }
     fn createSAMRecord(&self, header: Option<Arc<SAMFileHeader>>) -> SAMRecord;
 
     #[allow(clippy::too_many_arguments)]

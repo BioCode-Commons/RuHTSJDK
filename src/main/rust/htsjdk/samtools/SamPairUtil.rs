@@ -320,6 +320,38 @@ impl SamPairUtil {
     pub fn setMateInfo(first: &mut SAMRecord, second: &mut SAMRecord) -> PairResult<()> {
         Self::setMateInfoWithCigar(first, second, false)
     }
+    /// For a private mapped pair being written directly to BAM. Keep all
+    /// ordinary mate field operations and fall back as a pair when either
+    /// record requires the checked general tag decoder.
+    pub fn setMateInfoForBamOutput(
+        first: &mut SAMRecord,
+        second: &mut SAMRecord,
+        set_cigar: bool,
+    ) -> PairResult<()> {
+        Self::setMateInfoForBamOutputWithBuffer(first, second, set_cigar, &mut Vec::new())
+    }
+
+    /// Reuse the tag staging space across consecutive private pairs. Both
+    /// replacements must succeed before either record's tags are changed.
+    pub fn setMateInfoForBamOutputWithBuffer(
+        first: &mut SAMRecord,
+        second: &mut SAMRecord,
+        set_cigar: bool,
+        scratch: &mut Vec<u8>,
+    ) -> PairResult<()> {
+        if first.getReadUnmappedFlag() || second.getReadUnmappedFlag() {
+            return Self::setMateInfoWithCigar(first, second, set_cigar);
+        }
+        let Some((left, right)) = first.stage_mate_tags(second, set_cigar, scratch) else {
+            return Self::setMateInfoWithCigar(first, second, set_cigar);
+        };
+        Self::copyMate(first, second)?;
+        Self::copyMate(second, first)?;
+        if first.commit_mate_tags(left) && second.commit_mate_tags(right) {
+            return Self::set_insert_sizes(first, second);
+        }
+        Self::setMateInfoWithCigar(first, second, set_cigar)
+    }
     pub fn setMateInfoWithCigar(
         first: &mut SAMRecord,
         second: &mut SAMRecord,
@@ -341,6 +373,9 @@ impl SamPairUtil {
             (false, true) => Self::placeUnmapped(first, second, setMateCigar)?,
             (true, false) => Self::placeUnmapped(second, first, setMateCigar)?,
         }
+        Self::set_insert_sizes(first, second)
+    }
+    fn set_insert_sizes(first: &mut SAMRecord, second: &mut SAMRecord) -> PairResult<()> {
         let size = Self::computeInsertSize(first, second)?;
         first.setInferredInsertSize(size);
         second.setInferredInsertSize(size.wrapping_neg());

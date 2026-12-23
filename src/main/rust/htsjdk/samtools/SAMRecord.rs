@@ -963,7 +963,7 @@ impl Drop for SAMRecordBufferMut<'_> {
 
 /// The runtime type of a materialized alignment can still be BAMRecord in
 /// Java. Preserve its reusable variable block independently of decoded tags.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct BAMVariableData {
     bytes: Vec<u8>,
     attributes_size: i32,
@@ -1017,6 +1017,13 @@ struct RecoveredFields {
     name: OnceLock<Option<String>>,
     bases: OnceLock<Option<Arc<RecordBytes>>>,
     qualities: OnceLock<Option<Arc<RecordBytes>>>,
+}
+
+// One validated replacement in the caller's per-pair staging buffer.
+// The offsets in the name, CIGAR, sequence and qualities are unchanged.
+pub(super) struct MateTags<'a> {
+    offset: usize,
+    bytes: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
@@ -1557,60 +1564,184 @@ impl SAMRecord {
     /// missing string tags. Return false without edits if any input field
     /// needs normal decoding. A None value asserts the tag is absent.
     pub fn try_insert_bam_strings_for_output(&mut self, edits: &[(i16, Option<&str>)]) -> bool {
-        let Some((bytes, offset)) = self.updated_output_bytes(edits) else {
+        self.try_insert_bam_strings_with_buffer(edits, &mut Vec::new())
+    }
+
+    /// Reuse a caller-owned tag buffer for a sequence of output records.
+    /// Validate all edits before touching the retained BAM or its aliases.
+    pub fn try_insert_bam_strings_with_buffer(
+        &mut self,
+        edits: &[(i16, Option<&str>)],
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        let Some(offset) = self.updated_output_bytes(edits, scratch) else {
             return false;
         };
+        self.replace_output_bytes(scratch, offset)
+    }
+
+    fn replace_output_bytes(&mut self, bytes: &[u8], offset: usize) -> bool {
         let Some(raw) = self.retained_bam.as_mut() else {
             return false;
         };
-        let Some(deferred) = self.attributes.deferred.as_mut() else {
+        let Some(mut deferred) = self.attributes.deferred.take() else {
             return false;
         };
-        let original = Arc::new(BAMVariableData {
-            attributes_size: (bytes.len() - offset) as i32,
-            bytes,
-            name_size: raw.original.name_size,
-            bases_offset: raw.original.bases_offset,
-            read_length: raw.original.read_length,
-        });
-        deferred.original = original.clone();
-        raw.original = original;
+        // Release this record's second reference just for the edit. A
+        // shallow clone, if present, keeps its original bytes untouched.
+        drop(deferred.original);
+        let data = Arc::make_mut(&mut raw.original);
+        data.bytes.truncate(offset);
+        data.bytes.reserve_exact(bytes.len());
+        data.bytes.extend_from_slice(bytes);
+        data.attributes_size = bytes.len() as i32;
+        deferred.original = raw.original.clone();
+        self.attributes.deferred = Some(deferred);
         true
     }
 
-    fn updated_output_bytes(&self, edits: &[(i16, Option<&str>)]) -> Option<(Vec<u8>, usize)> {
+    fn validated_output_prefix(&self, multiple: bool) -> Option<(&BAMVariableData, usize)> {
         let raw = self.reusableBAM()?;
         let tags = self.attributes.deferred.as_deref()?;
         if tags.decoded.get().is_some()
             || tags.callback.get().is_some()
             || !std::ptr::eq(tags.original.as_ref(), raw)
             || self.stringency != ValidationStringency::SILENT
-            || self.bam_cigar_count != Some(1)
             || raw.read_length <= 0
             || raw.bytes.len() > i32::MAX as usize
-            || edits.is_empty()
         {
             return None;
         }
         let offset = usize::try_from(tags.offset).ok()?;
         let end = usize::try_from(raw.name_size).ok()?;
         let name = raw.bytes.get(..end)?;
-        let word = u32::from_le_bytes(raw.bytes.get(end..end + 4)?.try_into().ok()?);
-        // Only a plain full-length M is guaranteed to round-trip here.
+        let count = usize::try_from(self.bam_cigar_count?).ok()?;
         if name.last() != Some(&0)
             || !name.is_ascii()
             || name.len() <= 1
             || name[..end - 1].contains(&0)
-            || word & 15 != 0
-            || word >> 4 != raw.read_length as u32
-            || raw.bases_offset as usize != end + 4
+            || count == 0
+            || count > 64
+            || raw.bases_offset as usize != end + 4 * count
         {
             return None;
         }
+        let words = raw.bytes.get(end..end + 4 * count)?;
+        if count == 1 {
+            let w = u32::from_le_bytes(words.try_into().ok()?);
+            if w & 15 != 0 || w >> 4 != raw.read_length as u32 {
+                return None;
+            }
+        } else {
+            // Re-encoding ordinary BAM operators preserves their wire words.
+            // Exclude S,N (the long-CIGAR sentinel), unknown operators, zero
+            // lengths and inconsistent read lengths. CG is rejected by the
+            // scalar tag merge before it can change the record.
+            if !multiple || (count == 2 && words[0] & 15 == 4 && words[4] & 15 == 3) {
+                return None;
+            }
+            let mut used = 0usize;
+            for bytes in words.as_chunks::<4>().0 {
+                let w = u32::from_le_bytes(*bytes);
+                if w >> 4 == 0 {
+                    return None;
+                }
+                match w & 15 {
+                    0 | 1 | 4 | 7 | 8 => used = used.checked_add((w >> 4) as usize)?,
+                    2 | 3 | 5 | 6 => (),
+                    _ => return None,
+                }
+            }
+            if used != raw.read_length as usize {
+                return None;
+            }
+        }
         let (bases, quals) = self.pending_sequence_bytes()?;
-        if end + 4 + bases.len() + quals.len() != offset {
+        if end + 4 * count + bases.len() + quals.len() != offset {
             return None;
         }
+        Some((raw, offset))
+    }
+
+    // Validate both wire prefixes before looking up either mate CIGAR.
+    // In particular a two-word S,N sentinel must take the original path
+    // without triggering a one-shot CG callback here.
+    pub(super) fn stage_mate_tags<'a>(
+        &self,
+        mate: &Self,
+        set_cigar: bool,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<(MateTags<'a>, MateTags<'a>)> {
+        let (left, l) = self.validated_output_prefix(true)?;
+        let (right, r) = mate.validated_output_prefix(true)?;
+        scratch.clear();
+        mate.append_mate_tags(left, l, set_cigar, scratch)?;
+        let split = scratch.len();
+        self.append_mate_tags(right, r, set_cigar, scratch)?;
+        let (a, b) = scratch.split_at(split);
+        Some((
+            MateTags {
+                offset: l,
+                bytes: a,
+            },
+            MateTags {
+                offset: r,
+                bytes: b,
+            },
+        ))
+    }
+
+    // Build tags for the opposite record, using this record's MQ and MC.
+    fn append_mate_tags(
+        &self,
+        target: &BAMVariableData,
+        offset: usize,
+        set_cigar: bool,
+        scratch: &mut Vec<u8>,
+    ) -> Option<()> {
+        let quality = u8::try_from(self.getMappingQuality()).ok()?;
+        let mut text = [b'M'; 11];
+        let cigar = if !set_cigar {
+            None
+        } else if self.bam_cigar_count == Some(1) {
+            // Prefix validation proved this is a positive full-read M.
+            // Format only its decimal length without populating a String
+            // cache on a record that may stay in the next sorting run.
+            let mut length = self.getReadLength() as u32;
+            let mut start = text.len() - 1;
+            while length > 0 {
+                start -= 1;
+                text[start] = b'0' + (length % 10) as u8;
+                length /= 10;
+            }
+            Some(std::str::from_utf8(&text[start..]).ok()?)
+        } else {
+            Some(self.tryGetCigarString().ok()??)
+        };
+        let capacity = target
+            .bytes
+            .len()
+            .checked_add(8 + cigar.map_or(0, str::len))?;
+        let input = target.bytes.get(offset..)?;
+        if input.len() > 4096 || capacity > i32::MAX as usize - 32 {
+            return None;
+        }
+        super::BinaryTagCodec::replace_mate_tags(input, cigar, quality, scratch)
+    }
+
+    pub(super) fn commit_mate_tags(&mut self, tags: MateTags<'_>) -> bool {
+        self.replace_output_bytes(tags.bytes, tags.offset)
+    }
+
+    fn updated_output_bytes(
+        &self,
+        edits: &[(i16, Option<&str>)],
+        scratch: &mut Vec<u8>,
+    ) -> Option<usize> {
+        if edits.is_empty() {
+            return None;
+        }
+        let (raw, offset) = self.validated_output_prefix(true)?;
         let mut capacity = raw.bytes.len();
         for (i, &(key, value)) in edits.iter().enumerate() {
             if key == i16::from_le_bytes(*b"CG") || (i > 0 && edits[i - 1].0 >= key) {
@@ -1626,10 +1757,52 @@ impl SAMRecord {
         if capacity > i32::MAX as usize - 32 {
             return None;
         }
-        let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(raw.bytes.get(..offset)?);
-        super::BinaryTagCodec::insert_missing_strings(&raw.bytes[offset..], edits, &mut out)?;
-        Some((out, offset))
+        let tags = raw.bytes.get(offset..)?;
+        scratch.clear();
+        scratch.reserve(capacity - offset);
+        super::BinaryTagCodec::insert_missing_strings(tags, edits, scratch)?;
+        Some(offset)
+    }
+
+    /// Insert PG on a private, clean BAM record with neither PG nor DT.
+    /// Validate the entire edit before touching the record. The returned RG
+    /// borrows scratch so the record can immediately be flagged and emitted.
+    pub fn try_stage_bam_program<'a>(
+        &mut self,
+        program: &str,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<Option<&'a str>> {
+        if program.len() > 60 || !program.is_ascii() || program.as_bytes().contains(&0) {
+            return None;
+        }
+        let (raw, offset) = self.validated_output_prefix(true)?;
+        let tags = raw.bytes.get(offset..)?;
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 36 - program.len() {
+            return None;
+        }
+        scratch.clear();
+        let range = super::BinaryTagCodec::stage_program(tags, program, scratch)?;
+        let group = match range {
+            Some(r) => Some(std::str::from_utf8(scratch.get(r)?).ok()?),
+            None => None,
+        };
+        // The deferred tag view and the record each own one Arc. Detach the
+        // view just for the unique-owner check. Clones keep the old bytes.
+        let retained = self.retained_bam.as_mut()?;
+        let mut deferred = self.attributes.deferred.take()?;
+        drop(deferred.original);
+        let changed = if let Some(data) = Arc::get_mut(&mut retained.original) {
+            data.bytes.truncate(offset);
+            data.bytes.reserve_exact(scratch.len());
+            data.bytes.extend_from_slice(scratch);
+            data.attributes_size = scratch.len() as i32;
+            true
+        } else {
+            false
+        };
+        deferred.original = retained.original.clone();
+        self.attributes.deferred = Some(deferred);
+        changed.then_some(group)
     }
 
     /// Borrow RG and PG without materializing a deferred BAM tag list.
@@ -1645,6 +1818,35 @@ impl SAMRecord {
             .bytes
             .get(usize::try_from(tags.offset).ok()?..)?;
         super::BinaryTagCodec::scalar_ids(bytes)
+    }
+
+    /// A positive single-match MC on an untouched, checked scalar tag list.
+    /// All other cases, including repeated tags, require normal MC decoding.
+    pub fn pending_mate_match_length(&self) -> Option<i32> {
+        let tags = self.attributes.deferred.as_ref()?;
+        if tags.decoded.get().is_some()
+            || tags.callback.get().is_some()
+            || self.stringency != ValidationStringency::SILENT
+        {
+            return None;
+        }
+        let bytes = tags
+            .original
+            .bytes
+            .get(usize::try_from(tags.offset).ok()?..)?;
+        let text = bytes.strip_prefix(b"MCZ")?;
+        let mut length = 0i32;
+        for (i, &b) in text.iter().enumerate().take(10) {
+            if b == b'M' && length > 0 && text.get(i + 1) == Some(&0) {
+                super::BinaryTagCodec::scalar_ids(bytes)?;
+                return Some(length);
+            }
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            length = length.checked_mul(10)?.checked_add(i32::from(b - b'0'))?;
+        }
+        None
     }
 
     pub fn getReadGroup(&self) -> RecordResult<Option<&SAMReadGroupRecord>> {
@@ -2154,6 +2356,9 @@ impl SAMRecord {
         let name=name.into().ok_or_else(||RecordError::IllegalArgument(
             "Mate reference name must not be null. Use SAMRecord.NO_ALIGNMENT_REFERENCE_NAME to reset the mate reference name.".into()))?;
         self.mate.set_name(name, self.header.as_deref())
+    }
+    pub(super) fn resolved_bam_indices(&self) -> Option<(i32, i32)> {
+        Some((*self.reference.index.get()?, *self.mate.index.get()?))
     }
     pub fn getReferenceIndex(&self) -> RecordResult<i32> {
         self.reference.index(self.getHeader())

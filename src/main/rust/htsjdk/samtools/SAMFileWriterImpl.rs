@@ -79,9 +79,13 @@ pub trait SAMWriterSink {
 struct SpillCodec {
     header: Arc<SAMFileHeader>,
     defer_payload: bool,
+    mate_spill: bool,
 }
 impl SortingCollectionCodec<SAMRecord> for SpillCodec {
     fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
+        if self.mate_spill {
+            return BAMRecordCodec::encode_mate_spill(value, stream, &self.header);
+        }
         BAMRecordCodec::encode_spill(value, stream, &self.header)
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
@@ -94,6 +98,31 @@ struct Sorter {
     records: SortingCollection<SAMRecord, SpillCodec, Compare>,
     failure: Arc<OnceLock<SAMRecordError>>,
 }
+impl<C, F> SortingCollection<SAMRecord, C, F>
+where
+    C: SortingCollectionCodec<SAMRecord>,
+    F: Fn(&SAMRecord, &SAMRecord) -> i32,
+{
+    /// For callers whose checked comparator is SAMRecordQueryNameComparator.
+    /// Retain the original comparator for unusual keys and for merging runs.
+    pub fn use_query_name_run_order(&mut self) {
+        self.set_run_order(Sorter::mate_query_keys);
+    }
+
+    /// Only for private BAM runs decoded with decode_query_spill and
+    /// this exact shared header. The same decoder is used synchronously
+    /// for small runs and when parallel reading is unavailable.
+    pub fn prepare_mate_spill_reader(&mut self, header: Arc<SAMFileHeader>) {
+        self.prefetch_runs(
+            move |stream| BAMRecordCodec::decode_query_spill(stream, &header),
+            |row| {
+                row.getVariableBinaryRepresentation()
+                    .map_or(128 * 1024, <[u8]>::len)
+            },
+        );
+    }
+}
+
 impl Sorter {
     fn new(
         header: Arc<SAMFileHeader>,
@@ -124,6 +153,7 @@ impl Sorter {
         let mut records = SortingCollection::newInstanceFromPaths(
             SpillCodec {
                 header,
+                mate_spill: false,
                 defer_payload: bam_output
                     && matches!(order, SortOrder::coordinate | SortOrder::queryname),
             },
@@ -141,56 +171,93 @@ impl Sorter {
     // Sort compact keys instead of repeatedly moving entire SAM records.
     // Header binding has resolved both reference indices. The checked
     // comparator remains authoritative for exceptional or non-ASCII keys.
+    fn coordinate_key(r: &SAMRecord) -> Option<(u64, &str)> {
+        let (Ok(reference), Some(name)) = (r.getReferenceIndex(), r.getReadName()) else {
+            return None;
+        };
+        if reference < -1
+            || r.getAlignmentStart() < 0
+            || !name.is_ascii()
+            || r.getHeader().is_none()
+            || r.getMateReferenceIndex().is_err()
+        {
+            return None;
+        }
+        // Unplaced reads sort last and compare equal by position.
+        let start = if reference == -1 {
+            0
+        } else {
+            r.getAlignmentStart()
+        };
+        let pos = (u64::from(reference as u32) << 32)
+            | ((start as u64) << 1)
+            | u64::from(r.getReadNegativeStrandFlag());
+        Some((pos, name))
+    }
+    fn coordinate_tie(l: &SAMRecord, r: &SAMRecord) -> std::cmp::Ordering {
+        l.getFlags()
+            .cmp(&r.getFlags())
+            .then_with(|| l.getMappingQuality().cmp(&r.getMappingQuality()))
+            .then_with(|| {
+                l.getMateReferenceIndex()
+                    .ok()
+                    .cmp(&r.getMateReferenceIndex().ok())
+            })
+            .then_with(|| l.getMateAlignmentStart().cmp(&r.getMateAlignmentStart()))
+            .then_with(|| l.getInferredInsertSize().cmp(&r.getInferredInsertSize()))
+    }
+
     fn sort_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
         if rows.len() < 128 {
             return None;
         }
         let mut keys = Vec::with_capacity(rows.len());
         for (i, r) in rows.iter().enumerate() {
-            let (Ok(reference), Some(name)) = (r.getReferenceIndex(), r.getReadName()) else {
-                return None;
-            };
-            if reference < -1
-                || r.getAlignmentStart() < 0
-                || !name.is_ascii()
-                || r.getHeader().is_none()
-                || r.getMateReferenceIndex().is_err()
-            {
-                return None;
-            }
-            // Unplaced reads sort last and compare equal by position.
-            let start = if reference == -1 {
-                0
-            } else {
-                r.getAlignmentStart()
-            };
-            let pos = (u64::from(reference as u32) << 32)
-                | ((start as u64) << 1)
-                | u64::from(r.getReadNegativeStrandFlag());
+            let (pos, name) = Self::coordinate_key(r)?;
             keys.push((pos, name, i));
         }
-        // ASCII names compare identically under UTF-16 and byte order.
         super::util::sort_projected(&mut keys, |a, b| {
-            a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)).then_with(|| {
-                let (l, r) = (&rows[a.2], &rows[b.2]);
-                l.getFlags()
-                    .cmp(&r.getFlags())
-                    .then_with(|| l.getMappingQuality().cmp(&r.getMappingQuality()))
-                    .then_with(|| {
-                        l.getMateReferenceIndex()
-                            .ok()
-                            .cmp(&r.getMateReferenceIndex().ok())
-                    })
-                    .then_with(|| l.getMateAlignmentStart().cmp(&r.getMateAlignmentStart()))
-                    .then_with(|| l.getInferredInsertSize().cmp(&r.getInferredInsertSize()))
-            })
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| Self::coordinate_tie(&rows[a.2], &rows[b.2]))
         });
         Some(keys.into_iter().map(|(_, _, from)| from).collect())
+    }
+
+    // Most position comparisons do not reach the name. Keep only position
+    // and row index in the merge scratch, then use the exact same tie key.
+    fn mate_coordinate_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
+        if rows.len() < 8192 {
+            return Self::sort_keys(rows);
+        }
+        let mut keys = Vec::with_capacity(rows.len());
+        for (i, r) in rows.iter().enumerate() {
+            let (pos, _) = Self::coordinate_key(r)?;
+            keys.push((pos, i));
+        }
+        super::util::sort_projected(&mut keys, |a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let (l, r) = (&rows[a.1], &rows[b.1]);
+                l.getReadName()
+                    .cmp(&r.getReadName())
+                    .then_with(|| Self::coordinate_tie(l, r))
+            })
+        });
+        Some(keys.into_iter().map(|(_, from)| from).collect())
     }
 
     // Use the same flag precedence as SAMRecordQueryNameComparator. Unknown
     // pair designations do not define a total order and need its checked path.
     fn query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
+        Self::query_order(rows, false)
+    }
+    fn mate_query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
+        Self::query_order(
+            rows,
+            rows.len() >= 8192 && u32::try_from(rows.len()).is_ok(),
+        )
+    }
+    fn query_order(rows: &[SAMRecord], compact: bool) -> Option<Vec<usize>> {
         if rows.len() < 128 {
             return None;
         }
@@ -221,11 +288,48 @@ impl Sorter {
                 None
             })
         };
-        super::util::sort_projected(&mut keys, |a, b| {
+        let compare = |a: &(&str, u8, usize), b: &(&str, u8, usize)| {
             a.0.cmp(b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| hi(a.2).cmp(&hi(b.2)))
-        });
+        };
+        if compact {
+            // All names were checked as ASCII. Dropping the common prefix
+            // therefore preserves the Java UTF-16 comparison. Zero padding
+            // can only turn a difference into a tie. Compare the complete
+            // original key on every tie, including short names and NULs.
+            let first = keys[0].0.as_bytes();
+            let mut common = first.len();
+            for &(name, _, _) in &keys[1..] {
+                let other = name.as_bytes();
+                common = common.min(other.len());
+                if first[..common] != other[..common] {
+                    common = first[..common]
+                        .iter()
+                        .zip(other)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                }
+            }
+            let mut prefixes = Vec::with_capacity(keys.len());
+            for &(name, _, index) in &keys {
+                let suffix = &name.as_bytes()[common..];
+                let mut prefix = [0u8; 12];
+                let len = suffix.len().min(prefix.len());
+                prefix[..len].copy_from_slice(&suffix[..len]);
+                prefixes.push((prefix, index as u32));
+            }
+            super::util::sort_projected(&mut prefixes, |a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| compare(&keys[a.1 as usize], &keys[b.1 as usize]))
+            });
+            if failed.into_inner() {
+                return None;
+            }
+            drop(keys);
+            return Some(prefixes.into_iter().map(|(_, i)| i as usize).collect());
+        }
+        super::util::sort_projected(&mut keys, compare);
         if failed.into_inner() {
             return None;
         }
@@ -427,16 +531,36 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         }
         Ok(())
     }
-    fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
-        // Only cache names for a writer that sorts coordinates itself.
-        // Presorted streams still use strict binding and the order checker.
-        if let (false, Some(SortOrder::coordinate), Some(header)) =
-            (self.presorted, self.order, self.header.as_ref())
-        {
-            alignment.bind_writer_header(header, &mut self.last_reference)?;
-            return Ok(false);
+    /// Opt in only for a private coordinate sort after mate correction.
+    /// Preserve ordinary sort and spill behavior for all other writers.
+    pub fn prepare_mate_spills(&mut self) {
+        if !self.bam_output || self.order != Some(SortOrder::coordinate) {
+            return;
         }
-        alignment.setHeaderStrict(self.header.clone())?;
+        if let Some(sorter) = &mut self.sorter {
+            let codec = sorter.records.spill_codec_mut();
+            codec.mate_spill = true;
+            let header = codec.header.clone();
+            sorter.records.prepare_mate_spill_reader(header);
+            sorter.records.set_run_order(Sorter::mate_coordinate_keys);
+        }
+    }
+
+    pub(super) fn presorted_coordinate(&self) -> bool {
+        self.presorted && self.order == Some(SortOrder::coordinate)
+    }
+    pub(super) fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
+        // Consecutive presorted records usually refer to the same sequence.
+        // Cache only successful lookups in this writer's current dictionary.
+        // install clears the cache, even when writing the new header fails.
+        if let (Some(SortOrder::coordinate), Some(header)) = (self.order, self.header.as_ref()) {
+            alignment.bind_writer_header(header, &mut self.last_reference)?;
+            if !self.presorted {
+                return Ok(false);
+            }
+        } else {
+            alignment.setHeaderStrict(self.header.clone())?;
+        }
         let order=self.order.ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because \"this.sortOrder\" is null".into()))?;
         if order != SortOrder::unsorted && !self.presorted {

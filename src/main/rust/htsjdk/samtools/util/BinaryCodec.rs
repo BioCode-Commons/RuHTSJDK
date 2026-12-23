@@ -52,6 +52,7 @@ impl Drop for Output<'_> {
 }
 
 enum Input<'a> {
+    Borrowed(&'a mut dyn Read),
     Bytes(&'a [u8]),
     Stream(Box<dyn Read + 'a>),
     Cram(CramReader<'a>),
@@ -176,6 +177,13 @@ impl<'a> BinaryCodec<'a> {
         matches!(self.output, Some(Output::Borrowed(_)))
     }
 
+    pub(crate) fn borrowed_reader(input: &'a mut dyn Read) -> Self {
+        Self {
+            input: Some(Input::Borrowed(input)),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn borrowed_writer(output: &'a mut dyn Write) -> Self {
         Self {
             writing: true,
@@ -226,6 +234,7 @@ impl<'a> BinaryCodec<'a> {
     pub fn getInputStream(&mut self) -> Option<&mut (dyn Read + 'a)> {
         match self.input.as_mut()? {
             Input::Bytes(data) => Some(data),
+            Input::Borrowed(stream) => Some(&mut **stream),
             Input::Stream(stream) => Some(&mut **stream),
             Input::Cram(reader) => Some(reader),
         }
@@ -626,7 +635,7 @@ impl<'a> BinaryCodec<'a> {
                 .0
                 .close_input()
                 .map_err(|e| io_failure(e.to_string(), e))?;
-        } else if matches!(self.input, Some(Input::Stream(_))) {
+        } else if matches!(self.input, Some(Input::Stream(_) | Input::Borrowed(_))) {
             self.input = None;
         }
         Ok(())

@@ -910,8 +910,9 @@ pub mod htsjdk {
         pub use sam_program_record::SAMProgramRecord;
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
         pub use sam_reader::{
-            PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReaderImplementation,
-            SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
+            CompactReadEnd, PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReadEndInput,
+            ReadEndIterator, ReaderImplementation, SamReadIterator, SamReader, SamReaderError,
+            SamReaderIndexing, SamReaderType,
         };
         pub use sam_reader_factory::{
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,

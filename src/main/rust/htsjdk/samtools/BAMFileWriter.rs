@@ -59,6 +59,22 @@ fn index_error(
     )))
 }
 
+// HTSJDK formats the offending record while constructing the exception.
+// A malformed lazy field can fail here too. In that case its own error
+// escapes before an index exception can be constructed.
+fn alignment_error(
+    record: &SAMRecord,
+    cause: impl std::error::Error + Send + Sync + 'static,
+) -> SAMWriterError {
+    match record.toString() {
+        Ok(text) => index_error(
+            format!("Exception when processing alignment for BAM index {text}"),
+            cause,
+        ),
+        Err(error) => error.into(),
+    }
+}
+
 fn open_error(e: io::Error) -> SAMWriterError {
     if e.kind() == io::ErrorKind::InvalidInput {
         SAMRecordError::IllegalArgument(e.to_string()).into()
@@ -201,6 +217,111 @@ impl<'a> BAMFileWriter<'a> {
         }
         body
     }
+    /// Encode private presorted batches once, with concurrent compression
+    /// and in-order index updates. Stop submitting after the first error.
+    pub fn write_indexed_batches<R>(
+        &mut self,
+        workers: usize,
+        produce: impl FnOnce(&mut dyn FnMut(&mut [SAMRecord]) -> Result<()>) -> Result<R>,
+    ) -> Result<R> {
+        use super::util::BlockCompressedStreamConstants as C;
+        const BLOCK: usize = C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE;
+        let width = workers.min(31);
+        if !self.writer.presorted_coordinate()
+            || self.writer.getWriter().index.is_none()
+            || !self.writer.getWriter().stream.start_preview(width)
+        {
+            return produce(&mut |rows| {
+                for row in rows {
+                    self.writer.add_for_recycling(row)?;
+                }
+                Ok(())
+            });
+        }
+        // Queue up to two BGZF blocks per available core. Keep release
+        // ordered so the BAI always sees committed virtual offsets.
+        let limit = self.writer.getWriter().stream.preview_limit();
+        let window = limit.saturating_mul(BLOCK);
+        let record_limit = limit.saturating_mul(256).clamp(4096, 65536);
+        let mut ends = Vec::new();
+        let result = produce(&mut |rows| {
+            let mut first = 0;
+            while first < rows.len() {
+                let sink = self.writer.getWriter();
+                let mut start = sink.stream.getFilePointer();
+                let Some(mut bytes) = sink.stream.take_index_tail() else {
+                    for row in &mut rows[first..] {
+                        self.writer.add_for_recycling(row)?;
+                    }
+                    return Ok(());
+                };
+                ends.clear();
+                let mut failure = None;
+                let mut slow = false;
+                let mut sent = 0;
+                for row in &mut rows[first..] {
+                    if let Err(e) = self.writer.prepare_alignment(row) {
+                        failure = Some((e, false));
+                        break;
+                    }
+                    let sink = self.writer.getWriter();
+                    match sink.codec.stage_sorted_record(row, &mut bytes) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            slow = true;
+                            break;
+                        }
+                        Err(e) => {
+                            failure = Some((alignment_error(row, e), true));
+                            break;
+                        }
+                    }
+                    ends.push(bytes.len());
+                    while bytes.len() - sent >= BLOCK && sent < window {
+                        if !sink.stream.queue_index_block(&bytes[sent..sent + BLOCK]) {
+                            break;
+                        }
+                        sent += BLOCK;
+                    }
+                    if sent == window || bytes.len() >= window || ends.len() == record_limit {
+                        break;
+                    }
+                }
+                let sink = self.writer.getWriter();
+                let mut consumed = 0;
+                for &end in &ends {
+                    let row = &mut rows[first];
+                    let pos = sink.advance_index(row, &bytes, &mut consumed, end)?;
+                    if let Err(e) = sink.index_at(row, start, pos, true) {
+                        sink.stream.return_index_tail(bytes, consumed, end);
+                        return Err(e);
+                    }
+                    start = pos;
+                    first += 1;
+                }
+                let end = bytes.len();
+                if failure.as_ref().is_some_and(|x| x.1)
+                    && end > ends.last().copied().unwrap_or((start & 65535) as usize)
+                {
+                    sink.advance_index(&rows[first], &bytes, &mut consumed, end)?;
+                }
+                sink.stream.return_index_tail(bytes, consumed, end);
+                if let Some((e, encoded)) = failure {
+                    if encoded {
+                        sink.index = None;
+                    }
+                    return Err(e);
+                }
+                if slow {
+                    sink.write_record(&mut rows[first], true)?;
+                    first += 1;
+                }
+            }
+            Ok(())
+        });
+        self.writer.getWriter().stream.stop_preview();
+        result
+    }
     pub fn enableBamIndexConstruction(&mut self) -> Result<()> {
         let order=self.writer.getSortOrder().ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because the return value of \"htsjdk.samtools.BAMFileWriter.getSortOrder()\" is null".into()))?;
@@ -253,7 +374,7 @@ impl<'a> BAMFileWriter<'a> {
                 return Err(index_error(
                     format!(
                         "Exception when processing alignment for BAM index {}",
-                        alignment.getSAMString().unwrap_or_default()
+                        alignment.getSAMString()?
                     ),
                     error,
                 ));
@@ -300,8 +421,16 @@ impl BAMOutput<'_> {
         self.stream.getFilePointer()
     }
     fn indexAlignment(&mut self, record: &mut SAMRecord, start: i64, consumed: bool) -> Result<()> {
+        self.index_at(record, start, self.stream.getFilePointer(), consumed)
+    }
+    fn index_at(
+        &mut self,
+        record: &mut SAMRecord,
+        start: i64,
+        end: i64,
+        consumed: bool,
+    ) -> Result<()> {
         if let Some(index) = &mut self.index {
-            let end = self.stream.getFilePointer();
             let chunk = Chunk::new(start, end);
             let result = if consumed {
                 index.process_with_chunk(record, Some(chunk))
@@ -312,16 +441,27 @@ impl BAMOutput<'_> {
             };
             if let Err(error) = result {
                 self.index = None;
-                return Err(index_error(
-                    format!(
-                        "Exception when processing alignment for BAM index {}",
-                        record.toString().unwrap_or_default()
-                    ),
-                    error,
-                ));
+                return Err(alignment_error(record, error));
             }
         }
         Ok(())
+    }
+    fn advance_index(
+        &mut self,
+        row: &SAMRecord,
+        bytes: &[u8],
+        consumed: &mut usize,
+        end: usize,
+    ) -> Result<i64> {
+        self.stream
+            .index_position(bytes, consumed, end)
+            .map_err(|e| {
+                self.index = None;
+                alignment_error(
+                    row,
+                    super::BAMRecordError::Io(BinaryCodec::borrowed_write_error(e)),
+                )
+            })
     }
     fn finish_members(&mut self) -> Result<()> {
         // A write failure from an earlier member precedes later input errors.
@@ -345,11 +485,8 @@ impl BAMOutput<'_> {
                 .write_all(&window.bytes[begin..*end])
             {
                 self.index = None;
-                return Err(index_error(
-                    format!(
-                        "Exception when processing alignment for BAM index {}",
-                        row.toString().unwrap_or_default()
-                    ),
+                return Err(alignment_error(
+                    row,
                     super::BAMRecordError::Io(BinaryCodec::borrowed_write_error(error)),
                 ));
             }
@@ -373,13 +510,7 @@ impl BAMOutput<'_> {
             .encode_borrowed(record, &mut self.stream.record_writer());
         if let Err(error) = encoded {
             if self.index.take().is_some() {
-                return Err(index_error(
-                    format!(
-                        "Exception when processing alignment for BAM index {}",
-                        record.toString().unwrap_or_default()
-                    ),
-                    error,
-                ));
+                return Err(alignment_error(record, error));
             }
             return Err(error.into());
         }
@@ -398,7 +529,7 @@ impl SAMWriterSink for BAMOutput<'_> {
             self.window = Some(Box::new(IndexWindow {
                 bytes: Vec::new(),
                 rows: Vec::new(),
-                limit: self.sort_workers * 65536,
+                limit: self.stream.preview_limit().saturating_mul(65536),
             }));
             let result = write(self);
             let pending = self.flush_window();
@@ -444,17 +575,20 @@ impl SAMWriterSink for BAMOutput<'_> {
                     }
                 };
                 self.index = None;
-                return Err(index_error(
-                    format!(
-                        "Exception when processing alignment for BAM index {}",
-                        record.toString().unwrap_or_default()
-                    ),
-                    cause,
-                ));
+                return Err(alignment_error(&record, cause));
             }
         }
+        // Start compression while subsequent records are still arriving
+        // from the sort merge. Only flush_window can advance the BAI.
+        const BLOCK: usize =
+            super::util::BlockCompressedStreamConstants::DEFAULT_UNCOMPRESSED_BLOCK_SIZE;
+        if window.bytes.len() / BLOCK > previous / BLOCK {
+            self.stream.preview_blocks(&window.bytes);
+        }
         window.rows.push((record, window.bytes.len()));
-        if window.rows.len() >= 4096 || window.bytes.len() >= window.limit {
+        if window.rows.len() >= (window.limit / 256).clamp(4096, 65536)
+            || window.bytes.len() >= window.limit
+        {
             self.flush_window()?;
         }
         Ok(())
