@@ -63,6 +63,137 @@ impl<'a> From<BlockCompressedOutputStream<'a>> for BgzfOutput<'a> {
     }
 }
 
+// Used only inside the private drain of an unindexed, sorted BAM. Each
+// worker owns a compressor, never the destination, digest or file position.
+// One outstanding member per lane bounds the number of live buffers.
+struct Member {
+    raw: Vec<u8>,
+    compressed: Vec<u8>,
+    len: usize,
+}
+impl Member {
+    fn empty() -> Self {
+        let mut compressed = vec![0; C::MAX_COMPRESSED_BLOCK_SIZE];
+        compressed[..C::BLOCK_LENGTH_OFFSET].copy_from_slice(&C::GZIP_BLOCK_PREAMBLE);
+        Self {
+            raw: Vec::with_capacity(C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE),
+            compressed,
+            len: 0,
+        }
+    }
+}
+struct DeflateLane {
+    submit: std::sync::mpsc::Sender<Member>,
+    result: std::sync::mpsc::Receiver<io::Result<Member>>,
+    worker: std::thread::JoinHandle<()>,
+}
+struct OrderedMembers {
+    lanes: Vec<DeflateLane>,
+    first: usize,
+    pending: usize,
+    spare: Vec<Member>,
+}
+impl Drop for OrderedMembers {
+    fn drop(&mut self) {
+        for DeflateLane {
+            submit,
+            result,
+            worker,
+        } in self.lanes.drain(..)
+        {
+            drop(submit);
+            drop(result);
+            let _ = worker.join();
+        }
+    }
+}
+impl OrderedMembers {
+    fn new(count: usize, level: i32, factory: DeflaterFactory) -> Option<Box<Self>> {
+        let mut q = Self {
+            lanes: Vec::new(),
+            first: 0,
+            pending: 0,
+            spare: Vec::new(),
+        };
+        for i in 0..count {
+            let (submit, input) = std::sync::mpsc::channel::<Member>();
+            let (send, result) = std::sync::mpsc::channel();
+            let (init, ready) = std::sync::mpsc::sync_channel(0);
+            let worker = std::thread::Builder::new()
+                .name(format!("bam-deflate-{i}"))
+                .spawn(move || {
+                    let Ok(mut encoder) = BlockCompressedOutputStream::withDeflaterFactory(
+                        io::sink(),
+                        None,
+                        level,
+                        factory,
+                    ) else {
+                        return;
+                    };
+                    if init.send(()).is_err() {
+                        return;
+                    }
+                    while let Ok(mut m) = input.recv() {
+                        std::mem::swap(&mut encoder.raw, &mut m.raw);
+                        std::mem::swap(&mut encoder.block, &mut m.compressed);
+                        let result = encoder.encode();
+                        std::mem::swap(&mut encoder.raw, &mut m.raw);
+                        std::mem::swap(&mut encoder.block, &mut m.compressed);
+                        m.len = encoder.block_len;
+                        if send.send(result.map(|_| m)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            q.lanes.push(DeflateLane {
+                submit,
+                result,
+                worker,
+            });
+            ready.recv().ok()?;
+        }
+        Some(Box::new(q))
+    }
+    fn commit(&mut self, out: &mut BlockCompressedOutputStream<'_>) -> io::Result<Member> {
+        let mut member = self.lanes[self.first]
+            .result
+            .recv()
+            .map_err(|_| io::Error::other("BGZF encoder stopped"))??;
+        self.first = (self.first + 1) % self.lanes.len();
+        self.pending -= 1;
+        Pointer::makeFilePointerAtStart(out.address + member.len as i64).map_err(invalid)?;
+        std::mem::swap(&mut out.block, &mut member.compressed);
+        out.block_len = member.len;
+        if let Err(e) = out.send_block() {
+            // Keep the original full member and short-write cursor. Later
+            // speculative members were never visible to the destination.
+            out.raw = member.raw;
+            return Err(e);
+        }
+        out.address += member.len as i64;
+        out.written = 0;
+        out.block_len = 0;
+        member.raw.clear();
+        Ok(member)
+    }
+    fn push(&mut self, out: &mut BlockCompressedOutputStream<'_>) -> io::Result<()> {
+        let mut member = if self.pending == self.lanes.len() {
+            self.commit(out)?
+        } else {
+            Member::empty()
+        };
+        std::mem::swap(&mut member.raw, &mut out.raw);
+        let i = (self.first + self.pending) % self.lanes.len();
+        self.lanes[i]
+            .submit
+            .send(member)
+            .map_err(|_| io::Error::other("BGZF encoder stopped"))?;
+        self.pending += 1;
+        Ok(())
+    }
+}
+
 /// A BGZF writer. The destination and optional index can be owned or borrowed.
 /// Use `&mut Vec<u8>` to retain in-memory output once the stream goes out of scope.
 pub struct BlockCompressedOutputStream<'a> {
@@ -70,6 +201,9 @@ pub struct BlockCompressedOutputStream<'a> {
     file: Option<PathBuf>,
     indexer: Option<GZIIndexer<Box<dyn Write + 'a>>>,
     compressor: LibdeflateDeflater,
+    configuration: (i32, DeflaterFactory),
+    members: Option<Box<OrderedMembers>>,
+    preview: Option<Box<OrderedMembers>>,
     raw: Vec<u8>,
     block: Vec<u8>,
     address: i64,
@@ -159,6 +293,9 @@ impl<'a> BlockCompressedOutputStream<'a> {
             file: file.map(Path::to_path_buf),
             indexer: None,
             compressor,
+            configuration: (level, factory),
+            members: None,
+            preview: None,
             raw: Vec::with_capacity(C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE),
             block,
             address: 0,
@@ -343,11 +480,111 @@ impl<'a> BlockCompressedOutputStream<'a> {
         Ok(())
     }
 
+    // Indexed output still commits each full member synchronously. Workers
+    // see only copies of upcoming input. They cannot write, advance a cursor
+    // or decide which error becomes observable.
+    pub(in crate::htsjdk::samtools) fn start_preview(&mut self, n: usize) -> bool {
+        if n >= 2
+            && self.members.is_none()
+            && self.indexer.is_none()
+            && self.block_len == 0
+            && self.deferred_error.is_none()
+        {
+            self.preview =
+                OrderedMembers::new(n.min(31), self.configuration.0, self.configuration.1);
+        }
+        self.preview.is_some()
+    }
+    pub(in crate::htsjdk::samtools) fn stop_preview(&mut self) {
+        self.preview = None;
+    }
+    pub(in crate::htsjdk::samtools) fn preview_blocks(&mut self, mut data: &[u8]) {
+        let Some(q) = &mut self.preview else { return };
+        if q.pending != 0 || self.block_len != 0 || self.deferred_error.is_some() {
+            return;
+        }
+        let mut prefix = &self.raw[..];
+        while q.pending < q.lanes.len() {
+            let n = C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE - prefix.len();
+            if data.len() < n {
+                break;
+            }
+            let mut m = q.spare.pop().unwrap_or_else(Member::empty);
+            m.raw.clear();
+            m.raw.extend_from_slice(prefix);
+            m.raw.extend_from_slice(&data[..n]);
+            prefix = &[];
+            data = &data[n..];
+            let lane = (q.first + q.pending) % q.lanes.len();
+            if q.lanes[lane].submit.send(m).is_err() {
+                break;
+            }
+            q.pending += 1;
+        }
+    }
+    fn accept_preview(&mut self) -> bool {
+        let Some(q) = &mut self.preview else {
+            return false;
+        };
+        if q.pending == 0 {
+            return false;
+        }
+        let candidate = q.lanes[q.first].result.recv();
+        q.first = (q.first + 1) % q.lanes.len();
+        q.pending -= 1;
+        let Ok(Ok(mut m)) = candidate else {
+            return false;
+        };
+        // A miss or a failed worker always retries with the normal compressor.
+        let hit = m.raw == self.raw
+            && Pointer::makeFilePointerAtStart(self.address + m.len as i64).is_ok();
+        if hit {
+            std::mem::swap(&mut self.block, &mut m.compressed);
+            self.block_len = m.len;
+        }
+        q.spare.push(m);
+        hit
+    }
+
+    pub(in crate::htsjdk::samtools) fn begin_sorted_members(&mut self, n: usize) {
+        if n >= 2 && self.indexer.is_none() && self.block_len == 0 && self.deferred_error.is_none()
+        {
+            self.members =
+                OrderedMembers::new(n.min(31), self.configuration.0, self.configuration.1);
+        }
+    }
+    // Flush just the submitted members. A partial final block must stay
+    // buffered until close, including on an abandoned sorted output.
+    pub(in crate::htsjdk::samtools) fn end_sorted_members(&mut self) -> io::Result<()> {
+        if let Some(mut q) = self.members.take() {
+            while q.pending > 0 {
+                let last = q.pending == 1 && self.raw.is_empty();
+                if let Err(e) = q.commit(self) {
+                    // A final byte filling the last block is accepted before
+                    // Write can report failure. The next flush owns this error.
+                    if last {
+                        self.deferred_error = Some(e);
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            }
+        } else if let Some(error) = self.deferred_error.take() {
+            // Submission of a later full block discovered a previous failure.
+            return Err(error);
+        }
+        Ok(())
+    }
     fn deflate_block(&mut self) -> io::Result<()> {
         if self.raw.is_empty() {
             return Ok(());
         }
-        if self.block_len == 0 {
+        if let Some(mut q) = self.members.take() {
+            q.push(self)?;
+            self.members = Some(q);
+            return Ok(());
+        }
+        if self.block_len == 0 && !self.accept_preview() {
             self.encode()?;
         }
         self.send_block()?;

@@ -186,7 +186,16 @@ impl<'a> BAMIndexer<'a> {
         })
     }
     pub fn processAlignment(&mut self, record: &SAMRecord) -> Result<(), SAMException> {
-        self.process(record).map_err(|e| {
+        self.process_with_chunk(record, None)
+    }
+    // A writer that owns the record already has its exact virtual offsets.
+    // Public processAlignment still observes and updates shared spans.
+    pub(super) fn process_with_chunk(
+        &mut self,
+        record: &SAMRecord,
+        direct: Option<Chunk>,
+    ) -> Result<(), SAMException> {
+        self.process(record, direct).map_err(|e| {
             SAMException::withMessageAndCause(
                 format!(
                     "Exception creating BAM index for record {}",
@@ -196,15 +205,20 @@ impl<'a> BAMIndexer<'a> {
             )
         })
     }
-    fn process(&mut self, record: &SAMRecord) -> Result<(), SAMException> {
+    fn process(&mut self, record: &SAMRecord, direct: Option<Chunk>) -> Result<(), SAMException> {
         let reference = record
             .getReferenceIndex()
             .map_err(SAMException::withCause)?;
         if reference != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX && reference != self.current {
             self.advanceToReference(reference)?;
         }
-        self.stats.recordMetaData(record)?;
         let start = record.getAlignmentStart();
+        match direct {
+            Some(chunk) if start != SAMRecord::NO_ALIGNMENT_START => {
+                self.stats.record_chunk(record, chunk)
+            }
+            _ => self.stats.recordMetaData(record)?,
+        }
         if start == SAMRecord::NO_ALIGNMENT_START {
             return Ok(());
         }
@@ -220,18 +234,23 @@ impl<'a> BAMIndexer<'a> {
                 "Reference {reference} is outside the sequence dictionary"
             ))
         })?;
-        let source = record
-            .getFileSource()
-            .ok_or_else(|| SAMException::withMessage("Missing BAM file source"))?;
-        let shared = source.getSpan::<SharedBAMFileSpan>();
-        let chunk = SharedBAMFileSpan::sourceChunk(source)
-            .ok_or_else(|| {
-                SAMException::withMessage(format!(
-                    "No source (virtual file offsets); needed for indexing on BAM Record {}",
-                    record.toString().unwrap_or_default()
-                ))
-            })?
-            .map_err(SAMException::withMessage)?;
+        let (shared, chunk) = if let Some(chunk) = direct {
+            (None, chunk)
+        } else {
+            let source = record
+                .getFileSource()
+                .ok_or_else(|| SAMException::withMessage("Missing BAM file source"))?;
+            let shared = source.getSpan::<SharedBAMFileSpan>();
+            let chunk = SharedBAMFileSpan::sourceChunk(source)
+                .ok_or_else(|| {
+                    SAMException::withMessage(format!(
+                        "No source (virtual file offsets); needed for indexing on BAM Record {}",
+                        record.toString().unwrap_or_default()
+                    ))
+                })?
+                .map_err(SAMException::withMessage)?;
+            (shared, chunk)
+        };
         let feature = Alignment {
             start,
             end: record.getAlignmentEnd().map_err(SAMException::withCause)?,

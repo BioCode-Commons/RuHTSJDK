@@ -137,28 +137,50 @@ impl<'stream> BAMRecordCodec<'stream> {
         let Some((fixed, variable)) = frame else {
             return self.decodeFromCramInput(stream, filename);
         };
+        self.decode_fields(fixed, variable).map(Some)
+    }
+    pub(super) fn checked_frame(bytes: &[u8]) -> Option<(&[u8; 32], &[u8], &[u8])> {
+        let (len, body) = bytes.split_first_chunk::<4>()?;
+        let (frame, rest) =
+            body.split_at_checked(usize::try_from(i32::from_le_bytes(*len)).ok()?)?;
+        let (fixed, variable) = frame.split_first_chunk::<32>()?;
+        Some((fixed, variable, rest))
+    }
+    pub(super) fn decode_fields(&self, fixed: &[u8; 32], variable: &[u8]) -> Result<BAMRecord> {
+        Self::from_fixed(
+            self.factory.as_ref(),
+            self.header.clone(),
+            fixed,
+            variable.to_vec(),
+        )
+    }
+
+    fn from_fixed(
+        factory: &dyn SAMRecordFactory,
+        header: Option<Arc<SAMFileHeader>>,
+        fixed: &[u8; 32],
+        variable: Vec<u8>,
+    ) -> Result<BAMRecord> {
         // The stream now points past the variable block, including when
         // the factory rejects a reference index or returns another error.
         let int =
             |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
         let ushort = |i: usize| i32::from(u16::from_le_bytes([fixed[i], fixed[i + 1]]));
-        self.factory
-            .createBAMRecord(
-                self.header.clone(),
-                int(0),
-                int(4).wrapping_add(1),
-                i16::from(fixed[8]),
-                i16::from(fixed[9]),
-                ushort(10),
-                ushort(12),
-                ushort(14),
-                int(16),
-                int(20),
-                int(24).wrapping_add(1),
-                int(28),
-                variable.to_vec(),
-            )
-            .map(Some)
+        factory.createBAMRecord(
+            header,
+            int(0),
+            int(4).wrapping_add(1),
+            i16::from(fixed[8]),
+            i16::from(fixed[9]),
+            ushort(10),
+            ushort(12),
+            ushort(14),
+            int(16),
+            int(20),
+            int(24).wrapping_add(1),
+            int(28),
+            variable,
+        )
     }
     fn read(
         binary: &mut BinaryCodec<'_>,
@@ -288,6 +310,25 @@ impl<'stream> BAMRecordCodec<'stream> {
             alignment,
         )
     }
+    // Return false before writing anything if this CIGAR needs temporary
+    // CG mutation. A failed lazy CIGAR or tag access must never be retried.
+    pub(super) fn stage_sorted_record(
+        &mut self,
+        alignment: &SAMRecord,
+        output: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let cigar = alignment.getCigar()?;
+        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
+            return Ok(false);
+        }
+        Self::writeDecoded(
+            &mut BinaryCodec::borrowed_writer(output),
+            &mut self.warned,
+            alignment,
+            cigar,
+        )?;
+        Ok(true)
+    }
     pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
         Self::writeBAM(
             &mut BinaryCodec::fromOutputStream(stream),
@@ -317,18 +358,70 @@ impl<'stream> BAMRecordCodec<'stream> {
         .map_err(io::Error::other)
     }
 
+    // Check the length before reading the 32 fixed bytes of a temporary
+    // sort record. On a short read, replay the prefix through the ordinary
+    // decoder so even truncated fields retain their exact EOF diagnostics.
+    fn read_spill_frame(
+        stream: &mut dyn Read,
+        header: &Arc<SAMFileHeader>,
+    ) -> Result<Option<BAMRecord>> {
+        let factory = DefaultSAMRecordFactory::new();
+        let mut binary = BinaryCodec::fromInputStream(&mut *stream);
+        let length = match binary.readInt() {
+            Ok(v) => v,
+            Err(e)
+                if e.get_ref()
+                    .is_some_and(|inner| inner.is::<RuntimeEOFException>()) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if length < BAMFileConstants::FIXED_BLOCK_SIZE {
+            return Err(SAMRecordError::Format(format!("Invalid record length: {length}")).into());
+        }
+        let mut fixed = [0u8; 32];
+        let got = binary.readBytesOrFewer(&mut fixed, 0, 32)?;
+        if got != 32 {
+            drop(binary);
+            let bytes = length.to_le_bytes();
+            let replay = bytes
+                .as_slice()
+                .chain(&fixed[..got.max(0) as usize])
+                .chain(stream);
+            return Self::read(
+                &mut BinaryCodec::fromInputStream(replay),
+                Some(header.clone()),
+                &factory,
+            );
+        }
+        let variable = Self::readVariable(
+            &mut binary,
+            (length - BAMFileConstants::FIXED_BLOCK_SIZE) as usize,
+        )?;
+        Self::from_fixed(&factory, Some(header.clone()), &fixed, variable).map(Some)
+    }
+
     pub(super) fn decode_spill(
         stream: &mut dyn Read,
         header: &Arc<SAMFileHeader>,
+        defer_payload: bool,
     ) -> io::Result<Option<SAMRecord>> {
-        let mut binary = BinaryCodec::fromInputStream(stream);
-        Self::read(
-            &mut binary,
-            Some(header.clone()),
-            &DefaultSAMRecordFactory::new(),
-        )
-        .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
-        .map_err(io::Error::other)
+        Self::read_spill_frame(stream, header)
+            .and_then(|v| {
+                v.map(|mut row| {
+                    // Coordinate and query-name merges need the read name and CIGAR,
+                    // but the BAM sink can write the unchanged variable bytes directly.
+                    // Preserve eager failures for truncated, complex and long-CIGAR rows.
+                    if defer_payload && row.can_defer_fields(true)? {
+                        row.intoReaderRecord()
+                    } else {
+                        row.intoSAMRecord()
+                    }
+                })
+                .transpose()
+            })
+            .map_err(io::Error::other)
     }
 
     fn writeBAM(

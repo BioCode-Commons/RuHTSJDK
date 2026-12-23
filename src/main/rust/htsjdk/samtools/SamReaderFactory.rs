@@ -227,6 +227,13 @@ impl<'a> FactorySamReader<'a> {
     pub fn underlyingReader(&mut self) -> &mut dyn ReaderImplementation<'a> {
         self.inner_mut()
     }
+    /// For a single-use local BAM scan with the default record factory.
+    /// The reader may read ahead. Close and discard it after this scan.
+    pub fn prepare_sequential_bam_scan(&mut self, workers: usize) {
+        if let Reader::Bam(input) = &mut self.input {
+            input.decode_workers = workers.min(31);
+        }
+    }
     pub fn isAsynchronous(&self) -> bool {
         match &self.input {
             Reader::Bam(input) => input.isAsynchronous(),

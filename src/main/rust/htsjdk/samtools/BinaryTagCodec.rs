@@ -204,6 +204,68 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Ok(())
     }
 
+    // Walk strictly ordered wire tags and merge already checked edits in
+    // binary tag order. A C below 128 is re-encoded as c by writeTag.
+    pub(super) fn insert_missing_strings(
+        input: &[u8],
+        mut edits: &[(i16, Option<&str>)],
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        fn append(out: &mut Vec<u8>, (key, text): (i16, Option<&str>)) {
+            if let Some(text) = text {
+                out.extend_from_slice(&key.to_le_bytes());
+                out.push(b'Z');
+                out.extend_from_slice(text.as_bytes());
+                out.push(0);
+            }
+        }
+        let mut tags = Bytes(input);
+        let mut last = None;
+        while !tags.0.is_empty() {
+            let [a, b, kind] = tags.fixed::<3>().ok()?;
+            let key = i16::from_le_bytes([a, b]);
+            if last.is_some_and(|v| v >= key) || [a, b] == *b"CG" {
+                return None;
+            }
+            last = Some(key);
+            while let Some(&edit) = edits.first() {
+                if edit.0 == key {
+                    return None;
+                }
+                if edit.0 > key {
+                    break;
+                }
+                append(out, edit);
+                edits = &edits[1..];
+            }
+            match kind {
+                b'Z' => {
+                    let text = tags.stringBytes().ok()?;
+                    if !text.is_ascii() {
+                        return None;
+                    }
+                    out.extend_from_slice(&[a, b, kind]);
+                    out.extend_from_slice(text);
+                    out.push(0);
+                }
+                b'c' | b'C' => {
+                    let value = tags.byte().ok()?;
+                    let enc = if kind == b'C' && value < 128 {
+                        b'c'
+                    } else {
+                        kind
+                    };
+                    out.extend_from_slice(&[a, b, enc, value]);
+                }
+                _ => return None,
+            }
+        }
+        for &edit in edits {
+            append(out, edit)
+        }
+        Some(())
+    }
+
     // Only use the view for complete scalar lists with distinct keys.
     // Repeated keys can detach a suffix of the list in HTSJDK. Large,
     // malformed, CG and array-bearing records use the ordinary decoder.
@@ -251,7 +313,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // Check the same field boundaries as readTags without allocating a list
     // for an alignment that an interval filter may immediately discard.
     // Return false for every case requiring the full decoder.
-    pub(super) fn completeScalarTags(input: &[u8]) -> bool {
+    pub(super) fn complete_tags(input: &[u8], arrays: bool) -> bool {
         let mut bytes = Bytes(input);
         while !bytes.0.is_empty() {
             let Ok([a, b, kind]) = bytes.fixed::<3>() else {
@@ -261,6 +323,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                 return false;
             }
             let valid = match kind {
+                b'B' if arrays => bytes.array_bytes().is_ok(),
                 b'Z' => bytes.stringBytes().is_ok(),
                 b'A' | b'c' | b'C' => bytes.take(1).is_ok(),
                 b's' | b'S' => bytes.take(2).is_ok(),
@@ -439,7 +502,7 @@ impl<'a> Bytes<'a> {
             }
         })
     }
-    fn array(&mut self) -> Result<TagValueAndUnsignedArrayFlag, Error> {
+    fn array_bytes(&mut self) -> Result<(u8, &'a [u8]), Error> {
         let kind = self.byte()?;
         let count = i32::from_le_bytes(self.fixed()?);
         let width = match kind.to_ascii_lowercase() {
@@ -455,6 +518,10 @@ impl<'a> Bytes<'a> {
         };
         let n = usize::try_from(count).map_err(|_| Error::NegativeArraySize(count.to_string()))?;
         let bytes = self.take(n.checked_mul(width).ok_or(Error::BufferUnderflow)?)?;
+        Ok((kind, bytes))
+    }
+    fn array(&mut self) -> Result<TagValueAndUnsignedArrayFlag, Error> {
+        let (kind, bytes) = self.array_bytes()?;
         let value = match kind.to_ascii_lowercase() {
             b'c' => Value::from(bytes.to_vec()),
             b's' => Value::from(

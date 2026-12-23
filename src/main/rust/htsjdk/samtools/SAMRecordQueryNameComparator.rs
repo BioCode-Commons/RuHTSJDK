@@ -36,6 +36,18 @@ impl SAMRecordQueryNameComparator {
     }
 
     pub fn compareReadNames(a: &str, b: &str) -> i32 {
+        // Keep the exact Java difference for public comparator callers.
+        if a == b {
+            return 0;
+        }
+        if a.is_ascii() && b.is_ascii() {
+            for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes()) {
+                if x != y {
+                    return i32::from(x) - i32::from(y);
+                }
+            }
+            return (a.len() as i32).wrapping_sub(b.len() as i32);
+        }
         a.javaCompareTo(b)
     }
 }

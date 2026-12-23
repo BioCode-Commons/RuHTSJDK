@@ -95,6 +95,14 @@ impl IdLookup {
     }
     fn get(&self, id: Option<&str>) -> Option<usize> {
         match id {
+            // This map starts empty and only grows. A single registered ID
+            // lives in the first small allocation. Compare the stored key,
+            // not the possibly replaced record, to preserve lookup semantics.
+            Some(name) if self.positions.len() == 1 => self
+                .positions
+                .iter()
+                .next()
+                .and_then(|(key, &i)| (key == name).then_some(i)),
             Some(name) => self.positions.get(name).copied(),
             None => self.missing,
         }

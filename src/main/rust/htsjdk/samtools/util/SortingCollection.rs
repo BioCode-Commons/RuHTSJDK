@@ -45,6 +45,129 @@ use std::{
 #[path = "Java17RunSort.rs"]
 mod java17_run_sort;
 
+// JDK 17 object sorting can split a group of equal keys across partitions.
+// In particular the right half of an odd-length run can be larger. In that
+// case a right pivot cuts the left side at its lower bound too. Preserve this
+// order even when only the auxiliary tags distinguish the records.
+fn merge_partition<T: Copy>(
+    left: &[T],
+    right: &[T],
+    out: &mut [T],
+    gran: usize,
+    cmp: &impl Fn(&T, &T) -> std::cmp::Ordering,
+) {
+    if left.is_empty() {
+        out.copy_from_slice(right);
+        return;
+    }
+    if right.is_empty() {
+        out.copy_from_slice(left);
+        return;
+    }
+    if cmp(&left[left.len() - 1], &right[0]).is_lt() {
+        out[..left.len()].copy_from_slice(left);
+        out[left.len()..].copy_from_slice(right);
+        return;
+    }
+    if left.len().max(right.len()) > gran {
+        let (x, y) = if left.len() >= right.len() {
+            let x = left.len() / 2;
+            (x, right.partition_point(|v| cmp(v, &left[x]).is_lt()))
+        } else {
+            let y = right.len() / 2;
+            (left.partition_point(|v| cmp(v, &right[y]).is_lt()), y)
+        };
+        let (lo, hi) = out.split_at_mut(x + y);
+        merge_partition(&left[..x], &right[..y], lo, gran, cmp);
+        merge_partition(&left[x..], &right[y..], hi, gran, cmp);
+        return;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        if cmp(&left[i], &right[j]).is_gt() {
+            out[i + j] = right[j];
+            j += 1
+        } else {
+            out[i + j] = left[i];
+            i += 1
+        }
+    }
+    if i == left.len() {
+        out[i + j..].copy_from_slice(&right[j..])
+    } else {
+        out[i + j..].copy_from_slice(&left[i..])
+    }
+}
+
+fn sort_parts<T: Copy + Send, F: Fn(&T, &T) -> std::cmp::Ordering + Sync>(
+    items: &mut [T],
+    scratch: &mut [T],
+    gran: usize,
+    cmp: &F,
+    workers: usize,
+) {
+    let n = items.len();
+    if n <= gran {
+        items.sort_by(cmp);
+        return;
+    }
+    let half = n / 2;
+    let quarter = half / 2;
+    let (a, b) = items.split_at_mut(half);
+    let (u, v) = scratch.split_at_mut(half);
+    let (a0, a1) = a.split_at_mut(quarter);
+    let (b0, b1) = b.split_at_mut(quarter);
+    let (u0, u1) = u.split_at_mut(quarter);
+    let (v0, v1) = v.split_at_mut(quarter);
+    let sort =
+        |data: &mut [T], buf: &mut [T]| sort_parts(data, buf, gran, cmp, (workers / 4).max(1));
+    if workers >= 4 && n >= 16384 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| sort(a0, u0));
+            scope.spawn(|| sort(a1, u1));
+            scope.spawn(|| sort(b0, v0));
+            sort(b1, v1);
+        });
+    } else if workers >= 2 && n >= 16384 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sort(a0, u0);
+                sort(a1, u1)
+            });
+            sort(b0, v0);
+            sort(b1, v1)
+        });
+    } else {
+        sort(a0, u0);
+        sort(a1, u1);
+        sort(b0, v0);
+        sort(b1, v1);
+    }
+    merge_partition(a0, a1, u, gran, cmp);
+    merge_partition(b0, b1, v, gran, cmp);
+    merge_partition(u, v, items, gran, cmp);
+}
+
+pub(crate) fn sort_projected<T: Copy + Send>(
+    items: &mut [T],
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering + Sync,
+) {
+    const MIN: usize = 8192;
+    let n = items.len();
+    if n <= MIN {
+        items.sort_by(cmp);
+        return;
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    if cpus <= 2 {
+        items.sort_by(cmp);
+        return;
+    }
+    let gran = MIN.max(n / (4 * (cpus - 1)));
+    let mut scratch = items.to_vec();
+    sort_parts(items, &mut scratch, gran, &cmp, cpus.min(32));
+}
+
 const BUFFER_SIZE: i32 = 128 * 1024;
 
 /// A separate clone is used per reader. Streams are borrowed for each call,
@@ -182,9 +305,9 @@ impl Spill {
 
     /// Select by usable space before creating the run. A failure in the
     /// selected directory is observable, even if later paths are writable.
-    pub(super) fn write<T, C: SortingCollectionCodec<T>>(
+    pub(super) fn write<'a, T: 'a, C: SortingCollectionCodec<T>>(
         directories: &[PathBuf],
-        records: &[T],
+        records: impl IntoIterator<Item = &'a T>,
         codec: &mut C,
         format: SpillFormat,
     ) -> io::Result<Self> {
@@ -318,6 +441,23 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
     }
 }
 
+type RunOrder<T> = fn(&[T]) -> Option<Vec<usize>>;
+
+/// Put each original source at its destination by following permutation cycles.
+/// The source indices are consumed as the visited markers.
+fn apply_order<T>(rows: &mut [T], mut sources: Vec<usize>) {
+    debug_assert_eq!(rows.len(), sources.len());
+    for start in 0..sources.len() {
+        let mut pos = start;
+        while sources[pos] != start {
+            let next = std::mem::replace(&mut sources[pos], pos);
+            rows.swap(pos, next);
+            pos = next;
+        }
+        sources[pos] = pos;
+    }
+}
+
 /// Records are stored in RAM until the next add would exceed the threshold.
 /// Each iterator borrows the collection exclusively. Drop it before creating
 /// another iterator or cleaning up. Non-destructive in-memory reads clone T.
@@ -335,6 +475,8 @@ pub struct SortingCollection<T, C, F> {
     consumed: bool,
     sample: bool,
     java17_run_sort: bool,
+    custom_sort: Option<fn(&mut [T], &F)>,
+    run_order: Option<RunOrder<T>>,
     last_sample: Option<(usize, usize)>,
 }
 
@@ -408,6 +550,8 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             consumed: false,
             sample,
             java17_run_sort: false,
+            custom_sort: None,
+            run_order: None,
             last_sample: None,
         })
     }
@@ -500,14 +644,82 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         self
     }
 
+    /// Optionally filter a complete, unstarted in-memory collection before
+    /// sorting. The predicate is planned against the entire input in insertion
+    /// order. Do nothing if a run has spilled or the planner declines.
+    pub fn retain_in_memory<P: FnMut(&T) -> bool>(&mut self, plan: impl FnOnce(&[T]) -> Option<P>) {
+        if self.done && !self.started && !self.cleaned && self.files.is_empty() {
+            if let Some(keep) = plan(self.records.make_contiguous()) {
+                self.records.retain(keep);
+            }
+        }
+    }
+
+    /// Use compact indices for large runs with an infallible total order.
+    /// Break comparator ties by input position to keep stable run ordering,
+    /// including when the comparison returns equality for every element.
+    pub fn parallel_stable_runs(&mut self)
+    where
+        T: Sync,
+        F: Sync,
+    {
+        self.set_run_sort(|records, compare| {
+            if records.len() < 32768
+                || std::thread::available_parallelism().map_or(true, |n| n.get() < 3)
+            {
+                records.sort_by(|a, b| compare(a, b).cmp(&0));
+                return;
+            }
+            let mut order: Vec<_> = (0..records.len()).collect();
+            sort_projected(&mut order, |&a, &b| {
+                compare(&records[a], &records[b]).cmp(&0).then(a.cmp(&b))
+            });
+            let mut destination = vec![0; records.len()];
+            for (to, from) in order.into_iter().enumerate() {
+                destination[from] = to;
+            }
+            for i in 0..destination.len() {
+                while destination[i] != i {
+                    let j = destination[i];
+                    records.swap(i, j);
+                    destination.swap(i, j);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn set_run_sort(&mut self, sort: fn(&mut [T], &F)) {
+        self.custom_sort = Some(sort);
+    }
+
+    /// A successful projection must supply each source index exactly once
+    /// in output order. None selects the original checked comparator.
+    pub(crate) fn set_run_order(&mut self, order: RunOrder<T>) {
+        self.run_order = Some(order);
+    }
+
     fn sort(&mut self) -> Result<(), SortingError> {
+        if let Some(order) = self.sorted_sources()? {
+            apply_order(self.records.make_contiguous(), order);
+        }
+        Ok(())
+    }
+
+    fn sorted_sources(&mut self) -> Result<Option<Vec<usize>>, SortingError> {
         let records = self.records.make_contiguous();
         let compare = &self.compare;
         if self.java17_run_sort {
-            return java17_run_sort::sort(records, compare);
+            return java17_run_sort::sort(records, compare).map(|()| None);
         }
-        records.sort_by(|a, b| compare(a, b).cmp(&0));
-        Ok(())
+        if let Some(order) = self.run_order.and_then(|project| project(records)) {
+            return Ok(Some(order));
+        }
+        if let Some(run_sort) = self.custom_sort {
+            run_sort(records, compare);
+        } else {
+            records.sort_by(|a, b| compare(a, b).cmp(&0));
+        }
+        Ok(None)
     }
 
     pub fn spillToDisk(&mut self) -> Result<(), SortingError> {
@@ -524,17 +736,28 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             ))
             .into());
         }
-        self.sort()?;
-        // Fallible SAM comparators record the first error while sorting.
-        // Propagate it before creating the temporary file or encoding records.
-        check()?;
-        let file = Spill::write(
-            &self.directories,
-            self.records.make_contiguous(),
-            &mut self.codec,
-            SpillFormat::Temporary,
-        )
-        .map_err(SortingError::from)?;
+        let order = self.sorted_sources()?;
+        let rows = self.records.make_contiguous();
+        // On success, the run is immediately discarded. Encode by source
+        // index without physically permuting the records first.
+        let result = check().and_then(|()| {
+            let in_order = (0..rows.len()).map(|i| &rows[order.as_ref().map_or(i, |v| v[i])]);
+            Spill::write(
+                &self.directories,
+                in_order,
+                &mut self.codec,
+                SpillFormat::Temporary,
+            )
+            .map_err(|error| E::from(SortingError::from(error)))
+        });
+        // Preserve the previous sorted in-memory state on every error,
+        // including failures opening, encoding or flushing the run.
+        if result.is_err() {
+            if let Some(order) = order {
+                apply_order(rows, order);
+            }
+        }
+        let file = result?;
         self.files.push(file);
         self.records.clear();
         Ok(())

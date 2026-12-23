@@ -389,6 +389,7 @@ pub struct BAMFileReader<'a> {
     cache: bool,
     map: bool,
     eager: bool,
+    pub(super) decode_workers: usize,
     stringency: ValidationStringency,
     factory: Factory,
     source: Option<Source>,
@@ -642,6 +643,7 @@ impl<'a> BAMFileReader<'a> {
             index: None,
             cache: false,
             map: true,
+            decode_workers: 0,
             eager,
             stringency,
             factory,
@@ -1068,6 +1070,182 @@ impl<'a> BAMFileReader<'a> {
     }
 }
 
+// A full, single-use BAM scan can frame complete records on the reader
+// and materialize them on independent workers. Split records use the normal
+// codec on the reader so truncation, EOF and filename errors stay unchanged.
+// Each lane owns at most one batch and returns it in submission order.
+type Decoded = std::result::Result<BAMRecord, BAMRecordError>;
+struct Batch {
+    frames: Vec<(Vec<u8>, Option<BAMRecord>)>,
+    records: usize,
+}
+struct DecodeLane {
+    send: std::sync::mpsc::Sender<Batch>,
+    receive: std::sync::mpsc::Receiver<Vec<Decoded>>,
+    worker: std::thread::JoinHandle<()>,
+}
+struct DecodeQueue {
+    lanes: Vec<DecodeLane>,
+    next: usize,
+    count: usize,
+    ready: std::vec::IntoIter<Decoded>,
+    ended: bool,
+    error: Option<BAMRecordError>,
+}
+impl Drop for DecodeQueue {
+    fn drop(&mut self) {
+        for DecodeLane {
+            send,
+            receive,
+            worker,
+        } in self.lanes.drain(..)
+        {
+            drop(send);
+            drop(receive);
+            let _ = worker.join();
+        }
+    }
+}
+impl DecodeQueue {
+    fn new(
+        n: usize,
+        header: &Option<Arc<SAMFileHeader>>,
+        factory: &Factory,
+        eager: bool,
+    ) -> Option<Box<Self>> {
+        let mut queue = Self {
+            lanes: Vec::new(),
+            next: 0,
+            count: 0,
+            ready: Vec::new().into_iter(),
+            ended: false,
+            error: None,
+        };
+        for i in 0..n {
+            let (send, input) = std::sync::mpsc::channel::<Batch>();
+            let (result, receive) = std::sync::mpsc::channel();
+            let (header, factory) = (header.clone(), factory.clone());
+            let worker = std::thread::Builder::new()
+                .name(format!("bam-decode-{i}"))
+                .spawn(move || {
+                    let codec = BAMRecordCodec::withFactory(header, factory);
+                    while let Ok(batch) = input.recv() {
+                        // Framing already counted each complete row. Size this large
+                        // allocation once, even for unusually short records.
+                        let mut rows = Vec::with_capacity(batch.records);
+                        for (frames, split) in batch.frames {
+                            let mut bytes = frames.as_slice();
+                            while !bytes.is_empty() {
+                                let (fixed, variable, rest) = BAMRecordCodec::checked_frame(bytes)
+                                    .expect("preframed BAM record");
+                                let row = codec.decode_fields(fixed, variable);
+                                rows.push(Self::prepare(row, eager));
+                                bytes = rest;
+                            }
+                            if let Some(row) = split {
+                                rows.push(Self::prepare(Ok(row), eager))
+                            }
+                        }
+                        debug_assert_eq!(rows.len(), batch.records);
+                        if result.send(rows).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            queue.lanes.push(DecodeLane {
+                send,
+                receive,
+                worker,
+            });
+        }
+        Some(Box::new(queue))
+    }
+    fn prepare(row: Decoded, eager: bool) -> Decoded {
+        let mut r = row?;
+        r.setValidationStringency(ValidationStringency::SILENT);
+        // Keep eager validation at lookahead time. Complete independent
+        // fields may remain packed for the read-only first pass.
+        if eager && !r.can_defer_fields(true)? {
+            r.eagerDecode()?;
+        }
+        Ok(r)
+    }
+    fn fill(
+        &mut self,
+        stream: &mut BlockCompressedInputStream<'_>,
+        codec: &BAMRecordCodec<'_>,
+        filename: Option<&str>,
+    ) -> Result<()> {
+        while !self.ended && self.count < self.lanes.len() {
+            let blocks = if self.lanes.len() >= 8 { 1 } else { 4 };
+            let mut chunks = Vec::with_capacity(blocks);
+            let mut records = 0usize;
+            for _ in 0..blocks {
+                let bytes = stream
+                    .takeBuffered(|remaining| {
+                        let mut tail = remaining;
+                        while let Some((_, _, rest)) = BAMRecordCodec::checked_frame(tail) {
+                            records += 1;
+                            tail = rest;
+                        }
+                        let n = remaining.len() - tail.len();
+                        Some((n, remaining[..n].to_vec()))
+                    })
+                    .unwrap_or_default();
+                let split = match codec.decodeFromBGZF(stream, filename) {
+                    Ok(Some(r)) => Some(r),
+                    other => {
+                        self.ended = true;
+                        self.error = other.err();
+                        None
+                    }
+                };
+                if !bytes.is_empty() || split.is_some() {
+                    records += usize::from(split.is_some());
+                    chunks.push((bytes, split));
+                }
+                if self.ended {
+                    break;
+                }
+            }
+            if !chunks.is_empty() {
+                let i = (self.next + self.count) % self.lanes.len();
+                self.lanes[i]
+                    .send
+                    .send(Batch {
+                        frames: chunks,
+                        records,
+                    })
+                    .map_err(|_| Error::IllegalState("BAM worker disconnected".into()))?;
+                self.count += 1;
+            }
+        }
+        Ok(())
+    }
+    fn read(
+        &mut self,
+        stream: &mut BlockCompressedInputStream<'_>,
+        codec: &BAMRecordCodec<'_>,
+        filename: Option<&str>,
+    ) -> Result<Option<BAMRecord>> {
+        if self.ready.len() == 0 {
+            self.fill(stream, codec, filename)?;
+            if self.count == 0 {
+                return self.error.take().map_or(Ok(None), |e| Err(e.into()));
+            }
+            self.ready = self.lanes[self.next]
+                .receive
+                .recv()
+                .map_err(|_| Error::IllegalState("BAM worker disconnected".into()))?
+                .into_iter();
+            self.next = (self.next + 1) % self.lanes.len();
+            self.count -= 1;
+        }
+        self.ready.next().transpose().map_err(Into::into)
+    }
+}
+
 /// Native iterator over a reader. Filtered iteration retains the underlying
 /// iterator's one-record lookahead so observed stream positions match HTSJDK.
 pub struct BAMFileIterator<'reader, 'input> {
@@ -1080,6 +1258,7 @@ pub struct BAMFileIterator<'reader, 'input> {
     underlying: Option<BAMRecord>,
     underlying_chunk: Option<Chunk>,
     deferred_eager: bool,
+    decode_queue: Option<Box<DecodeQueue>>,
     ordinal: i64,
     empty: bool,
     closed: bool,
@@ -1095,7 +1274,25 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         empty: bool,
     ) -> Result<Self> {
         let codec = BAMRecordCodec::withFactory(reader.header.clone(), reader.factory.clone());
+        let decode_queue = if reader.decode_workers > 0
+            && reader.stringency == ValidationStringency::SILENT
+            && !empty
+            && pointers.is_none()
+            && filter.is_none()
+            && reader.source.is_none()
+            && matches!(reader.stream, BamInput::Sync(_))
+        {
+            DecodeQueue::new(
+                reader.decode_workers,
+                &reader.header,
+                &reader.factory,
+                reader.eager,
+            )
+        } else {
+            None
+        };
         let mut it = Self {
+            decode_queue,
             reader,
             codec,
             pointers: pointers.map(Vec::into_iter),
@@ -1133,6 +1330,13 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         }
         let start = self.reader.source.as_ref().map(|_| stream.getFilePointer());
         let filename = self.reader.input_file_name.as_deref();
+        if let (Some(queue), BamInput::Sync(input)) = (&mut self.decode_queue, &mut *stream) {
+            let row = queue.read(input, &self.codec, filename)?;
+            if row.is_some() {
+                self.ordinal = self.ordinal.wrapping_add(1)
+            }
+            return Ok(row);
+        }
         let decoded = match stream {
             BamInput::Sync(input) => self.codec.decodeFromBGZF(input, filename),
             BamInput::Async(input) => self.codec.decodeFromCramInput(input.as_mut(), filename),
@@ -1189,7 +1393,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 }
             }
         }
-        if self.reader.eager {
+        if self.reader.eager && self.decode_queue.is_none() {
             // Preserve errors in the input lookahead, even if the filter will
             // reject the record. Only defer infallible materialization.
             self.deferred_eager = self.filter.is_some()
@@ -1262,6 +1466,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     }
     pub fn close(&mut self) {
         self.closed = true;
+        self.decode_queue = None;
         self.next = None;
         self.underlying = None;
     }

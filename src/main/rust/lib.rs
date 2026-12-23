@@ -2177,6 +2177,7 @@ pub mod htsjdk {
                 SnappyInputStream, SnappyLoaderInternal, SnappyOutputStream,
             };
             pub use solexa_quality_converter::SolexaQualityConverter;
+            pub(crate) use sorting_collection::sort_projected;
             pub use sorting_collection::{
                 SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
             };

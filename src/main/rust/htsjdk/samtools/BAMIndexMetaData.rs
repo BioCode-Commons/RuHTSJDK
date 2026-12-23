@@ -212,6 +212,10 @@ impl BAMIndexMetaData {
                 ))
             })?
             .map_err(SAMException::withMessage)?;
+        self.record_chunk(record, chunk);
+        Ok(())
+    }
+    pub(super) fn record_chunk(&mut self, record: &SAMRecord, chunk: Chunk) {
         if record.getReadUnmappedFlag() {
             self.unaligned = self.unaligned.wrapping_add(1);
         } else {
@@ -223,7 +227,6 @@ impl BAMIndexMetaData {
         if Pointer::compare(self.last, chunk.getChunkEnd()) <= 0 {
             self.last = chunk.getChunkEnd();
         }
-        Ok(())
     }
     pub fn recordBAIEntry(&mut self, entry: &BAIEntry) {
         self.aligned = self.aligned.wrapping_add(entry.getMappedReadsCount());

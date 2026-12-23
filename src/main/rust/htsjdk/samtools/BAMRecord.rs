@@ -599,6 +599,10 @@ impl BAMRecord {
     // name and CIGAR normally, including the long-CIGAR hook. Only plain,
     // complete frames can postpone allocating bases, qualities and tags.
     pub(super) fn canDeferEagerFields(&mut self) -> Result<bool> {
+        self.can_defer_fields(false)
+    }
+
+    pub(super) fn can_defer_fields(&mut self, arrays: bool) -> Result<bool> {
         if self.stale || self.cigar_decoded || self.attributes_decoded || self.read_length < 0 {
             return Ok(false);
         }
@@ -617,7 +621,7 @@ impl BAMRecord {
         if data.len() > i32::MAX as usize || end > data.len() as i64 {
             return Ok(false);
         }
-        Ok(BinaryTagCodec::completeScalarTags(&data[end as usize..]))
+        Ok(BinaryTagCodec::complete_tags(&data[end as usize..], arrays))
     }
     pub fn eagerDecode(&mut self) -> Result<()> {
         self.decodeAll()?;

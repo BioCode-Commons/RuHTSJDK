@@ -259,6 +259,11 @@ impl<'a> BinaryCodec<'a> {
         self.writing
     }
 
+    pub(in crate::htsjdk::samtools) fn borrowed_write_error(error: io::Error) -> io::Error {
+        let mut dest = io::sink();
+        let codec = BinaryCodec::borrowed_writer(&mut dest);
+        io_failure(codec.diagnostic("Write error"), error)
+    }
     fn diagnostic(&self, message: &str) -> String {
         let (mode, name) = if self.writing {
             ("write", self.getOutputFileName())

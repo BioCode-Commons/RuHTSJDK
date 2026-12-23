@@ -30,13 +30,14 @@
 use super::{
     util::{ProgressLoggerInterface, SortingCollection, SortingCollectionCodec},
     BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord,
-    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMWriterError, SortOrder,
+    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMTag, SAMWriterError,
+    SortOrder,
 };
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, OnceLock,
     },
 };
@@ -47,6 +48,23 @@ static DEFAULT_MAX_RECORDS_IN_RAM: AtomicI32 = AtomicI32::new(500_000);
 /// Hooks corresponding to the abstract writer operations in HTSJDK.
 pub trait SAMWriterSink {
     fn writeAlignment(&mut self, alignment: &mut SAMRecord) -> Result<()>;
+    /// The caller discards this record after the write. No progress callback
+    /// or external observer can inspect its output file source.
+    #[doc(hidden)]
+    fn write_consumed(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+        self.writeAlignment(alignment)
+    }
+    #[doc(hidden)]
+    fn write_sorted_record(&mut self, mut record: SAMRecord) -> Result<()> {
+        self.write_consumed(&mut record)
+    }
+    #[doc(hidden)]
+    fn drain_records(&mut self, write: impl FnOnce(&mut Self) -> Result<()>) -> Result<()>
+    where
+        Self: Sized,
+    {
+        write(self)
+    }
     fn writeHeader(&mut self, text: &str) -> Result<()>;
     fn writeHeaderRecord(&mut self, header: &SAMFileHeader) -> Result<()> {
         self.writeHeader(&header.getSAMString())
@@ -58,13 +76,16 @@ pub trait SAMWriterSink {
 // Keep the spill codec free of attached files. Each record is passed a
 // borrowed stream by SortingCollection, never stored beyond that call.
 #[derive(Clone)]
-struct SpillCodec(Arc<SAMFileHeader>);
+struct SpillCodec {
+    header: Arc<SAMFileHeader>,
+    defer_payload: bool,
+}
 impl SortingCollectionCodec<SAMRecord> for SpillCodec {
     fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
-        BAMRecordCodec::encode_spill(value, stream, &self.0)
+        BAMRecordCodec::encode_spill(value, stream, &self.header)
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
-        BAMRecordCodec::decode_spill(stream, &self.0)
+        BAMRecordCodec::decode_spill(stream, &self.header, self.defer_payload)
     }
 }
 
@@ -79,6 +100,7 @@ impl Sorter {
         order: SortOrder,
         limit: i32,
         directory: &Path,
+        bam_output: bool,
     ) -> Result<Self> {
         let comparator = order.getComparatorInstance();
         let failure = Arc::new(OnceLock::new());
@@ -99,13 +121,115 @@ impl Sorter {
                 0
             })
         });
-        let records = SortingCollection::newInstanceFromPaths(
-            SpillCodec(header),
+        let mut records = SortingCollection::newInstanceFromPaths(
+            SpillCodec {
+                header,
+                defer_payload: bam_output
+                    && matches!(order, SortOrder::coordinate | SortOrder::queryname),
+            },
             compare,
             limit,
             [directory],
         )?;
+        if order == SortOrder::coordinate {
+            records.set_run_order(Self::sort_keys);
+        } else if order == SortOrder::queryname {
+            records.set_run_order(Self::query_keys);
+        }
         Ok(Self { records, failure })
+    }
+    // Sort compact keys instead of repeatedly moving entire SAM records.
+    // Header binding has resolved both reference indices. The checked
+    // comparator remains authoritative for exceptional or non-ASCII keys.
+    fn sort_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
+        if rows.len() < 128 {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(rows.len());
+        for (i, r) in rows.iter().enumerate() {
+            let (Ok(reference), Some(name)) = (r.getReferenceIndex(), r.getReadName()) else {
+                return None;
+            };
+            if reference < -1
+                || r.getAlignmentStart() < 0
+                || !name.is_ascii()
+                || r.getHeader().is_none()
+                || r.getMateReferenceIndex().is_err()
+            {
+                return None;
+            }
+            // Unplaced reads sort last and compare equal by position.
+            let start = if reference == -1 {
+                0
+            } else {
+                r.getAlignmentStart()
+            };
+            let pos = (u64::from(reference as u32) << 32)
+                | ((start as u64) << 1)
+                | u64::from(r.getReadNegativeStrandFlag());
+            keys.push((pos, name, i));
+        }
+        // ASCII names compare identically under UTF-16 and byte order.
+        super::util::sort_projected(&mut keys, |a, b| {
+            a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)).then_with(|| {
+                let (l, r) = (&rows[a.2], &rows[b.2]);
+                l.getFlags()
+                    .cmp(&r.getFlags())
+                    .then_with(|| l.getMappingQuality().cmp(&r.getMappingQuality()))
+                    .then_with(|| {
+                        l.getMateReferenceIndex()
+                            .ok()
+                            .cmp(&r.getMateReferenceIndex().ok())
+                    })
+                    .then_with(|| l.getMateAlignmentStart().cmp(&r.getMateAlignmentStart()))
+                    .then_with(|| l.getInferredInsertSize().cmp(&r.getInferredInsertSize()))
+            })
+        });
+        Some(keys.into_iter().map(|(_, _, from)| from).collect())
+    }
+
+    // Use the same flag precedence as SAMRecordQueryNameComparator. Unknown
+    // pair designations do not define a total order and need its checked path.
+    fn query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
+        if rows.len() < 128 {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let name = row.getReadName().filter(|n| n.is_ascii())?;
+            let pair = if row.getReadPairedFlag() {
+                match (row.getFirstOfPairFlag(), row.getSecondOfPairFlag()) {
+                    (Ok(true), Ok(false)) => 0u8,
+                    (Ok(false), Ok(true)) => 1,
+                    _ => return None,
+                }
+            } else {
+                2
+            };
+            let flag = (pair << 3)
+                | (u8::from(row.getReadNegativeStrandFlag()) << 2)
+                | (u8::from(row.isSecondaryAlignment()) << 1)
+                | u8::from(row.getSupplementaryAlignmentFlag());
+            keys.push((name, flag, index));
+        }
+        // Only touch HI on a tie. If a checked getter fails, discard the
+        // permutation and replay the original comparator on untouched rows.
+        let failed = AtomicBool::new(false);
+        let hi = |i: usize| {
+            rows[i].getIntegerAttribute(SAMTag::HI).unwrap_or_else(|_| {
+                failed.store(true, Ordering::Relaxed);
+                None
+            })
+        };
+        super::util::sort_projected(&mut keys, |a, b| {
+            a.0.cmp(b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| hi(a.2).cmp(&hi(b.2)))
+        });
+        if failed.into_inner() {
+            return None;
+        }
+        Some(keys.into_iter().map(|(_, _, from)| from).collect())
     }
     fn check(failure: &OnceLock<SAMRecordError>) -> Result<()> {
         if let Some(error) = failure.get() {
@@ -131,9 +255,11 @@ impl Sorter {
         for item in iter? {
             Self::check(&self.failure)?;
             let mut record = item?;
-            sink.writeAlignment(&mut record)?;
             if let Some(logger) = progress.as_mut() {
+                sink.writeAlignment(&mut record)?;
                 logger.record(&record);
+            } else {
+                sink.write_sorted_record(record)?;
             }
         }
         Ok(())
@@ -142,6 +268,7 @@ impl Sorter {
 
 pub struct SAMFileWriterImpl<S = ()> {
     sink: S,
+    bam_output: bool,
     limit: i32,
     order: Option<SortOrder>,
     header: Option<Arc<SAMFileHeader>>,
@@ -165,9 +292,16 @@ impl SAMFileWriterImpl {
 }
 
 impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
+    pub(super) fn with_bam_sink(sink: S) -> Self {
+        Self {
+            bam_output: true,
+            ..Self::withSink(sink)
+        }
+    }
     pub fn withSink(sink: S) -> Self {
         Self {
             sink,
+            bam_output: false,
             limit: SAMFileWriterImpl::getDefaultMaxRecordsInRam(),
             order: None,
             header: None,
@@ -279,11 +413,17 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             }
             self.setSortOrderChecking(true)?;
         } else if order != SortOrder::unsorted {
-            self.sorter = Some(Sorter::new(header, order, self.limit, &self.directory)?);
+            self.sorter = Some(Sorter::new(
+                header,
+                order,
+                self.limit,
+                &self.directory,
+                self.bam_output,
+            )?);
         }
         Ok(())
     }
-    fn immediate(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
+    fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
         alignment.setHeaderStrict(self.header.clone())?;
         let order=self.order.ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because \"this.sortOrder\" is null".into()))?;
@@ -321,7 +461,6 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
                 }
             }
         }
-        self.sink.writeAlignment(alignment)?;
         Ok(true)
     }
     fn enqueue(&mut self, record: SAMRecord) -> Result<()> {
@@ -329,17 +468,27 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             "Cannot invoke \"htsjdk.samtools.util.SortingCollection.add(Object)\" because \"this.alignmentSorter\" is null".into()))?.add(record)
     }
     pub fn addAlignment(&mut self, mut alignment: SAMRecord) -> Result<()> {
-        if self.immediate(&mut alignment)? {
-            Ok(())
+        if self.prepare_alignment(&mut alignment)? {
+            self.sink.write_consumed(&mut alignment)
         } else {
             self.enqueue(alignment)
+        }
+    }
+    /// Write a record from a disposable batch without moving it to the
+    /// output thread's allocator. Its file source is not updated. The batch
+    /// owner clears the records after the writer returns.
+    pub fn add_for_recycling(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+        if self.prepare_alignment(alignment)? {
+            self.sink.write_consumed(alignment)
+        } else {
+            self.enqueue(alignment.clone())
         }
     }
     /// Preserve header rebinding on the caller's record. A retained alignment
     /// is copied because the caller may reuse it after this call.
     pub fn addAlignmentMut(&mut self, alignment: &mut SAMRecord) -> Result<()> {
-        if self.immediate(alignment)? {
-            Ok(())
+        if self.prepare_alignment(alignment)? {
+            self.sink.writeAlignment(alignment)
         } else {
             self.enqueue(alignment.clone())
         }
@@ -366,7 +515,12 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         }
         self.closed = true;
         if let Some(sorter) = self.sorter.as_mut() {
-            let result = sorter.drain(&mut self.sink, &mut self.progress);
+            let result = if self.progress.is_none() {
+                self.sink
+                    .drain_records(|sink| sorter.drain(sink, &mut self.progress))
+            } else {
+                sorter.drain(&mut self.sink, &mut self.progress)
+            };
             sorter.records.cleanup();
             result?;
         }

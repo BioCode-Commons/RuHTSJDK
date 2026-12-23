@@ -106,6 +106,22 @@ impl DuplicateScoringStrategy {
         strategy: ScoringStrategy,
         assumeMateCigar: bool,
     ) -> ScoreResult<i16> {
+        Self::score(record, strategy, assumeMateCigar, true)
+    }
+
+    /// For a single-use reader record that will be discarded immediately
+    /// after constructing a read end. Respect an existing cached score but
+    /// do not allocate or populate a transient map for this call.
+    pub fn score_for_read_end(record: &SAMRecord, strategy: ScoringStrategy) -> ScoreResult<i16> {
+        Self::score(record, strategy, false, false)
+    }
+
+    fn score(
+        record: &SAMRecord,
+        strategy: ScoringStrategy,
+        assumeMateCigar: bool,
+        cache: bool,
+    ) -> ScoreResult<i16> {
         if let Some(cached) = record.duplicate_score() {
             return Ok(cached);
         }
@@ -114,11 +130,20 @@ impl DuplicateScoringStrategy {
         }
         let mut score = match strategy {
             ScoringStrategy::SUM_OF_BASE_QUALITIES => {
-                let qualities = record.getBaseQualities().ok_or_else(|| {
-                    SAMRecordError::NullPointer(
-                        "Cannot read the array length because \"<local2>\" is null".into(),
-                    )
-                })?;
+                // Never expose the retained bytes. Missing, exceptional or
+                // previously accessed qualities use the normal getter.
+                let pending = if cache {
+                    None
+                } else {
+                    record.pending_sequence_bytes().map(|(_, q)| q)
+                };
+                let qualities = pending
+                    .or_else(|| record.getBaseQualities())
+                    .ok_or_else(|| {
+                        SAMRecordError::NullPointer(
+                            "Cannot read the array length because \"<local2>\" is null".into(),
+                        )
+                    })?;
                 // The Java loop compares signed bytes, not unsigned Phred values.
                 capped(qualities.iter().fold(0_i32, |sum, &q| {
                     if q as i8 >= 15 {
@@ -153,7 +178,9 @@ impl DuplicateScoringStrategy {
         if record.getReadFailsVendorQualityCheckFlag() {
             score = score.wrapping_add(i16::MIN / 2);
         }
-        record.set_duplicate_score(score);
+        if cache {
+            record.set_duplicate_score(score);
+        }
         Ok(score)
     }
 

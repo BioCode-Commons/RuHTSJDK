@@ -1553,6 +1553,85 @@ impl SAMRecord {
         self.setAttribute(SAMTag::OQ, oq)?;
         Ok(())
     }
+    /// Prepare the variable BAM block for immediate output after inserting
+    /// missing string tags. Return false without edits if any input field
+    /// needs normal decoding. A None value asserts the tag is absent.
+    pub fn try_insert_bam_strings_for_output(&mut self, edits: &[(i16, Option<&str>)]) -> bool {
+        let Some((bytes, offset)) = self.updated_output_bytes(edits) else {
+            return false;
+        };
+        let Some(raw) = self.retained_bam.as_mut() else {
+            return false;
+        };
+        let Some(deferred) = self.attributes.deferred.as_mut() else {
+            return false;
+        };
+        let original = Arc::new(BAMVariableData {
+            attributes_size: (bytes.len() - offset) as i32,
+            bytes,
+            name_size: raw.original.name_size,
+            bases_offset: raw.original.bases_offset,
+            read_length: raw.original.read_length,
+        });
+        deferred.original = original.clone();
+        raw.original = original;
+        true
+    }
+
+    fn updated_output_bytes(&self, edits: &[(i16, Option<&str>)]) -> Option<(Vec<u8>, usize)> {
+        let raw = self.reusableBAM()?;
+        let tags = self.attributes.deferred.as_deref()?;
+        if tags.decoded.get().is_some()
+            || tags.callback.get().is_some()
+            || !std::ptr::eq(tags.original.as_ref(), raw)
+            || self.stringency != ValidationStringency::SILENT
+            || self.bam_cigar_count != Some(1)
+            || raw.read_length <= 0
+            || raw.bytes.len() > i32::MAX as usize
+            || edits.is_empty()
+        {
+            return None;
+        }
+        let offset = usize::try_from(tags.offset).ok()?;
+        let end = usize::try_from(raw.name_size).ok()?;
+        let name = raw.bytes.get(..end)?;
+        let word = u32::from_le_bytes(raw.bytes.get(end..end + 4)?.try_into().ok()?);
+        // Only a plain full-length M is guaranteed to round-trip here.
+        if name.last() != Some(&0)
+            || !name.is_ascii()
+            || name.len() <= 1
+            || name[..end - 1].contains(&0)
+            || word & 15 != 0
+            || word >> 4 != raw.read_length as u32
+            || raw.bases_offset as usize != end + 4
+        {
+            return None;
+        }
+        let (bases, quals) = self.pending_sequence_bytes()?;
+        if end + 4 + bases.len() + quals.len() != offset {
+            return None;
+        }
+        let mut capacity = raw.bytes.len();
+        for (i, &(key, value)) in edits.iter().enumerate() {
+            if key == i16::from_le_bytes(*b"CG") || (i > 0 && edits[i - 1].0 >= key) {
+                return None;
+            }
+            if let Some(text) = value {
+                if !text.is_ascii() || text.as_bytes().contains(&0) {
+                    return None;
+                }
+                capacity = capacity.checked_add(4)?.checked_add(text.len())?;
+            }
+        }
+        if capacity > i32::MAX as usize - 32 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(raw.bytes.get(..offset)?);
+        super::BinaryTagCodec::insert_missing_strings(&raw.bytes[offset..], edits, &mut out)?;
+        Some((out, offset))
+    }
+
     /// Borrow RG and PG without materializing a deferred BAM tag list.
     /// None means the caller must use the normal checked accessors.
     /// The two inner options distinguish absent tags from empty values.

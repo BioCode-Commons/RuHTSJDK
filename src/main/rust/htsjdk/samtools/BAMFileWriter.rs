@@ -67,8 +67,18 @@ fn open_error(e: io::Error) -> SAMWriterError {
     }
 }
 
+// Keep complete records until their index updates have succeeded. At
+// most one window of previews is live. The output still advances record
+// by record, including on a reference switch or a failed index update.
+struct IndexWindow {
+    bytes: Vec<u8>,
+    rows: Vec<(SAMRecord, usize)>,
+    limit: usize,
+}
 pub struct BAMOutput<'a> {
     stream: Bgzf<'a>,
+    sort_workers: usize,
+    window: Option<Box<IndexWindow>>,
     filename: Option<String>,
     codec: BAMRecordCodec<'static>,
     dictionary: Option<Vec<(String, i32)>>,
@@ -97,8 +107,10 @@ impl DerefMut for BAMFileWriter<'_> {
 impl<'a> BAMFileWriter<'a> {
     fn wrap(stream: Bgzf<'a>, filename: Option<String>) -> Self {
         Self {
-            writer: SAMFileWriterImpl::withSink(BAMOutput {
+            writer: SAMFileWriterImpl::with_bam_sink(BAMOutput {
                 stream,
+                sort_workers: 0,
+                window: None,
                 filename,
                 codec: BAMRecordCodec::new(None),
                 dictionary: None,
@@ -161,6 +173,34 @@ impl<'a> BAMFileWriter<'a> {
         self.writer.getWriter().close_output = Some(Box::new(close));
     }
 
+    /// Opt in to ordered compression for a private BAM sort. Indexed
+    /// drains preview compressed bytes but retain synchronous commits.
+    pub fn parallel_sorted_output(&mut self, workers: usize) {
+        if matches!(
+            self.writer.getSortOrder(),
+            Some(SortOrder::queryname | SortOrder::coordinate)
+        ) {
+            self.writer.getWriter().sort_workers = workers.min(31);
+        }
+    }
+    /// Drain private batches on one writer. Restrict the callback to record
+    /// submission, since a BGZF file pointer is only final after the ordered
+    /// compression queue has drained. BAI writers stay synchronous.
+    pub fn write_recycled_batches<R>(
+        &mut self,
+        workers: usize,
+        produce: impl FnOnce(&mut dyn FnMut(&mut SAMRecord) -> Result<()>) -> Result<R>,
+    ) -> Result<R> {
+        let parallel = workers >= 2 && self.writer.getWriter().index.is_none();
+        if parallel {
+            self.writer.getWriter().stream.begin_sorted_members(workers);
+        }
+        let body = produce(&mut |row| self.writer.add_for_recycling(row));
+        if parallel {
+            self.writer.getWriter().finish_members()?;
+        }
+        body
+    }
     pub fn enableBamIndexConstruction(&mut self) -> Result<()> {
         let order=self.writer.getSortOrder().ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because the return value of \"htsjdk.samtools.BAMFileWriter.getSortOrder()\" is null".into()))?;
@@ -221,7 +261,7 @@ impl<'a> BAMFileWriter<'a> {
             return Err(error.into());
         }
         if out.index.is_some() {
-            out.indexAlignment(alignment.decodedForEncoding()?, start)?;
+            out.indexAlignment(alignment.decodedForEncoding()?, start, false)?;
         }
         Ok(())
     }
@@ -259,12 +299,18 @@ impl BAMOutput<'_> {
     pub fn getFilePointer(&self) -> i64 {
         self.stream.getFilePointer()
     }
-    fn indexAlignment(&mut self, record: &mut SAMRecord, start: i64) -> Result<()> {
+    fn indexAlignment(&mut self, record: &mut SAMRecord, start: i64, consumed: bool) -> Result<()> {
         if let Some(index) = &mut self.index {
             let end = self.stream.getFilePointer();
-            let span = BAMFileSpan::fromChunk(Chunk::new(start, end));
-            record.setFileSource(Arc::new(SAMFileSource::new(None, Some(span))));
-            if let Err(error) = index.processAlignment(record) {
+            let chunk = Chunk::new(start, end);
+            let result = if consumed {
+                index.process_with_chunk(record, Some(chunk))
+            } else {
+                let span = BAMFileSpan::fromChunk(chunk);
+                record.setFileSource(Arc::new(SAMFileSource::new(None, Some(span))));
+                index.processAlignment(record)
+            };
+            if let Err(error) = result {
                 self.index = None;
                 return Err(index_error(
                     format!(
@@ -277,10 +323,51 @@ impl BAMOutput<'_> {
         }
         Ok(())
     }
-}
-impl SAMWriterSink for BAMOutput<'_> {
-    fn writeAlignment(&mut self, record: &mut SAMRecord) -> Result<()> {
-        let start = self.stream.getFilePointer();
+    fn finish_members(&mut self) -> Result<()> {
+        // A write failure from an earlier member precedes later input errors.
+        self.stream.end_sorted_members().map_err(|error| {
+            SAMWriterError::Binary(super::BAMRecordError::Io(
+                BinaryCodec::borrowed_write_error(error),
+            ))
+        })
+    }
+    fn flush_window(&mut self) -> Result<()> {
+        let Some(mut window) = self.window.take() else {
+            return Ok(());
+        };
+        self.stream.preview_blocks(&window.bytes);
+        let mut begin = 0;
+        for (row, end) in &mut window.rows {
+            let start = self.stream.getFilePointer();
+            if let Err(error) = self
+                .stream
+                .record_writer()
+                .write_all(&window.bytes[begin..*end])
+            {
+                self.index = None;
+                return Err(index_error(
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        row.toString().unwrap_or_default()
+                    ),
+                    super::BAMRecordError::Io(BinaryCodec::borrowed_write_error(error)),
+                ));
+            }
+            self.indexAlignment(row, start, true)?;
+            begin = *end;
+        }
+        window.bytes.clear();
+        window.rows.clear();
+        self.window = Some(window);
+        Ok(())
+    }
+
+    fn write_record(&mut self, record: &mut SAMRecord, consumed: bool) -> Result<()> {
+        let start = if self.index.is_some() {
+            self.stream.getFilePointer()
+        } else {
+            0
+        };
         let encoded = self
             .codec
             .encode_borrowed(record, &mut self.stream.record_writer());
@@ -296,7 +383,81 @@ impl SAMWriterSink for BAMOutput<'_> {
             }
             return Err(error.into());
         }
-        self.indexAlignment(record, start)
+        self.indexAlignment(record, start, consumed)
+    }
+}
+impl SAMWriterSink for BAMOutput<'_> {
+    fn drain_records(&mut self, write: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if self.sort_workers < 2 {
+            return write(self);
+        }
+        if self.index.is_some() {
+            if !self.stream.start_preview(self.sort_workers) {
+                return write(self);
+            }
+            self.window = Some(Box::new(IndexWindow {
+                bytes: Vec::new(),
+                rows: Vec::new(),
+                limit: self.sort_workers * 65536,
+            }));
+            let result = write(self);
+            let pending = self.flush_window();
+            self.window = None;
+            self.stream.stop_preview();
+            pending?;
+            return result;
+        }
+        self.stream.begin_sorted_members(self.sort_workers);
+        let result = write(self);
+        self.finish_members()?;
+        result
+    }
+    fn writeAlignment(&mut self, record: &mut SAMRecord) -> Result<()> {
+        self.write_record(record, false)
+    }
+    fn write_consumed(&mut self, record: &mut SAMRecord) -> Result<()> {
+        self.write_record(record, true)
+    }
+    fn write_sorted_record(&mut self, mut record: SAMRecord) -> Result<()> {
+        let Some(window) = &mut self.window else {
+            return self.write_record(&mut record, true);
+        };
+        let previous = window.bytes.len();
+        match self.codec.stage_sorted_record(&record, &mut window.bytes) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.flush_window()?;
+                return self.write_record(&mut record, true);
+            }
+            Err(error) => {
+                // A failed encoding may already have produced part of this
+                // record. Commit earlier records and that prefix exactly once.
+                // A write failure in the prefix precedes the encoding error.
+                let prefix = window.bytes.split_off(previous);
+                self.flush_window()?;
+                let cause = if prefix.is_empty() {
+                    error
+                } else {
+                    match self.stream.record_writer().write_all(&prefix) {
+                        Ok(()) => error,
+                        Err(io) => super::BAMRecordError::Io(BinaryCodec::borrowed_write_error(io)),
+                    }
+                };
+                self.index = None;
+                return Err(index_error(
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        record.toString().unwrap_or_default()
+                    ),
+                    cause,
+                ));
+            }
+        }
+        window.rows.push((record, window.bytes.len()));
+        if window.rows.len() >= 4096 || window.bytes.len() >= window.limit {
+            self.flush_window()?;
+        }
+        Ok(())
     }
     fn writeHeaderRecord(&mut self, header: &SAMFileHeader) -> Result<()> {
         self.dictionary = Some(
