@@ -279,6 +279,7 @@ pub struct SAMFileWriterImpl<S = ()> {
     presorted: bool,
     checker: Option<SAMSortOrderChecker>,
     previous_position: Option<(i32, i32)>,
+    last_reference: Option<(String, i32)>,
 }
 
 impl SAMFileWriterImpl {
@@ -312,6 +313,7 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             presorted: false,
             checker: None,
             previous_position: None,
+            last_reference: None,
         }
     }
     pub fn getWriter(&mut self) -> &mut S {
@@ -404,6 +406,8 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         self.install(header, order)
     }
     fn install(&mut self, header: Arc<SAMFileHeader>, order: SortOrder) -> Result<()> {
+        // install can fail after the new header has become visible.
+        self.last_reference = None;
         self.header = Some(header.clone());
         self.order = Some(order);
         self.sink.writeHeaderRecord(&header)?;
@@ -424,6 +428,14 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         Ok(())
     }
     fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
+        // Only cache names for a writer that sorts coordinates itself.
+        // Presorted streams still use strict binding and the order checker.
+        if let (false, Some(SortOrder::coordinate), Some(header)) =
+            (self.presorted, self.order, self.header.as_ref())
+        {
+            alignment.bind_writer_header(header, &mut self.last_reference)?;
+            return Ok(false);
+        }
         alignment.setHeaderStrict(self.header.clone())?;
         let order=self.order.ok_or_else(||SAMRecordError::NullPointer(
             "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.equals(Object)\" because \"this.sortOrder\" is null".into()))?;

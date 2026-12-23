@@ -2103,6 +2103,39 @@ impl SAMRecord {
         self.header = header;
         Ok(())
     }
+    /// Reuse the last successful name lookup for this writer's immutable
+    /// output dictionary. Never trust an index from an input header.
+    pub(super) fn bind_writer_header(
+        &mut self,
+        header: &Arc<SAMFileHeader>,
+        last: &mut Option<(String, i32)>,
+    ) -> RecordResult<()> {
+        if let Some((name, index)) = last.as_ref() {
+            if name == self.getReferenceName() {
+                // Resolve both names before committing either index. Retain
+                // aliases, including on a failed lookup of the mate.
+                let mate = if Arc::ptr_eq(&self.reference.name, &self.mate.name) {
+                    Some(*index)
+                } else {
+                    Self::resolveIndexFromName(self.getMateReferenceName(), Some(header), true)?
+                };
+                self.reference.set_index(Some(*index));
+                self.mate.set_index(mate);
+                self.header = Some(Arc::clone(header));
+                return Ok(());
+            }
+        }
+        self.setHeaderStrict(Arc::clone(header))?;
+        if let Some(&i) = self.reference.index.get() {
+            if i != -1 {
+                let (name, index) = last.get_or_insert_with(|| (String::new(), i));
+                self.getReferenceName().clone_into(name);
+                *index = i;
+            }
+        }
+        Ok(())
+    }
+
     pub fn getReferenceName(&self) -> &str {
         &self.reference.name
     }
