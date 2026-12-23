@@ -1553,6 +1553,21 @@ impl SAMRecord {
         self.setAttribute(SAMTag::OQ, oq)?;
         Ok(())
     }
+    /// Borrow RG and PG without materializing a deferred BAM tag list.
+    /// None means the caller must use the normal checked accessors.
+    /// The two inner options distinguish absent tags from empty values.
+    pub fn pending_group_and_program(&self) -> Option<(Option<&str>, Option<&str>)> {
+        let tags = self.attributes.deferred.as_ref()?;
+        if tags.decoded.get().is_some() || tags.original.bytes.len() > i32::MAX as usize {
+            return None;
+        }
+        let bytes = tags
+            .original
+            .bytes
+            .get(usize::try_from(tags.offset).ok()?..)?;
+        super::BinaryTagCodec::scalar_ids(bytes)
+    }
+
     pub fn getReadGroup(&self) -> RecordResult<Option<&SAMReadGroupRecord>> {
         let rg = self.castString(SAMTag::RG)?;
         Ok(rg.and_then(|id| self.getHeader()?.getReadGroup(id)))
@@ -1639,6 +1654,32 @@ impl SAMRecord {
     pub fn getAttributesBinarySize(&self) -> i32 {
         self.reusableBAM().map_or(-1, |data| data.attributes_size)
     }
+    // A tag-only edit invalidates the whole variable block. The sequence
+    // and qualities may still be pristine. Never use original bytes after
+    // either array was exposed: a shallow clone could have mutated it.
+    pub(super) fn pending_sequence_bytes(&self) -> Option<(&[u8], &[u8])> {
+        let raw = self.pendingBAM()?;
+        let recovered = self.retained_bam.as_ref()?.recovered.as_ref()?;
+        if self.bases.is_some()
+            || self.qualities.is_some()
+            || recovered.bases.get().is_some()
+            || recovered.qualities.get().is_some()
+            || self.bam_read_length != Some(raw.read_length)
+        {
+            return None;
+        }
+        let length = usize::try_from(raw.read_length).ok()?;
+        let bytes = raw.bytes.get(usize::try_from(raw.bases_offset).ok()?..)?;
+        let (packed, rest) = bytes.split_at_checked(length.div_ceil(2))?;
+        let qualities = rest.get(..length)?;
+        // Re-encoding clears the unused nibble and canonicalizes missing
+        // qualities. Leave both exceptional cases to the regular encoder.
+        if (length % 2 == 1 && packed.last()? & 0x0f != 0) || qualities.first() == Some(&0xff) {
+            return None;
+        }
+        Some((packed, qualities))
+    }
+
     fn reusableBAM(&self) -> Option<&BAMVariableData> {
         if self.attributes.without_cg.get().is_some() {
             return None;
@@ -2483,10 +2524,33 @@ impl SAMRecord {
 // Store each key type in a separate map. This supports heterogeneous keys
 // while preserving the Eq and Hash semantics of each native key type.
 type TransientValue = Arc<dyn Any + Send + Sync>;
-type TransientCache = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
+// DuplicateScoringStrategy used a private, single-valued key. Keep its
+// score in the same shared cache as external transient attributes, without
+// allocating two hash tables, a boxed inner table and an Arc per score.
+#[derive(Default, Debug)]
+struct TransientCache {
+    duplicate_score: Option<i16>,
+    attributes: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+}
 type TransientMap<K> = HashMap<K, Option<TransientValue>>;
 
 impl SAMRecord {
+    pub(super) fn duplicate_score(&self) -> Option<i16> {
+        self.transient
+            .get()?
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .duplicate_score
+    }
+
+    pub(super) fn set_duplicate_score(&self, score: i16) {
+        self.transient
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .duplicate_score = Some(score);
+    }
+
     /// Return a shared handle to the cached object. Use Arc::downcast to
     /// recover its type. Use the same Rust key type for every operation.
     pub fn getTransientAttribute<K: Eq + Hash + Send + Sync + 'static>(
@@ -2499,6 +2563,7 @@ impl SAMRecord {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache
+            .attributes
             .get(&TypeId::of::<K>())?
             .downcast_ref::<TransientMap<K>>()?;
         map.get(&key)?.clone()
@@ -2517,6 +2582,7 @@ impl SAMRecord {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache
+            .attributes
             .entry(TypeId::of::<K>())
             .or_insert_with(|| Box::new(TransientMap::<K>::new()))
             .downcast_mut::<TransientMap<K>>()?;
@@ -2532,6 +2598,7 @@ impl SAMRecord {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache
+            .attributes
             .get_mut(&TypeId::of::<K>())?
             .downcast_mut::<TransientMap<K>>()?;
         map.remove(&key).flatten()

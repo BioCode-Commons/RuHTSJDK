@@ -61,10 +61,10 @@ pub trait SAMWriterSink {
 struct SpillCodec(Arc<SAMFileHeader>);
 impl SortingCollectionCodec<SAMRecord> for SpillCodec {
     fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
-        SortingCollectionCodec::encode(&mut BAMRecordCodec::new(self.0.clone()), value, stream)
+        BAMRecordCodec::encode_spill(value, stream, &self.0)
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
-        SortingCollectionCodec::decode(&mut BAMRecordCodec::new(self.0.clone()), stream)
+        BAMRecordCodec::decode_spill(stream, &self.0)
     }
 }
 

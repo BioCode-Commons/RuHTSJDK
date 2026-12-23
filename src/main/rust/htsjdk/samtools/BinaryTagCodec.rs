@@ -204,6 +204,50 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Ok(())
     }
 
+    // Only use the view for complete scalar lists with distinct keys.
+    // Repeated keys can detach a suffix of the list in HTSJDK. Large,
+    // malformed, CG and array-bearing records use the ordinary decoder.
+    pub(super) fn scalar_ids(input: &[u8]) -> Option<(Option<&str>, Option<&str>)> {
+        let mut bytes = Bytes(input);
+        let mut seen = [0u16; 16];
+        let (mut group, mut program) = (None, None);
+        for i in 0..seen.len() {
+            if bytes.0.is_empty() {
+                break;
+            }
+            let [a, b, kind] = bytes.fixed::<3>().ok()?;
+            let key = u16::from_le_bytes([a, b]);
+            if [a, b] == *b"CG" || seen[..i].contains(&key) {
+                return None;
+            }
+            seen[i] = key;
+            if [a, b] == *b"RG" || [a, b] == *b"PG" {
+                if kind != b'Z' {
+                    return None;
+                }
+                let text = bytes.stringBytes().ok()?;
+                if !text.is_ascii() {
+                    return None;
+                }
+                let value = Some(std::str::from_utf8(text).ok()?);
+                if a == b'R' {
+                    group = value;
+                } else {
+                    program = value;
+                }
+            } else {
+                match kind {
+                    b'Z' => bytes.stringBytes().ok()?,
+                    b'A' | b'c' | b'C' => bytes.take(1).ok()?,
+                    b's' | b'S' => bytes.take(2).ok()?,
+                    b'i' | b'I' | b'f' => bytes.take(4).ok()?,
+                    _ => return None,
+                };
+            }
+        }
+        bytes.0.is_empty().then_some((group, program))
+    }
+
     // Check the same field boundaries as readTags without allocating a list
     // for an alignment that an interval filter may immediately discard.
     // Return false for every case requiring the full decoder.

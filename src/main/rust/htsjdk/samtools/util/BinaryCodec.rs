@@ -38,6 +38,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 enum Output<'a> {
+    Borrowed(&'a mut dyn Write),
     Stream(Box<dyn Write + 'a>),
     File(IOUtilOutput),
 }
@@ -171,6 +172,18 @@ impl<'a> BinaryCodec<'a> {
         codec
     }
 
+    pub(crate) fn is_record_writer(&self) -> bool {
+        matches!(self.output, Some(Output::Borrowed(_)))
+    }
+
+    pub(crate) fn borrowed_writer(output: &'a mut dyn Write) -> Self {
+        Self {
+            writing: true,
+            output: Some(Output::Borrowed(output)),
+            ..Self::default()
+        }
+    }
+
     /// Generic writers are flushed on close. For gzip files opened by
     /// IOUtil, use [Self::fromIOUtilOutput] to retain close and abort semantics.
     pub fn fromOutputStream(output: impl Write + 'a) -> Self {
@@ -220,6 +233,7 @@ impl<'a> BinaryCodec<'a> {
 
     pub fn getOutputStream(&mut self) -> Option<&mut (dyn Write + 'a)> {
         match self.output.as_mut()? {
+            Output::Borrowed(stream) => Some(&mut **stream),
             Output::Stream(stream) => Some(&mut **stream),
             Output::File(file) => Some(file),
         }
@@ -595,6 +609,7 @@ impl<'a> BinaryCodec<'a> {
         if self.writing {
             if let Some(writer) = self.output.as_mut() {
                 match writer {
+                    Output::Borrowed(stream) => stream.flush(),
                     Output::Stream(stream) => stream.flush(),
                     Output::File(file) => file.close(),
                 }

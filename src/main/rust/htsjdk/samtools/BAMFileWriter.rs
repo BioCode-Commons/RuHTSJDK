@@ -281,7 +281,10 @@ impl BAMOutput<'_> {
 impl SAMWriterSink for BAMOutput<'_> {
     fn writeAlignment(&mut self, record: &mut SAMRecord) -> Result<()> {
         let start = self.stream.getFilePointer();
-        if let Err(error) = self.codec.encodeTo(record, &mut self.stream) {
+        let encoded = self
+            .codec
+            .encode_borrowed(record, &mut self.stream.record_writer());
+        if let Err(error) = encoded {
             if self.index.take().is_some() {
                 return Err(index_error(
                     format!(

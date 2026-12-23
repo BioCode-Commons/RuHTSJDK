@@ -29,7 +29,7 @@ use super::{
     util::{JavaComparable, Murmur3},
     Cigar, SAMRecord, SAMRecordError, SAMTag, TextCigarCodec,
 };
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, fmt};
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,8 +67,6 @@ impl fmt::Display for ScoringStrategy {
     }
 }
 
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
-struct DuplicateScore;
 type ScoreResult<T> = Result<T, SAMRecordError>;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -108,10 +106,8 @@ impl DuplicateScoringStrategy {
         strategy: ScoringStrategy,
         assumeMateCigar: bool,
     ) -> ScoreResult<i16> {
-        if let Some(score) = record.getTransientAttribute(DuplicateScore) {
-            if let Some(&cached) = score.downcast_ref::<i16>() {
-                return Ok(cached);
-            }
+        if let Some(cached) = record.duplicate_score() {
+            return Ok(cached);
         }
         fn capped(value: i32) -> i16 {
             value.min(i32::from(i16::MAX / 2)) as i16
@@ -157,7 +153,7 @@ impl DuplicateScoringStrategy {
         if record.getReadFailsVendorQualityCheckFlag() {
             score = score.wrapping_add(i16::MIN / 2);
         }
-        record.setTransientAttribute(DuplicateScore, Some(Arc::new(score)));
+        record.set_duplicate_score(score);
         Ok(score)
     }
 

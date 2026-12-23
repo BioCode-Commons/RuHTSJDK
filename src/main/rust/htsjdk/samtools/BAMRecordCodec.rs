@@ -277,6 +277,17 @@ impl<'stream> BAMRecordCodec<'stream> {
             alignment,
         )
     }
+    pub(super) fn encode_borrowed(
+        &mut self,
+        alignment: &mut SAMRecord,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        Self::writeSAM(
+            &mut BinaryCodec::borrowed_writer(output),
+            &mut self.warned,
+            alignment,
+        )
+    }
     pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
         Self::writeBAM(
             &mut BinaryCodec::fromOutputStream(stream),
@@ -284,6 +295,42 @@ impl<'stream> BAMRecordCodec<'stream> {
             alignment,
         )
     }
+    // SAMFileWriterImpl supplies its own default codec per record. Most
+    // encodes only need the borrowed record, not a factory or a header Arc.
+    pub(super) fn encode_spill(
+        value: &SAMRecord,
+        stream: &mut dyn Write,
+        header: &Arc<SAMFileHeader>,
+    ) -> io::Result<()> {
+        let cigar = value.getCigar().map_err(io::Error::other)?;
+        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
+            return Self::new(header.clone())
+                .encodeTo(&mut value.clone(), stream)
+                .map_err(io::Error::other);
+        }
+        Self::writeDecoded(
+            &mut BinaryCodec::fromOutputStream(stream),
+            &mut false,
+            value,
+            cigar,
+        )
+        .map_err(io::Error::other)
+    }
+
+    pub(super) fn decode_spill(
+        stream: &mut dyn Read,
+        header: &Arc<SAMFileHeader>,
+    ) -> io::Result<Option<SAMRecord>> {
+        let mut binary = BinaryCodec::fromInputStream(stream);
+        Self::read(
+            &mut binary,
+            Some(header.clone()),
+            &DefaultSAMRecordFactory::new(),
+        )
+        .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
+        .map_err(io::Error::other)
+    }
+
     fn writeBAM(
         binary: &mut BinaryCodec<'_>,
         warned: &mut bool,
@@ -426,43 +473,58 @@ impl<'stream> BAMRecordCodec<'stream> {
         let name = alignment
             .tryGetReadName()?
             .ok_or_else(|| SAMRecordError::NullPointer("Read name is null".into()))?;
-        let qualities=alignment.tryGetBaseQualities()?.ok_or_else(||SAMRecordError::NullPointer(
+        let pending = if binary.is_record_writer() {
+            alignment.pending_sequence_bytes()
+        } else {
+            None
+        };
+        let qualities = if let Some((_, qualities)) = pending {
+            qualities
+        } else {
+            let qualities=alignment.tryGetBaseQualities()?.ok_or_else(||SAMRecordError::NullPointer(
             "Cannot read the array length because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?;
-        if !qualities.is_empty() && qualities.len() != read_len as usize {
-            return Err(BAMRecordError::Runtime(format!("Mismatch between read length and quals length writing read {name}; read length: {read_len}; quals length: {}",qualities.len())));
-        }
+            if !qualities.is_empty() && qualities.len() != read_len as usize {
+                return Err(BAMRecordError::Runtime(format!("Mismatch between read length and quals length writing read {name}; read length: {read_len}; quals length: {}",qualities.len())));
+            }
+            qualities
+        };
         binary.writeString(name, false, true)?;
         for word in BinaryCigarCodec::words(cigar) {
             binary.writeInt(word)?;
         }
-        let bases = alignment.tryGetReadBases()?.ok_or_else(|| {
-            SAMRecordError::NullPointer(
-                "Cannot read the array length because \"readBases\" is null".into(),
-            )
-        })?;
-        // Preserve a single write after checking every base, including
-        // the final odd nibble. Only longer records need heap scratch.
-        const INLINE_BASES: usize = 256;
-        let mut inline = [0u8; INLINE_BASES / 2];
-        let mut large;
-        let size = bases.len().div_ceil(2);
-        let packed = if size <= inline.len() {
-            &mut inline[..size]
-        } else {
-            large = vec![0u8; size];
-            large.as_mut_slice()
-        };
-        pack_bases(bases, name, packed)?;
-        binary.writeBytes(packed)?;
-        if qualities.is_empty() {
-            const MISSING: [u8; INLINE_BASES] = [0xff; INLINE_BASES];
-            if let Some(bytes) = MISSING.get(..read_len as usize) {
-                binary.writeBytes(bytes)?;
-            } else {
-                binary.writeBytes(&vec![0xff; read_len as usize])?;
-            }
-        } else {
+        if let Some((packed, _)) = pending {
+            binary.writeBytes(packed)?;
             binary.writeBytes(qualities)?;
+        } else {
+            let bases = alignment.tryGetReadBases()?.ok_or_else(|| {
+                SAMRecordError::NullPointer(
+                    "Cannot read the array length because \"readBases\" is null".into(),
+                )
+            })?;
+            // Preserve a single write after checking every base, including
+            // the final odd nibble. Only longer records need heap scratch.
+            const INLINE_BASES: usize = 256;
+            let mut inline = [0u8; INLINE_BASES / 2];
+            let mut large;
+            let size = bases.len().div_ceil(2);
+            let packed = if size <= inline.len() {
+                &mut inline[..size]
+            } else {
+                large = vec![0u8; size];
+                large.as_mut_slice()
+            };
+            pack_bases(bases, name, packed)?;
+            binary.writeBytes(packed)?;
+            if qualities.is_empty() {
+                const MISSING: [u8; INLINE_BASES] = [0xff; INLINE_BASES];
+                if let Some(bytes) = MISSING.get(..read_len as usize) {
+                    binary.writeBytes(bytes)?;
+                } else {
+                    binary.writeBytes(&vec![0xff; read_len as usize])?;
+                }
+            } else {
+                binary.writeBytes(qualities)?;
+            }
         }
         if let Some(head) = alignment.tryGetBinaryAttributes()? {
             let mut tags = BinaryTagCodec::new(binary);

@@ -256,6 +256,26 @@ impl<'a> BlockCompressedOutputStream<'a> {
         Ok(())
     }
 
+    /// Bytes a BAM encoder can append without triggering I/O, including
+    /// deferred errors. Leave the byte that completes this block to Write.
+    fn in_block_room(&self) -> usize {
+        if self.deferred_error.is_some()
+            || self.closing.is_some()
+            || self.output.is_none()
+            || self.block_len != 0
+        {
+            return 0;
+        }
+        (C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE - 1).saturating_sub(self.raw.len())
+    }
+
+    pub(crate) fn record_writer(&mut self) -> RecordWriter<'_, 'a> {
+        RecordWriter {
+            room: self.in_block_room(),
+            stream: self,
+        }
+    }
+
     fn prepare_write(&mut self, requested: usize) -> io::Result<usize> {
         self.check_open()?;
         if self.block_len != 0 || self.raw.len() == C::DEFAULT_UNCOMPRESSED_BLOCK_SIZE {
@@ -418,6 +438,47 @@ impl<'a> BlockCompressedOutputStream<'a> {
 impl LocationAware for BlockCompressedOutputStream<'_> {
     fn getPosition(&self) -> i64 {
         self.getFilePointer()
+    }
+}
+
+/// A BAM encoder makes many tiny writes. Hold the stream exclusively
+/// and append directly to its existing buffer until a block can fill.
+/// All I/O, including partial writes and deferred errors, stays in Write.
+pub(crate) struct RecordWriter<'a, 'b> {
+    stream: &'a mut BlockCompressedOutputStream<'b>,
+    room: usize,
+}
+
+impl Write for RecordWriter<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.room = 0;
+        Write::write(self.stream, bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() <= self.room {
+            // BAM's fixed fields and most numerical tags are 1, 2 or 4
+            // bytes. Keep their widths visible to the optimizer so those
+            // writes become scalar stores instead of calls to memcpy.
+            let raw = &mut self.stream.raw;
+            match bytes {
+                [a] => raw.push(*a),
+                [a, b] => raw.extend_from_slice(&[*a, *b]),
+                [a, b, c, d] => raw.extend_from_slice(&[*a, *b, *c, *d]),
+                _ => raw.extend_from_slice(bytes),
+            }
+            self.room -= bytes.len();
+            return Ok(());
+        }
+        self.room = 0;
+        self.stream.write_all(bytes)?;
+        self.room = self.stream.in_block_room();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.room = 0;
+        self.stream.flush()
     }
 }
 
