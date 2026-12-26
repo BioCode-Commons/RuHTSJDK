@@ -37,6 +37,20 @@ pub trait ReferenceSequenceFile {
     fn reset(&mut self) -> Result<(), SAMException>;
     fn isIndexed(&self) -> bool;
     fn getSequence(&mut self, contig: &str) -> Result<Option<ReferenceSequence>, SAMException>;
+    /// Visit the bytes of getSequence in order without requiring a contig-sized
+    /// allocation. A false return means the contig was absent. The callback can
+    /// run before a later read fails, so only use its results on success.
+    fn visit_sequence_chunks(
+        &mut self,
+        contig: &str,
+        visit: &mut dyn FnMut(i32, &[u8]),
+    ) -> Result<bool, SAMException> {
+        let Some(sequence) = self.getSequence(contig)? else {
+            return Ok(false);
+        };
+        visit(sequence.getContigIndex(), sequence.getBases());
+        Ok(true)
+    }
     fn getSubsequenceAt(
         &mut self,
         contig: &str,

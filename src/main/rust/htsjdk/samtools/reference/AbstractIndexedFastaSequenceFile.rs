@@ -126,12 +126,14 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
             n as i32
         })
     }
-    fn query(
+    fn read_query(
         &mut self,
         contig: &str,
         start: i64,
         stop: i64,
-    ) -> Result<ReferenceSequence, SAMException> {
+        target: &mut Vec<u8>,
+        mut on_block: impl FnMut(i32, &mut Vec<u8>),
+    ) -> Result<i32, SAMException> {
         if start > stop.wrapping_add(1) {
             return Err(SAMException::withMessage(format!(
                 "Malformed query; start point {start} lies after end point {stop}"
@@ -162,7 +164,9 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
         let capacity = ((length as i64 / bases + 2) * width)
             .min(i64::from(Defaults::NON_ZERO_BUFFER_SIZE)) as usize;
         let mut buffer = vec![0u8; capacity];
-        let mut target = Vec::with_capacity(length.min(capacity));
+        target.reserve(length.min(capacity));
+        let index = entry.getSequenceIndex();
+        let mut produced = 0;
         let failure = |error| {
             SAMException::withMessageAndCause(
                 format!(
@@ -178,7 +182,7 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
         let mut file_position = (first / bases)
             .wrapping_mul(width)
             .wrapping_add(first % bases);
-        while target.len() < length {
+        while produced < length {
             let adjustment = (file_position % width - bases + 1).max(0);
             file_position = file_position.wrapping_add(adjustment);
             let offset = entry.getLocation().wrapping_add(file_position);
@@ -194,21 +198,21 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
             // preceding buffer, or zeroes in a freshly allocated buffer.
             let advance = if count == 0 { -1 } else { count as i64 };
             file_position = file_position.wrapping_add(advance);
-            let written = (first as i32).wrapping_add(target.len() as i32);
+            let written = (first as i32).wrapping_add(produced as i32);
             let mut span = (bases as i32).wrapping_sub(written % bases as i32) as usize;
             let mut at = 0;
-            while at < capacity && target.len() < length {
-                let take = span.min(capacity - at).min(length - target.len());
+            while at < capacity && produced < length {
+                let take = span.min(capacity - at).min(length - produced);
                 target.extend_from_slice(&buffer[at..at + take]);
+                produced += take;
                 at += take + (width - bases) as usize;
                 span = bases as usize;
             }
+            // The consumer may drain the output, but the physical cursor,
+            // total delivered length and original read buffer stay intact.
+            on_block(index, target);
         }
-        Ok(ReferenceSequence::new(
-            contig,
-            entry.getSequenceIndex(),
-            target,
-        ))
+        Ok(index)
     }
 }
 impl ReferenceSequenceFile for AbstractIndexedFastaSequenceFile<'_> {
@@ -244,7 +248,31 @@ impl ReferenceSequenceFile for AbstractIndexedFastaSequenceFile<'_> {
         start: i64,
         stop: i64,
     ) -> Result<Option<ReferenceSequence>, SAMException> {
-        self.query(contig, start, stop).map(Some)
+        let mut bases = Vec::new();
+        let index = self.read_query(contig, start, stop, &mut bases, |_, _| {})?;
+        Ok(Some(ReferenceSequence::new(contig, index, bases)))
+    }
+    fn visit_sequence_chunks(
+        &mut self,
+        contig: &str,
+        visit: &mut dyn FnMut(i32, &[u8]),
+    ) -> Result<bool, SAMException> {
+        let stop = self
+            .index
+            .getIndexEntry(contig)
+            .map_err(SAMException::withMessage)?
+            .getSize() as i32;
+        self.read_query(
+            contig,
+            1,
+            i64::from(stop),
+            &mut Vec::new(),
+            |index, chunk| {
+                visit(index, chunk);
+                chunk.clear();
+            },
+        )?;
+        Ok(true)
     }
     fn toString(&self) -> String {
         self.metadata.toString()
@@ -288,6 +316,13 @@ macro_rules! indexed_reader {
                 contig: &str,
             ) -> Result<Option<super::ReferenceSequence>, SAMException> {
                 self.0.getSequence(contig)
+            }
+            fn visit_sequence_chunks(
+                &mut self,
+                contig: &str,
+                visit: &mut dyn FnMut(i32, &[u8]),
+            ) -> Result<bool, SAMException> {
+                self.0.visit_sequence_chunks(contig, visit)
             }
             fn getSubsequenceAt(
                 &mut self,
@@ -333,12 +368,17 @@ mod tests {
             idx,
             Bytes(data),
         );
-        reader
-            .getSequence("one")
-            .unwrap()
-            .unwrap()
-            .getBases()
-            .to_vec()
+        let full = reader.getSequence("one").unwrap().unwrap();
+        let mut collected = Vec::new();
+        let found = reader
+            .visit_sequence_chunks("one", &mut |index, bytes| {
+                assert_eq!(index, full.getContigIndex());
+                collected.extend_from_slice(bytes);
+            })
+            .unwrap();
+        assert!(found);
+        assert_eq!(collected, full.getBases());
+        collected
     }
 
     #[test]
