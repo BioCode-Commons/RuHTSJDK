@@ -227,6 +227,27 @@ impl<'a> FactorySamReader<'a> {
     pub fn underlyingReader(&mut self) -> &mut dyn ReaderImplementation<'a> {
         self.inner_mut()
     }
+    /// Single-pass BAM indexing. SILENT, lazy BAM input with file sources
+    /// may bypass materialization of simple alignments. Other inputs use
+    /// the normal iterator and preserve missing offsets.
+    pub fn index_records(
+        &mut self,
+    ) -> ReadResult<Box<dyn Iterator<Item = ReadResult<super::BAMIndexInput>> + '_>> {
+        if !matches!(&self.input, Reader::Bam(_)) {
+            return Ok(Box::new(
+                self.iterator()?.map(|r| r.map(super::BAMIndexInput::full)),
+            ));
+        }
+        let Reader::Bam(input) = &mut self.input else {
+            unreachable!()
+        };
+        Ok(Box::new(
+            input
+                .getIterator()?
+                .index_records()
+                .map(|r| r.map_err(Into::into)),
+        ))
+    }
     /// For a single-use local BAM scan with the default record factory.
     /// The reader may read ahead. Close and discard it after this scan.
     pub fn prepare_sequential_bam_scan(&mut self, workers: usize) {

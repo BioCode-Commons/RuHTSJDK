@@ -26,9 +26,14 @@ fn get(input: &mut &[u8]) -> io::Result<i64> {
     *input = rest;
     Ok(i64::from(value))
 }
+#[inline]
 fn divide(x: i64, y: i64) -> io::Result<i64> {
     if y == 0 {
         Err(io::Error::new(ErrorKind::InvalidData, "/ by zero"))
+    } else if let (Ok(a), Ok(b)) = (u32::try_from(x), u32::try_from(y)) {
+        // A nonnegative representable quotient is identical at either
+        // width. Retain signed Java division on all other inputs.
+        Ok(i64::from(a / b))
     } else {
         Ok(x.wrapping_div(y))
     }
@@ -62,10 +67,12 @@ impl<'a> RangeCoder<'a> {
         self.code &= Constants::MAX_RANGE;
         Ok(())
     }
+    #[inline]
     pub(super) fn rangeGetFrequency(&mut self, total: i32) -> io::Result<i32> {
         self.range = divide(self.range, i64::from(total))?;
         Ok(divide(self.code, self.range)? as i32)
     }
+    #[inline]
     pub(super) fn rangeDecode(
         &mut self,
         input: &mut &[u8],

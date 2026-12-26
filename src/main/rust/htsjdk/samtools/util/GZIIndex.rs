@@ -339,9 +339,37 @@ impl GZIIndex {
     }
 }
 
+/// Java's UnixPath.toAbsolutePath preserves explicit "." components.
+/// Their spelling is part of the feature URI recorded in a Tribble header.
+pub(crate) fn absolute_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        if path
+            .as_os_str()
+            .as_bytes()
+            .split(|c| *c == b'/')
+            .any(|p| p == b".")
+        {
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(path)
+            };
+            let mut bytes = absolute.into_os_string().into_vec();
+            bytes.dedup_by(|a, b| *a == b'/' && *b == b'/');
+            if bytes.len() > 1 && bytes.last() == Some(&b'/') {
+                bytes.pop();
+            }
+            return Ok(std::ffi::OsString::from_vec(bytes).into());
+        }
+    }
+    std::path::absolute(path)
+}
+
 pub(crate) fn file_uri(path: &Path) -> io::Result<String> {
     use std::fmt::Write;
-    let path = std::path::absolute(path)?;
+    let path = absolute_path(path)?;
     let mut uri = String::from(if cfg!(windows) { "file:///" } else { "file://" });
     for &byte in path.as_os_str().as_encoded_bytes() {
         if cfg!(windows) && byte == b'\\' {

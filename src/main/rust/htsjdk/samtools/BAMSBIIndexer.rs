@@ -28,7 +28,7 @@
 use super::{
     cram::io::InputStreamUtils,
     seekablestream::{SeekablePathStream, SeekableStream},
-    util::{BlockCompressedInputStream, FileExtensions},
+    util::{BinaryCodec, BlockCompressedInputStream, FileExtensions, RuntimeEOFException},
     BAMFileReader, BAMFileReaderError, SBIIndexWriter,
 };
 use std::{
@@ -58,7 +58,19 @@ impl BAMSBIIndexer {
         out: impl Write,
         granularity: i64,
     ) -> Result<(), BAMFileReaderError> {
-        let start = BAMFileReader::findVirtualOffsetOfFirstRecordInStream(&mut input)?;
+        // SAMUtils.findVirtualOffsetOfFirstRecordInBam wraps checked IO
+        // failures while preserving unchecked format and stream exceptions.
+        let start =
+            BAMFileReader::findVirtualOffsetOfFirstRecordInStream(&mut input).map_err(|err| {
+                match err {
+                    BAMFileReaderError::Io(cause)
+                        if BinaryCodec::read_exception_class(&cause).is_none() =>
+                    {
+                        io::Error::new(cause.kind(), RuntimeEOFException::withCause(cause)).into()
+                    }
+                    other => other,
+                }
+            })?;
         let length = input.length()?;
         let mut blocks = BlockCompressedInputStream::fromSeekable(input);
         let result = Self::scan(&mut blocks, out, granularity, start, length);

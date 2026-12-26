@@ -418,7 +418,7 @@ impl FactoryCodec<'_> {
         self.read_value(Some(n))
     }
     fn read_value(&mut self, length: Option<i32>) -> io::Result<FactoryValue> {
-        fn read<T>(c: &mut dyn CRAMCodec<T>, length: Option<i32>) -> io::Result<T> {
+        fn read<T>(c: &mut (impl CRAMCodec<T> + ?Sized), length: Option<i32>) -> io::Result<T> {
             if let Some(n) = length {
                 c.readLength(n)
             } else {
@@ -430,6 +430,43 @@ impl FactoryCodec<'_> {
             Bound::Integer(c) => read(c.as_mut(), length).map(FactoryValue::Integer),
             Bound::Long(c) => read(c.as_mut(), length).map(FactoryValue::Long),
             Bound::ByteArray(c) => read(c.as_mut(), length).map(FactoryValue::ByteArray),
+            // External read-only leaves carry no state other than their
+            // shared cursor. Borrow that cursor for one typed call, avoiding
+            // a Box allocation and codec erasure for every CRAM scalar.
+            Bound::Shared(leaf)
+                if leaf.input.core.is_none()
+                    && leaf.output.core.is_none()
+                    && leaf.output.external.is_empty()
+                    && !leaf.input.external.is_empty() =>
+            {
+                let source = leaf.input.external.values().next().unwrap();
+                let mut held = source
+                    .try_borrow_mut()
+                    .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))?;
+                let input = Some(&mut **held);
+                match &leaf.encoding {
+                    FactoryEncoding::ExternalByte(e) => {
+                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::Byte)
+                    }
+                    FactoryEncoding::ExternalInteger(e) => {
+                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::Integer)
+                    }
+                    FactoryEncoding::ExternalLong(e) => {
+                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::Long)
+                    }
+                    FactoryEncoding::ExternalByteArray(e) => {
+                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::ByteArray)
+                    }
+                    FactoryEncoding::ByteArrayStop(e) => {
+                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::ByteArray)
+                    }
+                    _ => {
+                        drop(held);
+                        leaf.apply(|c| c.read_value(length))
+                    }
+                }
+            }
+
             Bound::Shared(leaf) => leaf.apply(|c| c.read_value(length)),
         }
     }

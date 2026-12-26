@@ -708,6 +708,9 @@ impl Settings {
             {
                 writer.enableBamIndexConstruction()?;
             }
+            if let Some(path) = path {
+                writer.setOutputResource(uri(path));
+            }
             Ok(FactorySAMFileWriter::new(writer, format))
         }
     }

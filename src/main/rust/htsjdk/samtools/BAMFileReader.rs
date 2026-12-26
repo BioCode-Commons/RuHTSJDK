@@ -1332,6 +1332,109 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         it.advance()?;
         Ok(it)
     }
+    fn project_index_alignment(&mut self, previous: i32) -> Option<super::BAMIndexInput> {
+        let header = self.reader.header.as_deref()?;
+        let BamInput::Sync(input) = &mut self.reader.stream else {
+            return None;
+        };
+        let before = input.getFilePointer();
+        let ((start, end), after) = input.takeBufferedWithPointer(|data| {
+            let (fixed, variable, rest) = BAMRecordCodec::checked_frame(data)?;
+            let int =
+                |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
+            // The first alignment of every reference uses the ordinary
+            // decoder so index-writer errors retain the original read.
+            if previous < 0
+                || int(0) != previous
+                || fixed[14] & 4 != 0
+                || u16::from_le_bytes([fixed[12], fixed[13]]) != 1
+            {
+                return None;
+            }
+            let contig = header.getSequenceByIndex(previous)?;
+            if int(20) != -1 && int(20) != previous {
+                header.getSequenceByIndex(int(20))?;
+            }
+            // A single, positive M spanning the complete sequence cannot
+            // encode a CG sentinel. All other CIGARs take the full path.
+            let offset = int(4);
+            let length = int(16);
+            let end = offset.checked_add(length)?;
+            if offset < 0
+                || length <= 0
+                || end > contig.getSequenceLength()
+                || end > super::GenomicIndexUtil::BIN_GENOMIC_SPAN
+            {
+                return None;
+            }
+            let n = usize::from(fixed[8]);
+            let name = variable.get(..n)?.strip_suffix(&[0])?;
+            let word = u32::from_le_bytes(*variable.get(n..)?.first_chunk::<4>()?);
+            if name.is_empty()
+                || !name.is_ascii()
+                || name.contains(&0)
+                || word & 15 != 0
+                || word >> 4 != length as u32
+            {
+                return None;
+            }
+            let len = length as usize;
+            variable.get(..n + 4 + len.div_ceil(2) + len)?;
+            Some((data.len() - rest.len(), (offset + 1, end)))
+        })?;
+        Some(super::BAMIndexInput::mapped(
+            previous,
+            start,
+            end,
+            Chunk::new(before, after),
+        ))
+    }
+
+    pub(super) fn index_records(
+        mut self,
+    ) -> impl Iterator<Item = Result<super::BAMIndexInput>> + 'reader + use<'reader, 'input> {
+        let eligible = self.filter.is_none()
+            && self.pointers.is_none()
+            && self.decode_queue.is_none()
+            && self.reader.source.is_some()
+            && self.reader.stringency == ValidationStringency::SILENT
+            && !self.reader.eager
+            && self.reader.factory.supports_read_end_projection();
+        let mut pending: Option<super::BAMIndexInput> = None;
+        std::iter::from_fn(move || {
+            if self.next.is_none() && pending.is_none() {
+                return None;
+            }
+            // Preserve the reader's one-record lookahead. A failed read
+            // does not consume the predecessor or emit its offsets.
+            let reference = if eligible {
+                pending
+                    .as_ref()
+                    .and_then(super::BAMIndexInput::reference)
+                    .or_else(|| self.next.as_ref()?.getReferenceIndex().ok())
+            } else {
+                None
+            };
+            let projected = reference.and_then(|r| self.project_index_alignment(r));
+            let full = if projected.is_some() {
+                self.ordinal = self.ordinal.wrapping_add(1);
+                self.next.take()
+            } else {
+                match self.advance_input() {
+                    Ok(row) => row,
+                    Err(error) => return Some(Err(error)),
+                }
+            };
+            if let Some(prev) = std::mem::replace(&mut pending, projected) {
+                return Some(Ok(prev));
+            }
+            full.map(|row| {
+                row.intoReaderRecord()
+                    .map(super::BAMIndexInput::full)
+                    .map_err(Error::from)
+            })
+        })
+    }
     // Peek only within an already decompressed block. A miss consumes
     // nothing, including on truncated, unusual or cross-block frames.
     fn project_read_end(&mut self) -> Option<super::CompactReadEnd> {
@@ -1704,10 +1807,11 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
 }
 impl Iterator for BAMFileIterator<'_, '_> {
     type Item = Result<BAMRecord>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.closed || self.next.is_none() {
             return None;
         }
-        self.nextRecord().transpose()
+        self.advance().transpose()
     }
 }

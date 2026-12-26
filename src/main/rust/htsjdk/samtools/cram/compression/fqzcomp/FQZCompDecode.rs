@@ -30,7 +30,7 @@ impl FQZCompDecode {
             ));
         }
         let mut params = FQZParams::new(data)?;
-        let mut models = FQZModels::new(&params)?;
+        let (mut models, initial) = FQZModels::for_decode(&params)?;
         let mut state = FQZState::new();
         let mut coder = RangeCoder::new();
         coder.rangeDecodeStart(data)?;
@@ -66,7 +66,11 @@ impl FQZCompDecode {
                 state.getQualityLengthArrayMut()[ordinal - 1] = length;
                 last = state.getContext();
             }
-            let quality = models.getQualityMut()[last as usize].modelDecode(data, &mut coder)?;
+            let model = &mut models.getQualityMut()[last as usize];
+            if model.data.is_empty() {
+                *model = initial.clone();
+            }
+            let quality = model.modelDecode(data, &mut coder)?;
             let block = &params.getFQZParamList()[state.getSelectorTable() as usize];
             let value = if block.isDoQmap() {
                 at(block.getQualityMap(), quality)?
@@ -144,6 +148,7 @@ impl FQZCompDecode {
         Ok(())
     }
 
+    #[inline]
     pub fn fqzUpdateContext(
         params: &FQZParam,
         state: &mut FQZState,

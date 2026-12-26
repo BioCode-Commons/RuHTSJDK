@@ -23,7 +23,7 @@
 
 use super::{Block, ChrIndex, Index, MutableIndex, TribbleIndexCreator};
 use crate::htsjdk::{
-    samtools::util::{file_uri, RuntimeIOException},
+    samtools::util::{absolute_path, file_uri, RuntimeIOException},
     tribble::{
         util::{local_path, LittleEndianInputStream, LittleEndianOutputStream},
         Tribble, TribbleException,
@@ -112,7 +112,7 @@ impl<C: ChrIndex> AbstractIndex<C> {
     /// following symbolic links. File attributes are recorded at finalization.
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self {
-            indexed_path: Some(std::path::absolute(path)?),
+            indexed_path: Some(absolute_path(path.as_ref())?),
             ..Self::default()
         })
     }

@@ -60,6 +60,9 @@ impl BinaryCigarCodec {
 
     /// Java `decode(ByteBuffer)` for the remaining little-endian BAM bytes.
     pub fn decodeBytes(mut bytes: &[u8]) -> Result<Cigar, String> {
+        if let Ok(word) = <[u8; 4]>::try_from(bytes) {
+            return Self::binaryCigarToCigarElement(i32::from_le_bytes(word)).map(Cigar::single);
+        }
         Self::decodeBuffer(&mut bytes, ByteOrder::LittleEndian)
     }
 

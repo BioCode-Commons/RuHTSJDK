@@ -324,6 +324,38 @@ impl CRAMCompressionRecord {
             normalized: false,
         })
     }
+    /// Borrow the fields that a normalized record would expose to a mismatch
+    /// counter. Reject any case where conversion can still fail, so the caller
+    /// can use toSAMRecord to obtain the original diagnostic in record order.
+    pub fn tryAlignmentForMismatchCount<'a>(
+        &'a self,
+        header: &SAMFileHeader,
+    ) -> Option<(&'a [u8], &'a Cigar, i32)> {
+        use crate::htsjdk::samtools::SAMBinaryTagAndValue;
+        if !self.normalized || self.isSegmentUnmapped() {
+            return None;
+        }
+        let cigar = self.cached_cigar.as_ref()?;
+        header
+            .getSequenceByIndex(self.reference_index)?
+            .sharedSequenceName()?;
+        if self.isReadPaired() && self.mate_reference != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
+            header
+                .getSequenceByIndex(self.mate_reference)?
+                .sharedSequenceName()?;
+        }
+        for tag in self.tags.as_deref().unwrap_or_default() {
+            SAMTag::makeBinaryTag(tag.getKey()).ok()?;
+            if !SAMBinaryTagAndValue::isAllowedAttributeValue(tag.getValue()) {
+                return None;
+            }
+        }
+        if self.group != Self::NO_READGROUP_ID {
+            header.getReadGroups().get(self.group as usize)?;
+        }
+        Some((self.getReadBases(), cigar, self.alignment_start))
+    }
+
     pub fn toSAMRecord(
         &self,
         header: impl Into<Option<Arc<SAMFileHeader>>>,

@@ -393,6 +393,9 @@ impl State<'_> {
         // at least two bits and yields at most 258 bytes. Avoid allocating
         // an impossible ISIZE from a damaged footer.
         if size as usize > length * 1032 {
+            // A non-BGZF file can have an arbitrary apparent ISIZE. Preserve
+            // the gunzipper's first diagnostic without allocating that size.
+            BlockGunzipper::validate_header(&self.compressed[..length])?;
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 crate::htsjdk::samtools::SAMFormatException::withMessage(

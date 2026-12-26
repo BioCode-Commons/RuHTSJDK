@@ -216,7 +216,10 @@ impl BAMIndexMetaData {
         Ok(())
     }
     pub(super) fn record_chunk(&mut self, record: &SAMRecord, chunk: Chunk) {
-        if record.getReadUnmappedFlag() {
+        self.record_chunk_flags(record.getReadUnmappedFlag(), chunk)
+    }
+    pub(super) fn record_chunk_flags(&mut self, unmapped: bool, chunk: Chunk) {
+        if unmapped {
             self.unaligned = self.unaligned.wrapping_add(1);
         } else {
             self.aligned = self.aligned.wrapping_add(1);

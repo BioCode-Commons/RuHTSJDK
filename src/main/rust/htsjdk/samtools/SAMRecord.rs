@@ -1167,6 +1167,7 @@ impl SAMRecord {
     /// Resolve both indices in the same order as the public setters. The
     /// variable BAM block owns the sequence, qualities, and CIGAR until
     /// they are first requested. No placeholder buffers are necessary.
+    #[inline]
     pub(super) fn for_bam(
         header: Option<Arc<SAMFileHeader>>,
         reference_index: i32,
@@ -1613,6 +1614,73 @@ impl SAMRecord {
         let Some(offset) = self.updated_output_bytes(edits, scratch) else {
             return false;
         };
+        self.replace_output_bytes(scratch, offset)
+    }
+
+    /// Stage an absent RG in canonical BAM order on an otherwise pristine
+    /// output record. Never mutate the record on a failed shape check.
+    pub fn try_insert_bam_read_group(&mut self, group: &str, scratch: &mut Vec<u8>) -> bool {
+        self.try_insert_unordered_bam_strings(&[(i16::from_le_bytes(*b"RG"), group)], scratch)
+    }
+
+    /// Read a leading c/C attribute without materializing the tag list.
+    /// A missing, non-leading, duplicated or unsupported tag returns None,
+    /// in which case the caller must use the usual checked getter.
+    pub fn pending_leading_byte_tag(&self, key: i16) -> Option<i32> {
+        let bytes = self.pending_text_tags()?;
+        let &[a, b, kind, value] = bytes.first_chunk::<4>()?;
+        if i16::from_le_bytes([a, b]) != key || !matches!(kind, b'c' | b'C') {
+            return None;
+        }
+        super::BinaryTagCodec::scalar_ids(bytes)?;
+        Some(if kind == b'c' {
+            i32::from(value as i8)
+        } else {
+            i32::from(value)
+        })
+    }
+
+    /// Stage one or two previously absent string tags on a disposable BAM
+    /// output record, even if its wire tags arrived out of order. The edits
+    /// themselves must be in ascending binary key order. On false the record
+    /// is unchanged and the caller should apply the edits with setAttribute.
+    pub fn try_insert_unordered_bam_strings(
+        &mut self,
+        edits: &[(i16, &str)],
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        if !(1..=2).contains(&edits.len()) {
+            return false;
+        }
+        let mut extra = 0;
+        for (i, &(key, value)) in edits.iter().enumerate() {
+            let [a, b] = key.to_le_bytes();
+            if !a.is_ascii_alphabetic()
+                || !b.is_ascii_alphanumeric()
+                || [a, b] == *b"CG"
+                || (i > 0 && edits[i - 1].0 >= key)
+                || value.len() > 4096
+                || !value.is_ascii()
+                || value.as_bytes().contains(&0)
+            {
+                return false;
+            }
+            extra += 4 + value.len();
+        }
+        let Some((raw, offset)) = self.validated_output_prefix(true) else {
+            return false;
+        };
+        let Some(tags) = raw.bytes.get(offset..) else {
+            return false;
+        };
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 32 - extra {
+            return false;
+        }
+        scratch.clear();
+        scratch.reserve(tags.len() + extra);
+        if super::BinaryTagCodec::insert_unordered_strings(tags, edits, scratch).is_none() {
+            return false;
+        }
         self.replace_output_bytes(scratch, offset)
     }
 
@@ -2513,6 +2581,7 @@ impl SAMRecord {
         self.start = v;
         self.blocks.take();
     }
+    #[inline]
     pub fn getAlignmentEnd(&self) -> RecordResult<i32> {
         if self.getReadUnmappedFlag() {
             return Ok(Self::NO_ALIGNMENT_START);
@@ -2650,7 +2719,13 @@ impl SAMRecord {
         }
         Ok(self.cigar.get())
     }
+    #[inline]
     pub fn getCigar(&self) -> RecordResult<&Cigar> {
+        // Already decoded for the interval, bin or filter. Keep the actual
+        // decoding and all its validation/retry semantics in getCigarOrNull.
+        if let Some(cigar) = self.cigar.get() {
+            return Ok(cigar);
+        }
         self.getCigarOrNull()?
             .ok_or_else(|| RecordError::NullPointer("CIGAR is null".into()))
     }
@@ -2772,8 +2847,10 @@ impl SAMRecord {
         Ok(0)
     }
     pub fn computeIndexingBin(&self) -> RecordResult<i32> {
-        let start = self.start.wrapping_sub(1);
-        let mut end = self.getAlignmentEnd()?;
+        Self::alignmentBin(self.start, self.getAlignmentEnd()?)
+    }
+    pub(super) fn alignmentBin(start: i32, mut end: i32) -> RecordResult<i32> {
+        let start = start.wrapping_sub(1);
         if end <= 0 {
             end = start.wrapping_add(1);
         }

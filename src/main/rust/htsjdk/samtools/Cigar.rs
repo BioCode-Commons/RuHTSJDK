@@ -73,6 +73,12 @@ impl Cigar {
         Self::default()
     }
 
+    pub(super) fn single(element: CigarElement) -> Self {
+        Self {
+            elements: Elements::Single(element),
+        }
+    }
+
     /// Java `Cigar(List<CigarElement>)`.
     pub fn fromCigarElements(elements: Vec<CigarElement>) -> Self {
         let elements = match elements.as_slice() {
@@ -120,7 +126,15 @@ impl Cigar {
             .fold(0_i32, |total, e| total.wrapping_add(e.getLength()))
     }
 
+    #[inline]
     pub fn getReferenceLength(&self) -> i32 {
+        if let Elements::Single(e) = &self.elements {
+            return if e.getOperator().consumesReferenceBases() {
+                e.getLength()
+            } else {
+                0
+            };
+        }
         Self::length(&self.elements, CigarOperator::consumesReferenceBases)
     }
 

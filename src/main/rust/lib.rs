@@ -813,7 +813,7 @@ pub mod htsjdk {
         pub use bam_index_meta_data::BAMIndexMetaData;
         pub use bam_index_validator::{BamIndexValidator, IndexValidationStringency};
         pub use bam_index_writer::BAMIndexWriter;
-        pub use bam_indexer::{BAMIndexer, SharedBAMFileSpan};
+        pub use bam_indexer::{BAMIndexInput, BAMIndexer, SharedBAMFileSpan};
         pub use bam_iterator_filter::{
             BAMIteratorFilter, FilteringIteratorState, IntervalComparison,
         };
@@ -2103,7 +2103,7 @@ pub mod htsjdk {
             pub use file_extensions::FileExtensions;
             pub use format_util::{FormatType, FormatUtil, FormatValue};
             #[allow(unused_imports)]
-            pub(crate) use gzi_index::file_uri;
+            pub(crate) use gzi_index::{absolute_path, file_uri};
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use gzip_codec::{GzipCodec, GzipFormat};
             pub use histogram::{Histogram, HistogramBin, HistogramKey};

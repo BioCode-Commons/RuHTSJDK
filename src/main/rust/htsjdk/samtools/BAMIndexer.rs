@@ -109,6 +109,52 @@ impl SAMFileSpan for SharedBAMFileSpan {
     }
 }
 
+/// Input for a paired offset and BAI scan. Full records carry all normal
+/// validation and exception behavior. A compact row describes a mapped
+/// alignment wholly contained within one already decompressed BGZF block.
+pub struct BAMIndexInput(IndexInput);
+enum IndexInput {
+    Full(Box<SAMRecord>),
+    Mapped {
+        reference: i32,
+        start: i32,
+        end: i32,
+        chunk: Chunk,
+    },
+}
+
+impl BAMIndexInput {
+    pub(super) fn full(record: SAMRecord) -> Self {
+        Self(IndexInput::Full(Box::new(record)))
+    }
+    pub(super) fn mapped(reference: i32, start: i32, end: i32, chunk: Chunk) -> Self {
+        Self(IndexInput::Mapped {
+            reference,
+            start,
+            end,
+            chunk,
+        })
+    }
+    pub(super) fn reference(&self) -> Option<i32> {
+        match &self.0 {
+            IndexInput::Full(record) => record.getReferenceIndex().ok(),
+            IndexInput::Mapped { reference, .. } => Some(*reference),
+        }
+    }
+    pub fn offsets(&self) -> Option<(i64, i64)> {
+        match &self.0 {
+            IndexInput::Full(record) => {
+                let span = record.getFileSource()?.getFilePointer()?;
+                Some((
+                    span.getFirstOffset(),
+                    span.getChunks().first().map_or(0, Chunk::getChunkEnd),
+                ))
+            }
+            IndexInput::Mapped { chunk, .. } => Some((chunk.getChunkStart(), chunk.getChunkEnd())),
+        }
+    }
+}
+
 struct Alignment {
     start: i32,
     end: i32,
@@ -185,6 +231,30 @@ impl<'a> BAMIndexer<'a> {
             fill,
         })
     }
+    /// Consume these scan results in order with the input header.
+    pub fn processInput(&mut self, row: &BAMIndexInput) -> Result<(), SAMException> {
+        let (reference, start, end, chunk) = match &row.0 {
+            IndexInput::Full(record) => return self.processAlignment(record),
+            IndexInput::Mapped {
+                reference,
+                start,
+                end,
+                chunk,
+            } => (*reference, *start, *end, *chunk),
+        };
+        // Reference changes use the full path. Also allow a client that
+        // chooses to skip preceding records to start a new reference here.
+        if reference != self.current {
+            self.advanceToReference(reference)?;
+        }
+        let length = *self.lengths.get(reference as usize).ok_or_else(|| {
+            SAMException::withMessage(format!(
+                "Reference {reference} is outside the sequence dictionary"
+            ))
+        })?;
+        self.stats.record_chunk_flags(false, chunk);
+        self.addAlignment(reference, length, start, end, chunk, None)
+    }
     pub fn processAlignment(&mut self, record: &SAMRecord) -> Result<(), SAMException> {
         self.process_with_chunk(record, None)
     }
@@ -251,12 +321,22 @@ impl<'a> BAMIndexer<'a> {
                 .map_err(SAMException::withMessage)?;
             (shared, chunk)
         };
+        let end = record.getAlignmentEnd().map_err(SAMException::withCause)?;
+        self.addAlignment(reference, length, start, end, chunk, shared)
+    }
+    fn addAlignment(
+        &mut self,
+        reference: i32,
+        length: i32,
+        start: i32,
+        end: i32,
+        chunk: Chunk,
+        shared: Option<&SharedBAMFileSpan>,
+    ) -> Result<(), SAMException> {
         let feature = Alignment {
             start,
-            end: record.getAlignmentEnd().map_err(SAMException::withCause)?,
-            bin: record
-                .computeIndexingBin()
-                .map_err(SAMException::withCause)?,
+            end,
+            bin: SAMRecord::alignmentBin(start, end).map_err(SAMException::withCause)?,
             chunk,
         };
         let builder = self

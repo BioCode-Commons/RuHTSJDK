@@ -657,6 +657,7 @@ impl BAMRecord {
 
     /// Transfer the frame without forcing fields that a coordinate-only
     /// filter does not need. Strict validation and eager reads happen earlier.
+    #[inline]
     pub(super) fn intoReaderRecord(self) -> Result<SAMRecord> {
         let offset = (!self.attributes_decoded).then(|| self.tagOffset());
         let checked_group = if self.stale { None } else { self.checked_group };
@@ -666,6 +667,7 @@ impl BAMRecord {
         }
         Ok(record)
     }
+    #[inline]
     fn intoRetainedRecord(mut self) -> SAMRecord {
         // Materializing fields does not imply eagerDecode or a setter.
         // Preserve byte-for-byte tag order and integer widths for writers.

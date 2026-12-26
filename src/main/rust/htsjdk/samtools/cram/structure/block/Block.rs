@@ -32,9 +32,16 @@ use crate::htsjdk::samtools::{
 };
 use std::{
     borrow::Cow,
+    cell::Cell,
     fmt,
     io::{self, ErrorKind, Write},
 };
+
+thread_local! {
+    // A launcher's Defaults.COMPRESSION_LEVEL can differ from the CRAM
+    // profile used for data series. Only synchronous file headers use it.
+    static FILE_HEADER_LEVEL: Cell<Option<i32>> = const { Cell::new(None) };
+}
 
 #[derive(Clone, Debug)]
 pub struct Block {
@@ -89,12 +96,36 @@ impl Block {
         let length = size(&data)?;
         Self::new(Method::RAW, content_type, Self::NO_CONTENT_ID, data, length)
     }
+    /// Scope a launcher's default GZIP level to synchronous CRAM file
+    /// header creation. Nested calls and unwinding restore the old value.
+    pub fn with_file_header_compression_level<T>(
+        level: i32,
+        create: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        if !(0..=9).contains(&level) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Invalid CRAM header compression level",
+            ));
+        }
+        struct Restore(Option<i32>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FILE_HEADER_LEVEL.set(self.0);
+            }
+        }
+        let _restore = Restore(FILE_HEADER_LEVEL.replace(Some(level)));
+        Ok(create())
+    }
+
     pub fn createGZIPFileHeaderBlock(data: impl AsRef<[u8]>) -> io::Result<Self> {
         let data = data.as_ref();
         let length = size(data)?;
-        let compressed = GZIPExternalCompressor::new()
-            .compress(data, None)?
-            .into_owned();
+        let codec = match FILE_HEADER_LEVEL.get() {
+            Some(level) => GZIPExternalCompressor::withCompressionLevel(level)?,
+            None => GZIPExternalCompressor::new(),
+        };
+        let compressed = codec.compress(data, None)?.into_owned();
         Self::new(
             Method::GZIP,
             Content::FILE_HEADER,

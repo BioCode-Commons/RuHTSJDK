@@ -439,6 +439,34 @@ impl SequenceUtil {
             format!("{length}S")
         }
     }
+    /// Count the ordinary (non-bisulfite, non-ambiguous) mismatches directly
+    /// from a decoded alignment. Invalid spans return None so a caller can
+    /// rerun the SAMRecord path with its full read-specific error message.
+    pub fn tryCountMismatchesFromCigar(
+        bases: &[u8],
+        cigar: &Cigar,
+        start: i32,
+        reference: &[u8],
+    ) -> Option<i32> {
+        let mut query = 0i32;
+        let mut target = start.wrapping_sub(1);
+        let mut score = 0i32;
+        for e in cigar.getCigarElements() {
+            let op = e.getOperator();
+            let len = e.getLength();
+            if op.isAlignment() {
+                score = score.wrapping_add(mismatch_block(bases, reference, query, target, len)?);
+            }
+            if op.consumesReadBases() {
+                query = query.wrapping_add(len);
+            }
+            if op.consumesReferenceBases() {
+                target = target.wrapping_add(len);
+            }
+        }
+        Some(score)
+    }
+
     pub fn countMismatches(read: &SAMRecord, reference: &[u8]) -> Result<i32> {
         Self::countMismatchesWithOptions(read, reference, 0, false, false)
     }
@@ -896,6 +924,31 @@ fn count_ops(cigar: &Cigar, include: impl Fn(Op) -> bool) -> i32 {
         .fold(0i32, |total, e| total.wrapping_add(e.getLength()))
 }
 
+#[inline]
+fn mismatch_block(
+    bases: &[u8],
+    reference: &[u8],
+    query: i32,
+    target: i32,
+    len: i32,
+) -> Option<i32> {
+    if query < 0 || target < 0 || len < 0 {
+        return None;
+    }
+    let q = bases.get(query as usize..query.checked_add(len)? as usize)?;
+    let r = reference.get(target as usize..target.checked_add(len)? as usize)?;
+    // Java basesEqual rejects identical non-ASCII bytes.
+    let mut score = 0i32;
+    if q != r || !q.is_ascii() || q.contains(&127) {
+        for (&a, &b) in q.iter().zip(r) {
+            if (a != b || a >= 127) && !SequenceUtil::basesEqual(a, b) {
+                score = score.wrapping_add(1);
+            }
+        }
+    }
+    Some(score)
+}
+
 fn mismatch_score(
     read: &SAMRecord,
     reference: &[u8],
@@ -928,6 +981,15 @@ fn mismatch_score(
             .getReferenceStart()
             .wrapping_sub(1)
             .wrapping_sub(offset);
+        // The ordinary mismatch counter needs only SEQ and the alignment
+        // block. Bound both spans once. Bad coordinates must take the original
+        // checked path, preserving the first failing index and error.
+        if !qualities && !bisulfite && !ambiguous {
+            if let Some(n) = mismatch_block(bases, reference, query, target, block.getLength()) {
+                score = score.wrapping_add(n);
+                continue;
+            }
+        }
         for i in 0..block.getLength() {
             let q = query.wrapping_add(i);
             let a = byte(bases, q)?;

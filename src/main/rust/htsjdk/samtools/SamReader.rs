@@ -512,7 +512,13 @@ impl<'r> SamReadIterator<'r> {
 }
 impl Iterator for SamReadIterator<'_> {
     type Item = Result<SAMRecord>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        // A validation-free iterator can return its backend's record in
+        // place. Do not move the full record through validate and and_then.
+        if self.checker.is_none() {
+            return self.inner.next();
+        }
         let item = self.inner.next()?;
         Some(item.and_then(|record| self.validate(record)))
     }

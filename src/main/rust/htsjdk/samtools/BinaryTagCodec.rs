@@ -214,6 +214,79 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self::merge_scalars::<false>(input, edits, out, None).map(|_| ())
     }
 
+    // When strings are added, HTSJDK first decodes the entire tag list and
+    // writes the linked list in signed binary key order. Even tags preceding
+    // the insertion must be normalized (notably unsigned C below 128).
+    // Sort only short lists of distinct keys carrying strings or bytes.
+    // A repeated key, CG or any unusual representation stays on readTags.
+    pub(super) fn insert_unordered_strings(
+        mut input: &[u8],
+        edits: &[(i16, &str)],
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        // Sorted edits use empty slices as markers. Every original tag
+        // includes at least the two key bytes, its type and one value byte.
+        let mut tags = [(0i16, &[][..]); 18];
+        let mut count = edits.len();
+        if !(1..=2).contains(&count) {
+            return None;
+        }
+        for (slot, &(key, _)) in tags.iter_mut().zip(edits) {
+            slot.0 = key;
+        }
+        while !input.is_empty() {
+            if count == 16 + edits.len() {
+                return None;
+            }
+            let (&[a, b, kind], payload) = input.split_first_chunk::<3>()?;
+            if !a.is_ascii_alphabetic() || !b.is_ascii_alphanumeric() || [a, b] == *b"CG" {
+                return None;
+            }
+            let n = match kind {
+                b'c' | b'C' => 4,
+                b'Z' => {
+                    let len = payload.iter().position(|&c| c == 0)?;
+                    if !payload[..len].is_ascii() {
+                        return None;
+                    }
+                    len + 4
+                }
+                _ => return None,
+            };
+            let key = i16::from_le_bytes([a, b]);
+            let (tag, rest) = input.split_at_checked(n)?;
+            let mut at = count;
+            while at > 0 && tags[at - 1].0 > key {
+                tags[at] = tags[at - 1];
+                at -= 1;
+            }
+            if at > 0 && tags[at - 1].0 == key {
+                return None;
+            }
+            tags[at] = (key, tag);
+            count += 1;
+            input = rest;
+        }
+        let mut values = edits.iter();
+        for &(key, tag) in &tags[..count] {
+            if tag.is_empty() {
+                let &(expected, value) = values.next()?;
+                if expected != key {
+                    return None;
+                }
+                out.extend_from_slice(&key.to_le_bytes());
+                out.push(b'Z');
+                out.extend_from_slice(value.as_bytes());
+                out.push(0);
+            } else if tag[2] == b'C' && tag[3] < 128 {
+                out.extend_from_slice(&[tag[0], tag[1], b'c', tag[3]]);
+            } else {
+                out.extend_from_slice(tag);
+            }
+        }
+        Some(())
+    }
+
     // Mate replacement uses the same canonical integer widths as writeTag.
     pub(super) fn replace_mate_tags(
         input: &[u8],

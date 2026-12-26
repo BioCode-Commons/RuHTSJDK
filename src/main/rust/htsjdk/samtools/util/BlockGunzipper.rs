@@ -152,7 +152,7 @@ impl BlockGunzipper {
         Ok(())
     }
 
-    fn decode_block(&mut self, block: &[u8], capacity: Option<usize>) -> io::Result<(usize, u32)> {
+    pub(super) fn validate_header(block: &[u8]) -> io::Result<()> {
         let length = block.len();
         for (index, expected) in C::GZIP_BLOCK_PREAMBLE[..4].iter().enumerate() {
             if block.get(index).ok_or_else(|| {
@@ -176,7 +176,12 @@ impl BlockGunzipper {
         if usize::from(u16::from_le_bytes([size[0], size[1]])) + 1 != length {
             return Err(invalid("GZIP blocksize disagreement"));
         }
-        let footer = length - C::BLOCK_FOOTER_LENGTH;
+        Ok(())
+    }
+
+    fn decode_block(&mut self, block: &[u8], capacity: Option<usize>) -> io::Result<(usize, u32)> {
+        Self::validate_header(block)?;
+        let footer = block.len() - C::BLOCK_FOOTER_LENGTH;
         let crc = u32::from_le_bytes(block[footer..footer + 4].try_into().unwrap());
         let expected = u32::from_le_bytes(block[footer + 4..].try_into().unwrap()) as usize;
         // The default Java LibdeflateInflater returns zero immediately

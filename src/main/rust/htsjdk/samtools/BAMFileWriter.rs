@@ -183,6 +183,12 @@ impl<'a> BAMFileWriter<'a> {
         ))
     }
 
+    /// Factory file targets report the URI used by the HTSJDK Path overload.
+    /// Set this only after the local BAI path has been resolved.
+    pub(super) fn setOutputResource(&mut self, uri: String) {
+        self.writer.getWriter().filename = Some(uri);
+    }
+
     /// Finish a wrapped sink (for example an MD5 sidecar) after the
     /// BGZF terminator and before the last BAI reference and counts.
     pub(crate) fn setOutputCloseAction(&mut self, close: impl FnOnce() -> io::Result<()> + 'a) {

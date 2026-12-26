@@ -43,6 +43,7 @@ impl ByteModel {
             self.totalFrequency = self.totalFrequency.wrapping_add(pair[0]);
         }
     }
+    #[inline]
     fn update(&mut self, index: usize) {
         self.data[index] = self.data[index].wrapping_add(Constants::STEP);
         self.totalFrequency = self.totalFrequency.wrapping_add(Constants::STEP);
@@ -72,6 +73,7 @@ impl ByteModel {
         }
         Err(self.invalid_index(self.data.len() + 1))
     }
+    #[inline]
     pub fn modelDecode(
         &mut self,
         input: &mut &[u8],
