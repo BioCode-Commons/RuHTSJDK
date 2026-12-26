@@ -30,7 +30,7 @@
 use super::{
     util::{ProgressLoggerInterface, SortingCollection, SortingCollectionCodec},
     BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord,
-    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMTag, SAMWriterError,
+    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMWriterError,
     SortOrder,
 };
 use std::{
@@ -319,7 +319,7 @@ impl Sorter {
         // permutation and replay the original comparator on untouched rows.
         let failed = AtomicBool::new(false);
         let hi = |i: usize| {
-            rows[i].getIntegerAttribute(SAMTag::HI).unwrap_or_else(|_| {
+            rows[i].projected_hit_index().unwrap_or_else(|| {
                 failed.store(true, Ordering::Relaxed);
                 None
             })
@@ -716,5 +716,53 @@ impl<S: SAMWriterSink> SAMFileWriter for SAMFileWriterImpl<S> {
     }
     fn close(&mut self) -> Result<()> {
         Self::close(self)
+    }
+}
+
+#[cfg(test)]
+mod deferred_hit_tests {
+    use super::{BAMRecord, SAMRecord, Sorter};
+    use crate::htsjdk::samtools::SAMTag;
+
+    fn record(name: u8, tags: &[u8]) -> SAMRecord {
+        let mut body = vec![name, 0, 0x10, 38];
+        body.extend_from_slice(tags);
+        BAMRecord::new(None, -1, 0, 2, 0, 4680, 0, 4, 1, -1, 0, 0, body)
+            .unwrap()
+            .intoReaderRecord()
+            .unwrap()
+    }
+
+    #[test]
+    fn query_projection_leaves_the_first_tag_error_for_checked_sort() {
+        // An unterminated string anywhere in the tag block can fail a
+        // deferred HI lookup, even if that string has a different tag.
+        for n in [128, 8193] {
+            for tag in [b"HIZx", b"XYZx"] {
+                let mut rows: Vec<_> = (1..n).map(|_| record(b'1', b"")).collect();
+                rows.push(record(b'1', tag));
+                assert!(Sorter::query_keys(&rows).is_none());
+                let last = rows.last().unwrap();
+                let error = last.getIntegerAttribute(SAMTag::HI).unwrap_err();
+                assert_eq!(error.className(), "htsjdk.samtools.SAMFormatException");
+                assert_eq!(
+                    error.getMessage(),
+                    "Null-terminated string tag value is not null terminated."
+                );
+                assert_eq!(last.getIntegerAttribute(SAMTag::HI).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_unique_name_does_not_consume_a_deferred_error() {
+        for n in [128, 8193] {
+            let mut rows: Vec<_> = (1..n).map(|_| record(b'1', b"")).collect();
+            rows.push(record(b'2', b"HIZx"));
+            assert!(Sorter::query_keys(&rows).is_some());
+            let last = rows.last().unwrap();
+            assert!(last.getIntegerAttribute(SAMTag::HI).is_err());
+            assert_eq!(last.getIntegerAttribute(SAMTag::HI).unwrap(), None);
+        }
     }
 }

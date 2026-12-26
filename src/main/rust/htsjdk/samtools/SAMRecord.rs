@@ -2423,6 +2423,25 @@ impl SAMRecord {
         Ok(Some(logical))
     }
 
+    // A projected sort is speculative. A checked getter reports a malformed
+    // BAM tag block only once, so leave its first error for the comparator
+    // that replays an unsuccessful projection. A pending CG can trigger a
+    // CIGAR callback and must stay on the same checked path.
+    pub(super) fn projected_hit_index(&self) -> Option<Option<i32>> {
+        if self
+            .attributes
+            .deferred
+            .as_deref()
+            .is_some_and(|tags| tags.callback.get().is_none())
+        {
+            let head = self.attributes.decoded().ok()?;
+            if head.is_some_and(|list| list.find(SAMTag::CG.getBinaryTag()).is_some()) {
+                return None;
+            }
+        }
+        self.getIntegerAttribute(SAMTag::HI).ok()
+    }
+
     fn prepareTags(&self) -> Result<(), Error> {
         let Some(tags) = self.attributes.deferred.as_deref() else {
             return Ok(());
