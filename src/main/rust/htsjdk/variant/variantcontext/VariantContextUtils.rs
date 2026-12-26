@@ -449,6 +449,8 @@ enum Comparison {
 
 #[derive(Debug)]
 enum Predicate {
+    SiteMethod(fn(&VariantContext) -> bool),
+    HasAttribute(String),
     Compare(Field, Comparison, f64),
     CompareInfo(String, Comparison, f64, bool, NumericInfo),
     Not(Box<Self>),
@@ -463,6 +465,12 @@ impl Predicate {
         lookup: &impl Fn(Field) -> Result<f64, ExpressionError>,
     ) -> Result<bool, ExpressionError> {
         match self {
+            Self::SiteMethod(test) => site
+                .map(test)
+                .ok_or(ExpressionError::UnsupportedValue { field: "vc" }),
+            Self::HasAttribute(key) => site
+                .map(|vc| vc.hasAttribute(key))
+                .ok_or(ExpressionError::UnsupportedValue { field: "vc" }),
             Self::Compare(field, op, bound) => Ok(op.matches(lookup(*field)?, *bound)),
             Self::CompareInfo(key, op, bound, decimal, numeric) => {
                 let bad = || ExpressionError::UnsupportedValue { field: "INFO" };
@@ -557,6 +565,73 @@ impl Parser<'_> {
         }
     }
 
+    /// Resolve the supported zero-argument VariantContext predicates at
+    /// compile time. No name lookup or parsing is needed while traversing.
+    fn site_method(&mut self) -> Option<Predicate> {
+        if !self.take(".") {
+            return None;
+        }
+        self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let end = self.rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        let (method, tail) = self.rest.split_at(end);
+        self.rest = tail;
+        if !self.take("(") {
+            return None;
+        }
+        let pred = if method == "hasAttribute" {
+            let key = self.quoted_key()?;
+            Predicate::HasAttribute(key)
+        } else {
+            let test: fn(&VariantContext) -> bool = match method {
+                "isSNP" => VariantContext::isSNP,
+                "isIndel" => VariantContext::isIndel,
+                "isMNP" => VariantContext::isMNP,
+                "isMixed" => VariantContext::isMixed,
+                "isBiallelic" => VariantContext::isBiallelic,
+                "isVariant" => VariantContext::isVariant,
+                "isPointEvent" => VariantContext::isPointEvent,
+                "isSimpleInsertion" => VariantContext::isSimpleInsertion,
+                "isSimpleDeletion" => VariantContext::isSimpleDeletion,
+                "isSimpleIndel" => VariantContext::isSimpleIndel,
+                "isComplexIndel" => VariantContext::isComplexIndel,
+                "isSymbolic" => VariantContext::isSymbolic,
+                "isStructuralIndel" => VariantContext::isStructuralIndel,
+                "hasSymbolicAlleles" => VariantContext::hasSymbolicAlleles,
+                "hasID" => VariantContext::hasID,
+                "hasGenotypes" => VariantContext::hasGenotypes,
+                "isFiltered" => |vc| vc.isFiltered(),
+                "isNotFiltered" => |vc| vc.isNotFiltered(),
+                "filtersWereApplied" => |vc| vc.filtersWereApplied(),
+                "hasLog10PError" => |vc| vc.hasLog10PError(),
+                _ => return None,
+            };
+            Predicate::SiteMethod(test)
+        };
+        self.take(")").then_some(pred)
+    }
+
+    fn quoted_key(&mut self) -> Option<String> {
+        let quote = if self.take("'") { '\'' } else if self.take("\"") { '"' } else { return None };
+        let mut chars = self.rest.chars();
+        let mut out = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == quote {
+                self.rest = chars.as_str();
+                return Some(out);
+            }
+            if ch == '\\' {
+                let escaped = chars.next()?;
+                if escaped != quote && escaped != '\\' {
+                    return None;
+                }
+                out.push(escaped);
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+
     fn term(&mut self, depth: usize) -> Option<Predicate> {
         let negate = self.take("!");
         if self.take("(") {
@@ -572,6 +647,24 @@ impl Parser<'_> {
             } else {
                 pred
             });
+        }
+        // Only the record-aware site profile exposes the vc binding.
+        if self.numeric.is_some() && self.take("vc") {
+            let pred = self.site_method()?;
+            let neq = self.take("!=");
+            let negate = if neq || self.take("==") {
+                let expected = if self.take("true") {
+                    true
+                } else if self.take("false") {
+                    false
+                } else {
+                    return None;
+                };
+                negate ^ neq ^ !expected
+            } else {
+                negate
+            };
+            return Some(if negate { Predicate::Not(Box::new(pred)) } else { pred });
         }
         if negate {
             return None;
@@ -755,27 +848,43 @@ impl VariantContextUtils {
         let founders = founderIds.into().ok_or_else(|| {
             Error::null("Cannot invoke \"java.util.Set.isEmpty()\" because \"sampleIds\" is null")
         })?;
-        let total = f64::from(vc.getCalledChrCountForSamples(founders)?);
-        let mut counts = Vec::with_capacity(alternates.len());
-        let mut frequencies = Vec::with_capacity(alternates.len());
-        for allele in alternates {
-            let n = vc.getCalledChrCountForAlleleAndSamples(allele, founders)?;
-            counts.push(Value::Integer(vc.getCalledChrCountForAllele(allele)?));
-            frequencies.push(Value::Double(if an == 0 {
-                0.0
+        // With an empty founder set HTSJDK counts the same unfiltered
+        // genotypes for AC and AF. Keep the founder-specific calls first
+        // when a subset is requested, including their failure order.
+        let all = founders.is_empty();
+        let total = f64::from(if all {
+            an
+        } else {
+            vc.getCalledChrCountForSamples(founders)?
+        });
+        let pair = |allele: &Allele| -> Result<_, Error> {
+            let n = if all {
+                vc.getCalledChrCountForAllele(allele)?
             } else {
-                f64::from(n) / total
-            }));
-        }
-        let collapse = |mut values: Vec<Value>| {
-            if values.len() == 1 {
-                values.remove(0)
+                vc.getCalledChrCountForAlleleAndSamples(allele, founders)?
+            };
+            let count = if all {
+                n
             } else {
-                Value::List(values)
-            }
+                vc.getCalledChrCountForAllele(allele)?
+            };
+            let frequency = if an == 0 { 0.0 } else { f64::from(n) / total };
+            Ok((Value::Integer(count), Value::Double(frequency)))
         };
-        attributes.insert(C::ALLELE_COUNT_KEY.into(), collapse(counts));
-        attributes.insert(C::ALLELE_FREQUENCY_KEY.into(), collapse(frequencies));
+        let (ac, af) = if let [allele] = alternates {
+            pair(allele)?
+        } else {
+            let mut counts = Vec::with_capacity(alternates.len());
+            let mut frequencies = Vec::with_capacity(alternates.len());
+            for allele in alternates {
+                let (count, frequency) = pair(allele)?;
+                counts.push(count);
+                frequencies.push(frequency);
+            }
+            (Value::List(counts), Value::List(frequencies))
+        };
+        attributes.insert(C::ALLELE_COUNT_KEY.into(), ac);
+        attributes.insert(C::ALLELE_FREQUENCY_KEY.into(), af);
         Ok(attributes)
     }
     pub fn calculateChromosomeCountsForBuilder(

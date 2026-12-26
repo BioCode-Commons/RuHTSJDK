@@ -687,13 +687,28 @@ impl AbstractVCFCodec {
         let capacity = (1 + memchr::memchr_iter(b';', field.as_bytes()).count()).min(256);
         let mut map = VariantAttributes::with_capacity(capacity);
         let mut keys = Vec::with_capacity(capacity);
-        let decode = |s: &str| decode_text(s, self.version).into_owned();
+        let mut spare = VariantContext::takeInfoTextBuffers(capacity);
+        let mut copy = |s: &str| {
+            let Some(mut buffer) = spare.pop() else {
+                return s.to_owned();
+            };
+            debug_assert!(buffer.is_empty());
+            buffer.push_str(s);
+            buffer
+        };
         for token in field.split(';') {
             let (key, value) = if let Some((key, raw)) = token.split_once('=') {
                 let value = if raw.contains(',') {
-                    Value::List(raw.split(',').map(|s| Value::String(decode(s))).collect())
+                    Value::List(
+                        raw.split(',')
+                            .map(|s| Value::String(decode_text(s, self.version).into_owned()))
+                            .collect(),
+                    )
                 } else {
-                    let text = decode(raw);
+                    let text = match decode_text(raw, self.version) {
+                        Cow::Borrowed(s) => copy(s),
+                        Cow::Owned(s) => s,
+                    };
                     if self.has_info_flags
                         && text == "0"
                         && header
@@ -722,8 +737,8 @@ impl AbstractVCFCodec {
                     },
                 )
             };
-            if map.insert(key.to_owned(), value).is_none() {
-                keys.push(key.to_owned());
+            if map.insert(copy(key), value).is_none() {
+                keys.push(copy(key));
             }
         }
         Ok((map, keys))
@@ -973,10 +988,16 @@ impl ParserState {
                     .map(|s| Arc::from(s.as_str())),
             );
         }
+        // One exact GT is often shared by most samples. Keep this first
+        // entry outside the map without changing the per-record cache key.
+        let mut first_gt: Option<(String, Arc<[Allele]>)> = None;
         let mut cache: HashMap<String, Arc<[Allele]>> = HashMap::new();
         let mut template = GenotypeBuilder::new();
         template.maxAttributes(keys.len() as i32 - 1);
         let mut values = Vec::with_capacity(keys.len());
+        // AD and PL are copied to immutable storage. Reuse the temporary
+        // vector for every sample in this row, including multiallelic calls.
+        let mut integers = Vec::new();
         // The upstream PL override is scoped to the entire record.
         let mut pl_set = false;
         for (offset, raw_sample) in columns.iter().enumerate().skip(1) {
@@ -1030,6 +1051,13 @@ impl ParserState {
                             if value == C::MISSING_GENOTYPE_QUALITY_v3 {
                                 gb.noGQ();
                             } else {
+                                // Unsigned decimal input up to 9 digits fits exactly
+                                // in i32 and f64. Preserve the Java rounding path for
+                                // signed, decimal-point, exponent and other tokens.
+                                if value.len() <= 9 && !value.is_empty() && value.as_bytes().iter().all(u8::is_ascii_digit) {
+                                    gb.GQ(value.parse::<i32>().expect("bounded unsigned GQ"));
+                                    continue;
+                                }
                                 let number = VCFUtils::parseVcfDouble(value)?;
                                 let floor = number.floor();
                                 let rounded = if number - floor >= 0.5 {
@@ -1041,15 +1069,15 @@ impl ParserState {
                             }
                         }
                         C::GENOTYPE_ALLELE_DEPTHS => {
-                            if let Some(v) = decode_ints(value) {
-                                gb.AD(v);
+                            if let Some(v) = decode_ints(value, &mut integers) {
+                                gb.ADFromSlice(v);
                             } else {
                                 gb.noAD();
                             }
                         }
                         C::GENOTYPE_PL_KEY => {
-                            if let Some(v) = decode_ints(value) {
-                                gb.PL(v);
+                            if let Some(v) = decode_ints(value, &mut integers) {
+                                gb.PLFromSlice(v);
                             } else {
                                 gb.noPL();
                             }
@@ -1090,14 +1118,21 @@ impl ParserState {
                 }
                 Some(_) => {
                     let gt = values[0].as_ref();
-                    let call = if let Some(call) = cache.get(gt) {
+                    let first = first_gt.as_ref().filter(|(key, _)| key == gt);
+                    let call = if let Some((_, call)) = first {
+                        Arc::clone(call)
+                    } else if let Some(call) = cache.get(gt) {
                         Arc::clone(call)
                     } else {
                         let call =
                             Arc::<[Allele]>::from(AbstractVCFCodec::parse_call(gt, alleles)?);
                         // No following sample can reuse a newly parsed last call.
                         if offset + 1 < columns.len() {
-                            cache.insert(gt.to_owned(), Arc::clone(&call));
+                            if first_gt.is_none() {
+                                first_gt = Some((gt.to_owned(), Arc::clone(&call)));
+                            } else {
+                                cache.insert(gt.to_owned(), Arc::clone(&call));
+                            }
                         }
                         call
                     };
@@ -1111,8 +1146,12 @@ impl ParserState {
         Ok((header, calls))
     }
 }
-fn decode_ints(value: &str) -> Option<Vec<i32>> {
-    value.split(',').map(|s| s.parse::<i32>().ok()).collect()
+fn decode_ints<'a>(value: &str, out: &'a mut Vec<i32>) -> Option<&'a [i32]> {
+    out.clear();
+    for part in value.split(',') {
+        out.push(part.parse::<i32>().ok()?);
+    }
+    Some(out.as_slice())
 }
 
 /// The two upstream concrete codecs share source types and overloads.

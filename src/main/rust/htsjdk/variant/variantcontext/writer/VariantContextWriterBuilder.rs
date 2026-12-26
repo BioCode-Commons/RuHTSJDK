@@ -117,6 +117,7 @@ pub struct VariantContextWriterBuilder {
     stream: Option<Output>,
     creator: Option<Box<dyn Install>>,
     buffer: i32,
+    discard_unflushed: bool,
     md5: bool,
     options: BTreeSet<Opt>,
 }
@@ -150,6 +151,7 @@ impl VariantContextWriterBuilder {
             stream: None,
             creator: None,
             buffer: Defaults::BUFFER_SIZE,
+            discard_unflushed: false,
             md5: Defaults::CREATE_MD5,
             options,
         }
@@ -218,6 +220,15 @@ impl VariantContextWriterBuilder {
         self.creator = None;
         self
     }
+    /// For file-backed writers whose caller explicitly closes on success
+    /// only. Like Java BufferedOutputStream, discard pending bytes if the
+    /// stream is abandoned. Explicit flush/close and already written bytes
+    /// are unaffected. The default remains Rust's flush-on-drop behavior.
+    pub fn setDiscardUnflushedOnDrop(&mut self, discard: bool) -> &mut Self {
+        self.discard_unflushed = discard;
+        self
+    }
+
     pub fn setBuffer(&mut self, size: i32) -> &mut Self {
         self.buffer = size;
         self
@@ -313,7 +324,12 @@ impl VariantContextWriterBuilder {
                 digest = Some(IOUtil::addExtension(path, Ext::MD5));
             }
             if self.buffer > 0 {
-                Box::new(BufWriter::with_capacity(self.buffer as usize, file))
+                let buffered = BufWriter::with_capacity(self.buffer as usize, file);
+                if self.discard_unflushed {
+                    Box::new(ExplicitFlush(Some(buffered)))
+                } else {
+                    Box::new(buffered)
+                }
             } else {
                 Box::new(file)
             }
@@ -364,6 +380,28 @@ impl VariantContextWriterBuilder {
             config.install(Some(index))
         } else {
             config.install::<DynamicIndexCreator>(None)
+        }
+    }
+}
+
+// Ownership is taken only by Drop, after the final borrow has ended.
+// into_parts never writes and never masks an earlier I/O failure.
+struct ExplicitFlush(Option<BufWriter<std::fs::File>>);
+impl Write for ExplicitFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.as_mut().expect("active output").write(bytes)
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.as_mut().expect("active output").write_all(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_mut().expect("active output").flush()
+    }
+}
+impl Drop for ExplicitFlush {
+    fn drop(&mut self) {
+        if let Some(buffered) = self.0.take() {
+            let _ = buffered.into_parts();
         }
     }
 }

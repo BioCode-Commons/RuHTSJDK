@@ -246,6 +246,10 @@ impl CommonInfo {
     pub fn clearAttributes(&mut self) {
         self.attributes.clear();
     }
+    /// Detach the map from a private snapshot that will not be observed again.
+    pub(super) fn take_attributes(&mut self) -> VariantAttributes {
+        std::mem::take(&mut self.attributes)
+    }
     pub fn getAttributes(&self) -> &VariantAttributes {
         &self.attributes
     }

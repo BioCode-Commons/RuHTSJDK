@@ -285,7 +285,9 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         encoder
             .write_record(&mut self.pending, context)
             .map_err(io::Error::other)?;
-        self.finish_variant()
+        self.finish_variant()?;
+        vc.recycleInfoText();
+        Ok(())
     }
     fn tryWriteUnfilteredSnp(
         &mut self,

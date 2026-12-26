@@ -217,6 +217,63 @@ fn list(alleles: &[Allele]) -> String {
     format!("[{}]", ParsingUtils::join(", ", alleles))
 }
 
+// A dense VCF record normally owns two copies of every INFO key and
+// one scalar per key. Reuse only cleared allocations from a record that
+// has finished writing. No decode state, map or ordering is shared.
+thread_local! {
+    static INFO_TEXT: std::cell::Cell<Option<Vec<String>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl VariantContext {
+    pub(crate) fn takeInfoTextBuffers(fields: usize) -> Vec<String> {
+        if fields < 32 {
+            return Vec::new();
+        }
+        INFO_TEXT
+            .try_with(|slot| slot.replace(Some(Vec::new())).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn recycleInfoText(mut self) {
+        let n = self.info_order.len();
+        if !(32..=256).contains(&n)
+            || self.info_order.capacity() > 768
+            || self.getAttributes().len() != n
+        {
+            return;
+        }
+        let _ = INFO_TEXT.try_with(|slot| {
+            // Only a decoder on this thread can request storage. A writer
+            // with no matching reader releases the site normally.
+            let Some(previous) = slot.take() else { return };
+            if !previous.is_empty() {
+                slot.set(Some(previous));
+                return;
+            }
+            let mut spare = std::mem::take(&mut self.info_order);
+            spare.retain_mut(|s| {
+                s.clear();
+                s.capacity() <= 64
+            });
+            spare.reserve_exact(n * 2);
+            for (mut key, value) in self.common.take_attributes() {
+                if key.capacity() <= 64 {
+                    key.clear();
+                    spare.push(key);
+                }
+                if let Value::String(mut text) = value {
+                    if text.capacity() <= 64 {
+                        text.clear();
+                        spare.push(text);
+                    }
+                }
+            }
+            slot.set(Some(spare));
+        });
+    }
+}
+
 impl VariantContext {
     pub const serialVersionUID: i64 = 1;
     pub const NO_LOG10_PERROR: f64 = CommonInfo::NO_LOG10_PERROR;

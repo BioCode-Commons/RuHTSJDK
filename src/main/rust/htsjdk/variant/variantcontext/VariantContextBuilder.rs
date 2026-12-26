@@ -130,6 +130,15 @@ impl VariantContextBuilder {
         }
         b
     }
+    /// Equivalent to fromVariant when the caller surrenders the original site.
+    /// Genotypes retain their existing ownership and lazy decoding behavior.
+    pub fn fromOwnedVariant(mut parent: VariantContext) -> Self {
+        let keys = std::mem::take(&mut parent.info_order);
+        let values = parent.mutable_common_info().take_attributes();
+        let mut builder = Self::fromVariant(&parent);
+        builder.set_attributes(values, keys);
+        builder
+    }
     pub fn fromOptionalVariant(parent: Option<&VariantContext>) -> Result<Self, Error> {
         parent.map(Self::fromVariant).ok_or_else(|| {
             Error::argument(
@@ -282,15 +291,46 @@ impl VariantContextBuilder {
             let hash = key.as_str().javaHashCode() as u32;
             (hash ^ (hash >> 16)) as usize & (capacity - 1)
         };
-        if keys.len() >= 16 {
-            // Most copied INFO fields already have the source bucket order.
-            // Equal-bucket keys retain their stable insertion order.
-            if keys.iter().map(bucket).is_sorted() {
+        if keys.len() < 16 {
+            keys.sort_by_key(bucket);
+        } else if capacity <= 256 && keys.len() <= 256 {
+            // Stable counting sort for dense INFO. A destination is the
+            // bucket start plus the number of earlier keys in that bucket.
+            // Moving the destination with each swap preserves collision ties.
+            let mut slots = [0u16; 256];
+            let mut starts = [0u16; 256];
+            let mut sorted = true;
+            let mut last = 0;
+            for (slot, key) in slots.iter_mut().zip(keys.iter()) {
+                let index = bucket(key);
+                sorted &= last <= index;
+                last = index;
+                *slot = index as u16;
+                starts[index] += 1;
+            }
+            if sorted {
                 return;
             }
+            let mut next = 0;
+            for count in &mut starts[..capacity] {
+                let size = *count;
+                *count = next;
+                next += size;
+            }
+            for slot in &mut slots[..keys.len()] {
+                let start = &mut starts[*slot as usize];
+                *slot = *start;
+                *start += 1;
+            }
+            for i in 0..keys.len() {
+                while slots[i] as usize != i {
+                    let j = slots[i] as usize;
+                    keys.swap(i, j);
+                    slots.swap(i, j);
+                }
+            }
+        } else if !keys.iter().map(bucket).is_sorted() {
             keys.sort_by_cached_key(bucket);
-        } else {
-            keys.sort_by_key(bucket);
         }
     }
     fn copy_capacity(len: usize) -> usize {
@@ -573,6 +613,63 @@ impl VariantContextBuilder {
             self.filters_modifiable = false;
         }
         VariantContext::build(self, self.attributes.clone(), self.info_order())
+    }
+
+    /// Equivalent to calculateChromosomeCountsForBuilder followed by makeOwned.
+    /// Both snapshots are validated. Counts depend on the genotypes and alleles
+    /// only, so the existing INFO map can move through the intermediate site.
+    pub fn makeOwnedWithChromosomeCounts(
+        mut self,
+        removeStaleValues: bool,
+    ) -> Result<VariantContext, Error> {
+        let attributes = self.attributes.take();
+        let keys = std::mem::take(&mut self.info_keys);
+        let mut site = VariantContext::build(&self, attributes, self.ordered_info_keys(keys))?;
+        let mut attributes = site.mutable_common_info().take_attributes();
+        let count_keys = [
+            VCFConstants::ALLELE_COUNT_KEY,
+            VCFConstants::ALLELE_FREQUENCY_KEY,
+            VCFConstants::ALLELE_NUMBER_KEY,
+        ];
+        let was_present = count_keys.map(|key| attributes.contains_key(key));
+        VariantContextUtils::calculateChromosomeCounts(&site, &mut attributes, removeStaleValues)?;
+        let mut keys = site.info_order;
+        let mut added = false;
+        for (key, old) in count_keys.into_iter().zip(was_present) {
+            match (old, attributes.contains_key(key)) {
+                (true, false) => keys.retain(|k| k != key),
+                (false, true) => {
+                    keys.push(key.to_owned());
+                    added = true;
+                }
+                _ => {}
+            }
+        }
+        // attributes(&map) sorts by UTF-16, then makes a stable hash-bucket
+        // sort. The first snapshot has already grouped most of these keys.
+        // Preserve its owned strings, recomputing order only within each tie.
+        if !keys.is_empty() {
+            let capacity = Self::copy_capacity(keys.len());
+            if added || capacity != self.info_capacity {
+                Self::order_buckets(&mut keys, capacity);
+            }
+            let bucket = |key: &str| {
+                let h = key.javaHashCode() as u32;
+                (h ^ (h >> 16)) as usize & (capacity - 1)
+            };
+            let mut start = 0;
+            let mut current = bucket(&keys[0]);
+            for i in 1..keys.len() {
+                let next = bucket(&keys[i]);
+                if next != current {
+                    keys[start..i].sort_unstable_by(|a, b| a.javaCompareTo(b).cmp(&0));
+                    current = next;
+                    start = i;
+                }
+            }
+            keys[start..].sort_unstable_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        }
+        VariantContext::build(&self, Some(attributes), keys)
     }
 
     /// Consume a single-use builder without copying INFO values or key strings.
