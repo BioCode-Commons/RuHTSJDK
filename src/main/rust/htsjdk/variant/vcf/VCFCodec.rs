@@ -145,6 +145,11 @@ impl FeatureCodec for VCFStreamCodec {
 }
 
 impl VCFStreamCodec {
+    pub(super) fn projected(keep_info: fn(&str) -> bool, keys: &'static [&'static str]) -> Self {
+        let mut stream = Self::default();
+        stream.codec.0.project(keep_info, keys);
+        stream
+    }
     fn block(&mut self, line: &str) -> Option<(usize, i32, i32, Arc<str>)> {
         fn coordinate(text: &str) -> Option<i32> {
             if !matches!(text.as_bytes().first(), Some(b'1'..=b'9')) {

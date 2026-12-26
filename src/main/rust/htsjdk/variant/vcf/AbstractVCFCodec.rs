@@ -163,6 +163,10 @@ struct ParserState {
     // its original length, including across calls to setVCFHeader.
     fields: Vec<String>,
     genotype_slots: Option<usize>,
+    // Keep unphased alleles and selected extended FORMAT annotations.
+    // Header interpretation, value decoding and primary field validation
+    // follow the ordinary path even when the caller discards their results.
+    retained_format: Option<&'static [&'static str]>,
     sample_names: Vec<Arc<str>>,
     lookup: Option<SampleLookup>,
 }
@@ -170,6 +174,7 @@ struct ParserState {
 pub struct AbstractVCFCodec {
     legacy: bool,
     has_info_flags: bool,
+    keep_info: Option<fn(&str) -> bool>,
     header: Option<Arc<VCFHeader>>,
     version: Option<Version>,
     state: Arc<Mutex<ParserState>>,
@@ -186,6 +191,7 @@ impl AbstractVCFCodec {
         Self {
             legacy,
             has_info_flags: true,
+            keep_info: None,
             header: None,
             version: None,
             state: Arc::default(),
@@ -194,6 +200,10 @@ impl AbstractVCFCodec {
             remap: None,
             optimistic: Defaults::OPTIMISTIC_VCF_4_4,
         }
+    }
+    pub(super) fn project(&mut self, keep_info: fn(&str) -> bool, keys: &'static [&'static str]) {
+        self.keep_info = Some(keep_info);
+        self.position().retained_format = Some(keys);
     }
     fn position(&self) -> MutexGuard<'_, ParserState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -684,7 +694,11 @@ impl AbstractVCFCodec {
         // Count source tokens before decoding. Duplicate keys and omitted
         // flags can overestimate the count, so bound only the reservation.
         // Java bucket ordering still uses the final number of unique keys.
-        let capacity = (1 + memchr::memchr_iter(b';', field.as_bytes()).count()).min(256);
+        let capacity = if self.keep_info.is_some() {
+            16
+        } else {
+            (1 + memchr::memchr_iter(b';', field.as_bytes()).count()).min(256)
+        };
         let mut map = VariantAttributes::with_capacity(capacity);
         let mut keys = Vec::with_capacity(capacity);
         let mut spare = VariantContext::takeInfoTextBuffers(capacity);
@@ -697,7 +711,16 @@ impl AbstractVCFCodec {
             buffer
         };
         for token in field.split(';') {
-            let (key, value) = if let Some((key, raw)) = token.split_once('=') {
+            let assignment = token.split_once('=');
+            if let Some(keep) = self.keep_info {
+                // Field-level syntax has been checked above. END affects
+                // both interval selection and stop-coordinate validation.
+                let key = assignment.map_or(token, |(key, _)| key);
+                if key != C::END_KEY && !keep(key) {
+                    continue;
+                }
+            }
+            let (key, value) = if let Some((key, raw)) = assignment {
                 let value = if raw.contains(',') {
                     Value::List(
                         raw.split(',')
@@ -1104,7 +1127,9 @@ impl ParserState {
                             gb.DP(depth);
                         }
                         _ => {
-                            gb.attribute(key, value)?;
+                            if self.retained_format.is_none_or(|wanted| wanted.contains(&key)) {
+                                gb.attribute(key, value)?;
+                            }
                         }
                     }
                 }
@@ -1140,6 +1165,11 @@ impl ParserState {
                     gb.phased(gt.contains(C::PHASED));
                 }
                 None => {}
+            }
+            if self.retained_format.is_some() {
+                // The reader requested only unphased alleles and selected
+                // extended fields. Preserve validation of every primary field.
+                gb.phased(false).noGQ().noDP().noAD().noPL().unfiltered();
             }
             calls.push(Arc::new(gb.into_genotype()));
         }

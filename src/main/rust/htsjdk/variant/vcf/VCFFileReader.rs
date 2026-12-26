@@ -97,12 +97,37 @@ impl VCFStreamReader {
     }
     /// Request the text codec explicitly, without inferring BCF from the suffix.
     pub fn openText(path: &Path, index: Option<&Path>, required: bool) -> io::Result<Self> {
+        Self::openStream(path, index, required, VCFStreamCodec::default())
+    }
+    /// Retain END and requested INFO keys, unphased alleles, and selected
+    /// extended FORMAT fields in decoded text VCF calls. Primary FORMAT
+    /// fields are parsed and checked before being discarded.
+    /// The raw lazy text and BCF decoder both retain all fields. Consumers
+    /// must force decoding before accessing the projected genotypes.
+    pub fn openProjectedVCF(
+        path: &Path,
+        index: Option<&Path>,
+        required: bool,
+        keep_info: fn(&str) -> bool,
+        keys: &'static [&'static str],
+    ) -> io::Result<Self> {
+        if VCFFileReader::isBCF(path) {
+            return Self::openWithRequirement(path, index, required);
+        }
+        Self::openStream(path, index, required, VCFStreamCodec::projected(keep_info, keys))
+    }
+    fn openStream(
+        path: &Path,
+        index: Option<&Path>,
+        required: bool,
+        codec: VCFStreamCodec,
+    ) -> io::Result<Self> {
         let uri = file_uri(path)?;
         let index_uri = index.map(file_uri).transpose()?;
         let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
             &uri,
             index_uri.as_deref(),
-            VCFStreamCodec::default(),
+            codec,
             required,
         )?;
         if reader.getHeader().is_none() {

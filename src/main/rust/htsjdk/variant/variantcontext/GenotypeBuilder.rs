@@ -125,6 +125,26 @@ impl GenotypeBuilder {
         builder.alleles(alleles);
         builder
     }
+    /// Consuming equivalent of fromGenotype. A genotype may still share
+    /// an attributes map with a builder or an earlier snapshot even when
+    /// the outer object is owned. Keep the snapshot path in that case.
+    pub fn fromOwnedGenotype(mut g: Genotype) -> Self {
+        if let Some(shared) = &mut g.attributes {
+            let Some(lock) = Arc::get_mut(shared) else {
+                return Self::fromGenotype(&g);
+            };
+            if lock.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                g.attributes = None;
+            }
+        }
+        g.filters = g.filters.filter(|s| !s.is_empty() && s.as_ref() != VCFConstants::PASSES_FILTERS_v4);
+        g.kind = OnceLock::new();
+        Self {
+            template: g,
+            initial_attribute_map_size: 5,
+        }
+    }
+
     pub fn fromGenotype(g: &Genotype) -> Self {
         // A new builder has no existing attributes to merge. Move the
         // snapshot once instead of cloning it again into an empty map.
