@@ -210,7 +210,7 @@ impl VCFEncoder {
             }
             output.write_char('\t')?;
             output.write_str(&keys.join(C::GENOTYPE_FIELD_SEPARATOR))?;
-            self.append_genotype_data(context, &Self::buildAlleleStrings(context), &keys, output)?;
+            self.append_genotype_data(context, &Self::buildAlleleStrings(context), &keys, output, buffered)?;
         }
         Ok(())
     }
@@ -479,7 +479,7 @@ impl VCFEncoder {
         genotypeFormatKeys: &[String],
         builder: &mut String,
     ) -> Result<(), Error> {
-        self.append_genotype_data(vc, alleleMap, genotypeFormatKeys, builder)
+        self.append_genotype_data(vc, alleleMap, genotypeFormatKeys, builder, false)
     }
 
     fn append_genotype_data<W: fmt::Write + ?Sized>(
@@ -488,9 +488,11 @@ impl VCFEncoder {
         allele_map: &HashMap<Allele, String>,
         keys: &[String],
         output: &mut W,
+        buffered: bool,
     ) -> Result<(), Error> {
         let ploidy = vc.getMaxPloidy(2)?;
         let has_gt = keys.iter().any(|key| key == C::GENOTYPE_KEY);
+        let mut fields = String::new();
         for sample in self.header()?.getGenotypeSamples() {
             output.write_char('\t')?;
             let missing;
@@ -501,6 +503,37 @@ impl VCFEncoder {
                     &missing
                 }
             };
+            if buffered {
+                // Only VCFWriter owns the destination here. A caller-provided
+                // Appendable still observes exactly the original write calls.
+                fields.clear();
+                let mut keep = 0;
+                let mut separated = has_gt;
+                for key in keys {
+                    if key == C::GENOTYPE_KEY {
+                        if !g.isAvailable() {
+                            return Err(Error::state("GTs cannot be missing for some samples if they are available for others in the record"));
+                        }
+                        Self::writeGtField(allele_map, output, g)?;
+                        continue;
+                    }
+                    let start = fields.len();
+                    if separated {
+                        fields.push_str(C::GENOTYPE_FIELD_SEPARATOR);
+                    }
+                    let value_start = fields.len();
+                    if !Self::append_format_value(&mut fields, g, key)? {
+                        fields.truncate(start);
+                        continue;
+                    }
+                    separated = true;
+                    if self.outputTrailingFormatFields || !Self::isMissingValue(&fields[value_start..]) {
+                        keep = fields.len();
+                    }
+                }
+                output.write_str(&fields[..keep])?;
+                continue;
+            }
             let mut attrs = Vec::with_capacity(keys.len());
             for key in keys {
                 if key == C::GENOTYPE_KEY {
@@ -525,6 +558,43 @@ impl VCFEncoder {
             }
         }
         Ok(())
+    }
+
+    /// Write one FORMAT field into the per-record scratch string. False
+    /// means the entire field was suppressed, as for a false flag.
+    fn append_format_value(out: &mut String, g: &Genotype, key: &str) -> Result<bool, Error> {
+        use std::fmt::Write;
+        match key {
+            C::GENOTYPE_FILTER_KEY => out.push_str(g.getFilters().unwrap_or(C::PASSES_FILTERS_v4)),
+            C::DEPTH_KEY | C::GENOTYPE_QUALITY_KEY => {
+                let number = if key == C::DEPTH_KEY { g.getDP() } else { g.getGQ().min(C::MAX_GENOTYPE_QUAL) };
+                if number == -1 { out.push_str(C::MISSING_VALUE_v4); }
+                else { write!(out, "{number}")?; }
+            }
+            C::GENOTYPE_ALLELE_DEPTHS | C::GENOTYPE_PL_KEY => {
+                let values = if key == C::GENOTYPE_ALLELE_DEPTHS { g.getAD() } else { g.getPL() };
+                match values {
+                    None => out.push_str(C::MISSING_VALUE_v4),
+                    Some([]) => return Err(Error::new("java.lang.ArrayIndexOutOfBoundsException", "Index 0 out of bounds for length 0")),
+                    Some([first, rest @ ..]) => {
+                        write!(out, "{first}")?;
+                        for value in rest { write!(out, ",{value}")?; }
+                    }
+                }
+            }
+            _ => return g.withExtendedAttribute(key, |value| {
+                match value {
+                    None | Some(Value::Null | Value::Missing) => out.push_str(C::MISSING_VALUE_v4),
+                    Some(Value::String(s)) => out.push_str(s),
+                    Some(value) => match Self::formatVCFField(value)? {
+                        None => return Ok(false),
+                        Some(text) => out.push_str(&text),
+                    },
+                }
+                Ok(true)
+            }),
+        }
+        Ok(true)
     }
 
     fn genotype_field(g: &Genotype, field: &str) -> Result<Option<String>, Error> {

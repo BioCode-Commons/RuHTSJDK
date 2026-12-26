@@ -769,21 +769,34 @@ impl VariantContext {
         Ok(self.getGenotypes().getMaxPloidy(defaultPloidy)?)
     }
     pub fn calcVCFGenotypeKeys(&self, header: &VCFHeader) -> Result<Vec<String>, Error> {
+        // Only key names are needed. Snapshotting every map also cloned
+        // all extended strings and arrays merely to discard their values.
         let mut keys = HashSet::new();
-        let mut saw_gt = false;
+        let (mut saw_gt, mut gq, mut dp, mut ad, mut pl, mut ft) = (false, false, false, false, false, false);
         for g in self.getGenotypes().iterator()? {
-            keys.extend(g.getExtendedAttributes().into_keys());
-            saw_gt |= g.isAvailable();
-            for (present, key) in [
-                (g.hasGQ(), C::GENOTYPE_QUALITY_KEY),
-                (g.hasDP(), C::DEPTH_KEY),
-                (g.hasAD(), C::GENOTYPE_ALLELE_DEPTHS),
-                (g.hasPL(), C::GENOTYPE_PL_KEY),
-                (g.isFiltered(), C::GENOTYPE_FILTER_KEY),
-            ] {
-                if present {
-                    keys.insert(key.to_owned());
+            g.withExtendedAttributes(|fields| {
+                for key in fields.keys() {
+                    if !keys.contains(key) {
+                        keys.insert(key.clone());
+                    }
                 }
+            });
+            saw_gt |= g.isAvailable();
+            gq |= g.hasGQ();
+            dp |= g.hasDP();
+            ad |= g.hasAD();
+            pl |= g.hasPL();
+            ft |= g.isFiltered();
+        }
+        for (present, key) in [
+            (gq, C::GENOTYPE_QUALITY_KEY),
+            (dp, C::DEPTH_KEY),
+            (ad, C::GENOTYPE_ALLELE_DEPTHS),
+            (pl, C::GENOTYPE_PL_KEY),
+            (ft, C::GENOTYPE_FILTER_KEY),
+        ] {
+            if present {
+                keys.insert(key.to_owned());
             }
         }
         let mut sorted: Vec<_> = keys.into_iter().collect();
