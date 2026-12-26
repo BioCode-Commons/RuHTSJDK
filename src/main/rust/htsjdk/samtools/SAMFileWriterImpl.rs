@@ -79,6 +79,7 @@ pub trait SAMWriterSink {
 struct SpillCodec {
     header: Arc<SAMFileHeader>,
     defer_payload: bool,
+    opaque_tags: bool,
     mate_spill: bool,
 }
 impl SortingCollectionCodec<SAMRecord> for SpillCodec {
@@ -94,7 +95,7 @@ impl SortingCollectionCodec<SAMRecord> for SpillCodec {
         BAMRecordCodec::encode_spill(value, stream, &self.header)
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
-        BAMRecordCodec::decode_spill(stream, &self.header, self.defer_payload)
+        BAMRecordCodec::decode_spill(stream, &self.header, self.defer_payload, self.opaque_tags)
     }
 }
 
@@ -159,6 +160,7 @@ impl Sorter {
             SpillCodec {
                 header,
                 mate_spill: false,
+                opaque_tags: false,
                 defer_payload: bam_output
                     && matches!(order, SortOrder::coordinate | SortOrder::queryname),
             },
@@ -389,7 +391,14 @@ impl Sorter {
         Self::check(&self.failure)?;
         self.records
             .doneAddingChecked(|| Self::check(&self.failure))?;
-        let iter = self.records.iterator();
+        // The normal BAM sink can pass through unchanged bytes. Progress
+        // observers and the separate mate prefetch decoder retain their
+        // existing eager validation and error timing.
+        let codec = self.records.spill_codec_mut();
+        codec.opaque_tags = codec.defer_payload && !codec.mate_spill && progress.is_none();
+        let check_singletons =
+            codec.opaque_tags && codec.header.getSortOrder() == SortOrder::queryname;
+        let iter = self.records.iterator_with_singleton_check(check_singletons);
         Self::check(&self.failure)?;
         for item in iter? {
             Self::check(&self.failure)?;

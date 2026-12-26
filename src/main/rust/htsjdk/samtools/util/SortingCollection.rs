@@ -483,6 +483,7 @@ struct Run<T, C> {
 /// A min-heap avoids requiring Ord or materializing all records to merge.
 pub(super) struct Merge<T, C> {
     heap: Vec<Run<T, C>>,
+    check_singletons: bool,
 }
 
 impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
@@ -491,13 +492,14 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
         prototype: &C,
         compare: &impl Fn(&T, &T) -> i32,
     ) -> io::Result<Self> {
-        Self::open_with(files, prototype, compare, None)
+        Self::open_with(files, prototype, compare, None, false)
     }
     fn open_with(
         files: &[Spill],
         prototype: &C,
         compare: &impl Fn(&T, &T) -> i32,
         reader: Option<&RunReader<T>>,
+        check_singletons: bool,
     ) -> io::Result<Self> {
         let mut heap = Vec::with_capacity(files.len());
         // A small number of substantial runs can overlap independent
@@ -528,10 +530,15 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
                 }
             };
             if let Some(head) = source.read()? {
+                // The first key inserted into an empty Java TreeMap is
+                // compared to itself. For query order this can access HI.
+                if check_singletons && heap.is_empty() {
+                    compare(&head, &head);
+                }
                 heap.push(Run { id, head, source });
             }
         }
-        let mut merge = Self { heap };
+        let mut merge = Self { heap, check_singletons };
         for start in (0..merge.heap.len() / 2).rev() {
             merge.sift(start, compare);
         }
@@ -563,12 +570,19 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
         !self.heap.is_empty()
     }
     pub(super) fn pop(&mut self, compare: &impl Fn(&T, &T) -> i32) -> Result<T, SortingError> {
+        let check_next = self.check_singletons && self.heap.len() == 1;
         let first = self
             .heap
             .first_mut()
             .ok_or(SortingError::NoSuchElementException)?;
         let result = match first.source.read() {
-            Ok(Some(next)) => Ok(std::mem::replace(&mut first.head, next)),
+            Ok(Some(next)) => {
+                // Polling the only run leaves the tree empty before reinsertion.
+                if check_next {
+                    compare(&next, &next);
+                }
+                Ok(std::mem::replace(&mut first.head, next))
+            }
             Ok(None) => Ok(self.heap.swap_remove(0).head),
             Err(error) => {
                 self.heap.swap_remove(0);
@@ -927,6 +941,16 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
     where
         T: Clone,
     {
+        self.iterator_with_singleton_check(false)
+    }
+
+    pub(crate) fn iterator_with_singleton_check(
+        &mut self,
+        check_singletons: bool,
+    ) -> Result<SortingCollectionIterator<'_, T, C, F>, SortingError>
+    where
+        T: Clone,
+    {
         if self.cleaned {
             return Err(SortingError::IllegalStateException(Some(
                 "Cannot call iterator() after cleanup() was called.",
@@ -952,6 +976,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                 &self.codec,
                 &self.compare,
                 self.run_reader.as_ref(),
+                check_singletons,
             )?)
         };
         Ok(SortingCollectionIterator {
@@ -984,6 +1009,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                 &self.codec,
                 &self.compare,
                 self.run_reader.as_ref(),
+                false,
             )?)
         };
         Ok(OwnedIterator { merge, owner: self })
@@ -1094,5 +1120,60 @@ impl<T: Clone, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> CloseableIter
     }
     fn remove(&mut self) -> Result<(), IteratorError> {
         Self::remove(self)
+    }
+}
+
+#[cfg(test)]
+mod singleton_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Clone)]
+    struct Byte;
+
+    impl SortingCollectionCodec<u8> for Byte {
+        fn encode(&mut self, value: &u8, stream: &mut dyn Write) -> io::Result<()> {
+            stream.write_all(&[*value])
+        }
+
+        fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<u8>> {
+            let mut byte = [0];
+            Ok((stream.read(&mut byte)? != 0).then_some(byte[0]))
+        }
+    }
+
+    #[test]
+    fn singleton_checks_are_private_and_follow_empty_tree_insertions() {
+        for check in [false, true] {
+            let log = RefCell::new(Vec::new());
+            let mut rows = SortingCollection::newInstance(
+                Byte,
+                |a: &u8, b: &u8| {
+                    if std::ptr::eq(a, b) {
+                        log.borrow_mut().push(*a);
+                    }
+                    i32::from(*a) - i32::from(*b)
+                },
+                2,
+            )
+            .unwrap();
+            for n in [3, 4, 1, 2] {
+                rows.add(n).unwrap();
+            }
+            let iter = if check {
+                rows.iterator_with_singleton_check(true)
+            } else {
+                rows.iterator()
+            }
+            .unwrap();
+            let order = iter.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+            rows.cleanup();
+            assert_eq!(order, [1, 2, 3, 4]);
+            if check {
+                assert_eq!(*log.borrow(), [3, 4]);
+            } else {
+                assert!(log.borrow().is_empty());
+            }
+        }
     }
 }

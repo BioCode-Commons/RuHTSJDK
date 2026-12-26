@@ -430,21 +430,20 @@ impl<'stream> BAMRecordCodec<'stream> {
         stream: &mut dyn Read,
         header: &Arc<SAMFileHeader>,
     ) -> io::Result<Option<SAMRecord>> {
-        Self::decode_spill(stream, header, true)
+        Self::decode_spill(stream, header, true, false)
     }
 
     pub(super) fn decode_spill(
         stream: &mut dyn Read,
         header: &Arc<SAMFileHeader>,
         defer_payload: bool,
+        opaque_tags: bool,
     ) -> io::Result<Option<SAMRecord>> {
         Self::read_spill_frame(stream, header)
             .and_then(|v| {
                 v.map(|mut row| {
-                    // Coordinate and query-name merges need the read name and CIGAR,
-                    // but the BAM sink can write the unchanged variable bytes directly.
-                    // Preserve eager failures for truncated, complex and long-CIGAR rows.
-                    if defer_payload && row.can_defer_fields(true)? {
+                    // Keep name, CIGAR and frame validation ahead of tag access.
+                    if defer_payload && row.can_defer_spill_fields(true, opaque_tags)? {
                         row.intoReaderRecord()
                     } else {
                         row.intoSAMRecord()
@@ -759,4 +758,84 @@ impl SortingCollectionCodec<SAMRecord> for BAMRecordCodec<'_> {
             .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
             .map_err(io::Error::other)
     }
+}
+
+#[cfg(test)]
+mod opaque_spill_tests {
+    use super::*;
+    use crate::htsjdk::samtools::SAMSequenceRecord;
+
+    fn frame(name: &[u8], start: i32, cigar: u32, tail: &[u8]) -> Vec<u8> {
+        let mut out = vec![0; 36];
+        out[8..12].copy_from_slice(&(start - 1).to_le_bytes());
+        out[12] = name.len() as u8;
+        out[13] = 40;
+        out[16] = 1;
+        out[20] = 1;
+        out[24..32].fill(0xff);
+        out.extend(name);
+        out.extend(cigar.to_le_bytes());
+        out.extend([0x10, 30]);
+        out.extend(tail);
+        let n = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&n.to_le_bytes());
+        out
+    }
+
+    fn read(bytes: &[u8], opaque_tags: bool) -> io::Result<SAMRecord> {
+        let mut h = SAMFileHeader::new();
+        h.addSequence(SAMSequenceRecord::new("chr1", 10).unwrap())
+            .unwrap();
+        BAMRecordCodec::decode_spill(
+            &mut &bytes[..],
+            &Arc::new(h),
+            true,
+            opaque_tags,
+        )
+        .map(|v| v.unwrap())
+    }
+
+    #[test]
+    fn bam_merge_keeps_opaque_tags_until_an_explicit_getter() {
+        for tags in [b"HIZx".as_slice(), b"ZZZx", b"NMC"] {
+            let bytes = frame(b"s\0", 2, 16, tags);
+            let ordinary = read(&bytes, false).unwrap_err();
+            let record = read(&bytes, true).unwrap();
+            assert_eq!(record.getVariableBinaryRepresentation(), Some(&bytes[36..]));
+            assert_eq!(record.getReadName(), Some("s"));
+            let deferred = record.tryGetBinaryAttributes().unwrap_err();
+            // A missing message is displayed differently by the transport
+            // and attribute error wrappers. Compare the actual Java fields.
+            let direct = ordinary
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<BAMRecordError>()
+                .unwrap();
+            assert_eq!(direct.className(), deferred.className());
+            assert_eq!(direct.getMessage().as_deref(), deferred.getMessageOrNull());
+        }
+    }
+
+    #[test]
+    fn bam_merge_keeps_frame_and_cigar_error_order() {
+        let good = frame(b"q\0", 1, 16, b"NMCH");
+        for end in 4..good.len() {
+            let a = read(&good[..end], false).unwrap_err();
+            let b = read(&good[..end], true).unwrap_err();
+            assert_eq!(a.kind(), b.kind());
+            assert_eq!(a.to_string(), b.to_string());
+        }
+        let mut bad_name = frame(b"q\0", 1, 31, b"HIZx");
+        bad_name[12] = 255;
+        for bytes in [
+            bad_name,
+            frame(b"q\0", 1, 31, b"HIZx"),
+            frame(b"q\0", 1, 15, b"HIZx"),
+        ] {
+            let early = read(&bytes, false).unwrap_err();
+            let later = read(&bytes, true).unwrap_err();
+            assert_eq!(early.to_string(), later.to_string());
+        }
+    }
+
 }

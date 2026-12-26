@@ -605,6 +605,10 @@ impl BAMRecord {
     }
 
     pub(super) fn can_defer_fields(&mut self, arrays: bool) -> Result<bool> {
+        self.can_defer_spill_fields(arrays, false)
+    }
+
+    pub(super) fn can_defer_spill_fields(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
         if self.stale || self.cigar_decoded || self.attributes_decoded || self.read_length < 0 {
             return Ok(false);
         }
@@ -623,7 +627,9 @@ impl BAMRecord {
         if data.len() > i32::MAX as usize || end > data.len() as i64 {
             return Ok(false);
         }
-        Ok(BinaryTagCodec::complete_tags(&data[end as usize..], arrays))
+        // A private BAM writer preserves the original tag block. A query
+        // comparison may still need to consult HI and report a decoding error.
+        Ok(opaque_tags || BinaryTagCodec::complete_tags(&data[end as usize..], arrays))
     }
     pub fn eagerDecode(&mut self) -> Result<()> {
         self.decodeAll()?;
