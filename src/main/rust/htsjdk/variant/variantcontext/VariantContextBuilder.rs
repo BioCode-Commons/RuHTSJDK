@@ -267,20 +267,30 @@ impl VariantContextBuilder {
     pub(crate) fn decoded_attributes(
         &mut self,
         map: VariantAttributes,
-        mut keys: Vec<String>,
+        keys: Vec<String>,
         initial_capacity: usize,
     ) -> &mut Self {
         let capacity = initial_capacity
             .max((keys.len() * 4).div_ceil(3))
             .next_power_of_two();
-        Self::order_buckets(&mut keys, capacity);
-        self.set_attributes(map, keys)
+        self.set_attributes(map, keys);
+        // The final stable bucket sort repeats the source ordering when
+        // capacities match. Different capacities can reorder collisions.
+        if capacity != self.info_capacity {
+            Self::order_buckets(&mut self.info_keys, capacity);
+        }
+        self
     }
     fn order_buckets(keys: &mut [String], capacity: usize) {
-        keys.sort_by_key(|key| {
+        let bucket = |key: &String| {
             let hash = key.as_str().javaHashCode() as u32;
             (hash ^ (hash >> 16)) as usize & (capacity - 1)
-        });
+        };
+        if keys.len() >= 16 {
+            keys.sort_by_cached_key(bucket);
+        } else {
+            keys.sort_by_key(bucket);
+        }
     }
     fn info_order(&self) -> Vec<String> {
         self.ordered_info_keys(self.info_keys.clone())

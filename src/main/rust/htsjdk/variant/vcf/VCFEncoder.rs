@@ -9,10 +9,15 @@ use crate::htsjdk::{
     tribble::util::ParsingUtils,
     variant::variantcontext::{
         writer::IntGenotypeFieldAccessors, Allele, Genotype, GenotypeBuilder, GenotypeError,
-        VariantAttribute as Value, VariantContext, VariantContextError,
+        VariantAttribute as Value, VariantAttributes, VariantContext, VariantContextError,
     },
 };
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VCFEncoderError {
@@ -67,8 +72,13 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+// The header owns immutable declarations while a shared encoder holds it.
+type InfoPlan = Arc<[(String, bool)]>;
+type InfoEntry<'a> = (&'a str, bool, Cow<'a, str>);
+
 #[derive(Clone)]
 pub struct VCFEncoder {
+    info_plan: OnceLock<InfoPlan>,
     header: Option<Arc<VCFHeader>>,
     allowMissingFieldsInHeader: bool,
     outputTrailingFormatFields: bool,
@@ -84,6 +94,7 @@ impl VCFEncoder {
     ) -> Self {
         Self {
             header: Some(header.into()),
+            info_plan: OnceLock::new(),
             allowMissingFieldsInHeader,
             outputTrailingFormatFields,
         }
@@ -103,6 +114,7 @@ impl VCFEncoder {
     }
     pub fn setVCFHeader(&mut self, header: impl Into<Option<Arc<VCFHeader>>>) {
         self.header = header.into();
+        self.info_plan.take();
     }
     pub fn getVCFHeader(&self) -> Option<&VCFHeader> {
         self.header.as_deref()
@@ -216,6 +228,57 @@ impl VCFEncoder {
         Ok(filters.join(";"))
     }
 
+    // Dense records normally contain most of the same INFO keys. Visit
+    // these in Java TreeMap order and borrow the original strings. Do not
+    // touch the sink until all keys and values have been accounted for.
+    fn planned_info<'a>(
+        &'a self,
+        attrs: &'a VariantAttributes,
+        header: &VCFHeader,
+    ) -> Option<Vec<InfoEntry<'a>>> {
+        let plan = self.info_plan.get_or_init(|| {
+            let mut fields: Vec<_> = header
+                .getInfoHeaderLines()
+                .into_iter()
+                .map(|line| {
+                    let key = line.getID();
+                    let flag = header
+                        .getInfoHeaderLine(key)
+                        .is_some_and(|h| h.isFixedCount() && h.getCount().ok() == Some(0));
+                    (key.to_owned(), flag)
+                })
+                .collect();
+            fields.sort_unstable_by(|(a, _), (b, _)| a.javaCompareTo(b).cmp(&0));
+            fields.dedup_by(|a, b| a.0 == b.0);
+            fields.into()
+        });
+        if attrs.len() > plan.len() || plan.len() > attrs.len().saturating_mul(2) {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(attrs.len());
+        let mut seen = 0;
+        for (key, flag) in plan.iter() {
+            let Some(value) = attrs.get(key) else {
+                continue;
+            };
+            seen += 1;
+            let text = match value {
+                Value::String(text) => Cow::Borrowed(text.as_str()),
+                Value::Boolean(true) => Cow::Borrowed(""),
+                Value::Boolean(false) => continue,
+                Value::Null | Value::Missing => Cow::Borrowed(C::MISSING_VALUE_v4),
+                // A failed conversion must be diagnosed in the original
+                // bucket order, including any earlier missing-header error.
+                _ => match Self::formatVCFField(value).ok()? {
+                    Some(text) => Cow::Owned(text),
+                    None => continue,
+                },
+            };
+            entries.push((key.as_str(), *flag, text));
+        }
+        (seen == attrs.len()).then_some(entries)
+    }
+
     fn write_info<W: fmt::Write + ?Sized>(
         &self,
         vc: &VariantContext,
@@ -223,6 +286,14 @@ impl VCFEncoder {
         output: &mut W,
     ) -> Result<(), Error> {
         let attrs = vc.getAttributes();
+        if attrs.is_empty() {
+            return Ok(output.write_str(C::EMPTY_INFO_FIELD)?);
+        }
+        if attrs.len() > 1 {
+            if let Some(entries) = self.planned_info(attrs, header) {
+                return Self::emit_info(output, entries);
+            }
+        }
         let mut entries = Vec::with_capacity(attrs.len());
         let mut fields: Vec<_> = attrs.iter().collect();
         // Validation visits Java hash buckets before the final TreeMap sort.
@@ -242,27 +313,32 @@ impl VCFEncoder {
             });
         }
         for (key, value) in fields {
-            if !header.hasInfoLine(key) {
+            let line = header.getInfoHeaderLine(key);
+            if line.is_none() {
                 self.check_missing(vc, key, "INFO")?;
             }
             if let Some(text) = Self::formatVCFField(value)? {
-                entries.push((key.as_str(), text));
+                let flag = line.is_some_and(|h| h.isFixedCount() && h.getCount().ok() == Some(0));
+                entries.push((key.as_str(), flag, Cow::Owned(text)));
             }
         }
+        entries.sort_by(|a, b| a.0.javaCompareTo(b.0).cmp(&0));
+        Self::emit_info(output, entries)
+    }
+
+    fn emit_info<W: fmt::Write + ?Sized>(
+        output: &mut W,
+        entries: Vec<InfoEntry<'_>>,
+    ) -> Result<(), Error> {
         if entries.is_empty() {
             output.write_str(C::EMPTY_INFO_FIELD)?;
         }
-        entries.sort_by(|(a, _), (b, _)| a.javaCompareTo(b).cmp(&0));
-        for (i, (key, value)) in entries.into_iter().enumerate() {
+        for (i, (key, flag, value)) in entries.into_iter().enumerate() {
             if i > 0 {
                 output.write_char(';')?;
             }
             output.write_str(key)?;
-            if !value.is_empty()
-                && !header
-                    .getInfoHeaderLine(key)
-                    .is_some_and(|line| line.isFixedCount() && line.getCount().ok() == Some(0))
-            {
+            if !value.is_empty() && !flag {
                 output.write_char('=')?;
                 output.write_str(&value)?;
             }

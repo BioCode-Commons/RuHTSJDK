@@ -169,6 +169,7 @@ struct ParserState {
 
 pub struct AbstractVCFCodec {
     legacy: bool,
+    has_info_flags: bool,
     header: Option<Arc<VCFHeader>>,
     version: Option<Version>,
     state: Arc<Mutex<ParserState>>,
@@ -184,6 +185,7 @@ impl AbstractVCFCodec {
     pub(super) fn new(legacy: bool) -> Self {
         Self {
             legacy,
+            has_info_flags: true,
             header: None,
             version: None,
             state: Arc::default(),
@@ -240,6 +242,12 @@ impl AbstractVCFCodec {
             header = Arc::new(VCFStandardHeaderLines::repairStandardHeaderLines(&header)?);
             self.validate_transition(&header, newVersion)?;
         }
+        // Only flag fields suppress an explicit zero. Cache this property
+        // of the final repaired header, after all fallible transition checks.
+        self.has_info_flags = header
+            .getInfoHeaderLines()
+            .iter()
+            .any(|line| line.getType() == VCFHeaderLineType::Flag);
         self.header = Some(header.clone());
         self.version = Some(newVersion);
         let mut state = self.position();
@@ -608,9 +616,11 @@ impl AbstractVCFCodec {
                 builder.genotypesNoValidation(context);
             }
         }
+        builder.alleles(alleles);
+        // The row builder is local to this decode. Transfer its INFO map
+        // and ordered keys without cloning all scalar and list values.
         builder
-            .alleles(alleles)
-            .make()
+            .makeOwned()
             .map(Some)
             .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))
     }
@@ -620,8 +630,6 @@ impl AbstractVCFCodec {
         line_no: i32,
         header: &VCFHeader,
     ) -> Result<(VariantAttributes, Vec<String>), Error> {
-        let mut map = VariantAttributes::new();
-        let mut keys = Vec::new();
         if field.is_empty() {
             return Err(Error::malformed(
                 line_no,
@@ -629,11 +637,17 @@ impl AbstractVCFCodec {
             ));
         }
         if field == C::EMPTY_INFO_FIELD {
-            return Ok((map, keys));
+            return Ok((VariantAttributes::new(), Vec::new()));
         }
-        if field.contains(['\t', ' ']) {
+        if memchr::memchr2(b'\t', b' ', field.as_bytes()).is_some() {
             return Err(Error::malformed(line_no,format!("The VCF specification does not allow for whitespace in the INFO field. Offending field value was \"{field}\"")));
         }
+        // Count source tokens before decoding. Duplicate keys and omitted
+        // flags can overestimate the count, so bound only the reservation.
+        // Java bucket ordering still uses the final number of unique keys.
+        let capacity = (1 + memchr::memchr_iter(b';', field.as_bytes()).count()).min(256);
+        let mut map = VariantAttributes::with_capacity(capacity);
+        let mut keys = Vec::with_capacity(capacity);
         let decode = |s: &str| decode_text(s, self.version).into_owned();
         for token in field.split(';') {
             let (key, value) = if let Some((key, raw)) = token.split_once('=') {
@@ -641,7 +655,8 @@ impl AbstractVCFCodec {
                     Value::List(raw.split(',').map(|s| Value::String(decode(s))).collect())
                 } else {
                     let text = decode(raw);
-                    if text == "0"
+                    if self.has_info_flags
+                        && text == "0"
                         && header
                             .getInfoHeaderLine(key)
                             .is_some_and(|x| x.getType() == VCFHeaderLineType::Flag)
