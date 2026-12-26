@@ -1252,6 +1252,14 @@ impl DecodeQueue {
     }
 }
 
+// Keep decoded fallbacks on the stack. Most rows are projected, and a
+// cross-block or unusual row need not allocate a second record wrapper.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum IndexFrame {
+    Decoded(BAMRecord),
+    Projected(super::BAMIndexInput),
+}
+
 /// Native iterator over a reader. Filtered iteration retains the underlying
 /// iterator's one-record lookahead so observed stream positions match HTSJDK.
 pub struct BAMFileIterator<'reader, 'input> {
@@ -1419,8 +1427,22 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     }
 
     pub(super) fn index_records(
-        mut self,
+        self,
     ) -> impl Iterator<Item = Result<super::BAMIndexInput>> + 'reader + use<'reader, 'input> {
+        self.index_frames().map(|frame| match frame? {
+            IndexFrame::Projected(row) => Ok(row),
+            IndexFrame::Decoded(row) => row
+                .intoReaderRecord()
+                .map(super::BAMIndexInput::full)
+                .map_err(Error::from),
+        })
+    }
+
+    // Both consumers need the same virtual offsets and lookahead, but
+    // the streaming indexer only asks the fallback record for its CIGAR.
+    pub(super) fn index_frames(
+        mut self,
+    ) -> impl Iterator<Item = Result<IndexFrame>> + 'reader + use<'reader, 'input> {
         let eligible = self.filter.is_none()
             && self.pointers.is_none()
             && self.decode_queue.is_none()
@@ -1457,13 +1479,9 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 }
             };
             if let Some(prev) = std::mem::replace(&mut pending, projected) {
-                return Some(Ok(prev));
+                return Some(Ok(IndexFrame::Projected(prev)));
             }
-            full.map(|row| {
-                row.intoReaderRecord()
-                    .map(super::BAMIndexInput::full)
-                    .map_err(Error::from)
-            })
+            full.map(|row| Ok(IndexFrame::Decoded(row)))
         })
     }
     // Peek only within an already decompressed block. A miss consumes

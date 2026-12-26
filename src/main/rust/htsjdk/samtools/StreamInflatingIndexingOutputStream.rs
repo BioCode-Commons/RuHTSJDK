@@ -3,6 +3,7 @@
 //! already indexed. Call close to join the worker and observe its errors.
 #![allow(non_snake_case)]
 use super::{
+    bam_file_reader::IndexFrame,
     util::{BlockCompressedStreamConstants, BlockGunzipper, RuntimeIOException},
     BAMFileReader, BAMIndexer, DefaultSAMRecordFactory, SAMException, SAMRecord,
     ValidationStringency,
@@ -68,8 +69,18 @@ impl<R: Read> Indexer<R> {
             }
             Err(e) => return Err(io::Error::other(e)),
         };
-        for row in reader.getIterator().map_err(io::Error::other)? {
-            let mut row = row.map_err(io::Error::other)?;
+        for frame in reader
+            .getIterator()
+            .map_err(io::Error::other)?
+            .index_frames()
+        {
+            let mut row = match frame.map_err(io::Error::other)? {
+                IndexFrame::Projected(row) => {
+                    index.processInput(&row).map_err(io::Error::other)?;
+                    continue;
+                }
+                IndexFrame::Decoded(row) => row,
+            };
             if !row.getReadUnmappedFlag()
                 && row.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START
             {
