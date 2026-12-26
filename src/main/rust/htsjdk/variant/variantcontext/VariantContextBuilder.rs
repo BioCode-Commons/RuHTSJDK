@@ -522,6 +522,13 @@ impl VariantContextBuilder {
         self.checks[Check::GENOTYPES as usize] = true;
         self.genotypesNoValidation(g)
     }
+    /// Equivalent to setting the parent's immutable genotypes again after
+    /// fromVariant or fromOwnedVariant. Keep the shared collection and let
+    /// make validate its alleles, including any still-lazy VCF fields.
+    pub fn validateInheritedGenotypes(&mut self) -> &mut Self {
+        self.checks[Check::GENOTYPES as usize] = true;
+        self
+    }
     pub fn genotypesNoValidation(
         &mut self,
         genotypes: impl Into<Option<GenotypesContext>>,

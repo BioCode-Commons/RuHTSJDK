@@ -5,7 +5,7 @@
 #![allow(non_snake_case)]
 use super::{VCFConstants as C, VCFHeader};
 use crate::htsjdk::{
-    samtools::util::{JavaComparable, TupleElement},
+    samtools::util::JavaComparable,
     tribble::util::ParsingUtils,
     variant::variantcontext::{
         writer::IntGenotypeFieldAccessors, Allele, Genotype, GenotypeBuilder, GenotypeError,
@@ -356,22 +356,18 @@ impl VCFEncoder {
             }
         }
         let mut entries = Vec::with_capacity(attrs.len());
-        let mut fields: Vec<_> = attrs.iter().collect();
-        // Validation visits Java hash buckets before the final TreeMap sort.
-        // Ties use UTF-16 order since the source map has no insertion order.
-        if !self.allowMissingFieldsInHeader {
-            let capacity = (attrs.len().saturating_mul(4) / 3 + 1)
-                .next_power_of_two()
-                .max(16);
-            let bucket = |key: &str| {
-                let hash = key.javaHashCode() as u32;
-                ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
-            };
-            fields.sort_by(|(a, _), (b, _)| {
-                bucket(a)
-                    .cmp(&bucket(b))
-                    .then_with(|| a.javaCompareTo(b).cmp(&0))
-            });
+        // The builder tracks the map's actual iteration order, including
+        // copy-constructor capacity and collisions. Validation follows this
+        // order before the TreeMap sort used for output. An attribute view
+        // can be replaced, in which case all current fields still need checks.
+        let mut fields = Vec::with_capacity(attrs.len());
+        let keys = vc.attributeKeysInIterationOrder();
+        if !self.allowMissingFieldsInHeader && keys.len() == attrs.len() {
+            fields.extend(keys.iter().filter_map(|k| attrs.get_key_value(k)));
+        }
+        if fields.len() != attrs.len() {
+            fields.clear();
+            fields.extend(attrs.iter());
         }
         for (key, value) in fields {
             let line = header.getInfoHeaderLine(key);
