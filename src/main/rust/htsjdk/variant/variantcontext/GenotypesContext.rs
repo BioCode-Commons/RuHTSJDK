@@ -118,13 +118,24 @@ struct State {
 impl State {
     fn resolved(data: LazyData) -> Self {
         let names: Vec<_> = data.sampleNamesInOrder.into_iter().map(Some).collect();
+        Self::with_shared_lookup(
+            data.genotypes,
+            Arc::new(data.sampleNameToOffset),
+            Arc::new(names),
+        )
+    }
+    fn with_shared_lookup(
+        items: Vec<Arc<Genotype>>,
+        named: Arc<HashMap<String, i32>>,
+        ordered: Arc<Vec<Option<String>>>,
+    ) -> Self {
         Self {
-            items: data.genotypes,
+            items,
             offsets: OnceLock::from(Offsets {
-                named: Arc::new(data.sampleNameToOffset),
+                named,
                 unnamed: None,
             }),
-            ordered: OnceLock::from(Arc::new(names)),
+            ordered: OnceLock::from(ordered),
         }
     }
     fn offsets(&self) -> &Offsets {
@@ -150,9 +161,15 @@ impl State {
     }
 }
 
+type SharedCalls = (
+    Vec<Arc<Genotype>>,
+    Arc<HashMap<String, i32>>,
+    Arc<Vec<Option<String>>>,
+);
+
 struct Pending {
     data: Arc<dyn Any + Send + Sync>,
-    parse: Box<dyn Fn() -> Result<LazyData, Error> + Send>,
+    parse: Box<dyn Fn() -> Result<State, Error> + Send>,
 }
 pub struct GenotypesContext {
     state: OnceLock<State>,
@@ -218,6 +235,39 @@ impl GenotypesContext {
         count: i32,
         parse: impl Fn() -> Result<LazyData, Error> + Send + 'static,
     ) -> Self {
+        Self::deferred_state(data, count, move || parse().map(State::resolved))
+    }
+    /// Keep the original typed payload available to readers and retries.
+    /// Only the decoded calls are specific to this record.
+    pub(crate) fn deferred_with_shared_lookup<D: Send + Sync + 'static>(
+        data: D,
+        count: i32,
+        named: Arc<HashMap<String, i32>>,
+        ordered: Arc<Vec<Option<String>>>,
+        parse: impl Fn(&D) -> Result<Vec<Arc<Genotype>>, Error> + Send + 'static,
+    ) -> Self {
+        Self::deferred_with_current_lookup(data, count, move |raw| {
+            Ok((parse(raw)?, named.clone(), ordered.clone()))
+        })
+    }
+    /// A text codec resolves its current header when it parses the calls.
+    /// Keep both lookups from that same parse, including after a retry.
+    pub(crate) fn deferred_with_current_lookup<D: Send + Sync + 'static>(
+        data: D,
+        count: i32,
+        parse: impl Fn(&D) -> Result<SharedCalls, Error> + Send + 'static,
+    ) -> Self {
+        let data = Arc::new(data);
+        Self::deferred_state(data.clone(), count, move || {
+            let (items, named, ordered) = parse(data.as_ref())?;
+            Ok(State::with_shared_lookup(items, named, ordered))
+        })
+    }
+    fn deferred_state(
+        data: Arc<dyn Any + Send + Sync>,
+        count: i32,
+        parse: impl Fn() -> Result<State, Error> + Send + 'static,
+    ) -> Self {
         Self {
             state: OnceLock::new(),
             max_ploidy: OnceLock::new(),
@@ -234,7 +284,7 @@ impl GenotypesContext {
         if self.state.get().is_none() {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(source) = pending.as_ref() {
-                let state = State::resolved((source.parse)()?);
+                let state = (source.parse)()?;
                 self.state.get_or_init(|| state);
                 *pending = None;
             } else {
@@ -304,14 +354,7 @@ impl GenotypesContext {
         named: Arc<HashMap<String, i32>>,
         ordered: Arc<Vec<Option<String>>>,
     ) -> Self {
-        Self::loaded(State {
-            items,
-            offsets: OnceLock::from(Offsets {
-                named,
-                unnamed: None,
-            }),
-            ordered: OnceLock::from(ordered),
-        })
+        Self::loaded(State::with_shared_lookup(items, named, ordered))
     }
     pub fn createWithLookup(
         genotypes: Vec<Arc<Genotype>>,

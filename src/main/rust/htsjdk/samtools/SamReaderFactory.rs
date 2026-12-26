@@ -234,6 +234,13 @@ impl<'a> FactorySamReader<'a> {
             input.decode_workers = workers.min(31);
         }
     }
+    /// Single-pass local input only. Overlap BGZF decompression, keeping
+    /// eager decoding, record ownership and validation on the caller thread.
+    pub fn prepare_bam_inflate_ahead(&mut self, workers: usize) {
+        if let Reader::Bam(input) = &mut self.input {
+            input.inflate_workers = workers.min(4);
+        }
+    }
     /// Use only for a private, read-only pass over a local BAM. The
     /// validated lazy representation can retain the original variable bytes.
     pub fn prepare_packed_bam_scan(&mut self, workers: usize) {
@@ -241,6 +248,13 @@ impl<'a> FactorySamReader<'a> {
             input.packed_serial_scan = true;
             input.inflate_workers = workers.min(4);
             input.decode_workers = 0;
+        }
+    }
+    /// Let a private read-only indexed BAM traversal retain validated
+    /// scalar tags until needed. Never change query bounds or read-ahead.
+    pub fn prepare_packed_bam_queries(&mut self) {
+        if let Reader::Bam(input) = &mut self.input {
+            input.packed_interval_queries = true;
         }
     }
     pub fn isAsynchronous(&self) -> bool {

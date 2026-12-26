@@ -116,6 +116,15 @@ impl DecompressedBlock {
     fn next_address(&self) -> i64 {
         self.address + i64::from(self.compressed_size)
     }
+
+    fn file_pointer(&self, offset: usize) -> i64 {
+        let (address, within) = if offset > 0 && offset == self.bytes.len() {
+            (self.next_address(), 0)
+        } else {
+            (self.address, offset as i32)
+        };
+        Pointer::makeFilePointer(address, within).expect("BGZF address exceeds 48 bits")
+    }
 }
 
 enum Source<'a> {
@@ -679,10 +688,27 @@ impl<'a> BlockCompressedInputStream<'a> {
     /// Consume a complete prefix of the current decoded block. A miss leaves
     /// the cursor untouched and never loads the next member. Commit before
     /// returning a view so a consumer error cannot rewind the stream.
-    pub(in crate::htsjdk::samtools) fn takeBuffered<'b, T>(
+    pub(in crate::htsjdk) fn takeBuffered<'b, T>(
         &'b mut self,
         select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
     ) -> Option<T> {
+        self.take_buffered_prefix(select).map(|(value, _, _)| value)
+    }
+
+    /// Return the post-read virtual position while a view of the consumed
+    /// bytes is still borrowed. Tabix can then filter before copying a line.
+    pub(in crate::htsjdk) fn takeBufferedWithPointer<'b, T>(
+        &'b mut self,
+        select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
+    ) -> Option<(T, i64)> {
+        let (value, block, offset) = self.take_buffered_prefix(select)?;
+        Some((value, block.file_pointer(offset)))
+    }
+
+    fn take_buffered_prefix<'b, T>(
+        &'b mut self,
+        select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
+    ) -> Option<(T, &'b DecompressedBlock, usize)> {
         let state = self.state.get_mut();
         let block = state.current.as_ref()?;
         // Leave oversized, nonstandard members to the ordinary Read path.
@@ -695,7 +721,7 @@ impl<'a> BlockCompressedInputStream<'a> {
             return None;
         }
         state.offset += length;
-        Some(value)
+        Some((value, block, state.offset))
     }
 
     pub fn close(&mut self) -> io::Result<()> {
@@ -839,12 +865,7 @@ impl<'a> BlockCompressedInputStream<'a> {
         let Some(block) = &state.current else {
             return 0;
         };
-        let (address, within) = if state.offset > 0 && state.end_of_block() {
-            (block.next_address(), 0)
-        } else {
-            (block.address, state.offset as i32)
-        };
-        Pointer::makeFilePointer(address, within).expect("BGZF address exceeds 48 bits")
+        block.file_pointer(state.offset)
     }
 
     pub fn getPosition(&self) -> i64 {

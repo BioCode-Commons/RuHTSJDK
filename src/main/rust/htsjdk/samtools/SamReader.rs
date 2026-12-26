@@ -206,6 +206,12 @@ impl fmt::Display for SamReaderType {
 // happen at their usual stages. Other readers retain ordinary next semantics.
 trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
     fn reserve_output_tags(&mut self, _bytes: usize) {}
+    fn advance_quality(
+        &mut self,
+        _pending: &mut Option<ReadQualityInput>,
+    ) -> Option<Result<ReadQualityInput>> {
+        self.next().map(|r| r.map(ReadQualityInput::full))
+    }
     fn advance_end(
         &mut self,
         _pending: &mut Option<CompactReadEnd>,
@@ -268,6 +274,35 @@ impl ReadBackend for Materialize<'_, '_> {
     fn reserve_output_tags(&mut self, bytes: usize) {
         self.0.reserve_output_tags(bytes);
     }
+    fn advance_quality(
+        &mut self,
+        pending: &mut Option<ReadQualityInput>,
+    ) -> Option<Result<ReadQualityInput>> {
+        if pending.is_none() && !self.hasNext() {
+            return None;
+        }
+        let prev = pending.take();
+        let row = match self.0.advance_read_quality(pending) {
+            Err(e) => {
+                // advance_input installs a decoded row before validation.
+                // Only a read/factory failure leaves the compact predecessor
+                // in charge of lookahead on a subsequent next() call.
+                if !self.hasNext() {
+                    *pending = prev;
+                }
+                return Some(Err(e.into()));
+            }
+            Ok(r) => r,
+        };
+        if let Some(p) = prev {
+            return Some(Ok(p));
+        }
+        row.map(|r| {
+            r.intoReaderRecord()
+                .map(ReadQualityInput::full)
+                .map_err(|e| SamReaderError::from(BAMFileReaderError::from(e)))
+        })
+    }
     fn advance_end(
         &mut self,
         pending: &mut Option<CompactReadEnd>,
@@ -277,7 +312,14 @@ impl ReadBackend for Materialize<'_, '_> {
         }
         let prev = pending.take();
         let row = match self.0.advance_read_end(pending) {
-            Err(e) => return Some(Err(e.into())),
+            Err(e) => {
+                // Retain the compact predecessor on read failure, but not
+                // if validation or eager decoding failed on its replacement.
+                if !self.hasNext() {
+                    *pending = prev;
+                }
+                return Some(Err(e.into()));
+            }
             Ok(r) => r,
         };
         if let Some(p) = prev {
@@ -300,6 +342,60 @@ impl ReadBackend for Materialize<'_, '_> {
 pub struct SamReadIterator<'r> {
     inner: Box<dyn ReadBackend + 'r>,
     checker: Option<SAMSortOrderChecker>,
+}
+
+/// An owning, read-only name and quality projection. The compact encoding is
+/// limited to checked primary BAM records. Other records retain their usual
+/// lazy getters and secondary/supplementary flags.
+pub struct ReadQualityInput(QualityFields);
+enum QualityFields {
+    Compact(Vec<u8>, usize),
+    Full(Box<SAMRecord>),
+}
+impl ReadQualityInput {
+    fn full(record: SAMRecord) -> Self {
+        Self(QualityFields::Full(Box::new(record)))
+    }
+    pub(super) fn compact(name: &str, qualities: &[u8]) -> Self {
+        let mut data = Vec::with_capacity(name.len() + qualities.len());
+        data.extend_from_slice(name.as_bytes());
+        data.extend_from_slice(qualities);
+        Self(QualityFields::Compact(data, name.len()))
+    }
+    pub fn isSecondaryOrSupplementary(&self) -> bool {
+        match &self.0 {
+            QualityFields::Compact(..) => false,
+            QualityFields::Full(record) => record.isSecondaryOrSupplementary(),
+        }
+    }
+    pub fn getReadName(&self) -> Option<&str> {
+        match &self.0 {
+            QualityFields::Compact(data, n) => std::str::from_utf8(&data[..*n]).ok(),
+            QualityFields::Full(record) => record.getReadName(),
+        }
+    }
+    pub fn getBaseQualities(&self) -> Option<&[u8]> {
+        match &self.0 {
+            QualityFields::Compact(data, n) => Some(&data[*n..]),
+            QualityFields::Full(record) => record.getBaseQualities(),
+        }
+    }
+}
+/// Keep the one-record lookahead inside the iterator, including when a
+/// stream switches between projected records and ordinary BAM decoding.
+pub struct ReadQualityIterator<'r> {
+    records: SamReadIterator<'r>,
+    pending: Option<ReadQualityInput>,
+}
+impl Iterator for ReadQualityIterator<'_> {
+    type Item = Result<ReadQualityInput>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.records.checker.is_some() {
+            self.records.next().map(|r| r.map(ReadQualityInput::full))
+        } else {
+            self.records.inner.advance_quality(&mut self.pending)
+        }
+    }
 }
 /// Fields for the single-use sum-of-qualities pass. The compact case is
 /// a primary mapped pair on one reference with a valid RG and no PG.
@@ -345,6 +441,12 @@ impl Iterator for ReadEndIterator<'_> {
     }
 }
 impl<'r> SamReadIterator<'r> {
+    pub fn into_read_qualities(self) -> ReadQualityIterator<'r> {
+        ReadQualityIterator {
+            records: self,
+            pending: None,
+        }
+    }
     /// Allocation hint for private streaming BAM transformations. Other
     /// formats and frames already decoded by lookahead need no changes.
     pub fn reserve_output_tags(&mut self, bytes: usize) {

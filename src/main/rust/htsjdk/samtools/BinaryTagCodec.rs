@@ -27,7 +27,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{BinaryCodec, StringUtil},
+    util::{AsciiWriter, BinaryCodec, StringUtil},
     SAMBinaryTagAndValue as Node, SAMTagValue as Value, TagValueAndUnsignedArrayFlag,
     ValidationStringency,
 };
@@ -329,45 +329,122 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // Only use the view for complete scalar lists with distinct keys.
     // Repeated keys can detach a suffix of the list in HTSJDK. Large,
     // malformed, CG and array-bearing records use the ordinary decoder.
-    pub(super) fn scalar_ids(input: &[u8]) -> Option<(Option<&str>, Option<&str>)> {
-        let mut bytes = Bytes(input);
+    pub(super) fn scalar_ids(mut input: &[u8]) -> Option<(Option<&str>, Option<&str>)> {
         let mut seen = [0u16; 16];
+        let mut occupied = 0u64;
         let (mut group, mut program) = (None, None);
         for i in 0..seen.len() {
-            if bytes.0.is_empty() {
+            if input.is_empty() {
                 break;
             }
-            let [a, b, kind] = bytes.fixed::<3>().ok()?;
+            // No diagnostics are emitted on this optional fast path. Let the
+            // full decoder report short fields and unterminated strings.
+            let (&[a, b, kind], payload) = input.split_first_chunk::<3>()?;
             let key = u16::from_le_bytes([a, b]);
-            if [a, b] == *b"CG" || seen[..i].contains(&key) {
+            let slot = 1u64 << ((a ^ b.wrapping_shl(3)) & 63);
+            if [a, b] == *b"CG" || (occupied & slot != 0 && seen[..i].contains(&key)) {
                 return None;
             }
+            occupied |= slot;
             seen[i] = key;
-            if [a, b] == *b"RG" || [a, b] == *b"PG" {
-                if kind != b'Z' {
-                    return None;
-                }
-                let text = bytes.stringBytes().ok()?;
-                if !text.is_ascii() {
-                    return None;
-                }
-                let value = Some(std::str::from_utf8(text).ok()?);
-                if a == b'R' {
-                    group = value;
-                } else {
-                    program = value;
+            if kind == b'Z' {
+                let end = payload.iter().position(|&c| c == 0)?;
+                input = &payload[end + 1..];
+                if matches!([a, b], [b'R' | b'P', b'G']) {
+                    let text = &payload[..end];
+                    if !text.is_ascii() {
+                        return None;
+                    }
+                    let value = Some(std::str::from_utf8(text).ok()?);
+                    if a == b'R' {
+                        group = value;
+                    } else {
+                        program = value;
+                    }
                 }
             } else {
-                match kind {
-                    b'Z' => bytes.stringBytes().ok()?,
-                    b'A' | b'c' | b'C' => bytes.take(1).ok()?,
-                    b's' | b'S' => bytes.take(2).ok()?,
-                    b'i' | b'I' | b'f' => bytes.take(4).ok()?,
+                if [a, b] == *b"RG" || [a, b] == *b"PG" {
+                    return None;
+                }
+                let size = match kind {
+                    b'A' | b'c' | b'C' => 1,
+                    b's' | b'S' => 2,
+                    b'i' | b'I' | b'f' => 4,
                     _ => return None,
                 };
+                input = payload.get(size..)?;
             }
         }
-        bytes.0.is_empty().then_some((group, program))
+        input.is_empty().then_some((group, program))
+    }
+
+    // A consumed BAM record has no later observer of the lazy tag list.
+    // Check the complete list before emitting its first byte; on a failed
+    // check the ordinary decoder still owns the diagnostics and CG handling.
+    pub(super) fn write_text_scalars<W: io::Write>(
+        input: &[u8],
+        out: &mut AsciiWriter<W>,
+    ) -> io::Result<bool> {
+        #[derive(Clone, Copy)]
+        enum Scalar<'a> {
+            Text(&'a [u8]),
+            Number(i64),
+        }
+        let mut bytes = Bytes(input);
+        let mut tags = [(0i16, Scalar::Text(&[])); 16];
+        let mut len = 0;
+        while !bytes.0.is_empty() {
+            let Ok([a, b, kind]) = bytes.fixed::<3>() else {
+                return Ok(false);
+            };
+            if len == tags.len()
+                || !a.is_ascii_alphabetic()
+                || !b.is_ascii_alphanumeric()
+                || [a, b] == *b"CG"
+            {
+                return Ok(false);
+            }
+            let key = i16::from_le_bytes([a, b]);
+            // The linked list is ordered by the signed binary tag, not by
+            // its spelling in the input SAM/BAM. Repeated keys are special.
+            let mut i = len;
+            while i > 0 && tags[i - 1].0 > key {
+                tags[i] = tags[i - 1];
+                i -= 1;
+            }
+            if i > 0 && tags[i - 1].0 == key {
+                return Ok(false);
+            }
+            let val = match kind {
+                b'Z' => match bytes.stringBytes() {
+                    Ok(text) if text.is_ascii() => Scalar::Text(text),
+                    _ => return Ok(false),
+                },
+                b'c' | b'C' | b's' | b'S' | b'i' | b'I' => {
+                    let Some(n) = bytes.scalar(kind).ok().and_then(|v| v.asInteger()) else {
+                        return Ok(false);
+                    };
+                    Scalar::Number(n)
+                }
+                _ => return Ok(false),
+            };
+            tags[i] = (key, val);
+            len += 1;
+        }
+        for &(key, value) in &tags[..len] {
+            let [a, b] = key.to_le_bytes();
+            match value {
+                Scalar::Text(text) => {
+                    out.write_field::<0>(&[9, a, b, b':', b'Z', b':'])?;
+                    out.write_field::<0>(text)?;
+                }
+                Scalar::Number(n) => {
+                    out.write_field::<0>(&[9, a, b, b':', b'i', b':'])?;
+                    out.write_decimal(n)?;
+                }
+            }
+        }
+        Ok(true)
     }
 
     // Check the same field boundaries as readTags without allocating a list

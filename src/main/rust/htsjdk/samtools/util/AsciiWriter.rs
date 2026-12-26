@@ -99,12 +99,36 @@ impl<W: Write> AsciiWriter<W> {
 
     /// Java Writer.write(String), including both code units for supplementary characters.
     pub fn writeString(&mut self, text: &str) -> io::Result<()> {
+        if text.is_ascii() {
+            return self.write_field::<0>(text.as_bytes());
+        }
         self.append_bytes(text.encode_utf16().map(|ch| ch as u8))
     }
 
     /// Java Writer.write(int).
     pub fn writeChar(&mut self, ch: i32) -> io::Result<()> {
         self.append_bytes(std::iter::once(ch as u8))
+    }
+
+    /// The decimal fields in SAM are ASCII. Keep the same buffer boundaries
+    /// as writeString without constructing a String for each integer.
+    pub(in crate::htsjdk::samtools) fn write_decimal(&mut self, value: i64) -> io::Result<()> {
+        let mut buf = [0u8; 20];
+        let mut n = value.unsigned_abs();
+        let mut pos = buf.len();
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        if value < 0 {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        self.write_field::<0>(&buf[pos..])
     }
 
     /// Copy a field into the current buffer, draining at the same boundaries

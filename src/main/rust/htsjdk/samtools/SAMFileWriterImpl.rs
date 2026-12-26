@@ -169,7 +169,11 @@ impl Sorter {
         if order == SortOrder::coordinate {
             records.set_run_order(Self::sort_keys);
         } else if order == SortOrder::queryname {
-            records.set_run_order(Self::query_keys);
+            if bam_output {
+                records.set_run_order(Self::query_keys);
+            } else {
+                records.set_run_order(Self::text_query_keys);
+            }
         }
         Ok(Self { records, failure })
     }
@@ -271,15 +275,19 @@ impl Sorter {
     // Use the same flag precedence as SAMRecordQueryNameComparator. Unknown
     // pair designations do not define a total order and need its checked path.
     fn query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
-        Self::query_order(rows, false)
+        Self::query_order(rows, false, false)
+    }
+    fn text_query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
+        Self::query_order(rows, false, true)
     }
     fn mate_query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
         Self::query_order(
             rows,
             rows.len() >= 8192 && u32::try_from(rows.len()).is_ok(),
+            false,
         )
     }
-    fn query_order(rows: &[SAMRecord], compact: bool) -> Option<Vec<usize>> {
+    fn query_order(rows: &[SAMRecord], compact: bool, check_order: bool) -> Option<Vec<usize>> {
         if rows.len() < 128 {
             return None;
         }
@@ -300,6 +308,12 @@ impl Sorter {
                 | (u8::from(row.isSecondaryAlignment()) << 1)
                 | u8::from(row.getSupplementaryAlignmentFlag());
             keys.push((name, flag, index));
+        }
+        // A SAM tag edit need not disturb the original queryname order.
+        // Require strict increase, since any equal pair could consult HI
+        // and the original comparator must handle that lookup and its errors.
+        if check_order && keys.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)) {
+            return Some((0..rows.len()).collect());
         }
         // Only touch HI on a tie. If a checked getter fails, discard the
         // permutation and replay the original comparator on untouched rows.
@@ -571,10 +585,12 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         self.presorted && self.order == Some(SortOrder::coordinate)
     }
     pub(super) fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
-        // Consecutive presorted records usually refer to the same sequence.
+        // Consecutive records or a pair often refer to the same sequence.
         // Cache only successful lookups in this writer's current dictionary.
         // install clears the cache, even when writing the new header fails.
-        if let (Some(SortOrder::coordinate), Some(header)) = (self.order, self.header.as_ref()) {
+        let cache = self.order == Some(SortOrder::coordinate)
+            || (!self.bam_output && self.order == Some(SortOrder::queryname));
+        if let (true, Some(header)) = (cache, self.header.as_ref()) {
             alignment.bind_writer_header(header, &mut self.last_reference)?;
             if !self.presorted {
                 return Ok(false);

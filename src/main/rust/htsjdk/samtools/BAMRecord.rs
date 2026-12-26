@@ -132,6 +132,7 @@ pub struct BAMRecord {
     read_length_valid: bool,
     cigar_decoded: bool,
     attributes_decoded: bool,
+    checked_group: Option<bool>,
     stale: bool,
 }
 
@@ -185,6 +186,7 @@ impl BAMRecord {
             read_length_valid: true,
             cigar_decoded: false,
             attributes_decoded: false,
+            checked_group: None,
             stale: false,
         })
     }
@@ -657,9 +659,10 @@ impl BAMRecord {
     /// filter does not need. Strict validation and eager reads happen earlier.
     pub(super) fn intoReaderRecord(self) -> Result<SAMRecord> {
         let offset = (!self.attributes_decoded).then(|| self.tagOffset());
+        let checked_group = if self.stale { None } else { self.checked_group };
         let mut record = self.intoRetainedRecord();
         if let Some(offset) = offset {
-            record.deferBAMAttributes(offset);
+            record.deferBAMAttributes(offset, checked_group);
         }
         Ok(record)
     }
@@ -708,6 +711,83 @@ impl super::sam_record::ValidationInput for BAMRecord {
     }
     fn loadAttributes(&mut self) -> Result<()> {
         self.decodeAttributes()
+    }
+    fn validPackedGroup(&mut self) -> bool {
+        self.checked_group = None;
+        if self.stale
+            || self.attributes_decoded
+            || self.cigar_decoded
+            || self.name_size <= 0
+            || self.cigar_count < 0
+            || self.read_length < 0
+        {
+            return false;
+        }
+        let Some(data) = &self.original else {
+            return false;
+        };
+        let n = i64::from(self.read_length);
+        let offset = i64::from(self.name_size) + 4 * i64::from(self.cigar_count) + (n + 1) / 2 + n;
+        if data.len() > i32::MAX as usize || offset > data.len() as i64 {
+            return false;
+        }
+        // scalar_ids consumes the *entire* payload. Arrays, CG, duplicate
+        // keys, malformed tails, non-string RG or unknown group IDs return
+        // to readTags, preserving its exceptions and replacement order.
+        self.checked_group = match BinaryTagCodec::scalar_ids(&data[offset as usize..]) {
+            Some((None, _)) => Some(false),
+            Some((Some(rg), _))
+                if self
+                    .getHeader()
+                    .is_some_and(|h| h.getReadGroup(rg).is_some()) =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        self.checked_group.is_some()
+    }
+    fn checkedMatchLengths(&mut self) -> Option<(i32, i32)> {
+        // The only alignment block of a single positive M must fit on
+        // the reference. This excludes the CG sentinel and every CIGAR
+        // validation error. Keep the decoded word for interval matching.
+        if self.cigar_count != 1
+            || self.getReadUnmappedFlag()
+            || !(1..=Self::MAX_CIGAR_ELEMENT_LENGTH).contains(&self.read_length)
+        {
+            return None;
+        }
+        let data = self.getVariableBinaryRepresentation()?;
+        let n = usize::try_from(self.name_size).ok()?;
+        let name = data.get(..n)?.strip_suffix(&[0])?;
+        let bytes = data.get(n..n + 4)?;
+        if name.is_empty()
+            || !name.is_ascii()
+            || name.contains(&0)
+            || bytes != ((self.read_length as u32) << 4).to_le_bytes()
+        {
+            return None;
+        }
+        let start = self.record.getAlignmentStart();
+        let end = start.checked_add(self.read_length - 1)?;
+        let sequence = self
+            .getHeader()?
+            .getSequenceByIndex(self.getReferenceIndex().ok()?)?;
+        if start <= 0 || end > sequence.getSequenceLength() {
+            return None;
+        }
+        // Match getBaseQualities' 0xff sentinel. Retaining the checked
+        // frame allows both the name and quality bytes to stay lazy.
+        let length = self.read_length as usize;
+        let first = data
+            .get(n + 4 + length.div_ceil(2)..)?
+            .get(..length)?
+            .first()?;
+        let qualities = if *first == 0xff { 0 } else { self.read_length };
+        let cigar = BinaryCigarCodec::decodeBytes(bytes).ok()?;
+        self.record.setCigar(cigar);
+        self.cigar_decoded = true;
+        Some((qualities, self.read_length))
     }
     fn readLength(&self) -> i32 {
         self.getReadLength()

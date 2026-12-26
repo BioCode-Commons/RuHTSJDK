@@ -250,11 +250,7 @@ impl VariantContextBuilder {
     }
     fn set_attributes(&mut self, map: VariantAttributes, keys: Vec<String>) -> &mut Self {
         // HashMap.putAll sizes an empty target from floor(n / 0.75) + 1.
-        self.info_capacity = if keys.is_empty() {
-            0
-        } else {
-            (keys.len() * 4 / 3 + 1).next_power_of_two()
-        };
+        self.info_capacity = Self::copy_capacity(keys.len());
         self.attribute_link = Weak::new();
         self.attributes_modifiable = true;
         self.immutable_attributes = false;
@@ -290,6 +286,18 @@ impl VariantContextBuilder {
             keys.sort_by_cached_key(bucket);
         } else {
             keys.sort_by_key(bucket);
+        }
+    }
+    fn copy_capacity(len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            (len * 4 / 3 + 1).next_power_of_two()
+        }
+    }
+    pub(super) fn order_copied_keys(keys: &mut [String]) {
+        if keys.len() > 1 {
+            Self::order_buckets(keys, Self::copy_capacity(keys.len()));
         }
     }
     fn info_order(&self) -> Vec<String> {

@@ -28,8 +28,8 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::AsciiWriter, SAMFileHeader, SAMFileWriterImpl, SAMRecord, SAMRecordError, SAMTag,
-    SAMTagValue, SAMWriterError, SAMWriterSink, SamFlagField, TextTagCodec,
+    util::AsciiWriter, BinaryTagCodec, SAMFileHeader, SAMFileWriterImpl, SAMRecord, SAMRecordError,
+    SAMTag, SAMTagValue, SAMWriterError, SAMWriterSink, SamFlagField, TextTagCodec,
 };
 use std::{
     fs::File,
@@ -163,7 +163,16 @@ impl<W: Write> SAMTextOutput<W> {
         }
     }
     fn tab(&mut self) -> io::Result<()> {
-        self.writeString("\t")
+        match &mut self.writer {
+            Writer::Ascii(writer) => writer.writeChar(9),
+            Writer::Text(_) => self.writeString("\t"),
+        }
+    }
+    fn decimal(&mut self, n: i32) -> io::Result<()> {
+        match &mut self.writer {
+            Writer::Ascii(writer) => writer.write_decimal(i64::from(n)),
+            Writer::Text(_) => self.writeString(&n.to_string()),
+        }
     }
     fn required(&mut self, text: Option<&str>) -> Result<()> {
         let value = text.ok_or_else(|| {
@@ -173,18 +182,39 @@ impl<W: Write> SAMTextOutput<W> {
         })?;
         Ok(self.writeString(value)?)
     }
-    fn writeAlignmentNoNewline(&mut self, r: &SAMRecord) -> Result<()> {
-        self.required(r.tryGetReadName()?)?;
+    fn writeAlignmentNoNewline(&mut self, r: &SAMRecord, consumed: bool) -> Result<()> {
+        if let (true, Writer::Ascii(writer)) = (consumed, &mut self.writer) {
+            if let Some(name) = r.pending_ascii_name() {
+                writer.write_field::<0>(name)?;
+            } else {
+                self.required(r.tryGetReadName()?)?;
+            }
+        } else {
+            self.required(r.tryGetReadName()?)?;
+        }
         self.tab()?;
-        self.writeString(&self.flags.format(r.getFlags())?)?;
+        if self.flags == SamFlagField::DECIMAL {
+            self.decimal(r.getFlags())?;
+        } else {
+            self.writeString(&self.flags.format(r.getFlags())?)?;
+        }
         self.tab()?;
         self.writeString(r.getReferenceName())?;
         self.tab()?;
-        self.writeString(&r.getAlignmentStart().to_string())?;
+        self.decimal(r.getAlignmentStart())?;
         self.tab()?;
-        self.writeString(&r.getMappingQuality().to_string())?;
+        self.decimal(r.getMappingQuality())?;
         self.tab()?;
-        self.required(r.tryGetCigarString()?)?;
+        if let (true, Writer::Ascii(writer)) = (consumed, &mut self.writer) {
+            if let Some(len) = r.match_length_for_text()? {
+                writer.write_decimal(i64::from(len))?;
+                writer.writeChar(b'M' as i32)?;
+            } else {
+                self.required(r.tryGetCigarString()?)?;
+            }
+        } else {
+            self.required(r.tryGetCigarString()?)?;
+        }
         self.tab()?;
         let mate = if r.getReferenceName() == r.getMateReferenceName()
             && r.getReferenceName() != SAMRecord::NO_ALIGNMENT_REFERENCE_NAME
@@ -195,30 +225,69 @@ impl<W: Write> SAMTextOutput<W> {
         };
         self.writeString(mate)?;
         self.tab()?;
-        self.writeString(&r.getMateAlignmentStart().to_string())?;
+        self.decimal(r.getMateAlignmentStart())?;
         self.tab()?;
-        self.writeString(&r.getInferredInsertSize().to_string())?;
+        self.decimal(r.getInferredInsertSize())?;
         self.tab()?;
         if let Writer::Ascii(writer) = &mut self.writer {
-            // bytesToString maps each byte to the same UTF-16 value. The
-            // ASCII writer would immediately take the low byte again.
-            match r.getReadBases() {
-                Some([]) => writer.writeString(SAMRecord::NULL_SEQUENCE_STRING)?,
-                Some(bases) => writer.write_field::<0>(bases)?,
-                None => writer.writeString(&r.getReadString()?)?,
+            // No getter has exposed either array, so there cannot be a
+            // mutation through an alias. Leave nulls, missing qualities,
+            // unusual padding or invalid Phred scores on the checked path.
+            let pending = consumed
+                .then(|| r.pending_sequence_bytes())
+                .flatten()
+                .filter(|(packed, q)| {
+                    !q.is_empty() && packed.len() <= 128 && q.iter().all(|&x| x <= 93)
+                });
+            if let Some((packed, q)) = pending {
+                let mut pairs = [[0; 2]; 128];
+                let output = &mut pairs[..packed.len()];
+                super::SAMUtils::unpack_into_pairs(packed, output);
+                writer.write_field::<0>(&output.as_flattened()[..q.len()])?;
+                writer.writeChar(9)?;
+                writer.write_field::<33>(q)?;
+            } else {
+                Self::write_sequence(writer, r)?;
             }
-            writer.writeChar(9)?;
-            // Validate the entire field before writing any part of it.
-            match r.getBaseQualities() {
-                Some([]) => writer.writeString(SAMRecord::NULL_QUALS_STRING)?,
-                Some(q) if q.iter().all(|&b| b <= 93) => writer.write_field::<33>(q)?,
-                _ => self.required(r.getBaseQualityString()?.as_deref())?,
+            if consumed {
+                if let Some(tags) = r.pending_text_tags() {
+                    if BinaryTagCodec::write_text_scalars(tags, writer)? {
+                        return Ok(());
+                    }
+                }
             }
         } else {
             self.writeString(&r.getReadString()?)?;
             self.tab()?;
             self.required(r.getBaseQualityString()?.as_deref())?;
         }
+        self.write_tags(r)
+    }
+    fn write_sequence(writer: &mut AsciiWriter<W>, r: &SAMRecord) -> Result<()> {
+        // bytesToString maps each byte to the same UTF-16 value. The
+        // ASCII writer would immediately take the low byte again.
+        match r.getReadBases() {
+            Some([]) => writer.writeString(SAMRecord::NULL_SEQUENCE_STRING)?,
+            Some(bases) => writer.write_field::<0>(bases)?,
+            None => writer.writeString(&r.getReadString()?)?,
+        }
+        writer.writeChar(9)?;
+        // Validate the entire field before writing any part of it.
+        match r.getBaseQualities() {
+            Some([]) => writer.writeString(SAMRecord::NULL_QUALS_STRING)?,
+            Some(q) if q.iter().all(|&b| b <= 93) => writer.write_field::<33>(q)?,
+            _ => {
+                let text = r.getBaseQualityString()?.ok_or_else(|| {
+                    SAMRecordError::NullPointer(
+                        "Cannot invoke \"String.length()\" because \"str\" is null".into(),
+                    )
+                })?;
+                writer.writeString(&text)?;
+            }
+        }
+        Ok(())
+    }
+    fn write_tags(&mut self, r: &SAMRecord) -> Result<()> {
         let codec = TextTagCodec::new();
         if let Some(head) = r.tryGetBinaryAttributes().map_err(SAMRecordError::from)? {
             for tag in head.iter() {
@@ -232,6 +301,26 @@ impl<W: Write> SAMTextOutput<W> {
                     writer.writeChar(i32::from(*c))?;
                     continue;
                 }
+                if let Writer::Ascii(writer) = &mut self.writer {
+                    if !tag.isUnsignedArray() {
+                        // Mirror TextTagCodec.encode, including checking the
+                        // BAM range before emitting any bytes of a value.
+                        if let Some(n) = tag.value().asInteger() {
+                            BinaryTagCodec::getTagValueType(tag.value())
+                                .map_err(|e| SAMRecordError::IllegalArgument(e.to_string()))?;
+                            writer.writeString(name)?;
+                            writer.write_field::<0>(b":i:")?;
+                            writer.write_decimal(n)?;
+                            continue;
+                        }
+                        if let SAMTagValue::String(s) = tag.value() {
+                            writer.writeString(name)?;
+                            writer.write_field::<0>(b":Z:")?;
+                            writer.writeString(s)?;
+                            continue;
+                        }
+                    }
+                }
                 let text = if tag.isUnsignedArray() {
                     codec.encodeUnsignedArray(name, tag.value())
                 } else {
@@ -244,11 +333,15 @@ impl<W: Write> SAMTextOutput<W> {
         Ok(())
     }
     fn line(&mut self, r: &SAMRecord) -> Result<()> {
-        self.writeAlignmentNoNewline(r)?;
+        self.writeAlignmentNoNewline(r, false)?;
         Ok(self.writeString("\n")?)
     }
 }
 impl<W: Write> SAMWriterSink for SAMTextOutput<W> {
+    fn write_consumed(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+        self.writeAlignmentNoNewline(alignment, true)?;
+        Ok(self.writeString("\n")?)
+    }
     fn writeAlignment(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         self.line(alignment)
     }

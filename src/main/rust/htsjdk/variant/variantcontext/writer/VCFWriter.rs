@@ -34,7 +34,7 @@ use super::{
 use crate::htsjdk::{
     samtools::{util::RuntimeIOException, SAMSequenceDictionary},
     tribble::index::{DynamicIndexCreator, IndexCreator},
-    variant::vcf::{VCFEncoder, VCFHeader, VCFHeaderVersion},
+    variant::vcf::{VCFEncoder, VCFHeader, VCFHeaderLineType, VCFHeaderVersion, VCFStreamRecord},
 };
 use std::{
     fmt,
@@ -135,6 +135,18 @@ impl<W: Write, I: IndexCreator> VCFWriter<W, I> {
     }
     pub fn getHeader(&self) -> Option<&VCFHeader> {
         self.encoder.as_ref().and_then(VCFEncoder::getVCFHeader)
+    }
+    fn finish_variant(&mut self) -> io::Result<()> {
+        self.pending.push('\n');
+        self.flush_line().map_err(|e| {
+            io::Error::other(RuntimeIOException::withMessageAndCause(
+                format!(
+                    "Unable to write the VCF object to {}",
+                    self.base.getStreamName()
+                ),
+                e,
+            ))
+        })
     }
     fn flush_line(&mut self) -> io::Result<()> {
         if self.closed {
@@ -273,16 +285,77 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         encoder
             .write(&mut self.pending, context)
             .map_err(io::Error::other)?;
-        self.pending.push('\n');
-        self.flush_line().map_err(|e| {
-            io::Error::other(RuntimeIOException::withMessageAndCause(
-                format!(
-                    "Unable to write the VCF object to {}",
-                    self.base.getStreamName()
-                ),
-                e,
-            ))
-        })
+        self.finish_variant()
+    }
+    fn tryWriteReferenceBlock(
+        &mut self,
+        block: &VCFStreamRecord,
+        source: &VCFHeader,
+    ) -> io::Result<bool> {
+        let VCFStreamRecord::ReferenceBlock { line, .. } = block else {
+            return Ok(false);
+        };
+        let Some(header) = self.getHeader() else {
+            return Ok(false);
+        };
+        if self.no_genotypes
+            || self.full_format
+            || !line.matches_header(header)
+            || header.getGenotypeSamples() != source.getGenotypeSamples()
+        {
+            return Ok(false);
+        }
+        // VCFStreamCodec already checked the position, END, site columns
+        // and the exact number of trailing fields. Keep the regular indexer.
+        self.base.addFeature(block)?;
+        self.pending.push_str(line);
+        self.finish_variant()?;
+        Ok(true)
+    }
+    fn tryWriteReferenceBlockWithInfo(
+        &mut self,
+        block: &VCFStreamRecord,
+        key: &str,
+        value: &str,
+    ) -> io::Result<bool> {
+        let VCFStreamRecord::ReferenceBlock { line, .. } = block else {
+            return Ok(false);
+        };
+        let Some(header) = self.getHeader() else {
+            return Ok(false);
+        };
+        if self.no_genotypes
+            || self.full_format
+            || !line.matches_header(header)
+            || key <= "END"
+            || !key.bytes().all(|c| c.is_ascii_uppercase())
+            || value.is_empty()
+            || !value.bytes().all(|c| c.is_ascii_alphanumeric())
+            || !header.getInfoHeaderLine(key).is_some_and(|field| {
+                field.getType() == VCFHeaderLineType::String
+                    && field.isFixedCount()
+                    && field.getCount().ok() == Some(1)
+            })
+        {
+            return Ok(false);
+        }
+        // The stream codec already certified a single END and exactly two
+        // trailing columns. A later-sorting scalar string changes only INFO.
+        let Some((prefix, _)) = line
+            .rsplit_once('\t')
+            .and_then(|(before_sample, _)| before_sample.rsplit_once('\t'))
+        else {
+            return Ok(false);
+        };
+        self.base.addFeature(block)?;
+        self.pending.push_str(prefix);
+        self.pending.push(';');
+        self.pending.push_str(key);
+        self.pending.push('=');
+        self.pending.push_str(value);
+        self.pending.push_str(&line[prefix.len()..]);
+        self.finish_variant()?;
+        Ok(true)
     }
     fn checkError(&self) -> bool {
         self.base.checkError()

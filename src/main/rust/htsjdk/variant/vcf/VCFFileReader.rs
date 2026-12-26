@@ -25,7 +25,10 @@
 //! VCF and BCF file access over Tribble's sequential and indexed readers.
 //! Unlike VCFIteratorBuilder, the file reader chooses its codec by suffix.
 #![allow(non_snake_case)]
-use super::{VCFCodec, VCFCodecError, VCFConstants, VCFHeader, VCFReader};
+use super::{
+    vcf_codec::VCFStreamCodec, VCFCodec, VCFCodecError, VCFConstants, VCFHeader, VCFReader,
+    VCFStreamRecord,
+};
 use crate::htsjdk::{
     samtools::{
         util::{file_uri, FileExtensions, Interval, IntervalList, RuntimeIOException},
@@ -43,6 +46,108 @@ type Cursor<'a> = Box<dyn CloseableTribbleIterator<VariantContext> + 'a>;
 
 pub struct VCFFileReader {
     reader: Box<dyn FeatureReader<Record = VariantContext, Header = Arc<VCFHeader>>>,
+}
+
+/// Sequential or indexed read of records whose original encoded blocks
+/// are sufficient for the consumer, e.g. for location-only traversal.
+/// The ordinary VCFReader API always returns complete variant contexts.
+pub struct VCFStreamReader(StreamSource);
+enum StreamSource {
+    Text(Box<dyn FeatureReader<Record = VCFStreamRecord, Header = Arc<VCFHeader>>>),
+    Binary(VCFFileReader),
+}
+
+pub enum VCFStreamCursor<'a> {
+    Text(Box<dyn CloseableTribbleIterator<VCFStreamRecord> + 'a>),
+    Binary(Cursor<'a>),
+}
+impl Iterator for VCFStreamCursor<'_> {
+    type Item = io::Result<VCFStreamRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Text(cursor) => cursor.next(),
+            Self::Binary(cursor) => cursor
+                .next()
+                .map(|v| v.map(|vc| VCFStreamRecord::Parsed(Box::new(vc)))),
+        }
+    }
+}
+impl VCFStreamCursor<'_> {
+    pub fn close(&mut self) {
+        match self {
+            Self::Text(cursor) => cursor.close(),
+            Self::Binary(cursor) => cursor.close(),
+        }
+    }
+}
+impl VCFStreamReader {
+    pub fn open(path: &Path, index: Option<&Path>) -> io::Result<Self> {
+        Self::openWithRequirement(path, index, true)
+    }
+    pub fn openWithRequirement(
+        path: &Path,
+        index: Option<&Path>,
+        required: bool,
+    ) -> io::Result<Self> {
+        if VCFFileReader::isBCF(path) {
+            return VCFFileReader::open(path, index, required)
+                .map(|reader| Self(StreamSource::Binary(reader)));
+        }
+        Self::openText(path, index, required)
+    }
+    /// Request the text codec explicitly, without inferring BCF from the suffix.
+    pub fn openText(path: &Path, index: Option<&Path>, required: bool) -> io::Result<Self> {
+        let uri = file_uri(path)?;
+        let index_uri = index.map(file_uri).transpose()?;
+        let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
+            &uri,
+            index_uri.as_deref(),
+            VCFStreamCodec::default(),
+            required,
+        )?;
+        if reader.getHeader().is_none() {
+            return Err(io::Error::other(TribbleException::invalidHeader(
+                "No VCF header found",
+            )));
+        }
+        Ok(Self(StreamSource::Text(reader)))
+    }
+    pub fn getHeader(&self) -> &Arc<VCFHeader> {
+        match &self.0 {
+            StreamSource::Text(reader) => reader.getHeader().expect("header checked on open"),
+            StreamSource::Binary(reader) => {
+                reader.reader.getHeader().expect("header checked on open")
+            }
+        }
+    }
+    pub fn iterator(&mut self) -> io::Result<VCFStreamCursor<'_>> {
+        match &mut self.0 {
+            StreamSource::Text(reader) => reader
+                .iterator()
+                .map(VCFStreamCursor::Text)
+                .map_err(iterator_failure),
+            StreamSource::Binary(reader) => reader.iterator().map(VCFStreamCursor::Binary),
+        }
+    }
+    pub fn query(&mut self, chrom: &str, start: i32, end: i32) -> io::Result<VCFStreamCursor<'_>> {
+        match &mut self.0 {
+            StreamSource::Text(reader) => reader
+                .query(chrom, start, end)
+                .map(VCFStreamCursor::Text)
+                .map_err(iterator_failure),
+            StreamSource::Binary(reader) => {
+                reader.query(chrom, start, end).map(VCFStreamCursor::Binary)
+            }
+        }
+    }
+    pub fn close(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            StreamSource::Text(reader) => reader.close().map_err(|error| {
+                translate(error, "Could not close a variant context feature reader.")
+            }),
+            StreamSource::Binary(reader) => reader.close(),
+        }
+    }
 }
 
 fn translate(error: io::Error, context: &str) -> io::Error {

@@ -316,31 +316,63 @@ impl VariantContext {
             )));
         }
         if b.checks[Check::GENOTYPES as usize] {
-            for g in vc.getGenotypes().iterator()? {
-                if g.isAvailable() {
-                    for a in g.getAlleles() {
-                        if !vc.hasAllele(a) && a.isCalled() {
-                            return Err(Error::state(format!(
-                                "Allele in genotype {a} not in the variant context {}",
-                                list(&vc.alleles)
-                            )));
-                        }
-                    }
-                }
-            }
+            vc.validate_genotypes()?;
         }
         if b.checks[Check::FILTERS as usize] {
             for filter in b.filters.iter().flatten() {
                 let s = filter
                     .as_ref()
                     .ok_or_else(|| Error::state("'null' is not a valid filter string."))?;
-                if s.is_empty() || !s.bytes().all(|b| matches!(b,b'!'..=b':'|b'<'..=b'~')) {
-                    return Err(Error::state(format!(
-                        "Filter '{s}' contains an illegal character. It must conform to the regex ;'{}",Self::VALID_FILTER)));
-                }
+                Self::validate_filter(s)?;
             }
         }
         Ok(vc)
+    }
+    fn validate_genotypes(&self) -> Result<(), Error> {
+        for g in self.getGenotypes().iterator()? {
+            // UNAVAILABLE means zero alleles. Its loop is already empty,
+            // so there is no need to compute and cache a genotype type.
+            for a in g.getAlleles() {
+                if a.isCalled() && !self.hasAllele(a) {
+                    return Err(Error::state(format!(
+                        "Allele in genotype {a} not in the variant context {}",
+                        list(&self.alleles)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn validate_filter(s: &str) -> Result<(), Error> {
+        if s.is_empty() || !s.bytes().all(|b| matches!(b,b'!'..=b':'|b'<'..=b'~')) {
+            return Err(Error::state(format!(
+                "Filter '{s}' contains an illegal character. It must conform to the regex ;'{}",
+                Self::VALID_FILTER
+            )));
+        }
+        Ok(())
+    }
+
+    /// Consuming equivalent of fromVariant(...).genotypes(...).makeOwned().
+    /// The original constructor already checked and ordered these same
+    /// immutable alleles. No sample-dependent cache survives the replacement.
+    pub fn withGenotypesOwned(mut self, genotypes: GenotypesContext) -> Result<Self, Error> {
+        self.start = i64::from(self.getStart());
+        self.stop = i64::from(self.getEnd());
+        self.common = self.common.into_new_record()?;
+        Builder::order_copied_keys(&mut self.info_order);
+        genotypes.freeze();
+        self.genotypes = Some(Arc::new(genotypes));
+        self.genotype_counts = OnceLock::new();
+        self.monomorphic = OnceLock::new();
+        self.validateStop()?;
+        self.validate_genotypes()?;
+        if self.filtersWereApplied() {
+            for filter in &self.filter_order {
+                Self::validate_filter(filter)?;
+            }
+        }
+        Ok(self)
     }
     fn validateStop(&self) -> Result<(), Error> {
         if self.hasAttribute(C::END_KEY) {
@@ -362,6 +394,14 @@ impl VariantContext {
     }
     pub fn getCommonInfo(&self) -> &CommonInfo {
         &self.common
+    }
+    /// The order seen by HTSJDK callers iterating getAttributes().entrySet().
+    pub fn attributeKeysInIterationOrder(&self) -> &[String] {
+        &self.info_order
+    }
+    /// Applied filters in the reader's order, before VCFEncoder sorting.
+    pub fn filtersInIterationOrder(&self) -> &[String] {
+        &self.filter_order
     }
     // Only the shared builder adapter mutates a private snapshot.
     pub(super) fn mutable_common_info(&mut self) -> &mut CommonInfo {
@@ -584,6 +624,13 @@ impl VariantContext {
     }
     pub fn getGenotypes(&self) -> &GenotypesContext {
         self.genotypes.as_deref().unwrap_or(Self::NO_GENOTYPES)
+    }
+    /// Inspect the lazy payload only when no other record can observe
+    /// whether this genotype collection is decoded. Leave the parser and
+    /// its caches untouched, including when the caller declines the input.
+    #[doc(hidden)]
+    pub fn getUnsharedUnparsedGenotypeData<D: Send + Sync + 'static>(&mut self) -> Option<Arc<D>> {
+        Arc::get_mut(self.genotypes.as_mut()?)?.getUnparsedGenotypeData::<D>()
     }
     pub fn getGenotypesOrderedByName(
         &self,

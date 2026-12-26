@@ -390,6 +390,22 @@ impl CRAMRecordReadFeatures {
             if !unknown {
                 let r = reference.ok_or(NULL_REFERENCE)?;
                 let n = length.min((r.len() as i32).wrapping_sub(rp).max(0));
+                // A full reference run with no features can be copied as-is
+                // only if BAM conversion leaves every byte unchanged. In
+                // that case both symbols passed to MdState.compare are the
+                // same valid table index. Keep the checked path for short
+                // references, invalid offsets and all noncanonical bytes.
+                if n == length && rp >= 0 {
+                    if let Some(run) = r.get(rp as usize..).and_then(|s| s.get(..length as usize)) {
+                        if run.iter().all(|&b| BAM_TABLE.get(b as usize) == Some(&b)) {
+                            bases.copy_from_slice(run);
+                            if md.active {
+                                md.run = length;
+                            }
+                            return Ok(md.finish(bases, match_cigar(length)?));
+                        }
+                    }
+                }
                 if n < length {
                     bases.fill(b'N');
                 }
@@ -783,5 +799,5 @@ pub(super) fn bases_equal(a: u8, b: u8) -> bool {
             _ => 0,
         }
     }
-    a < 127 && b < 127 && symbol(a) == symbol(b)
+    a < 127 && b < 127 && (a == b || symbol(a) == symbol(b))
 }

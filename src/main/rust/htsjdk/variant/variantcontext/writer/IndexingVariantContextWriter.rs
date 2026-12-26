@@ -142,9 +142,15 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
         }
     }
     pub fn add(&mut self, vc: &VariantContext) -> io::Result<()> {
+        self.addFeature(vc)
+    }
+    pub(super) fn addFeature(
+        &mut self,
+        feature: &dyn crate::htsjdk::tribble::Feature,
+    ) -> io::Result<()> {
         let position = self.getPosition();
         if let Some(index) = &mut self.index {
-            index.addFeature(vc, position)?;
+            index.addFeature(feature, position)?;
         }
         Ok(())
     }

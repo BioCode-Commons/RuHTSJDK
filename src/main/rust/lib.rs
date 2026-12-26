@@ -911,8 +911,8 @@ pub mod htsjdk {
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
         pub use sam_reader::{
             CompactReadEnd, PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReadEndInput,
-            ReadEndIterator, ReaderImplementation, SamReadIterator, SamReader, SamReaderError,
-            SamReaderIndexing, SamReaderType,
+            ReadEndIterator, ReadQualityInput, ReadQualityIterator, ReaderImplementation,
+            SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
         };
         pub use sam_reader_factory::{
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
@@ -2869,13 +2869,14 @@ pub mod htsjdk {
             pub use vcf3_codec::VCF3Codec;
             pub use vcf_alt_header_line::VCFAltHeaderLine;
             pub use vcf_codec::VCFCodec;
+            pub use vcf_codec::{VCFReferenceBlock, VCFStreamRecord};
             pub use vcf_compound_header_line::{
                 SupportedHeaderLineType, VCFCompoundHeaderLine, VCFFieldCount,
             };
             pub use vcf_constants::VCFConstants;
             pub use vcf_contig_header_line::VCFContigHeaderLine;
             pub use vcf_encoder::{VCFEncoder, VCFEncoderError};
-            pub use vcf_file_reader::VCFFileReader;
+            pub use vcf_file_reader::{VCFFileReader, VCFStreamCursor, VCFStreamReader};
             pub use vcf_filter_header_line::VCFFilterHeaderLine;
             pub use vcf_format_header_line::VCFFormatHeaderLine;
             pub use vcf_header::{VCFHeader, VCFMetadataLine, HEADER_FIELDS};

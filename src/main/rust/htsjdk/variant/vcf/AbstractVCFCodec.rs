@@ -45,8 +45,8 @@ use crate::htsjdk::{
     variant::variantcontext::{
         Allele, AlleleError, Genotype, GenotypeBuilder, GenotypeError, GenotypeLikelihoods,
         GenotypeLikelihoodsError, GenotypesContext, GenotypesContextError, LazyData,
-        LazyGenotypesContext, VariantAttribute as Value, VariantAttributes, VariantContext,
-        VariantContextBuilder, VariantContextError,
+        VariantAttribute as Value, VariantAttributes, VariantContext, VariantContextBuilder,
+        VariantContextError,
     },
 };
 use std::{
@@ -491,6 +491,38 @@ impl AbstractVCFCodec {
     pub fn decodeLoc(&mut self, line: &str) -> Result<Option<VariantContext>, Error> {
         self.decode_line(line, false)
     }
+    pub(super) fn advanceValidatedReference(&self) {
+        let mut state = self.position();
+        state.line = state.line.wrapping_add(1);
+    }
+    // A text block used directly by an encoder still advances this parser.
+    // Deferred genotype diagnostics refer to the most recent split fields.
+    pub(super) fn observeEncodedBlock(&mut self, line: &str) -> bool {
+        // VCFStreamCodec has a fixed, sorted single-sample header. Only
+        // already-deferred genotypes can observe these fields. The next
+        // parsed record replaces all nine before creating a new lazy parser.
+        if let Some(lock) = Arc::get_mut(&mut self.state) {
+            let state = lock.get_mut().unwrap_or_else(|e| e.into_inner());
+            if !state.fields.is_empty() && state.fields.len() != 9 {
+                return false;
+            }
+            state.line = state.line.wrapping_add(1);
+            return true;
+        }
+        let mut state = self.position();
+        if state.fields.is_empty() {
+            state.fields.resize_with(9, String::new);
+        }
+        if state.fields.len() != 9 {
+            return false;
+        }
+        for (field, text) in state.fields.iter_mut().zip(line.splitn(9, '\t')) {
+            field.clear();
+            field.push_str(text);
+        }
+        state.line = state.line.wrapping_add(1);
+        true
+    }
     fn decode_line(
         &self,
         line: &str,
@@ -546,7 +578,14 @@ impl AbstractVCFCodec {
             C::EMPTY_ID_FIELD => builder.noID(),
             id => builder.id(id),
         };
-        let reference = parts[3].to_uppercase();
+        let uppercase;
+        let reference = match parts[3] {
+            "A" | "C" | "G" | "T" | "N" => parts[3],
+            other => {
+                uppercase = other.to_uppercase();
+                &uppercase
+            }
+        };
         builder.log10PError(Self::parseQual(parts[5])?);
         if let Some(mut filters) = parse_filters(parts[6], self.legacy, line_no)? {
             // new HashSet<>(filters) exposes the order of its hash buckets.
@@ -561,7 +600,11 @@ impl AbstractVCFCodec {
         }
         let (attributes, info_keys) = self.parse_info(parts[7], line_no, header)?;
         let stop = if let Some(value) = attributes.get(C::END_KEY) {
-            value.to_string().parse::<i32>().map_err(|_| {
+            let parsed = match value {
+                Value::String(text) => text.parse::<i32>(),
+                other => other.to_string().parse::<i32>(),
+            };
+            parsed.map_err(|_| {
                 Error::malformed(line_no, "the END value in the INFO field is not valid")
             })?
         } else {
@@ -571,24 +614,31 @@ impl AbstractVCFCodec {
         builder
             .stop(i64::from(stop))
             .decoded_attributes(attributes, info_keys, 16);
-        let alleles = Self::parseAlleles(&reference, parts[4], line_no)?;
+        let alleles = Self::parseAlleles(reference, parts[4], line_no)?;
         if n > Self::NUM_STANDARD_FIELDS && include_genotypes {
             if header.samplesWereAlreadySorted() {
                 let legacy = self.legacy;
                 let state = self.state.clone();
                 let contig = parts[0].to_owned();
                 let calls = alleles.clone();
-                let lazy = LazyGenotypesContext::new(
-                    move |raw: &String| {
-                        let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
-                        current
-                            .genotypes(legacy, raw, &calls, &contig, pos)
-                            .map_err(Into::into)
-                    },
+                let lazy = GenotypesContext::deferred_with_current_lookup(
                     parts[8].to_owned(),
                     header.getNGenotypeSamples(),
+                    move |raw: &String| {
+                        let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
+                        // setVCFHeader may have replaced the header since the
+                        // record was read. Resolve both tables under this lock.
+                        let (_, items) =
+                            current.genotype_calls(legacy, raw, &calls, &contig, pos)?;
+                        let lookup = current.sample_lookup();
+                        Ok((
+                            items,
+                            Arc::clone(&lookup.offsets),
+                            Arc::clone(&lookup.ordered),
+                        ))
+                    },
                 );
-                builder.genotypesNoValidation(lazy.intoContext());
+                builder.genotypesNoValidation(lazy);
             } else {
                 // Decode immediately for unsorted headers, including failures.
                 // The lookup belongs to the header, even when replacing a header
@@ -596,18 +646,7 @@ impl AbstractVCFCodec {
                 let mut state = self.position();
                 let (_, calls) =
                     state.genotype_calls(self.legacy, parts[8], &alleles, parts[0], pos)?;
-                let lookup = state.lookup.get_or_insert_with(|| SampleLookup {
-                    offsets: Arc::new(header.getSampleNameToOffset().cloned().unwrap_or_default()),
-                    ordered: Arc::new(
-                        header
-                            .getSampleNamesInOrder()
-                            .unwrap_or_default()
-                            .iter()
-                            .cloned()
-                            .map(Some)
-                            .collect(),
-                    ),
-                });
+                let lookup = state.sample_lookup();
                 let context = GenotypesContext::with_shared_lookup(
                     calls,
                     Arc::clone(&lookup.offsets),
@@ -741,7 +780,8 @@ impl AbstractVCFCodec {
     }
     pub fn parseAlleles(reference: &str, alts: &str, lineNo: i32) -> Result<Vec<Allele>, Error> {
         Self::check_allele(reference, true, lineNo)?;
-        let mut alleles = vec![Allele::create(reference, true)?];
+        let mut alleles = Vec::with_capacity(2);
+        alleles.push(Allele::create(reference, true)?);
         // String.split(",") discards trailing empty alternatives while the
         // no-comma fast path rejects a completely empty ALT.
         let text = alts.trim_end_matches(',');
@@ -750,7 +790,11 @@ impl AbstractVCFCodec {
         }
         for alt in text.split(',') {
             Self::check_allele(alt, false, lineNo)?;
-            let allele = Allele::create(alt, false)?;
+            let allele = if alt == Allele::NON_REF_STRING {
+                Allele::NON_REF_ALLELE
+            } else {
+                Allele::create(alt, false)?
+            };
             if !allele.isNoCall() {
                 alleles.push(allele);
             }
@@ -857,6 +901,29 @@ fn parse_filters(field: &str, legacy: bool, line: i32) -> Result<Option<Vec<Stri
 }
 
 impl ParserState {
+    // Called only after genotype_calls has validated this same header.
+    // setVCFHeader resets the cache without changing older decoded records.
+    fn sample_lookup(&mut self) -> &SampleLookup {
+        self.lookup.get_or_insert_with(|| {
+            let header = self
+                .header
+                .as_deref()
+                .expect("header checked by genotype_calls");
+            SampleLookup {
+                offsets: Arc::new(header.getSampleNameToOffset().cloned().unwrap_or_default()),
+                ordered: Arc::new(
+                    header
+                        .getSampleNamesInOrder()
+                        .unwrap_or_default()
+                        .iter()
+                        .cloned()
+                        .map(Some)
+                        .collect(),
+                ),
+            }
+        })
+    }
+
     fn genotypes(
         &mut self,
         legacy: bool,

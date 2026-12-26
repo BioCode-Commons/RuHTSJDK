@@ -371,7 +371,8 @@ impl Slice {
         if self.records < 0 {
             return Err(argument(format!("Illegal Capacity: {}", self.records)));
         }
-        let mut records = Vec::with_capacity(self.records.min(8192) as usize);
+        // Reserve a complete default slice, never an unbounded file count.
+        let mut records = Vec::with_capacity(self.records.min(10_000) as usize);
         let mut start = self.alignment.getAlignmentStart();
         for i in 0..self.records {
             let record = reader.readCRAMRecord(self.counter.wrapping_add(i64::from(i)), start)?;

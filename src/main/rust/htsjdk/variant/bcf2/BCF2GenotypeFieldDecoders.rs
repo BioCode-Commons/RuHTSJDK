@@ -31,6 +31,7 @@ use crate::htsjdk::variant::{
     variantcontext::{Allele, GenotypeBuilder, VariantAttribute as Value},
     vcf::{VCFConstants as C, VCFHeader},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BCF2GenotypeFieldDecoders;
@@ -174,7 +175,7 @@ impl BCF2FieldDecoder {
         if alleles.len() == 2 && ploidy == 2 {
             // Fast path uses the second allele's phase bit even when the
             // second slot represents padding for a haploid sample.
-            let mut cache: [Option<Vec<Allele>>; 9] = Default::default();
+            let mut cache: [Option<Arc<[Allele]>>; 9] = Default::default();
             for gb in builders {
                 let a1 = decoder.decodeInt(ty)?;
                 let a2 = decoder.decodeInt(ty)?;
@@ -191,9 +192,12 @@ impl BCF2FieldDecoder {
                         )
                     })?;
                     if entry.is_none() {
-                        *entry = Some(vec![Self::allele(alleles, a1)?, Self::allele(alleles, a2)?]);
+                        *entry = Some(Arc::from([
+                            Self::allele(alleles, a1)?,
+                            Self::allele(alleles, a2)?,
+                        ]));
                     }
-                    gb.alleles(entry.as_ref().expect("cached allele pair").clone());
+                    gb.shared_alleles(entry.as_ref().expect("cached allele pair").clone());
                 }
                 gb.phased(a2 & 1 != 0);
             }

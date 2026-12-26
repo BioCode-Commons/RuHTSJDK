@@ -122,6 +122,8 @@ Use the documented checked methods when matching Java exceptions. Rust iterators
 
 ## BGZF and large files
 
+The optional `scoped-bgzf` feature exposes `BlockCompressedOutputStream::withScopedBgzfEncoder`. Streams created on the calling thread inside the closure capture the supplied encoder. Returning zero requests a stored block. The previous setting is restored when the closure exits. Existing streams and the default build keep their original encoders.
+
 The default build uses the [libdeflater](https://docs.rs/libdeflater/1.27.1/libdeflater/) bindings to call the C [libdeflate](https://github.com/ebiggers/libdeflate) library directly. This is the default for raw DEFLATE and zlib members created through the codec factories, BGZF reading and writing, and single-member GZIP operations including CRAM GZIP blocks. A Java runtime and JNI are never required. Incremental streams retain their flate2 interface and use zlib-rs. The original `bgzf-libdeflate` feature name remains available as an alias for `libdeflate`.
 
 To disable default features, use `cargo build --release --locked --no-default-features`. Compressor selection can depend on encoded size. Different builds may choose different CRAM compression methods for the same input.

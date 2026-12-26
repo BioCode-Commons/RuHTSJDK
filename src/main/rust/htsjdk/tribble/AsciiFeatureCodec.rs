@@ -33,6 +33,14 @@ use std::io::{self, Read};
 pub trait AsciiFeatureCodec: FeatureCodec {
     /// The String overload of decode.
     fn decodeLine(&mut self, line: &str) -> io::Result<Option<Self::Record>>;
+
+    /// A Tabix reader may transfer its buffer to a successfully decoded
+    /// feature. Leave the original line intact on failure for diagnostics.
+    #[doc(hidden)]
+    fn decodeLineBuffer(&mut self, line: &mut String) -> io::Result<Option<Self::Record>> {
+        self.decodeLine(line)
+    }
+
     fn readActualHeader(
         &mut self,
         source: &mut dyn LineIterator,

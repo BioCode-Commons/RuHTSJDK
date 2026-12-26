@@ -27,7 +27,7 @@
 //! installed without writing it. Call close to observe pending write errors.
 #![allow(non_snake_case)]
 use super::super::VariantContext;
-use crate::htsjdk::variant::vcf::VCFHeader;
+use crate::htsjdk::variant::vcf::{VCFHeader, VCFStreamRecord};
 use std::io;
 
 pub trait VariantContextWriter {
@@ -35,6 +35,25 @@ pub trait VariantContextWriter {
     fn close(&mut self) -> io::Result<()>;
     fn checkError(&self) -> bool;
     fn add(&mut self, vc: VariantContext) -> io::Result<()>;
+    /// Accept an unchanged codec-validated reference block if the original
+    /// sample column is still valid. Otherwise the caller must decode it.
+    fn tryWriteReferenceBlock(
+        &mut self,
+        _block: &VCFStreamRecord,
+        _source: &VCFHeader,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+    /// Accept only a codec-validated reference block and one new INFO value
+    /// under the original sample header. False means emit the parsed variant.
+    fn tryWriteReferenceBlockWithInfo(
+        &mut self,
+        _block: &VCFStreamRecord,
+        _key: &str,
+        _value: &str,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
     fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()>;
 }
 
@@ -52,6 +71,21 @@ macro_rules! forward_writer {
             }
             fn add(&mut self, vc: VariantContext) -> io::Result<()> {
                 (**self).add(vc)
+            }
+            fn tryWriteReferenceBlock(
+                &mut self,
+                block: &VCFStreamRecord,
+                source: &VCFHeader,
+            ) -> io::Result<bool> {
+                (**self).tryWriteReferenceBlock(block, source)
+            }
+            fn tryWriteReferenceBlockWithInfo(
+                &mut self,
+                block: &VCFStreamRecord,
+                key: &str,
+                value: &str,
+            ) -> io::Result<bool> {
+                (**self).tryWriteReferenceBlockWithInfo(block, key, value)
             }
             fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
                 (**self).setHeader(header)

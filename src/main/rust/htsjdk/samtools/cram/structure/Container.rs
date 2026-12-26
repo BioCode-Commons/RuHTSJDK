@@ -236,7 +236,9 @@ impl Container {
                 format!("Illegal Capacity: {count}"),
             ));
         }
-        let mut records = Vec::with_capacity(count.min(8192) as usize);
+        // A default 10,000-record slice should not have to relocate its
+        // SAM records at element 8193. Keep larger header counts bounded.
+        let mut records = Vec::with_capacity(count.min(10_000) as usize);
         for slice in &self.slices {
             let mut group = slice.deserializeCRAMRecords(cache, stringency)?;
             slice.normalizeCRAMRecords(&mut group, region)?;

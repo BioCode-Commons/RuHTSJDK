@@ -480,7 +480,17 @@ impl FastGenotype {
         self.withExtendedAttributes(|attrs| attrs.contains_key(key))
     }
     pub fn getExtendedAttribute(&self, key: &str) -> Option<VariantAttribute> {
-        self.withExtendedAttributes(|attrs| attrs.get(key).cloned())
+        self.withExtendedAttribute(key, |value| value.cloned())
+    }
+    /// Inspect a single annotation without cloning its string or array.
+    /// The callback runs under the map's read lock and must not re-enter it.
+    #[inline]
+    pub fn withExtendedAttribute<R>(
+        &self,
+        key: &str,
+        read: impl FnOnce(Option<&VariantAttribute>) -> R,
+    ) -> R {
+        self.withExtendedAttributes(|attrs| read(attrs.get(key)))
     }
     pub fn getExtendedAttributeOrDefault(
         &self,

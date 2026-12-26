@@ -201,7 +201,11 @@ impl<'a> CramRecordReader<'a> {
                 self.keys.len()
             ))
         })?;
-        let mut tags = Vec::with_capacity(keys.len());
+        // A mapped record may gain MD and NM in restoreBasesAndTags. Leave
+        // room without allocating a temporary list for tagless reads.
+        let unmapped = Record::isSegmentUnmappedFlags(bam_flags);
+        let extra = if keys.is_empty() || unmapped { 0 } else { 2 };
+        let mut tags = Vec::with_capacity(keys.len() + extra);
         for key in keys {
             let key = key.as_ref().ok_or_else(|| {
                 invalid("Cannot read field \"keyType3BytesAsInt\" because \"cached\" is null")
@@ -219,10 +223,12 @@ impl<'a> CramRecordReader<'a> {
         let mut features = Vec::new();
         let mut bases = Vec::new();
         let mut qualities = Vec::new();
-        let unmapped = Record::isSegmentUnmappedFlags(bam_flags);
         let unknown = Record::isUnknownBasesFlags(cram_flags);
         if !unmapped {
             let count = self.integer(FN_NumberOfReadFeatures)?;
+            if count > 0 {
+                features.reserve_exact(count.min(16) as usize);
+            }
             let mut pos = 0i32;
             for _ in 0..count {
                 let op = self.byte(FC_FeatureCode)?;

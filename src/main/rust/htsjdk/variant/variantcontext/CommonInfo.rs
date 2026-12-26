@@ -133,6 +133,16 @@ impl CommonInfo {
     pub fn getName(&self) -> Option<&str> {
         self.name.as_deref()
     }
+    /// Transfer immutable site metadata to the next record, retaining the
+    /// constructor's quality check and distinct diagnostic identity.
+    pub(super) fn into_new_record(self) -> Result<Self, CommonInfoError> {
+        Self::new(
+            self.name,
+            self.log10_p_error,
+            self.filters,
+            Some(self.attributes),
+        )
+    }
     pub fn setName<'a>(&mut self, name: impl Into<Option<&'a str>>) -> Result<(), CommonInfoError> {
         let name = name.into().ok_or_else(|| {
             CommonInfoError::IllegalArgument(format!("Name cannot be null {self}"))

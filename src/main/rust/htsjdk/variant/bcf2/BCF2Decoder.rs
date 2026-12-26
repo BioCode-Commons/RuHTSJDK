@@ -87,6 +87,14 @@ impl BCF2Decoder {
     pub fn getRecordBytes(&self) -> Option<&[u8]> {
         self.record.as_ref().map(|r| r.get_ref().as_slice())
     }
+    /// Transfer the completed block to the lazy genotype record. This
+    /// decoder reads a fresh block before looking at the next site.
+    pub(super) fn takeRecordBytes(&mut self) -> Vec<u8> {
+        self.record
+            .take()
+            .map(Cursor::into_inner)
+            .unwrap_or_default()
+    }
     pub fn getBlockSize(&self) -> Result<i32, Error> {
         self.getRecordBytes()
             .map(|v| v.len() as i32)

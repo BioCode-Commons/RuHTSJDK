@@ -239,6 +239,12 @@ impl SAMUtils {
         bases.truncate(length);
         bases
     }
+    pub(super) fn unpack_into_pairs(packed: &[u8], output: &mut [[u8; 2]]) {
+        debug_assert_eq!(packed.len(), output.len());
+        for (&byte, bases) in packed.iter().zip(output) {
+            *bases = PAIRS[byte as usize];
+        }
+    }
     pub fn normalizeBases(bases: &mut [u8]) {
         for b in bases {
             *b = if *b == b'.' {

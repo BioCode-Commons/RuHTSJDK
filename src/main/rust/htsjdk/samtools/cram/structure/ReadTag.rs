@@ -223,11 +223,21 @@ impl ReadTag {
         Self::derived(key.to_owned(), kind, value)
     }
     fn derived(key: String, kind: char, value: Value) -> Result<Self, Error> {
+        let code = binary_tag(&key)?;
+        let id = Self::nameType3BytesToInt(&key, kind)?;
+        let bytes = key.len() + kind.len_utf8();
+        let mut compact = String::with_capacity(bytes);
+        compact.push_str(&key);
+        compact.push(kind);
+        let mut separated = String::with_capacity(bytes + 1);
+        separated.push_str(&key);
+        separated.push(':');
+        separated.push(kind);
         Ok(Self {
-            code: binary_tag(&key)?,
-            keyType3BytesAsInt: Self::nameType3BytesToInt(&key, kind)?,
-            keyType3Bytes: format!("{key}{kind}"),
-            key_and_type: Some(format!("{key}:{kind}")),
+            code,
+            keyType3BytesAsInt: id,
+            keyType3Bytes: compact,
+            key_and_type: Some(separated),
             key,
             kind,
             value,

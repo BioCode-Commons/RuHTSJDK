@@ -206,8 +206,8 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
     }
 
     fn readNextRecord(&mut self) -> io::Result<()> {
-        while let Some(line) = self.lines.readLine()? {
-            let Some(feature) = self.codec.decodeLine(&line).map_err(|e| {
+        while let Some(mut line) = self.lines.readLine()? {
+            let Some(feature) = self.codec.decodeLineBuffer(&mut line).map_err(|e| {
                 AbstractFeatureReader::decodeError(self.path, e, || {
                     format!("Error parsing line: {line}")
                 })

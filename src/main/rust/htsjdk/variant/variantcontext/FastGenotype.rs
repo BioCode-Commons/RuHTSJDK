@@ -105,10 +105,10 @@ impl FastGenotype {
     pub fn getExtendedAttributes(&self) -> VariantAttributes {
         self.withExtendedAttributes(Clone::clone)
     }
-    pub(super) fn withExtendedAttributes<R>(
-        &self,
-        read: impl FnOnce(&VariantAttributes) -> R,
-    ) -> R {
+    /// Borrow the current map for a single read, without allocating a snapshot.
+    /// Do not re-enter the map while the callback holds the shared lock.
+    #[inline]
+    pub fn withExtendedAttributes<R>(&self, read: impl FnOnce(&VariantAttributes) -> R) -> R {
         match &self.attributes {
             Some(shared) => read(&shared.read().unwrap_or_else(|e| e.into_inner())),
             None => read(&VariantAttributes::new()),

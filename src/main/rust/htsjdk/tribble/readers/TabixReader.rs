@@ -40,6 +40,7 @@ use crate::htsjdk::{
     },
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
     fs::File,
@@ -237,6 +238,8 @@ impl<'a> TabixReader<'a> {
             input: &mut self.input,
             index: &self.index,
             target: TIntv { tid, beg, end },
+            standard_vcf: self.index.format == TabixFormat::VCF,
+            target_name: None,
             chunks,
             next_chunk: 0,
             current: 0,
@@ -339,6 +342,48 @@ impl Index {
         self.names.get(chr).copied().unwrap_or(-1)
     }
 
+    /// Standard VCF only. The single END value overrides the one-base REF
+    /// length. Parse both coordinates on every row. Any other shape or parse
+    /// failure goes through interval(), including its original diagnostics.
+    fn reference_block<'r>(
+        &'r self,
+        line: &str,
+        tid: i32,
+        target_name: &mut Option<&'r str>,
+    ) -> Option<TIntv> {
+        let rest = if let Some(name) = *target_name {
+            line.strip_prefix(name)?.strip_prefix('\t')?
+        } else {
+            let (chrom, rest) = line.split_once('\t')?;
+            let (name, &actual_tid) = self.names.get_key_value(chrom)?;
+            if actual_tid != tid {
+                return None;
+            }
+            // The index is immutable throughout the query. Keep its key,
+            // never a reference to a line in a reusable BGZF buffer.
+            *target_name = Some(name.as_str());
+            rest
+        };
+        let (pos, rest) = rest.split_once('\t')?;
+        let rest = rest.strip_prefix(".\t")?;
+        if !matches!(
+            rest.as_bytes().first(),
+            Some(b'A' | b'C' | b'G' | b'T' | b'N')
+        ) {
+            return None;
+        }
+        let rest = rest[1..].strip_prefix("\t<NON_REF>\t.\t")?;
+        let info = rest
+            .strip_prefix(".\tEND=")
+            .or_else(|| rest.strip_prefix("PASS\tEND="))?;
+        let (end, _) = info.split_once('\t')?;
+        Some(TIntv {
+            tid,
+            beg: pos.parse::<i32>().ok()?.wrapping_sub(1).max(0),
+            end: end.parse().ok()?,
+        })
+    }
+
     fn interval(&self, record: &str) -> io::Result<TIntv> {
         let mut interval = TIntv::new();
         let format = &self.format;
@@ -393,6 +438,10 @@ impl Index {
                         if let Some(value) = end {
                             let n = value.find(';').filter(|&i| i > 0).unwrap_or(value.len());
                             interval.end = number(&value[..n])?;
+                        }
+                        // FORMAT and sample columns do not enter the VCF interval.
+                        if format.sequenceColumn <= column && format.startPositionColumn <= column {
+                            break;
                         }
                     }
                     _ => {}
@@ -470,6 +519,8 @@ pub struct TabixIterator<'r, 'a> {
     input: &'r mut BlockCompressedInputStream<'a>,
     index: &'r Index,
     target: TIntv,
+    standard_vcf: bool,
+    target_name: Option<&'r str>,
     chunks: Vec<TPair64>,
     next_chunk: usize,
     current: i64,
@@ -496,21 +547,45 @@ impl TabixIterator<'_, '_> {
                 }
                 self.next_chunk += 1;
             }
-            let Some(line) = TabixReader::readLineFrom(self.input)? else {
+            // Borrow ASCII records in one BGZF block until the range check.
+            // Keep readLineFrom for split blocks, non-ASCII bytes and unterminated
+            // lines. Only LF terminates a record, and CR is part of its contents.
+            let line = if let Some((line, current)) = self.input.takeBufferedWithPointer(|bytes| {
+                let end = memchr::memchr(b'\n', bytes)?;
+                let prefix = &bytes[..end];
+                if !prefix.is_ascii() {
+                    return None;
+                }
+                Some((end + 1, std::str::from_utf8(prefix).ok()?))
+            }) {
+                self.current = current;
+                Cow::Borrowed(line)
+            } else if let Some(line) = TabixReader::readLineFrom(self.input)? {
+                self.current = self.input.getFilePointer();
+                Cow::Owned(line)
+            } else {
                 break;
             };
-            self.current = self.input.getFilePointer();
             if line.is_empty()
                 || line.encode_utf16().next() == Some(self.index.format.metaCharacter)
             {
                 continue;
             }
-            let record = self.index.interval(&line)?;
+            let block = if self.standard_vcf && matches!(&line, Cow::Borrowed(_)) {
+                self.index
+                    .reference_block(&line, self.target.tid, &mut self.target_name)
+            } else {
+                None
+            };
+            let record = match block {
+                Some(interval) => interval,
+                None => self.index.interval(&line)?,
+            };
             if record.tid != self.target.tid || record.beg >= self.target.end {
                 break;
             }
             if record.end > self.target.beg {
-                return Ok(Some(line));
+                return Ok(Some(line.into_owned()));
             }
         }
         self.eof = true;

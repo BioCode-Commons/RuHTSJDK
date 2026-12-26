@@ -39,14 +39,14 @@ use crate::htsjdk::{
     },
     variant::{
         variantcontext::{
-            Allele, LazyGenotypesContext, VariantAttribute as Value, VariantAttributes,
-            VariantContext, VariantContextBuilder as Builder, VariantContextError,
-            VariantContextUtils,
+            Allele, VariantAttribute as Value, VariantAttributes, VariantContext,
+            VariantContextBuilder as Builder, VariantContextError, VariantContextUtils,
         },
         vcf::{VCFCodec, VCFConstants as C, VCFHeader, VCFHeaderLineType},
     },
 };
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     sync::Arc,
@@ -81,6 +81,11 @@ pub struct BCF2Codec {
     header: Option<Arc<VCFHeader>>,
     contig_names: Vec<String>,
     dictionary: Arc<[String]>,
+    // Sample names belong to this header. Old lazy records retain their
+    // own copy of the Arc when the codec advances to another header.
+    sample_names: Arc<[Arc<str>]>,
+    sample_offsets: Arc<HashMap<String, i32>>,
+    sample_order: Arc<Vec<Option<String>>>,
     decoder: BCF2Decoder,
     fields: BCF2GenotypeFieldDecoders,
     record_no: i32,
@@ -98,6 +103,12 @@ impl BCF2Codec {
     }
     pub fn getFeatureType(&self) -> &'static str {
         "htsjdk.variant.variantcontext.VariantContext"
+    }
+    /// Update the diagnostic state for an already validated reference span.
+    #[doc(hidden)]
+    pub fn advanceValidatedReference(&mut self, start: i32) {
+        self.record_no = self.record_no.wrapping_add(1);
+        self.pos = start;
     }
     pub fn getHeader(&self) -> Option<&VCFHeader> {
         self.header.as_deref()
@@ -177,6 +188,23 @@ impl BCF2Codec {
             .readActualHeader(&mut lines)
             .map_err(|e| Error::new(e.className(), e.getMessage().unwrap_or_default()))?;
         self.header = Some(header.clone());
+        self.sample_names = header
+            .getGenotypeSamples()
+            .iter()
+            .map(|name| Arc::<str>::from(name.as_str()))
+            .collect();
+        // Offsets refer to BCF columns. Only name-ordered iteration uses
+        // the header's separately sorted list.
+        self.sample_offsets = Arc::new(header.getSampleNameToOffset().cloned().unwrap_or_default());
+        self.sample_order = Arc::new(
+            header
+                .getSampleNamesInOrder()
+                .unwrap_or_default()
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect(),
+        );
         let contigs = header.getContigLines();
         if contigs.is_empty() {
             return Err(self.error("Didn't find any contig lines in BCF2 file header"));
@@ -329,22 +357,19 @@ impl BCF2Codec {
             let parser = BCF2LazyGenotypesDecoder::new(
                 header.clone(),
                 self.dictionary.clone(),
+                self.sample_names.clone(),
                 alleles,
                 samples,
                 n_fields,
             );
-            let raw = BCF2LazyData::new(
-                header.clone(),
-                n_fields,
-                self.decoder.getRecordBytes().unwrap_or_default().to_vec(),
-            );
-            let lazy = LazyGenotypesContext::new(parser, raw, samples);
-            if !header.samplesWereAlreadySorted() {
-                lazy.decode().map_err(VariantContextError::from)?;
-            }
-            builder.genotypesNoValidation(lazy.intoContext());
+            let raw = BCF2LazyData::new(header, n_fields, self.decoder.takeRecordBytes());
+            let context = parser
+                .into_context(raw, self.sample_offsets.clone(), self.sample_order.clone())
+                .map_err(VariantContextError::from)?;
+            builder.genotypesNoValidation(context);
         }
-        Ok(builder.fullyDecoded(true).make()?)
+        builder.fullyDecoded(true);
+        Ok(builder.makeOwned()?)
     }
 
     fn decode_filter(&mut self, builder: &mut Builder) -> Result<(), Error> {

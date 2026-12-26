@@ -106,11 +106,13 @@ impl GenotypeBuilder {
             initial_attribute_map_size: self.initial_attribute_map_size,
         }
     }
-    pub(crate) fn shared_alleles(&mut self, alleles: Arc<[Allele]>) {
+    /// Replace the allele list with immutable storage that other calls can reuse.
+    pub fn shared_alleles(&mut self, alleles: Arc<[Allele]>) {
         self.template.alleles = alleles;
         self.template.kind = OnceLock::new();
     }
-    pub(crate) fn into_genotype(self) -> Genotype {
+    /// Consume a single-use builder without cloning its template.
+    pub fn into_genotype(self) -> Genotype {
         self.template
     }
     pub fn withName(sampleName: impl Into<String>) -> Self {
@@ -124,9 +126,35 @@ impl GenotypeBuilder {
         builder
     }
     pub fn fromGenotype(g: &Genotype) -> Self {
-        let mut builder = Self::new();
-        builder.copy(g).expect("default capacity is valid");
-        builder
+        // A new builder has no existing attributes to merge. Move the
+        // snapshot once instead of cloning it again into an empty map.
+        Self::fromGenotypeWithAttributes(g, g.getExtendedAttributes())
+    }
+
+    /// Equivalent to copying a genotype and replacing all extended attributes.
+    /// Share only the immutable fields. The supplied map becomes independent
+    /// of both the original genotype and any builder that still holds it.
+    pub fn fromGenotypeWithAttributes(g: &Genotype, attributes: VariantAttributes) -> Self {
+        let template = FastGenotype {
+            sample: g.sample.clone(),
+            alleles: g.alleles.clone(),
+            phased: g.phased,
+            gq: g.gq,
+            dp: g.dp,
+            ad: g.ad.clone(),
+            pl: g.pl.clone(),
+            filters: g
+                .filters
+                .as_ref()
+                .filter(|s| !s.is_empty() && s.as_ref() != VCFConstants::PASSES_FILTERS_v4)
+                .cloned(),
+            attributes: (!attributes.is_empty()).then(|| Arc::new(RwLock::new(attributes))),
+            kind: OnceLock::new(),
+        };
+        Self {
+            template,
+            initial_attribute_map_size: 5,
+        }
     }
 
     /// Replace primary fields and merge the supplied attributes. An existing
@@ -232,6 +260,18 @@ impl GenotypeBuilder {
     }
     pub fn PL(&mut self, PL: impl Into<Vec<i32>>) -> &mut Self {
         self.template.pl = Some(Arc::from(Into::<Vec<i32>>::into(PL)));
+        self
+    }
+    /// Copy a projection directly into immutable storage. The input may
+    /// be a prefix of a larger vector that must not escape into the call.
+    #[inline]
+    pub fn ADFromSlice(&mut self, values: &[i32]) -> &mut Self {
+        self.template.ad = Some(Arc::from(values));
+        self
+    }
+    #[inline]
+    pub fn PLFromSlice(&mut self, values: &[i32]) -> &mut Self {
+        self.template.pl = Some(Arc::from(values));
         self
     }
     pub fn PLFromLog10(&mut self, GLs: &[f64]) -> &mut Self {

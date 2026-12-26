@@ -391,6 +391,7 @@ pub struct BAMFileReader<'a> {
     eager: bool,
     pub(super) decode_workers: usize,
     pub(super) packed_serial_scan: bool,
+    pub(super) packed_interval_queries: bool,
     pub(super) inflate_workers: usize,
     stringency: ValidationStringency,
     factory: Factory,
@@ -647,6 +648,7 @@ impl<'a> BAMFileReader<'a> {
             map: true,
             decode_workers: 0,
             packed_serial_scan: false,
+            packed_interval_queries: false,
             inflate_workers: 0,
             eager,
             stringency,
@@ -1422,6 +1424,99 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         }
     }
 
+    // Accept only a complete, unambiguous subset of valid STRICT records.
+    // A miss consumes no bytes, so the ordinary reader owns all diagnostics.
+    fn project_read_quality(&mut self) -> Option<super::ReadQualityInput> {
+        if !self.reader.packed_serial_scan
+            || self.reader.eager
+            || self.reader.stringency != ValidationStringency::STRICT
+            || self.reader.source.is_some()
+            || self.decode_queue.is_some()
+            || !self.reader.factory.supports_read_end_projection()
+        {
+            return None;
+        }
+        let header = self.reader.header.as_deref()?;
+        let BamInput::Sync(input) = &mut self.reader.stream else {
+            return None;
+        };
+        input.takeBuffered(|data| {
+            let (f, v, rest) = BAMRecordCodec::checked_frame(data)?;
+            let flags = u16::from_le_bytes([f[14], f[15]]);
+            // Proper, primary, mapped pair with opposite strands, exactly
+            // one end flag and no duplicate, supplementary or QC flags.
+            if !matches!(flags, 83 | 99 | 147 | 163) || u16::from_le_bytes([f[12], f[13]]) != 1 {
+                return None;
+            }
+            let int = |i: usize| i32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
+            let reference = int(0);
+            if reference < 0 || int(20) != reference || int(28) < -SAMRecord::MAX_INSERT_SIZE {
+                return None;
+            }
+            // BAM positions are zero-based. Both start positions and the
+            // end of the only alignment block must fit on the reference.
+            let sequence = header.getSequenceByIndex(reference)?;
+            let contig = sequence.getSequenceName()?;
+            let limit = sequence.getSequenceLength();
+            let length = int(16);
+            if contig.is_empty()
+                || contig == "*"
+                || length <= 0
+                || int(4) < 0
+                || !(0..limit).contains(&int(24))
+                || int(4).checked_add(length)? > limit
+            {
+                return None;
+            }
+            let n = usize::from(f[8]);
+            let name = v.get(..n)?.strip_suffix(&[0])?;
+            if name.is_empty() || !name.is_ascii() || name.contains(&0) {
+                return None;
+            }
+            // One positive length M is valid in Cigar.isValid, is not a
+            // long-CIGAR sentinel and consumes exactly the declared bases.
+            let word = u32::from_le_bytes(*v.get(n..)?.first_chunk::<4>()?);
+            if word & 15 != 0 || word >> 4 != length as u32 {
+                return None;
+            }
+            let len = length as usize;
+            let (qual, tags) = v.get(n + 4 + len.div_ceil(2)..)?.split_at_checked(len)?;
+            if qual.first() == Some(&255) {
+                return None;
+            }
+            // Validate *all* tag bytes including the suffix after RG.
+            // Duplicate keys, CG, arrays and unknown groups use readTags.
+            let (Some(group), None) = super::BinaryTagCodec::scalar_ids(tags)? else {
+                return None;
+            };
+            if header.getReadGroup(group)?.getReadGroupId()? != group {
+                return None;
+            }
+            Some((
+                data.len() - rest.len(),
+                super::ReadQualityInput::compact(std::str::from_utf8(name).ok()?, qual),
+            ))
+        })
+    }
+
+    pub(super) fn advance_read_quality(
+        &mut self,
+        pending: &mut Option<super::ReadQualityInput>,
+    ) -> Result<Option<BAMRecord>> {
+        if self.filter.is_some() || self.pointers.is_some() || !self.reader.packed_serial_scan {
+            return self.nextRecord();
+        }
+        // Advance before exposing the predecessor, including across BGZF
+        // boundaries. Validation failures retain the ordinary lookahead.
+        if let Some(projected) = self.project_read_quality() {
+            self.ordinal = self.ordinal.wrapping_add(1);
+            *pending = Some(projected);
+            Ok(self.next.take())
+        } else {
+            self.advance_input()
+        }
+    }
+
     pub(super) fn reserve_output_tags(&mut self, bytes: usize) {
         self.codec.output_reserve = bytes.min(64);
     }
@@ -1496,7 +1591,20 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         let policy = self.reader.stringency;
         if policy != ValidationStringency::SILENT {
             let strict = policy == ValidationStringency::STRICT;
-            if let Some(errors) = SAMRecord::validateFields(record, strict)? {
+            // An indexed query still validates every decoded lookahead
+            // before interval matching, including rows that get discarded.
+            let packed = strict
+                && ((self.reader.packed_serial_scan
+                    && self.filter.is_none()
+                    && self.pointers.is_none())
+                    || (self.reader.packed_interval_queries
+                        && self.filter.is_some()
+                        && self.pointers.is_some()))
+                && !self.reader.eager
+                && self.reader.source.is_none()
+                && self.decode_queue.is_none()
+                && self.reader.factory.supports_read_end_projection();
+            if let Some(errors) = SAMRecord::validateFields(record, strict, packed)? {
                 for mut e in errors {
                     e.setRecordNumber(self.ordinal);
                     if strict {
