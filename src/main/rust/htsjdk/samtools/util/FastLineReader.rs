@@ -114,10 +114,9 @@ impl<R: Read> FastLineReader<R> {
             let input = self.input()?;
             let src = input.buffer();
             let available = src.len().min(dst.len() - total);
-            let n = src[..available]
-                .iter()
-                .position(|&b| matches!(b, b'\r' | b'\n'))
-                .unwrap_or(available);
+            // Only search the bytes that fit. The separator remains unread,
+            // even if it is just past the end of the caller's output window.
+            let n = memchr::memchr2(b'\r', b'\n', &src[..available]).unwrap_or(available);
             dst[total..total + n].copy_from_slice(&src[..n]);
             input.consume(n);
             total += n;
