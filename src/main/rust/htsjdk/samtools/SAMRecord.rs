@@ -1623,6 +1623,12 @@ impl SAMRecord {
         self.try_insert_unordered_bam_strings(&[(i16::from_le_bytes(*b"RG"), group)], scratch)
     }
 
+    /// Optional borrowed view of mate quality, mate CIGAR and alignment count.
+    /// An outer None requires the regular getters. An inner None means absent.
+    pub fn pending_alignment_fields(&self) -> Option<(Option<i32>, Option<&str>, Option<i32>)> {
+        super::BinaryTagCodec::alignment_fields(self.pending_text_tags()?)
+    }
+
     /// Read a leading c/C attribute without materializing the tag list.
     /// A missing, non-leading, duplicated or unsupported tag returns None,
     /// in which case the caller must use the usual checked getter.
@@ -1684,7 +1690,165 @@ impl SAMRecord {
         self.replace_output_bytes(scratch, offset)
     }
 
+    /// Borrow untouched BAM qualities without materializing a shared SAM
+    /// array. A missing or previously exposed field takes the checked getter.
+    pub fn pending_bam_qualities(&self) -> Option<&[u8]> {
+        self.pending_sequence_bytes().map(|(_, q)| q)
+    }
+
+    /// Mask half-open base intervals on a disposable BAM output record.
+    /// A false return leaves the record untouched. A normal base/quality
+    /// setter would invalidate the entire payload, including the tags.
+    /// Normalize their order and integer widths exactly as on re-encoding.
+    pub fn try_mask_bam_ranges(
+        &mut self,
+        ranges: &[(i32, i32)],
+        bases: bool,
+        quals: bool,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        if ranges.is_empty() || !(bases || quals) {
+            return false;
+        }
+        let Some((raw, offset)) = self.validated_output_prefix(true) else {
+            return false;
+        };
+        if ranges.iter().any(|&(a, b)| a < 0 || a >= b || b > raw.read_length) {
+            return false;
+        }
+        let Some(tags) = raw.bytes.get(offset..) else {
+            return false;
+        };
+        if tags.len() > 4096 {
+            return false;
+        }
+        scratch.clear();
+        scratch.reserve(tags.len());
+        if super::BinaryTagCodec::insert_unordered_strings(tags, &[], scratch).is_none() {
+            return false;
+        }
+        let pos = raw.bases_offset as usize;
+        let qpos = pos + (raw.read_length as usize).div_ceil(2);
+        self.edit_output_bytes(scratch, offset, |prefix| {
+            for &(start, end) in ranges {
+                let (a, b) = (start as usize, end as usize);
+                if bases {
+                    // N is 0xf. Keep the opposite nibble on odd boundaries.
+                    if a & 1 != 0 {
+                        prefix[pos + a / 2] |= 0x0f;
+                    }
+                    prefix[pos + a.div_ceil(2)..pos + b / 2].fill(0xff);
+                    if b & 1 != 0 {
+                        prefix[pos + b / 2] |= 0xf0;
+                    }
+                }
+                if quals {
+                    prefix[qpos + a..qpos + b].fill(0);
+                }
+            }
+        })
+    }
+
+    /// Stage a trimmed, disposable BAM output row. Only the caller computes
+    /// the new CIGAR and alignment start. Leave normal setters to handle
+    /// decoded buffers, non-canonical tags and flow/indel annotations.
+    pub fn try_trim_bam_for_output(
+        &mut self,
+        start: usize,
+        length: usize,
+        cigar: Cigar,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), Cigar> {
+        let count = cigar.numCigarElements();
+        if !(1..=64).contains(&count) || cigar.getReadLength() != length as i32
+            || length == 0 || cigar.getCigarElements().iter()
+                .any(|e| !(1..=0x0fff_ffff).contains(&e.getLength()))
+        {
+            return Err(cigar);
+        }
+        let Some((raw, offset)) = self.validated_output_prefix(true) else {
+            return Err(cigar);
+        };
+        let original = raw.read_length as usize;
+        if start > original || length > original - start || length >= original
+            || raw.bytes.len() > i32::MAX as usize - 256
+            || self.getHeader().is_some_and(|h| {
+                let groups = h.getReadGroups();
+                groups.len() > 8 || groups.iter().any(|g| g.getFlowOrder().is_some())
+            })
+        {
+            return Err(cigar);
+        }
+        let tags = &raw.bytes[offset..];
+        if tags.len() > 4096 {
+            return Err(cigar);
+        }
+        let name = raw.name_size as usize;
+        let packed = &raw.bytes[raw.bases_offset as usize..offset - original];
+        let qualities = &raw.bytes[offset - original + start..offset - original + start + length];
+        if qualities.iter().any(|b| *b > i8::MAX as u8) {
+            return Err(cigar);
+        }
+        scratch.clear();
+        scratch.reserve(raw.bytes.len() + 8);
+        scratch.extend_from_slice(&raw.bytes[..name]);
+        for word in super::BinaryCigarCodec::words(&cigar) {
+            scratch.extend_from_slice(&word.to_le_bytes());
+        }
+        let bases = scratch.len();
+        let bytes = length.div_ceil(2);
+        let src = &packed[start / 2..];
+        if start & 1 == 0 {
+            scratch.extend_from_slice(&src[..bytes]);
+        } else {
+            // The first surviving base occupies the low nibble. Pull the
+            // next high nibble down and zero the unpaired last nibble.
+            for pair in src.windows(2).take(length / 2) {
+                scratch.push((pair[0] << 4) | (pair[1] >> 4));
+            }
+            if length & 1 != 0 {
+                scratch.push(src[length / 2] << 4);
+            }
+        }
+        if length & 1 != 0 {
+            scratch[bases + bytes - 1] &= 0xf0;
+        }
+        scratch.extend_from_slice(qualities);
+        let next_tags = scratch.len();
+        if super::BinaryTagCodec::canonical_trim_tags(tags, scratch).is_none() {
+            return Err(cigar);
+        }
+        let mut deferred = self.attributes.deferred.take().expect("validated BAM attributes");
+        let retained = self.retained_bam.as_mut().expect("validated BAM");
+        drop(deferred.original);
+        let data = Arc::make_mut(&mut retained.original);
+        std::mem::swap(&mut data.bytes, scratch);
+        data.bases_offset = bases as i32;
+        data.read_length = length as i32;
+        data.attributes_size = (data.bytes.len() - next_tags) as i32;
+        deferred.original = retained.original.clone();
+        deferred.offset = next_tags as i32;
+        deferred.checked_group = None;
+        self.attributes.deferred = Some(deferred);
+        self.bam_read_length = Some(length as i32);
+        self.bam_cigar_count = Some(count);
+        self.cigar = OnceLock::from(cigar);
+        self.cigar_text.take();
+        self.blocks.take();
+        Ok(())
+    }
+
+
     fn replace_output_bytes(&mut self, bytes: &[u8], offset: usize) -> bool {
+        self.edit_output_bytes(bytes, offset, |_| {})
+    }
+
+    fn edit_output_bytes(
+        &mut self,
+        bytes: &[u8],
+        offset: usize,
+        edit: impl FnOnce(&mut [u8]),
+    ) -> bool {
         let Some(raw) = self.retained_bam.as_mut() else {
             return false;
         };
@@ -1696,6 +1860,7 @@ impl SAMRecord {
         drop(deferred.original);
         let data = Arc::make_mut(&mut raw.original);
         data.bytes.truncate(offset);
+        edit(&mut data.bytes);
         data.bytes.reserve_exact(bytes.len());
         data.bytes.extend_from_slice(bytes);
         data.attributes_size = bytes.len() as i32;

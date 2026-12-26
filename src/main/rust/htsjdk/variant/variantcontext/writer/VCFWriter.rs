@@ -28,7 +28,7 @@
 //! returns text so BCF can encode its header separately using UTF-8.
 #![allow(non_snake_case)]
 use super::{
-    super::{VariantContext, VariantContextBuilder, VariantContextError},
+    super::{VariantAttribute, VariantContext, VariantContextBuilder, VariantContextError},
     IndexingVariantContextWriter as Base, VariantContextWriter,
 };
 use crate::htsjdk::{
@@ -283,9 +283,88 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         // A failed field validation leaves the prefix in the writer's
         // private buffer. A later successful record flushes that prefix too.
         encoder
-            .write(&mut self.pending, context)
+            .write_record(&mut self.pending, context)
             .map_err(io::Error::other)?;
         self.finish_variant()
+    }
+    fn tryWriteUnfilteredSnp(
+        &mut self,
+        contig: &str,
+        position: i32,
+        reference: u8,
+        alternate: u8,
+        info: &[(&str, VariantAttribute)],
+    ) -> io::Result<bool> {
+        use crate::htsjdk::{samtools::util::Locatable, tribble::Feature};
+        use std::fmt::Write as _;
+
+        struct Point<'a>(&'a str, i32);
+        impl Locatable for Point<'_> {
+            fn getContig(&self) -> Option<&str> { Some(self.0) }
+            fn getStart(&self) -> i32 { self.1 }
+            fn getEnd(&self) -> i32 { self.1 }
+        }
+        impl Feature for Point<'_> {}
+
+        // Only scalar INFO in TreeMap order. Reject unsupported input
+        // before touching the index, stream or an earlier pending line.
+        let Some(header) = self.getHeader() else {
+            return Ok(false);
+        };
+        if !self.pending.is_empty() || self.full_format || position <= 0
+            || contig.is_empty() || !contig.bytes().all(|b| b.is_ascii_graphic())
+            || !b"ACGT".contains(&reference) || !b"ACGT".contains(&alternate)
+            || reference == alternate || info.is_empty()
+        {
+            return Ok(false);
+        }
+        let samples = header.getGenotypeSamples().len();
+        if samples != 0 && !header.hasFormatLine("GT") {
+            return Ok(false);
+        }
+        let mut previous = "";
+        for &(key, ref value) in info {
+            if key <= previous || key == "END"
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Ok(false);
+            }
+            previous = key;
+            let kind = match value {
+                VariantAttribute::Integer(_) => VCFHeaderLineType::Integer,
+                VariantAttribute::String(text)
+                    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                    VCFHeaderLineType::String,
+                _ => return Ok(false),
+            };
+            if !header.getInfoHeaderLine(key).is_some_and(|line| {
+                line.getType() == kind && line.isFixedCount() && line.getCount().ok() == Some(1)
+            }) {
+                return Ok(false);
+            }
+        }
+        self.base.addFeature(&Point(contig, position))?;
+        let line = &mut self.pending;
+        write!(line, "{contig}\t{position}\t.\t{}\t{}\t.\t.\t",
+            char::from(reference), char::from(alternate)).unwrap();
+        for (i, (key, value)) in info.iter().enumerate() {
+            if i > 0 { line.push(';'); }
+            line.push_str(key);
+            line.push('=');
+            match value {
+                VariantAttribute::Integer(n) => write!(line, "{n}").unwrap(),
+                VariantAttribute::String(text) => line.push_str(text),
+                _ => unreachable!(),
+            }
+        }
+        // An absent sample is rendered by the default VCFEncoder as the
+        // missing diploid genotype. Site-only headers have no samples.
+        if samples != 0 {
+            line.push_str("\tGT");
+            for _ in 0..samples { line.push_str("\t./."); }
+        }
+        self.finish_variant()?;
+        Ok(true)
     }
     fn tryWriteReferenceBlock(
         &mut self,

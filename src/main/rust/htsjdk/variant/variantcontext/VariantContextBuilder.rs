@@ -283,6 +283,11 @@ impl VariantContextBuilder {
             (hash ^ (hash >> 16)) as usize & (capacity - 1)
         };
         if keys.len() >= 16 {
+            // Most copied INFO fields already have the source bucket order.
+            // Equal-bucket keys retain their stable insertion order.
+            if keys.iter().map(bucket).is_sorted() {
+                return;
+            }
             keys.sort_by_cached_key(bucket);
         } else {
             keys.sort_by_key(bucket);

@@ -1095,7 +1095,10 @@ impl ParserState {
                     } else {
                         let call =
                             Arc::<[Allele]>::from(AbstractVCFCodec::parse_call(gt, alleles)?);
-                        cache.insert(gt.to_owned(), Arc::clone(&call));
+                        // No following sample can reuse a newly parsed last call.
+                        if offset + 1 < columns.len() {
+                            cache.insert(gt.to_owned(), Arc::clone(&call));
+                        }
                         call
                     };
                     gb.shared_alleles(call);

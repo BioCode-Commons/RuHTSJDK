@@ -55,6 +55,7 @@ pub enum ExpressionError {
     },
     MissingValue,
     NonFiniteQual,
+    NumberFormat(String),
     NullKey,
     /// Null arrays, entries or constructor arguments rejected by HTSJDK.
     InvalidArgument(String),
@@ -81,6 +82,7 @@ impl fmt::Display for ExpressionError {
             Self::UnsupportedMapOperation(op) => write!(f, "{op}() not supported on a JEXLMap"),
             Self::MissingValue => f.write_str(
                 "Jexl Expression couldn't be evaluated because there was a missing value."),
+            Self::NumberFormat(message) => f.write_str(message),
             Self::NonFiniteQual => f.write_str("Non-finite QUAL is outside the numeric profile"),
             Self::UnsupportedValue { field } => write!(f, "Unsupported numeric value for {field}"),
         }
@@ -112,7 +114,13 @@ impl JexlVCMatchExp {
                 "Cannot create JexlVCMatchExp with null expression.".into(),
             )
         })?;
-        let mut parser = Parser { rest: source };
+        Self::compile(name, source, None)
+    }
+
+    fn compile(
+        name: &str, source: &str, numeric: Option<NumericInfo>,
+    ) -> Result<Self, ExpressionError> {
+        let mut parser = Parser { rest: source, numeric };
         let predicate = parser
             .disjunction(0)
             .filter(|_| parser.rest.is_empty())
@@ -132,6 +140,12 @@ impl JexlVCMatchExp {
     pub fn source(&self) -> &str {
         &self.source
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NumericInfo {
+    accept: fn(&str) -> bool,
+    parse: fn(&str, bool) -> Result<f64, ExpressionError>,
 }
 
 pub struct VariantContextUtils;
@@ -202,6 +216,30 @@ impl VariantContextUtils {
         names: Option<&[Option<&str>]>,
         expressions: Option<&[Option<&str>]>,
     ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        Self::initialize_with_profile(names, expressions, None)
+    }
+
+    /// Optional site-only profile. The caller supplies approved scalar
+    /// INFO names and its original decimal / integer conversion routine.
+    /// Existing constructors retain the integer-only expression grammar.
+    pub fn initializeMatchExpsWithNumericInfo(
+        names: &[impl AsRef<str>],
+        expressions: &[impl AsRef<str>],
+        accept: fn(&str) -> bool,
+        parse: fn(&str, bool) -> Result<f64, ExpressionError>,
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
+        let names: Vec<_> = names.iter().map(|s| Some(s.as_ref())).collect();
+        let expressions: Vec<_> = expressions.iter().map(|s| Some(s.as_ref())).collect();
+        Self::initialize_with_profile(
+            Some(&names), Some(&expressions), Some(NumericInfo { accept, parse }),
+        )
+    }
+
+    fn initialize_with_profile(
+        names: Option<&[Option<&str>]>,
+        expressions: Option<&[Option<&str>]>,
+        numeric: Option<NumericInfo>,
+    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
         fn strings(items: &[Option<&str>]) -> Vec<String> {
             items
                 .iter()
@@ -237,7 +275,11 @@ impl VariantContextUtils {
         }
         java_string_hash_order(&keys)
             .into_iter()
-            .map(|i| Self::compile_entry(keys[i], values[i]))
+            .map(|i| match (numeric, keys[i], values[i]) {
+                (Some(profile), Some(key), Some(value)) =>
+                    JexlVCMatchExp::compile(key, value, Some(profile)),
+                _ => Self::compile_entry(keys[i], values[i]),
+            })
             .collect()
     }
 
@@ -340,7 +382,7 @@ impl VariantContextUtils {
         expression: &JexlVCMatchExp,
         policy: JexlMissingValueTreatment,
     ) -> Result<bool, ExpressionError> {
-        Self::evaluate(expression, policy, |field| site.get(genotype, field))
+        Self::evaluate(expression, policy, None, |field| site.get(genotype, field))
     }
 
     /// Evaluate directly on the current variant and optional sample, including
@@ -356,7 +398,7 @@ impl VariantContextUtils {
         expression: &JexlVCMatchExp,
         policy: JexlMissingValueTreatment,
     ) -> Result<bool, ExpressionError> {
-        Self::evaluate(expression, policy, |field| {
+        Self::evaluate(expression, policy, genotype.is_none().then_some(site), |field| {
             VariantJEXLContext::record_value(site, genotype, field)
         })
     }
@@ -364,9 +406,10 @@ impl VariantContextUtils {
     fn evaluate(
         expression: &JexlVCMatchExp,
         policy: JexlMissingValueTreatment,
+        site: Option<&VariantContext>,
         lookup: impl Fn(Field) -> Result<f64, ExpressionError>,
     ) -> Result<bool, ExpressionError> {
-        match expression.predicate.evaluate(&lookup) {
+        match expression.predicate.evaluate(site, &lookup) {
             Err(ExpressionError::MissingValue) => policy.getMissingValueOrExplode(),
             result => result,
         }
@@ -406,7 +449,8 @@ enum Comparison {
 
 #[derive(Debug)]
 enum Predicate {
-    Compare(Field, Comparison, i32),
+    Compare(Field, Comparison, f64),
+    CompareInfo(String, Comparison, f64, bool, NumericInfo),
     Not(Box<Self>),
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -415,25 +459,28 @@ enum Predicate {
 impl Predicate {
     fn evaluate(
         &self,
+        site: Option<&VariantContext>,
         lookup: &impl Fn(Field) -> Result<f64, ExpressionError>,
     ) -> Result<bool, ExpressionError> {
         match self {
-            Self::Compare(field, op, bound) => {
-                let left = lookup(*field)?;
-                let right = f64::from(*bound);
-                Ok(match op {
-                    Comparison::Eq => left == right,
-                    Comparison::Ne => left != right,
-                    Comparison::Ge => left >= right,
-                    Comparison::Le => left <= right,
-                    Comparison::Gt => left > right,
-                    Comparison::Lt => left < right,
-                })
+            Self::Compare(field, op, bound) => Ok(op.matches(lookup(*field)?, *bound)),
+            Self::CompareInfo(key, op, bound, decimal, numeric) => {
+                let bad = || ExpressionError::UnsupportedValue { field: "INFO" };
+                let vc = site.ok_or_else(bad)?;
+                let value = match vc.getAttribute(key) {
+                    Some(Value::Integer(n)) => f64::from(*n),
+                    Some(Value::String(text)) => (numeric.parse)(text, *decimal)?,
+                    Some(Value::Null) => return Err(ExpressionError::MissingValue),
+                    Some(_) => return Err(bad()),
+                    None if vc.getFilters().contains(key.as_str()) => 1.0,
+                    None => return Err(ExpressionError::MissingValue),
+                };
+                Ok(op.matches(value, *bound))
             }
-            Self::Not(pred) => Ok(!pred.evaluate(lookup)?),
+            Self::Not(pred) => Ok(!pred.evaluate(site, lookup)?),
             Self::All(terms) => {
                 for term in terms {
-                    if !term.evaluate(lookup)? {
+                    if !term.evaluate(site, lookup)? {
                         return Ok(false);
                     }
                 }
@@ -441,7 +488,7 @@ impl Predicate {
             }
             Self::Any(terms) => {
                 for term in terms {
-                    if term.evaluate(lookup)? {
+                    if term.evaluate(site, lookup)? {
                         return Ok(true);
                     }
                 }
@@ -451,8 +498,22 @@ impl Predicate {
     }
 }
 
+impl Comparison {
+    fn matches(&self, left: f64, right: f64) -> bool {
+        match self {
+            Self::Eq => left == right,
+            Self::Ne => left != right,
+            Self::Ge => left >= right,
+            Self::Le => left <= right,
+            Self::Gt => left > right,
+            Self::Lt => left < right,
+        }
+    }
+}
+
 struct Parser<'a> {
     rest: &'a str,
+    numeric: Option<NumericInfo>,
 }
 
 impl Parser<'_> {
@@ -515,16 +576,38 @@ impl Parser<'_> {
         if negate {
             return None;
         }
-        let field = [
-            ("POS", Field::Pos),
-            ("QUAL", Field::Qual),
-            ("N_ALLELES", Field::NAlleles),
-            ("DP", Field::DP),
-            ("GQ", Field::GQ),
-        ]
-        .into_iter()
-        .find(|(key, _)| self.take(key))?
-        .1;
+        let (field, info) = if self.numeric.is_none() {
+            let field = [
+                ("POS", Field::Pos),
+                ("QUAL", Field::Qual),
+                ("N_ALLELES", Field::NAlleles),
+                ("DP", Field::DP),
+                ("GQ", Field::GQ),
+            ]
+            .into_iter()
+            .find(|(key, _)| self.take(key))?
+            .1;
+            (Some(field), None)
+        } else {
+            self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let length = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            let (name, rest) = self.rest.split_at(length);
+            let field = match name {
+                "POS" => Some(Field::Pos),
+                "QUAL" => Some(Field::Qual),
+                "N_ALLELES" => Some(Field::NAlleles),
+                "DP" => Some(Field::DP),
+                "GQ" => Some(Field::GQ),
+                _ => None,
+            };
+            let info = if field.is_none() {
+                let profile = self.numeric?;
+                if name.is_empty() || !(profile.accept)(name) { return None; }
+                Some((name.to_owned(), profile))
+            } else { None };
+            self.rest = rest;
+            (field, info)
+        };
         let op = [
             ("==", Comparison::Eq),
             ("!=", Comparison::Ne),
@@ -543,10 +626,25 @@ impl Parser<'_> {
         if count == 0 || (count > 1 && digits.starts_with('0')) {
             return None;
         }
-        let absolute: i64 = digits.parse().ok()?;
-        let bound = i32::try_from(if negative { -absolute } else { absolute }).ok()?;
-        self.rest = rest;
-        Some(Predicate::Compare(field, op, bound))
+        let decimal = rest.starts_with('.');
+        let bound = if decimal {
+            let profile = self.numeric?;
+            let fraction = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
+            if fraction == 0 { return None; }
+            let (token, tail) = self.rest.split_at(count + 1 + fraction);
+            self.rest = tail;
+            let absolute = (profile.parse)(token, true).ok()?;
+            if !absolute.is_finite() { return None; }
+            if negative { -absolute } else { absolute }
+        } else {
+            let absolute: i64 = digits.parse().ok()?;
+            self.rest = rest;
+            f64::from(i32::try_from(if negative { -absolute } else { absolute }).ok()?)
+        };
+        match info {
+            Some((key, profile)) => Some(Predicate::CompareInfo(key, op, bound, decimal, profile)),
+            None => Some(Predicate::Compare(field?, op, bound)),
+        }
     }
 }
 

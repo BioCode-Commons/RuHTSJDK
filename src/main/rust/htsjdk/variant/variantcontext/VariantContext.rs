@@ -374,6 +374,41 @@ impl VariantContext {
         }
         Ok(self)
     }
+    /// Equivalent to a builder copying the current record, optionally
+    /// replacing genotypes and setting its filters. Keep the existing INFO
+    /// values and alleles without cloning those maps for every record.
+    /// None denotes an unapplied filter, Some(empty) denotes PASS.
+    pub fn withFiltersOwned(
+        mut self,
+        filters: Option<Vec<String>>,
+        genotypes: Option<GenotypesContext>,
+    ) -> Result<Self, Error> {
+        let check = self.filtersWereApplied() || filters.is_some();
+        self.filter_order.clear();
+        let applied = filters.map(|names| {
+            let mut unique = HashSet::with_capacity(names.len());
+            for name in names {
+                if unique.insert(name.clone()) { self.filter_order.push(name); }
+            }
+            unique
+        });
+        self.common.replace_filters(applied);
+        if let Some(genotypes) = genotypes {
+            return self.withGenotypesOwned(genotypes);
+        }
+        self.start = i64::from(self.getStart());
+        self.stop = i64::from(self.getEnd());
+        self.common = self.common.into_new_record()?;
+        Builder::order_copied_keys(&mut self.info_order);
+        if check {
+            self.validateStop()?;
+            for filter in &self.filter_order {
+                Self::validate_filter(filter)?;
+            }
+        }
+        Ok(self)
+    }
+
     fn validateStop(&self) -> Result<(), Error> {
         if self.hasAttribute(C::END_KEY) {
             let end = self.getAttributeAsInt(C::END_KEY, -1)?;

@@ -217,18 +217,32 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // When strings are added, HTSJDK first decodes the entire tag list and
     // writes the linked list in signed binary key order. Even tags preceding
     // the insertion must be normalized (notably unsigned C below 128).
+    // With no edits only canonicalize the original sequence of tags.
     // Sort only short lists of distinct keys carrying strings or bytes.
     // A repeated key, CG or any unusual representation stays on readTags.
     pub(super) fn insert_unordered_strings(
+        input: &[u8],
+        edits: &[(i16, &str)],
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        Self::canonical_tags(input, edits, out, false)
+    }
+
+    pub(super) fn canonical_trim_tags(input: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        Self::canonical_tags(input, &[], out, true)
+    }
+
+    fn canonical_tags(
         mut input: &[u8],
         edits: &[(i16, &str)],
         out: &mut Vec<u8>,
+        trim: bool,
     ) -> Option<()> {
         // Sorted edits use empty slices as markers. Every original tag
         // includes at least the two key bytes, its type and one value byte.
         let mut tags = [(0i16, &[][..]); 18];
         let mut count = edits.len();
-        if !(1..=2).contains(&count) {
+        if count > 2 {
             return None;
         }
         for (slot, &(key, _)) in tags.iter_mut().zip(edits) {
@@ -240,6 +254,10 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             }
             let (&[a, b, kind], payload) = input.split_first_chunk::<3>()?;
             if !a.is_ascii_alphabetic() || !b.is_ascii_alphanumeric() || [a, b] == *b"CG" {
+                return None;
+            }
+            if trim && ([a, b] == *b"BI" || [a, b] == *b"BD" ||
+                ([a, b] == *b"RG" && kind != b'Z')) {
                 return None;
             }
             let n = match kind {
@@ -402,7 +420,39 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // Only use the view for complete scalar lists with distinct keys.
     // Repeated keys can detach a suffix of the list in HTSJDK. Large,
     // malformed, CG and array-bearing records use the ordinary decoder.
-    pub(super) fn scalar_ids(mut input: &[u8]) -> Option<(Option<&str>, Option<&str>)> {
+    pub(super) fn scalar_ids(input: &[u8]) -> Option<(Option<&str>, Option<&str>)> {
+        Self::scan_scalars(input, |_, _, _| Some(()))
+    }
+
+    /// Borrow MC, MQ and NH only when all tags can be scanned without side effects.
+    pub(super) fn alignment_fields(input: &[u8]) -> Option<(Option<i32>, Option<&str>, Option<i32>)> {
+        let (mut quality, mut cigar, mut hits) = (None, None, None);
+        Self::scan_scalars(input, |key, kind, bytes| {
+            if key == *b"MC" {
+                if kind != b'Z' || !bytes.is_ascii() { return None; }
+                cigar = Some(std::str::from_utf8(bytes).ok()?);
+            } else if key == *b"MQ" || key == *b"NH" {
+                let value = match kind {
+                    b'c' => i32::from(bytes[0] as i8),
+                    b'C' => i32::from(bytes[0]),
+                    b's' => i32::from(i16::from_le_bytes(bytes.try_into().ok()?)),
+                    b'S' => i32::from(u16::from_le_bytes(bytes.try_into().ok()?)),
+                    b'i' => i32::from_le_bytes(bytes.try_into().ok()?),
+                    b'I' => i32::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()?,
+                    _ => return None,
+                };
+                if key == *b"MQ" {quality = Some(value);} else {hits = Some(value);}
+            }
+            Some(())
+        })?;
+        Some((quality,cigar,hits))
+    }
+
+    #[inline]
+    fn scan_scalars<'a>(
+        mut input: &'a [u8],
+        mut visit: impl FnMut([u8; 2], u8, &'a [u8]) -> Option<()>,
+    ) -> Option<(Option<&'a str>, Option<&'a str>)> {
         let mut seen = [0u16; 16];
         let mut occupied = 0u64;
         let (mut group, mut program) = (None, None);
@@ -423,6 +473,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             if kind == b'Z' {
                 let end = payload.iter().position(|&c| c == 0)?;
                 input = &payload[end + 1..];
+                visit([a, b], kind, &payload[..end])?;
                 if matches!([a, b], [b'R' | b'P', b'G']) {
                     let text = &payload[..end];
                     if !text.is_ascii() {
@@ -446,6 +497,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                     _ => return None,
                 };
                 input = payload.get(size..)?;
+                visit([a, b], kind, &payload[..size])?;
             }
         }
         input.is_empty().then_some((group, program))

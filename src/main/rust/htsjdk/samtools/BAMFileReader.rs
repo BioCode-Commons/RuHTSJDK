@@ -1686,6 +1686,20 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 };
                 stream.seek(start)?;
                 self.limit = end;
+                // A disposable reader may opt into prefetch after seeking
+                // to a long BGZF range. Seeking to another member discards
+                // the old queue. Only consumed members advance the virtual
+                // pointer, and no records are decoded ahead of the iterator.
+                if self.reader.inflate_workers > 0
+                    && self.reader.stringency == ValidationStringency::SILENT
+                    && self.reader.input_file_name.is_some()
+                    && self.reader.source.is_none()
+                    && ((end as u64) >> 16).saturating_sub((start as u64) >> 16) >= 1 << 20
+                {
+                    if let BamInput::Sync(input) = &mut *stream {
+                        input.start_inflate(self.reader.inflate_workers);
+                    }
+                }
             }
         }
         let start = self.reader.source.as_ref().map(|_| stream.getFilePointer());

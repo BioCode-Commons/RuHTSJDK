@@ -199,6 +199,7 @@ struct Settings {
     limit: Option<i32>,
     deflater: DeflaterFactory,
     strategy: CRAMEncodingStrategy,
+    ordered_workers: usize,
 }
 
 #[derive(Debug)]
@@ -243,7 +244,13 @@ impl SAMFileWriterFactory {
             limit: None,
             deflater: Bgzf::getDefaultDeflaterFactory(),
             strategy: CRAMEncodingStrategy::new(),
+            ordered_workers: 0,
         })
+    }
+    /// Opt in only for a private file that is not inspected until close.
+    pub fn setOrderedBamWorkers(&mut self, workers: usize) -> &mut Self {
+        self.0.ordered_workers = workers.min(31);
+        self
     }
     pub fn copyOf<'a>(other: impl Into<Option<&'a Self>>) -> Result<Self> {
         other
@@ -710,6 +717,13 @@ impl Settings {
             }
             if let Some(path) = path {
                 writer.setOutputResource(uri(path));
+            }
+            if !self.asynchronous && self.ordered_workers >= 2 && path.is_some() {
+                if presorted {
+                    writer.parallel_indexed_output(self.ordered_workers);
+                } else {
+                    writer.parallel_sorted_output(self.ordered_workers);
+                }
             }
             Ok(FactorySAMFileWriter::new(writer, format))
         }

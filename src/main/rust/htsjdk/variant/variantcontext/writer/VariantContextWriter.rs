@@ -26,7 +26,7 @@
 //! A writer takes ownership of each submitted variant. A header may be
 //! installed without writing it. Call close to observe pending write errors.
 #![allow(non_snake_case)]
-use super::super::VariantContext;
+use super::super::{VariantAttribute, VariantContext};
 use crate::htsjdk::variant::vcf::{VCFHeader, VCFStreamRecord};
 use std::io;
 
@@ -35,6 +35,18 @@ pub trait VariantContextWriter {
     fn close(&mut self) -> io::Result<()>;
     fn checkError(&self) -> bool;
     fn add(&mut self, vc: VariantContext) -> io::Result<()>;
+    /// Write a biallelic SNP with no ID, quality, filters or genotypes.
+    /// A false result leaves the stream untouched. Use add() in that case.
+    fn tryWriteUnfilteredSnp(
+        &mut self,
+        _contig: &str,
+        _position: i32,
+        _reference: u8,
+        _alternate: u8,
+        _info: &[(&str, VariantAttribute)],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Accept an unchanged codec-validated reference block if the original
     /// sample column is still valid. Otherwise the caller must decode it.
     fn tryWriteReferenceBlock(
@@ -71,6 +83,16 @@ macro_rules! forward_writer {
             }
             fn add(&mut self, vc: VariantContext) -> io::Result<()> {
                 (**self).add(vc)
+            }
+            fn tryWriteUnfilteredSnp(
+                &mut self,
+                contig: &str,
+                position: i32,
+                reference: u8,
+                alternate: u8,
+                info: &[(&str, VariantAttribute)],
+            ) -> io::Result<bool> {
+                (**self).tryWriteUnfilteredSnp(contig, position, reference, alternate, info)
             }
             fn tryWriteReferenceBlock(
                 &mut self,

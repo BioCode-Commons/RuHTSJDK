@@ -87,6 +87,11 @@ fn open_error(e: io::Error) -> SAMWriterError {
 // most one window of previews is live. The output still advances record
 // by record, including on a reference switch or a failed index update.
 struct IndexWindow {
+    // A private presorted writer owns the uncommitted BGZF tail from
+    // its first staged row through index replay. Ordinary sort drains keep
+    // their original stream and error behavior.
+    direct: bool,
+    origin: Option<i64>,
     bytes: Vec<u8>,
     rows: Vec<(SAMRecord, usize)>,
     limit: usize,
@@ -203,6 +208,22 @@ impl<'a> BAMFileWriter<'a> {
             Some(SortOrder::queryname | SortOrder::coordinate)
         ) {
             self.writer.getWriter().sort_workers = workers.min(31);
+        }
+    }
+    // The factory can opt in only for a private, synchronous BAM writer.
+    pub(super) fn parallel_indexed_output(&mut self, workers: usize) {
+        if !self.writer.presorted_coordinate() {
+            return;
+        }
+        let output = self.writer.getWriter();
+        if output.index.is_some() && output.stream.start_preview(workers) {
+            output.window = Some(Box::new(IndexWindow {
+                direct: true,
+                origin: None,
+                bytes: Vec::new(),
+                rows: Vec::new(),
+                limit: output.stream.preview_limit().min(workers * 2).saturating_mul(65536),
+            }));
         }
     }
     /// Drain private batches on one writer. Restrict the callback to record
@@ -482,6 +503,24 @@ impl BAMOutput<'_> {
             return Ok(());
         };
         self.stream.preview_blocks(&window.bytes);
+        if let Some(mut start) = window.origin.take() {
+            // The submitted prefix is immutable. Commit it in order and
+            // derive the BAI positions directly from the compressed lengths.
+            let mut consumed = 0;
+            for (row, end) in &mut window.rows {
+                let pos = self.advance_index(row, &window.bytes, &mut consumed, *end)?;
+                if let Err(e) = self.index_at(row, start, pos, true) {
+                    self.stream.return_index_tail(window.bytes, consumed, *end);
+                    return Err(e);
+                }
+                start = pos;
+            }
+            let end = window.bytes.len();
+            self.stream.return_index_tail(std::mem::take(&mut window.bytes), consumed, end);
+            window.rows.clear();
+            self.window = Some(window);
+            return Ok(());
+        }
         let mut begin = 0;
         for (row, end) in &mut window.rows {
             let start = self.stream.getFilePointer();
@@ -533,6 +572,8 @@ impl SAMWriterSink for BAMOutput<'_> {
                 return write(self);
             }
             self.window = Some(Box::new(IndexWindow {
+                direct: false,
+                origin: None,
                 bytes: Vec::new(),
                 rows: Vec::new(),
                 limit: self.stream.preview_limit().saturating_mul(65536),
@@ -559,6 +600,14 @@ impl SAMWriterSink for BAMOutput<'_> {
         let Some(window) = &mut self.window else {
             return self.write_record(&mut record, true);
         };
+        if window.direct && window.origin.is_none() {
+            let start = self.stream.getFilePointer();
+            let Some(tail) = self.stream.take_index_tail() else {
+                return self.write_record(&mut record, true);
+            };
+            window.bytes = tail;
+            window.origin = Some(start);
+        }
         let previous = window.bytes.len();
         match self.codec.stage_sorted_record(&record, &mut window.bytes) {
             Ok(true) => {}
@@ -632,6 +681,11 @@ impl SAMWriterSink for BAMOutput<'_> {
         Ok(())
     }
     fn finish(&mut self) -> Result<()> {
+        if self.window.is_some() {
+            self.flush_window()?;
+            self.window = None;
+            self.stream.stop_preview();
+        }
         // Release the index even on failure. A later finish must never
         // complete it after a failed primary or digest close.
         let index = self.index.take();
@@ -653,8 +707,18 @@ impl SAMWriterSink for BAMOutput<'_> {
 }
 
 impl SAMFileWriter for BAMFileWriter<'_> {
-    fn addAlignment(&mut self, record: SAMRecord) -> Result<()> {
-        self.writer.addAlignment(record)
+    fn addAlignment(&mut self, mut record: SAMRecord) -> Result<()> {
+        if self.writer.getWriter().window.is_none() {
+            return self.writer.addAlignment(record);
+        }
+        match self.writer.prepare_alignment(&mut record) {
+            Ok(true) => self.writer.getWriter().write_sorted_record(record),
+            Ok(false) => unreachable!("indexed preview requires presorted coordinates"),
+            Err(error) => {
+                self.writer.getWriter().flush_window()?;
+                Err(error)
+            }
+        }
     }
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         self.writer.getFileHeader()

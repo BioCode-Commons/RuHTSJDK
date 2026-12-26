@@ -144,6 +144,16 @@ impl VCFEncoder {
         output: &mut W,
         context: &VariantContext,
     ) -> Result<(), Error> {
+        self.write_fields(output, context, false)
+    }
+
+    pub(crate) fn write_record(&self, output: &mut String, context: &VariantContext) -> Result<(), Error> {
+        self.write_fields(output, context, true)
+    }
+
+    fn write_fields<W: fmt::Write + ?Sized>(
+        &self, output: &mut W, context: &VariantContext, buffered: bool,
+    ) -> Result<(), Error> {
         let header = self.header()?;
         write!(
             output,
@@ -188,6 +198,9 @@ impl VCFEncoder {
                 return Ok(());
             }
         }
+        if buffered && self.try_write_single_sample(output, context, header)? {
+            return Ok(());
+        }
         let keys = context.calcVCFGenotypeKeys(header)?;
         if !keys.is_empty() {
             for key in &keys {
@@ -200,6 +213,54 @@ impl VCFEncoder {
             self.append_genotype_data(context, &Self::buildAlleleStrings(context), &keys, output)?;
         }
         Ok(())
+    }
+
+    /// When VCFWriter owns the destination String, write a complete
+    /// biallelic diploid genotype directly into it. Other Appendables may
+    /// observe the exact sequence of write calls and stay on the general path.
+    fn try_write_single_sample<W: fmt::Write + ?Sized>(
+        &self,
+        output: &mut W,
+        vc: &VariantContext,
+        header: &VCFHeader,
+    ) -> Result<bool, Error> {
+        let [sample] = header.getGenotypeSamples() else { return Ok(false); };
+        if !vc.isBiallelic() || vc.getNSamples() != 1 {
+            return Ok(false);
+        }
+        let [g] = vc.getGenotypes().getGenotypes().map_err(VariantContextError::from)? else { return Ok(false); };
+        let ([a, b], Some([ad0, ad1]), Some([pl0, pl1, pl2])) =
+            (g.getAlleles(), g.getAD(), g.getPL()) else { return Ok(false); };
+        if !g.hasDP() || !g.hasGQ() || g.isFiltered() || !g.isAvailable()
+            || g.getSampleName() != Some(sample.as_str())
+            || !g.withExtendedAttributes(|attrs| attrs.is_empty())
+        {
+            return Ok(false);
+        }
+        // Exactly the keys produced by calcVCFGenotypeKeys in this case.
+        for key in [C::GENOTYPE_KEY, C::GENOTYPE_ALLELE_DEPTHS, C::DEPTH_KEY,
+                    C::GENOTYPE_QUALITY_KEY, C::GENOTYPE_PL_KEY] {
+            if !header.hasFormatLine(key) {
+                return Ok(false);
+            }
+        }
+        let allele = |a: &Allele| {
+            if a == vc.getReference() { Some('0') }
+            else if a == &vc.getAlternateAlleles()[0] { Some('1') }
+            else if a == &Allele::NO_CALL { Some('.') }
+            else { None }
+        };
+        let (Some(a), Some(b)) = (allele(a), allele(b)) else { return Ok(false); };
+        // Preserve the ordinary writer's ploidy cache and named lookup.
+        vc.getMaxPloidy(2)?;
+        if !vc.getGenotype(sample.as_str())?.is_some_and(|it| Arc::ptr_eq(it, g)) {
+            return Ok(false);
+        }
+        let phase = if g.isPhased() { C::PHASED } else { C::UNPHASED };
+        let dp = g.getDP();
+        let gq = g.getGQ().min(C::MAX_GENOTYPE_QUAL);
+        write!(output, "\tGT:AD:DP:GQ:PL\t{a}{phase}{b}:{ad0},{ad1}:{dp}:{gq}:{pl0},{pl1},{pl2}")?;
+        Ok(true)
     }
 
     fn check_missing(&self, vc: &VariantContext, id: &str, field: &str) -> Result<(), Error> {
