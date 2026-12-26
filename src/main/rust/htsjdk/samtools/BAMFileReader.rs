@@ -1333,6 +1333,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         Ok(it)
     }
     fn project_index_alignment(&mut self, previous: i32) -> Option<super::BAMIndexInput> {
+        let checked = self.reader.stringency != ValidationStringency::SILENT;
         let header = self.reader.header.as_deref()?;
         let BamInput::Sync(input) = &mut self.reader.stream else {
             return None;
@@ -1379,7 +1380,34 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 return None;
             }
             let len = length as usize;
-            variable.get(..n + 4 + len.div_ceil(2) + len)?;
+            let tags = variable.get(n + 4 + len.div_ceil(2) + len..)?;
+            if checked {
+                // A single, positive in-bounds M covers exactly l_seq
+                // bases. Its packed qualities are absent or have that
+                // same length. A mapped MAPQ already fits in one byte.
+                // Mirror validateFields for the remaining checks. On any
+                // uncertainty leave the cursor untouched so the decoder
+                // reports the original failure or warning at its ordinal.
+                let flags = u16::from_le_bytes([fixed[14], fixed[15]]);
+                if contig.getSequenceName()? == "*" || int(28) < -SAMRecord::MAX_INSERT_SIZE {
+                    return None;
+                }
+                if flags & 1 == 0 {
+                    if flags & 0xea != 0 || int(20) != -1 || int(24) != -1 {
+                        return None;
+                    }
+                } else if int(20) != previous
+                    || !(0..contig.getSequenceLength()).contains(&int(24))
+                    || flags & 8 != 0
+                    || !matches!(flags & 0xc0, 0x40 | 0x80)
+                {
+                    return None;
+                }
+                let (group, _) = super::BinaryTagCodec::scalar_ids(tags)?;
+                if let Some(id) = group {
+                    header.getReadGroup(id)?;
+                }
+            }
             Some((data.len() - rest.len(), (offset + 1, end)))
         })?;
         Some(super::BAMIndexInput::mapped(
@@ -1397,9 +1425,12 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             && self.pointers.is_none()
             && self.decode_queue.is_none()
             && self.reader.source.is_some()
-            && self.reader.stringency == ValidationStringency::SILENT
             && !self.reader.eager
-            && self.reader.factory.supports_read_end_projection();
+            && if self.reader.stringency == ValidationStringency::SILENT {
+                self.reader.factory.supports_read_end_projection()
+            } else {
+                self.reader.factory.supports_checked_index_projection()
+            };
         let mut pending: Option<super::BAMIndexInput> = None;
         std::iter::from_fn(move || {
             if self.next.is_none() && pending.is_none() {

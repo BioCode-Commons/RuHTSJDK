@@ -11,6 +11,12 @@ pub trait SAMRecordFactory {
     fn supports_read_end_projection(&self) -> bool {
         false
     }
+    /// Opt in to compact indexing of standard BAM records after all
+    /// applicable validation checks have succeeded. Custom factories
+    /// otherwise keep seeing the full input, including every lookahead.
+    fn supports_checked_index_projection(&self) -> bool {
+        false
+    }
     fn createSAMRecord(&self, header: Option<Arc<SAMFileHeader>>) -> SAMRecord;
 
     #[allow(clippy::too_many_arguments)]

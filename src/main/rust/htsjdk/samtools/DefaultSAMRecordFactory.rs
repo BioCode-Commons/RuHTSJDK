@@ -21,6 +21,9 @@ impl SAMRecordFactory for DefaultSAMRecordFactory {
     fn supports_read_end_projection(&self) -> bool {
         true
     }
+    fn supports_checked_index_projection(&self) -> bool {
+        true
+    }
     fn createSAMRecord(&self, header: Option<Arc<SAMFileHeader>>) -> SAMRecord {
         SAMRecord::new(header)
     }
