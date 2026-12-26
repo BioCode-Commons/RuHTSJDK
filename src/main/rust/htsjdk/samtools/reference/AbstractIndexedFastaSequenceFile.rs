@@ -172,32 +172,33 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
                 error,
             )
         };
+        // HTSJDK keeps the physical cursor and the destination position
+        // separately. In particular, a buffer can end between CR and LF.
+        let first = start.wrapping_sub(1);
+        let mut file_position = (first / bases)
+            .wrapping_mul(width)
+            .wrapping_add(first % bases);
         while target.len() < length {
-            let position = start
-                .checked_sub(1)
-                .and_then(|n| n.checked_add(target.len() as i64))
-                .ok_or_else(|| SAMException::withMessage("FASTA coordinate overflow"))?;
-            let column = position % bases;
-            let offset = (position / bases)
-                .checked_mul(width)
-                .and_then(|n| n.checked_add(column))
-                .and_then(|n| n.checked_add(entry.getLocation()))
-                .ok_or_else(|| SAMException::withMessage("FASTA index offset overflow"))?;
+            let adjustment = (file_position % width - bases + 1).max(0);
+            file_position = file_position.wrapping_add(adjustment);
+            let offset = entry.getLocation().wrapping_add(file_position);
             // FileChannel.read rejects a negative byte position before I/O.
             // A nonpositive coordinate can still point into the FASTA header.
             if offset < 0 && self.channel.uses_file_channel() {
                 return Err(SAMException::illegalArgument("Negative position"));
             }
             let count = self.channel.read_at(offset, &mut buffer).map_err(failure)?;
-            if count == 0 {
-                return Err(failure(io::Error::from(io::ErrorKind::UnexpectedEof)));
-            }
-            // Never copy a partial terminator. The next seek is recomputed
-            // from the number of actual bases copied, including on short reads.
+            // FileChannel.read returns -1 at EOF. The original resets the
+            // limit against capacity, not the number of bytes read. A short
+            // read can therefore expose untouched bytes from this query's
+            // preceding buffer, or zeroes in a freshly allocated buffer.
+            let advance = if count == 0 { -1 } else { count as i64 };
+            file_position = file_position.wrapping_add(advance);
+            let written = (first as i32).wrapping_add(target.len() as i32);
+            let mut span = (bases as i32).wrapping_sub(written % bases as i32) as usize;
             let mut at = 0;
-            let mut span = (bases - column) as usize;
-            while at < count && target.len() < length {
-                let take = span.min(count - at).min(length - target.len());
+            while at < capacity && target.len() < length {
+                let take = span.min(capacity - at).min(length - target.len());
                 target.extend_from_slice(&buffer[at..at + take]);
                 at += take + (width - bases) as usize;
                 span = bases as usize;
@@ -306,3 +307,55 @@ macro_rules! indexed_reader {
     };
 }
 pub(super) use indexed_reader;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Bytes(Vec<u8>);
+    impl Positioned for Bytes {
+        fn read_at(&mut self, position: i64, output: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.0.get(position as usize..).unwrap_or_default();
+            let n = output.len().min(remaining.len());
+            output[..n].copy_from_slice(&remaining[..n]);
+            Ok(n)
+        }
+        fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn contents(data: Vec<u8>, length: usize, bases: usize, width: usize) -> Vec<u8> {
+        let line = format!("one\t{length}\t0\t{bases}\t{width}\n");
+        let idx = FastaSequenceIndex::fromReader(line.as_bytes()).unwrap();
+        let mut reader = AbstractIndexedFastaSequenceFile::from_stream(
+            Metadata::fromSource("memory", None),
+            idx,
+            Bytes(data),
+        );
+        reader
+            .getSequence("one")
+            .unwrap()
+            .unwrap()
+            .getBases()
+            .to_vec()
+    }
+
+    #[test]
+    fn crlf_split_at_the_read_limit_matches_htsjdk() {
+        // HTSJDK 5.0.0 advances the file position twice after the last CR.
+        let observed = contents(b"x\r\n".repeat(43_694), 43_694, 1, 3);
+        assert_eq!(observed.len(), 43_694);
+        assert!(observed[..43_691].iter().all(|&c| c == b'x'));
+        assert_eq!(&observed[43_691..], b"\r\r\r");
+    }
+
+    #[test]
+    fn short_reads_keep_the_unwritten_part_of_this_querys_buffer() {
+        assert_eq!(contents(b"xy\n".to_vec(), 4, 2, 3), b"xy\0\0");
+        let mut bytes = vec![b'q'; 131_072];
+        bytes.extend_from_slice(b"\nz");
+        let observed = contents(bytes, 131_075, 131_072, 131_073);
+        assert_eq!(&observed[131_072..], b"zqq");
+    }
+}
