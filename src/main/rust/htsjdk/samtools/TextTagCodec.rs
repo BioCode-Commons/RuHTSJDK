@@ -45,13 +45,20 @@ impl DecodedTag {
     pub fn getKey(&self) -> &str {
         &self.key
     }
+    /// An unsigned array retains the Java wrapper behavior for encode().
+    /// Use encodeUnsignedArray() or transfer the separate flag via intoParts().
     pub fn getValue(&self) -> &Value {
         &self.value.value
     }
     pub fn isUnsignedArray(&self) -> bool {
         self.value.isUnsignedArray
     }
-    pub fn intoParts(self) -> (String, TagValueAndUnsignedArrayFlag) {
+    pub fn intoParts(mut self) -> (String, TagValueAndUnsignedArrayFlag) {
+        // A SAMRecord carries its own flag. Unwrap only this array view,
+        // leaving other decoded entries sharing the storage untouched.
+        if self.value.isUnsignedArray {
+            self.value.value.set_text_unsigned(false);
+        }
         (self.key, self.value)
     }
     pub fn setValue(&mut self, _value: Value) -> Result<(), super::util::IteratorError> {
@@ -69,6 +76,9 @@ impl TextTagCodec {
     }
 
     pub fn encode(&self, name: &str, value: &Value) -> Result<String, String> {
+        if value.is_text_unsigned() {
+            return Err("When writing BAM, unrecognized tag type htsjdk.samtools.TagValueAndUnsignedArrayFlag".to_owned());
+        }
         let mut text = String::with_capacity(name.len() + 16);
         text.push_str(name);
         if let Some(number) = value.asInteger() {
@@ -344,7 +354,7 @@ fn array(text: &str) -> Result<TagValueAndUnsignedArrayFlag, SAMFormatException>
         }
         Ok(n)
     });
-    let value = match element {
+    let mut value = match element {
         "c" | "C" => Value::from(
             nums.map(|n| n.map(|n| n as u8))
                 .collect::<Result<Vec<_>, _>>()?,
@@ -358,6 +368,9 @@ fn array(text: &str) -> Result<TagValueAndUnsignedArrayFlag, SAMFormatException>
                 .collect::<Result<Vec<_>, _>>()?,
         ),
     };
+    if unsigned {
+        value.set_text_unsigned(true);
+    }
     Ok(TagValueAndUnsignedArrayFlag::new(value, unsigned))
 }
 

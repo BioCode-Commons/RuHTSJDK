@@ -29,7 +29,14 @@ use flate2::Decompress;
 #[derive(Clone, Copy, Debug)]
 pub struct InflaterFactory {
     create: Option<fn(bool) -> Decompress>,
-    rejected: Option<RejectedBlock>,
+    pub(in crate::htsjdk::samtools::util) mode: InflaterMode,
+}
+#[derive(Clone, Copy, Debug)]
+pub(in crate::htsjdk::samtools::util) enum InflaterMode {
+    Libdeflate,
+    Stream,
+    Intel,
+    Reporting(RejectedBlock),
 }
 /// Receives a complete BGZF member that the decoder could not decode.
 /// The returned text replaces the detail of the DataFormatException.
@@ -43,27 +50,37 @@ impl InflaterFactory {
     pub const fn new() -> Self {
         Self {
             create: None,
-            rejected: None,
+            mode: if cfg!(feature = "libdeflate") {
+                InflaterMode::Libdeflate
+            } else {
+                InflaterMode::Stream
+            },
         }
     }
     pub const fn withFactory(create: fn(bool) -> Decompress) -> Self {
         Self {
             create: Some(create),
-            rejected: None,
+            mode: InflaterMode::Stream,
+        }
+    }
+    /// Match Picard's Intel inflater using the existing native and streaming
+    /// decoders. A complete member reports its actual length. A partial
+    /// member can fill the requested prefix without reaching end-of-stream.
+    pub const fn forIntelCompatibility() -> Self {
+        Self {
+            create: None,
+            mode: InflaterMode::Intel,
         }
     }
     /// Report the actual number of decoded bytes, as the Inflater of the
     /// Intel GKL does, instead of the requested length: BlockGunzipper then
     /// rejects an overstated ISIZE, and an understated one yields a prefix.
     pub const fn reportingActualLength(mut self, rejected: RejectedBlock) -> Self {
-        self.rejected = Some(rejected);
+        self.mode = InflaterMode::Reporting(rejected);
         self
     }
     pub(crate) fn supports_parallel_inflate(&self) -> bool {
         cfg!(feature = "libdeflate") && self.create.is_none()
-    }
-    pub(crate) fn rejectedBlock(&self) -> Option<RejectedBlock> {
-        self.rejected
     }
     pub fn makeInflater(&self, gzipCompatible: bool) -> LibdeflateInflater {
         match self.create {

@@ -2070,6 +2070,7 @@ pub mod htsjdk {
             pub use async_buffered_iterator::AsyncBufferedIterator;
             pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;
+            pub(super) use block_compressed_input_stream::BgzfText;
             pub use block_compressed_input_stream::{
                 BlockCompressedInputStream, DecompressedBlock, FileTermination,
             };
@@ -2261,6 +2262,7 @@ pub mod htsjdk {
                 mod libdeflate_inflater;
 
                 pub use deflater_factory::DeflaterFactory;
+                pub(super) use inflater_factory::InflaterMode;
                 pub use inflater_factory::{InflaterFactory, RejectedBlock};
                 pub use libdeflate_deflater::LibdeflateDeflater;
                 pub use libdeflate_inflater::LibdeflateInflater;

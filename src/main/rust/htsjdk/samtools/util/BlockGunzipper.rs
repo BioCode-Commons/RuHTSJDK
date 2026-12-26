@@ -26,7 +26,7 @@
 //! Input and output may start at arbitrary offsets in larger buffers.
 #![allow(non_snake_case)]
 use super::super::SAMFormatException;
-use super::zip::{InflaterFactory, LibdeflateInflater, RejectedBlock};
+use super::zip::{InflaterFactory, InflaterMode, LibdeflateInflater};
 use super::{BlockCompressedStreamConstants as C, RuntimeIOException};
 use flate2::FlushDecompress;
 use std::{
@@ -39,7 +39,7 @@ pub struct BlockGunzipper {
     inflater: LibdeflateInflater,
     scratch: Vec<u8>,
     check_crcs: bool,
-    rejected: Option<RejectedBlock>,
+    mode: InflaterMode,
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(
@@ -82,7 +82,7 @@ impl BlockGunzipper {
             inflater: factory.makeInflater(true),
             scratch: Vec::new(),
             check_crcs: false,
-            rejected: factory.rejectedBlock(),
+            mode: factory.mode,
         }
     }
     pub fn setDefaultInflaterFactory(
@@ -113,6 +113,47 @@ impl BlockGunzipper {
             .get(src_offset..)
             .and_then(|tail| tail.get(..length))
             .ok_or_else(bounds)?;
+        let capacity = dest.len().checked_sub(dest_offset);
+        let (written, crc) = self.decode_block(block, capacity)?;
+        let expected = self.scratch.len();
+        let output = &mut dest[dest_offset..dest_offset + expected];
+        output[..written].copy_from_slice(&self.scratch[..written]);
+        self.verify_crc(output, crc)?;
+        Ok(expected)
+    }
+
+    // A stream owns the destination, so hand off the decoded buffer itself
+    // instead of copying every byte into a second 64 KiB buffer. The previous
+    // block becomes scratch for the next call. An overstated ISIZE retains
+    // the old tail only when Java would reuse the same-length destination.
+    pub(super) fn unzip_owned(
+        &mut self,
+        previous: Vec<u8>,
+        block: &[u8],
+        size: usize,
+    ) -> io::Result<Vec<u8>> {
+        let (written, crc) = self.decode_block(block, Some(size))?;
+        if written < size {
+            let tail = &mut self.scratch[written..];
+            if previous.len() == size {
+                tail.copy_from_slice(&previous[written..]);
+            } else {
+                tail.fill(0);
+            }
+        }
+        self.verify_crc(&self.scratch, crc)?;
+        Ok(std::mem::replace(&mut self.scratch, previous))
+    }
+
+    fn verify_crc(&self, output: &[u8], crc: u32) -> io::Result<()> {
+        if self.check_crcs && crc32fast::hash(output) != crc {
+            return Err(invalid("CRC mismatch"));
+        }
+        Ok(())
+    }
+
+    fn decode_block(&mut self, block: &[u8], capacity: Option<usize>) -> io::Result<(usize, u32)> {
+        let length = block.len();
         for (index, expected) in C::GZIP_BLOCK_PREAMBLE[..4].iter().enumerate() {
             if block.get(index).ok_or_else(|| {
                 io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException")
@@ -136,33 +177,52 @@ impl BlockGunzipper {
             return Err(invalid("GZIP blocksize disagreement"));
         }
         let footer = length - C::BLOCK_FOOTER_LENGTH;
+        let crc = u32::from_le_bytes(block[footer..footer + 4].try_into().unwrap());
+        let expected = u32::from_le_bytes(block[footer + 4..].try_into().unwrap()) as usize;
+        // The default Java LibdeflateInflater returns zero immediately
+        // when its output length is zero, even for an empty or malformed
+        // terminal member. Header and optional CRC checks still apply.
+        if matches!(self.mode, InflaterMode::Libdeflate) && expected == 0 {
+            if capacity.is_none() {
+                return Err(bounds());
+            }
+            self.scratch.clear();
+            return Ok((0, crc));
+        }
+        if footer < C::BLOCK_HEADER_LENGTH && matches!(self.mode, InflaterMode::Intel) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "java.lang.ArrayIndexOutOfBoundsException: Length value is less than zero",
+            ));
+        }
         let compressed = block
             .get(C::BLOCK_HEADER_LENGTH..footer)
             .ok_or_else(bounds)?;
-        let crc = u32::from_le_bytes(block[footer..footer + 4].try_into().unwrap());
-        let expected = u32::from_le_bytes(block[footer + 4..].try_into().unwrap()) as usize;
-        let output = dest
-            .get_mut(dest_offset..)
-            .and_then(|dst| dst.get_mut(..expected))
-            .ok_or_else(bounds)?;
+        if capacity.is_none_or(|len| len < expected) {
+            return Err(bounds());
+        }
         // Some inflaters use wide stores beyond total_out. Publish just
         // the bytes the decoder reports and preserve the tail of a supplied
         // buffer even for an overstated member length.
         self.scratch.resize(expected, 0);
         let written = self.inflate_member(compressed, block)?;
-        if self.rejected.is_some() && written != expected {
+        if matches!(self.mode, InflaterMode::Reporting(_) | InflaterMode::Intel)
+            && written != expected
+        {
             return Err(invalid("Did not inflate expected amount"));
         }
-        output[..written].copy_from_slice(&self.scratch[..written]);
-        if self.check_crcs && crc32fast::hash(output) != crc {
-            return Err(invalid("CRC mismatch"));
-        }
-        Ok(expected)
+        Ok((written, crc))
     }
 
     fn inflate_member(&mut self, compressed: &[u8], block: &[u8]) -> io::Result<usize> {
         let expected = self.scratch.len();
-        if let Some(rejected) = self.rejected {
+        if compressed.is_empty() && matches!(self.mode, InflaterMode::Intel) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "java.lang.NullPointerException: Input buffer is null",
+            ));
+        }
+        if let InflaterMode::Reporting(rejected) = self.mode {
             if compressed.is_empty() {
                 return Err(data_error(rejected(block)));
             }
@@ -170,18 +230,47 @@ impl BlockGunzipper {
                 return Ok(0);
             }
         }
-        // Caller-supplied inflaters and rejected members use the streaming
-        // decoder for compatible diagnostics.
+        // Java's default libdeflate stream must finish. A streaming retry
+        // can fill the output without reaching the end of a damaged member.
+        // The separate reporting factory emulates Intel GKL, which can stop
+        // at the requested prefix and uses its callback for rejected blocks.
         #[cfg(feature = "libdeflate")]
-        if let Some(Ok(written)) = self.inflater.nativeBlock(compressed, &mut self.scratch) {
-            return Ok(written);
+        if matches!(self.mode, InflaterMode::Libdeflate) && compressed.is_empty() {
+            return Err(invalid("Did not inflate expected amount"));
+        }
+        #[cfg(feature = "libdeflate")]
+        if let Some(result) = self.inflater.nativeBlock(compressed, &mut self.scratch) {
+            match result {
+                Ok(written) => return Ok(written),
+                Err(error) if matches!(self.mode, InflaterMode::Libdeflate) => {
+                    use libdeflater::DecompressionError;
+                    let message = match error {
+                        DecompressionError::BadData => "Invalid or corrupt compressed data",
+                        DecompressionError::InsufficientSpace => {
+                            "Output buffer too small for decompressed data"
+                        }
+                    };
+                    return Err(data_error(message.into()));
+                }
+                Err(_) => {}
+            }
         }
         self.inflater.reset(false);
         let status = self
             .inflater
             .decompress(compressed, &mut self.scratch, FlushDecompress::None);
         let written = self.inflater.total_out() as usize;
-        if let Some(rejected) = self.rejected {
+        if matches!(self.mode, InflaterMode::Intel) {
+            // A malformed block is still an error with a zero-length
+            // destination. GKL permits unfinished output only on success.
+            return status.map(|_| written).map_err(|_| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "java.lang.RuntimeException: Invalid deflate block found.",
+                )
+            });
+        }
+        if let InflaterMode::Reporting(rejected) = self.mode {
             // The reporting inflater stops at the requested length or the
             // end of the member. Only a decode failure invokes the callback.
             if written == expected || matches!(status, Ok(flate2::Status::StreamEnd)) {

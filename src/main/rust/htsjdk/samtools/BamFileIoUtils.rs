@@ -7,7 +7,7 @@ use super::{
         file_uri, BinaryCodec, BlockCompressedFilePointerUtil as Pointer,
         BlockCompressedInputStream as Input, BlockCompressedOutputStream as Output,
         BlockCompressedStreamConstants as Constants, FileExtensions, FileTermination, Log,
-        Md5CalculatingOutputStream,
+        Md5CalculatingOutputStream, RuntimeIOException,
     },
     BAMFileReader, BAMFileWriter, SAMException, SAMFileHeader, SAMUtils, SortOrder,
     StreamInflatingIndexingOutputStream as Indexed, ValidationStringency,
@@ -33,6 +33,15 @@ fn sam(message: String) -> io::Error {
     )
 }
 
+fn diagnostic(path: &Path, error: io::Error) {
+    // A closed diagnostic stream must not turn a sidecar failure into a panic.
+    let _ = writeln!(
+        io::stderr(),
+        "BamIndexingThread ({}): {error}",
+        path.display()
+    );
+}
+
 impl BamFileIoUtils {
     #[deprecated(note = "Use FileExtensions::BAM")]
     pub const BAM_FILE_EXTENSION: &'static str = FileExtensions::BAM;
@@ -53,6 +62,20 @@ impl BamFileIoUtils {
         output: impl AsRef<Path>,
         createMd5: bool,
         createIndex: bool,
+    ) -> io::Result<()> {
+        Self::reheaderBamFileReporting(header, input, output, createMd5, createIndex, diagnostic)
+    }
+    /// Like reheaderBamFileWithOptions, with a handler for index open
+    /// failures or cancellation (BrokenPipe) instead of the default stderr.
+    /// If both outputs fail, the handler receives the worker failure and
+    /// the caller receives the primary error.
+    fn reheaderBamFileReporting(
+        header: &SAMFileHeader,
+        input: impl AsRef<Path>,
+        output: impl AsRef<Path>,
+        createMd5: bool,
+        createIndex: bool,
+        report: impl FnOnce(&Path, io::Error),
     ) -> io::Result<()> {
         let input = input.as_ref();
         let output = output.as_ref();
@@ -75,10 +98,11 @@ impl BamFileIoUtils {
             )));
         }
         let index = createIndex.then(|| append(output, FileExtensions::BAI_INDEX));
-        Self::with_output(output, createMd5, index.as_deref(), |out| {
+        Self::with_output(output, createMd5, index.as_deref(), report, |out| {
             BAMFileWriter::writeHeader(&mut *out, header).map_err(io::Error::other)?;
             Self::blockCopyBamFile(input, out, true, false)
         })
+        .map(|_| ())
     }
     fn check_permissions(path: &Path) -> io::Result<()> {
         if !path.exists() {
@@ -153,12 +177,20 @@ impl BamFileIoUtils {
         Self::transfer(&mut file, &mut output, count)
     }
     fn transfer(input: impl Read, mut output: impl Write, count: u64) -> io::Result<()> {
-        let copied = io::copy(&mut input.take(count), &mut output)?;
-        if copied != count {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Truncated BAM block",
-            ));
+        // IOUtil.transferByStream uses the same chunk size as the pipe.
+        // The primary stream sees each chunk before its index consumer.
+        let mut input = input.take(count);
+        let capacity = (super::Defaults::NON_ZERO_BUFFER_SIZE as u64).min(count);
+        let mut bytes = vec![0u8; capacity as usize];
+        while input.limit() != 0 {
+            let n = input.read(&mut bytes)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Truncated BAM block",
+                ));
+            }
+            output.write_all(&bytes[..n])?;
         }
         Ok(())
     }
@@ -171,10 +203,21 @@ impl BamFileIoUtils {
         createIndex: bool,
         createMd5: bool,
     ) -> io::Result<()> {
+        Self::gatherWithBlockCopyingReporting(bams, output, createIndex, createMd5, diagnostic)
+    }
+    /// As for reheaderBamFileReporting. The handler runs once on the
+    /// caller's thread, after joining the indexer.
+    fn gatherWithBlockCopyingReporting(
+        bams: impl IntoIterator<Item = impl AsRef<Path>>,
+        output: impl AsRef<Path>,
+        createIndex: bool,
+        createMd5: bool,
+        report: impl FnOnce(&Path, io::Error),
+    ) -> io::Result<()> {
         let output = output.as_ref();
         let index = createIndex.then(|| output.with_extension("bai"));
         let log = Log::getInstance("htsjdk.samtools.BamFileIoUtils");
-        Self::with_output(output, createMd5, index.as_deref(), |out| {
+        let indexed = Self::with_output(output, createMd5, index.as_deref(), report, |out| {
             for (i, path) in bams.into_iter().enumerate() {
                 let input = path.as_ref();
                 log.info([format!(
@@ -185,7 +228,7 @@ impl BamFileIoUtils {
             }
             out.write_all(&Constants::EMPTY_GZIP_BLOCK)
         })?;
-        if let Some(index) = index {
+        if let Some(index) = index.filter(|_| indexed) {
             let written = output.metadata()?.modified()?;
             if written > index.metadata()?.modified()?
                 && OpenOptions::new()
@@ -206,30 +249,36 @@ impl BamFileIoUtils {
         path: &Path,
         md5: bool,
         index: Option<&Path>,
+        report: impl FnOnce(&Path, io::Error),
         action: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let mut file = File::create(path)?;
+    ) -> io::Result<bool> {
+        let file = File::create(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                RuntimeIOException::withMessageAndCause(format!("{}: {e}", path.display()), e),
+            )
+        })?;
         if md5 {
             let digest = append(path, FileExtensions::MD5);
-            let mut writer = Md5CalculatingOutputStream::new(file, Some(&digest));
-            Self::with_index(&mut writer, index, action)?;
-            writer.close()
+            let writer = Md5CalculatingOutputStream::new(file, Some(&digest));
+            Self::with_index(writer, index, report, action, |mut w| w.close())
         } else {
-            Self::with_index(&mut file, index, action)?;
-            file.flush()
+            Self::with_index(file, index, report, action, |mut w| w.flush())
         }
     }
-    fn with_index(
-        output: &mut dyn Write,
+    fn with_index<W: Write>(
+        mut output: W,
         index: Option<&Path>,
+        report: impl FnOnce(&Path, io::Error),
         action: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-    ) -> io::Result<()> {
+        close: impl FnOnce(W) -> io::Result<()>,
+    ) -> io::Result<bool> {
         if let Some(path) = index {
-            let mut writer = Indexed::new(output, path)?;
-            action(&mut writer)?;
-            writer.close()
+            Indexed::copy(output, path, action, close, report)
         } else {
-            action(output)
+            action(&mut output)?;
+            close(output)?;
+            Ok(false)
         }
     }
 }

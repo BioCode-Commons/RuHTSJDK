@@ -150,7 +150,27 @@ impl BCF2FieldDecoder {
         ploidy: i32,
         builders: &mut [GenotypeBuilder],
     ) -> Result<(), Error> {
-        let ty=BCF2Utils::decodeType(descriptor)?.ok_or_else(||Error::null("Cannot invoke \"htsjdk.variant.bcf2.BCF2Type.read(java.io.InputStream)\" because \"type\" is null"))?;
+        // Lookup can fail even for an empty field, but the returned type
+        // is dereferenced only when Java actually reads an allele.
+        let ty = BCF2Utils::decodeType(descriptor)?;
+        if ploidy < 0 {
+            return Err(Error::new(
+                "java.lang.NegativeArraySizeException",
+                ploidy.to_string(),
+            ));
+        }
+        if ploidy == 0 {
+            for gb in builders {
+                gb.allelesOptional(None);
+            }
+            return Ok(());
+        }
+        if builders.is_empty() {
+            return Ok(());
+        }
+        let ty = ty.ok_or_else(|| Error::null(
+            "Cannot invoke \"htsjdk.variant.bcf2.BCF2Type.read(java.io.InputStream)\" because \"type\" is null",
+        ))?;
         if alleles.len() == 2 && ploidy == 2 {
             // Fast path uses the second allele's phase bit even when the
             // second slot represents padding for a haploid sample.
@@ -178,12 +198,6 @@ impl BCF2FieldDecoder {
                 gb.phased(a2 & 1 != 0);
             }
         } else {
-            if ploidy < 0 {
-                return Err(Error::new(
-                    "java.lang.NegativeArraySizeException",
-                    ploidy.to_string(),
-                ));
-            }
             for gb in builders {
                 if let Some(encoded) = decoder.decodeIntArray(ploidy, ty, None)? {
                     let gt = encoded

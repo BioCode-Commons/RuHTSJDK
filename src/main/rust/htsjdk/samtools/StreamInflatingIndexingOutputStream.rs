@@ -3,7 +3,8 @@
 //! already indexed. Call close to join the worker and observe its errors.
 #![allow(non_snake_case)]
 use super::{
-    util::BlockGunzipper, BAMFileReader, BAMIndexer, DefaultSAMRecordFactory, SAMRecord,
+    util::{BlockCompressedStreamConstants, BlockGunzipper, RuntimeIOException},
+    BAMFileReader, BAMIndexer, DefaultSAMRecordFactory, SAMException, SAMRecord,
     ValidationStringency,
 };
 use std::{
@@ -16,7 +17,9 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-const BUFFER: usize = 64 * 1024;
+// SamStreams.isBAMFile reads this much before the Java worker can
+// start indexing, or needs end-of-stream to recognize a shorter BAM.
+const BUFFER: usize = BlockCompressedStreamConstants::MAX_COMPRESSED_BLOCK_SIZE;
 
 /// The worker accepts a stream of complete BAM bytes, including the header.
 pub struct Indexer<R: Read> {
@@ -31,6 +34,14 @@ impl<R: Read> Indexer<R> {
         }
     }
     pub fn run(self) -> io::Result<()> {
+        match self.build()? {
+            Some(error) => Err(io::Error::other(error)),
+            None => Ok(()),
+        }
+    }
+    // Separate the file-open failure from invalid sort order, decoding,
+    // processing and finish errors. Only block copy can tolerate the former.
+    fn build(self) -> io::Result<Option<SAMException>> {
         let mut reader = BAMFileReader::fromInputStream(
             self.stream,
             None,
@@ -45,7 +56,18 @@ impl<R: Read> Indexer<R> {
         let header = reader
             .getFileHeader()
             .ok_or_else(|| io::Error::other("Missing BAM header"))?;
-        let mut index = BAMIndexer::fromFile(self.index, header).map_err(io::Error::other)?;
+        let mut index = match BAMIndexer::fromFile(self.index, header) {
+            Ok(index) => index,
+            Err(e)
+                if e.getCause()
+                    .and_then(|cause| cause.downcast_ref::<io::Error>())
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|cause| cause.is::<RuntimeIOException>()) =>
+            {
+                return Ok(Some(e))
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        };
         for row in reader.getIterator().map_err(io::Error::other)? {
             let mut row = row.map_err(io::Error::other)?;
             if !row.getReadUnmappedFlag()
@@ -58,12 +80,18 @@ impl<R: Read> Indexer<R> {
                 .map_err(io::Error::other)?;
         }
         index.finish().map_err(io::Error::other)?;
-        reader.close().map_err(io::Error::other)
+        reader.close().map_err(io::Error::other)?;
+        Ok(None)
     }
 }
 
+fn aborted() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "BAM output aborted")
+}
+
 struct PipeInput {
-    incoming: Receiver<Vec<u8>>,
+    incoming: Receiver<Option<Vec<u8>>>,
+    cancelled: bool,
     current: Cursor<Vec<u8>>,
 }
 impl Read for PipeInput {
@@ -76,25 +104,56 @@ impl Read for PipeInput {
             if n != 0 {
                 return Ok(n);
             }
-            let Ok(next) = self.incoming.recv() else {
-                return Ok(0);
-            };
-            self.current = Cursor::new(next);
+            match self.incoming.recv() {
+                Ok(Some(next)) => self.current = Cursor::new(next),
+                Err(_) => return Ok(0),
+                // A failed copy can end exactly on a BGZF boundary. Do
+                // not let the indexer mistake that prefix for a full BAM.
+                Ok(None) => {
+                    self.cancelled = true;
+                    return Err(aborted());
+                }
+            }
         }
     }
 }
-struct PipeOutput(SyncSender<Vec<u8>>);
+struct PipeOutput {
+    sender: SyncSender<Option<Vec<u8>>>,
+    started: bool,
+    copy_mode: bool,
+    pending: Option<Vec<u8>>,
+}
+impl PipeOutput {
+    fn send(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.sender
+            .send(Some(bytes))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pipe closed"))
+    }
+}
 impl Write for PipeOutput {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = data.len().min(BUFFER);
+        let n = data
+            .len()
+            .min(super::Defaults::NON_ZERO_BUFFER_SIZE as usize);
         if n != 0 {
-            self.0
-                .send(data[..n].to_vec())
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pipe closed"))?;
+            // In copy mode the channel is synchronous. Retain one full
+            // transfer as the producer's pipe buffer. On the next write
+            // the consumer must take it before the producer can proceed.
+            self.flush()?;
+            let bytes = data[..n].to_vec();
+            if self.copy_mode && n == super::Defaults::NON_ZERO_BUFFER_SIZE as usize {
+                self.pending = Some(bytes);
+            } else {
+                self.send(bytes)?;
+            }
+            self.started = true;
         }
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(chunk) = self.pending.take() {
+            self.send(chunk)?;
+        }
         Ok(())
     }
 }
@@ -102,23 +161,46 @@ impl Write for PipeOutput {
 pub struct StreamInflatingIndexingOutputStream<W: Write> {
     output: Option<W>,
     pipe: Option<BufWriter<PipeOutput>>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    worker: Option<JoinHandle<io::Result<Option<SAMException>>>>,
+    block_copy: bool,
 }
 impl<W: Write> StreamInflatingIndexingOutputStream<W> {
     pub fn new(output: W, indexPath: impl AsRef<Path>) -> io::Result<Self> {
-        let (sender, incoming) = sync_channel(1);
-        let input = PipeInput {
+        Self::open(output, indexPath.as_ref(), false)
+    }
+    fn open(output: W, indexPath: &Path, block_copy: bool) -> io::Result<Self> {
+        let (sender, incoming) = sync_channel(usize::from(!block_copy));
+        let mut input = PipeInput {
+            cancelled: false,
             incoming,
             current: Cursor::new(Vec::new()),
         };
-        let indexer = Indexer::new(indexPath, input);
+        let path = indexPath.to_owned();
         let worker = thread::Builder::new()
             .name("BamIndexingThread".into())
-            .spawn(move || indexer.run())?;
+            .spawn(move || {
+                let result = Indexer::new(path, &mut input).build();
+                // Only translate an error caused by reading the cancellation.
+                // Preserve any earlier failure, including a failed BAI open.
+                if input.cancelled {
+                    Err(aborted())
+                } else {
+                    result
+                }
+            })?;
         Ok(Self {
             output: Some(output),
-            pipe: Some(BufWriter::with_capacity(BUFFER, PipeOutput(sender))),
+            pipe: Some(BufWriter::with_capacity(
+                BUFFER,
+                PipeOutput {
+                    sender,
+                    started: false,
+                    copy_mode: block_copy,
+                    pending: None,
+                },
+            )),
             worker: Some(worker),
+            block_copy,
         })
     }
     pub fn writeByte(&mut self, b: i32) -> io::Result<()> {
@@ -138,8 +220,12 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
         if let Some(output) = &mut self.output {
             output.flush()?;
         }
-        if let Some(pipe) = &mut self.pipe {
-            pipe.flush()?;
+        // Recompressing a header flushes the primary stream. Retain the
+        // bounded index tail until the primary (including its MD5) closes.
+        if !self.block_copy {
+            if let Some(pipe) = &mut self.pipe {
+                pipe.flush()?;
+            }
         }
         Ok(())
     }
@@ -150,14 +236,88 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
             .output
             .take()
             .map_or(Ok(()), |mut output| output.flush());
-        let transfer = self.pipe.take().map_or(Ok(()), |mut pipe| pipe.flush());
-        let status = match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| io::Error::other("BAM indexing thread panicked"))?,
+        if let Err(error) = primary {
+            self.cancel_index();
+            return Err(error);
+        }
+        match self.finish_index()? {
+            Some(error) => Err(io::Error::other(error)),
             None => Ok(()),
-        };
-        primary.and(status).and(transfer)
+        }
+    }
+
+    fn cancel_index(&mut self) -> io::Error {
+        if let Some(pipe) = self.pipe.take() {
+            // Discard the buffered tail without flushing it on drop.
+            let (out, _) = pipe.into_parts();
+            let _ = out.sender.send(None);
+        }
+        match self.finish_index() {
+            Ok(Some(error)) => io::Error::other(error),
+            Err(error) => error,
+            Ok(None) => aborted(),
+        }
+    }
+
+    fn finish_index(&mut self) -> io::Result<Option<SAMException>> {
+        let transfer = self.pipe.take().map_or(Ok(()), |mut pipe| pipe.flush());
+        if let Some(worker) = self.worker.take() {
+            if let Some(error) = worker
+                .join()
+                .map_err(|_| io::Error::other("BAM indexing thread panicked"))??
+            {
+                return Ok(Some(error));
+            }
+        }
+        transfer?;
+        Ok(None)
+    }
+
+    /// Returns true only if the index was written. Report on the calling
+    /// thread so a caller can retain the failure without intercepting stderr.
+    pub(super) fn copy(
+        output: W,
+        path: &Path,
+        action: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+        close: impl FnOnce(W) -> io::Result<()>,
+        report: impl FnOnce(&Path, io::Error),
+    ) -> io::Result<bool> {
+        let mut writer = Self::open(output, path, true)?;
+        let copied = action(&mut writer);
+        let started = writer
+            .pipe
+            .as_ref()
+            .is_none_or(|p| p.get_ref().started || p.buffer().len() == BUFFER);
+        let abort = copied.is_err() || !started;
+        let result = copied.and_then(|()| {
+            close(
+                writer
+                    .output
+                    .take()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?,
+            )
+        });
+        if let Err(error) = result {
+            if abort {
+                report(path, writer.cancel_index());
+            } else {
+                // An active indexer can finish a fully copied BAM even
+                // when creating the digest subsequently failed.
+                match writer.finish_index() {
+                    Ok(Some(e)) => report(path, io::Error::other(e)),
+                    Err(e) => report(path, e),
+                    Ok(None) => {}
+                }
+            }
+            return Err(error);
+        }
+        match writer.finish_index()? {
+            Some(error) => {
+                report(path, io::Error::other(error));
+                Ok(false)
+            }
+            None => Ok(true),
+        }
     }
 }
 impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
@@ -168,6 +328,9 @@ impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
         let accepted = data
             .get(..count)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid write count"))?;
+        // Java writes the BAM first. If the active index worker has
+        // stopped, a subsequent pipe write fails the copy. An error seen
+        // only after the final write is reported by the worker on close.
         self.pipe.as_mut().ok_or_else(closed)?.write_all(accepted)?;
         Ok(count)
     }
@@ -177,6 +340,84 @@ impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
 }
 impl<W: Write> Drop for StreamInflatingIndexingOutputStream<W> {
     fn drop(&mut self) {
-        let _ = self.close();
+        if self.block_copy && self.worker.is_some() {
+            // A caller-provided iterator or sink unwound during the copy.
+            self.cancel_index();
+        } else {
+            let _ = self.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::{BAMFileWriter, SAMFileHeader, SortOrder};
+    use std::fs;
+
+    fn header() -> Vec<u8> {
+        let mut h = SAMFileHeader::new();
+        h.setSortOrder(SortOrder::coordinate);
+        let mut bytes = Vec::new();
+        BAMFileWriter::writeHeader(&mut bytes, &h).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn primary_failure_preserves_an_index_open_error() {
+        let mut data = header();
+        data.resize(BUFFER, 0);
+        let mut reported = None;
+        let err = StreamInflatingIndexingOutputStream::copy(
+            io::sink(),
+            &std::env::temp_dir(),
+            |out| {
+                out.write_all(&data)?;
+                Err(io::Error::other("copy failed"))
+            },
+            |_| panic!("incomplete copy"),
+            |_, error| reported = Some(error),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "copy failed");
+        let error = reported.unwrap();
+        assert!(error.get_ref().unwrap().is::<SAMException>());
+        assert!(error
+            .to_string()
+            .starts_with("Exception opening output file"));
+    }
+
+    #[test]
+    fn failed_flush_does_not_release_the_index_tail() {
+        struct Fail;
+        impl Write for Fail {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush failed"))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("bam-flush-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let index = dir.join("old.bai");
+        fs::write(&index, b"old").unwrap();
+        let mut out = StreamInflatingIndexingOutputStream::new(Fail, &index).unwrap();
+        out.write(&header()).unwrap();
+        assert_eq!(out.close().unwrap_err().to_string(), "flush failed");
+        out.close().unwrap();
+        drop(out);
+        assert_eq!(fs::read(&index).unwrap(), b"old");
+        fs::remove_file(&index).unwrap();
+
+        // If a complete BGZF member has already reached the worker,
+        // cancellation must not finalize a valid-looking header-only BAI.
+        let mut out = StreamInflatingIndexingOutputStream::new(Fail, &index).unwrap();
+        out.write(&header()).unwrap();
+        out.pipe.as_mut().unwrap().flush().unwrap();
+        assert_eq!(out.close().unwrap_err().to_string(), "flush failed");
+        assert!(fs::metadata(&index).unwrap().len() <= 8);
+        fs::remove_file(index).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

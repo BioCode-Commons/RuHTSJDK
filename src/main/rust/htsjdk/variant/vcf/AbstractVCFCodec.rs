@@ -344,37 +344,43 @@ impl AbstractVCFCodec {
                 self.parse_columns(line, &mut samples)?;
                 continue;
             }
+            // Java skips one UTF-16 unit after the recognized ASCII prefix,
+            // even if it is not '='. Keep ordinary lines allocation-free.
             let after = |prefix: &str| {
-                line.get(prefix.len() + 1..).ok_or_else(|| {
-                    Error::new(
+                let begin = prefix.len() + 1;
+                if let Some(value) = line.get(begin..) {
+                    return Ok(Cow::Borrowed(value));
+                }
+                let mut suffix = line[prefix.len()..].chars();
+                match suffix.next() {
+                    None => Err(Error::new(
                         "java.lang.StringIndexOutOfBoundsException",
-                        format!(
-                            "begin {}, end {}, length {}",
-                            prefix.len() + 1,
-                            line.len(),
-                            line.len()
-                        ),
-                    )
-                })
+                        format!("begin {begin}, end {}, length {}", line.len(), line.len()),
+                    )),
+                    Some(c) if c.len_utf16() == 1 => Ok(Cow::Borrowed(suffix.as_str())),
+                    // Java leaves an unpaired low surrogate. Preserve its
+                    // position using the replacement byte emitted by the JVM.
+                    Some(_) => Ok(Cow::Owned(format!("?{}", suffix.as_str()))),
+                }
             };
             let declaration = if line.starts_with(C::INFO_HEADER_START) {
                 Line::Info(VCFInfoHeaderLine::parse(
-                    after(C::INFO_HEADER_START)?,
+                    &after(C::INFO_HEADER_START)?,
                     version,
                 )?)
             } else if line.starts_with(C::FILTER_HEADER_START) {
                 Line::Filter(VCFFilterHeaderLine::parse(
-                    after(C::FILTER_HEADER_START)?,
+                    &after(C::FILTER_HEADER_START)?,
                     version,
                 )?)
             } else if line.starts_with(C::FORMAT_HEADER_START) {
                 Line::Format(VCFFormatHeaderLine::parse(
-                    after(C::FORMAT_HEADER_START)?,
+                    &after(C::FORMAT_HEADER_START)?,
                     version,
                 )?)
             } else if line.starts_with(C::CONTIG_HEADER_START) {
                 let value = VCFContigHeaderLine::new(
-                    after(C::CONTIG_HEADER_START)?,
+                    &after(C::CONTIG_HEADER_START)?,
                     version,
                     &C::CONTIG_HEADER_START[2..],
                     contig,
@@ -382,15 +388,15 @@ impl AbstractVCFCodec {
                 contig += 1;
                 Line::Contig(value)
             } else if line.starts_with(C::ALT_HEADER_START) {
-                Line::Alt(self.getAltHeaderLine(after(C::ALT_HEADER_START)?, version)?)
+                Line::Alt(self.getAltHeaderLine(&after(C::ALT_HEADER_START)?, version)?)
             } else if line.starts_with(C::PEDIGREE_HEADER_START) && version >= Version::VCF4_3 {
                 Line::Pedigree(
-                    self.getPedigreeHeaderLine(after(C::PEDIGREE_HEADER_START)?, version)?,
+                    self.getPedigreeHeaderLine(&after(C::PEDIGREE_HEADER_START)?, version)?,
                 )
             } else if line.starts_with(C::META_HEADER_START) {
-                Line::Meta(self.getMetaHeaderLine(after(C::META_HEADER_START)?, version)?)
+                Line::Meta(self.getMetaHeaderLine(&after(C::META_HEADER_START)?, version)?)
             } else if line.starts_with(C::SAMPLE_HEADER_START) {
-                Line::Sample(self.getSampleHeaderLine(after(C::SAMPLE_HEADER_START)?, version)?)
+                Line::Sample(self.getSampleHeaderLine(&after(C::SAMPLE_HEADER_START)?, version)?)
             } else if let Some((key, value)) = line[2..].split_once('=') {
                 Line::Plain(VCFHeaderLine::new(key, value)?)
             } else {

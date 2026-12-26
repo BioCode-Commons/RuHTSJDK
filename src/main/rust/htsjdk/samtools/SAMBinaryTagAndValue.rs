@@ -39,10 +39,18 @@ use std::{
 /// Fixed-length array. A shallow copy shares subsequent element updates.
 /// No lock guard escapes the array API.
 #[derive(Clone, Debug)]
-pub struct SAMTagArray<T>(Arc<RwLock<Box<[T]>>>);
+pub struct SAMTagArray<T> {
+    storage: Arc<RwLock<Box<[T]>>>,
+    // Java returns an unsigned wrapper from TextTagCodec.decode(). Keep
+    // that provenance on this view, independent of the shared array.
+    text_unsigned: bool,
+}
 impl<T> From<Vec<T>> for SAMTagArray<T> {
     fn from(data: Vec<T>) -> Self {
-        Self(Arc::new(RwLock::new(data.into_boxed_slice())))
+        Self {
+            storage: Arc::new(RwLock::new(data.into_boxed_slice())),
+            text_unsigned: false,
+        }
     }
 }
 impl<T: Copy> SAMTagArray<T> {
@@ -56,7 +64,7 @@ impl<T: Copy> SAMTagArray<T> {
         self.read(|s| s.get(i).copied())
     }
     pub fn set(&self, i: usize, value: T) -> Result<(), String> {
-        let mut array = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut array = self.storage.write().unwrap_or_else(|e| e.into_inner());
         let len = array.len();
         *array
             .get_mut(i)
@@ -67,10 +75,15 @@ impl<T: Copy> SAMTagArray<T> {
         self.read(<[T]>::to_vec)
     }
     pub fn sharesStorage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.storage, &other.storage)
     }
     pub(super) fn read<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
-        f(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+        f(&self.storage.read().unwrap_or_else(|e| e.into_inner()))
+    }
+    fn deep_copy(&self) -> Self {
+        let mut copy = Self::from(self.toVec());
+        copy.text_unsigned = self.text_unsigned;
+        copy
     }
     fn same(&self, other: &Self, eq: impl Fn(&[T], &[T]) -> bool) -> bool {
         self.sharesStorage(other) || self.read(|left| other.read(|right| eq(left, right)))
@@ -148,6 +161,22 @@ impl PartialEq for SAMTagValue {
 }
 impl Eq for SAMTagValue {}
 impl SAMTagValue {
+    pub(super) fn set_text_unsigned(&mut self, flag: bool) {
+        match self {
+            Self::ByteArray(a) => a.text_unsigned = flag,
+            Self::ShortArray(a) => a.text_unsigned = flag,
+            Self::IntArray(a) => a.text_unsigned = flag,
+            _ => unreachable!("only integer arrays have unsigned wrappers"),
+        }
+    }
+    pub(super) fn is_text_unsigned(&self) -> bool {
+        match self {
+            Self::ByteArray(a) => a.text_unsigned,
+            Self::ShortArray(a) => a.text_unsigned,
+            Self::IntArray(a) => a.text_unsigned,
+            _ => false,
+        }
+    }
     pub fn className(&self) -> &'static str {
         match self {
             Self::Byte(_) => "java.lang.Byte",
@@ -189,10 +218,10 @@ impl SAMTagValue {
     }
     pub fn deepCopy(&self) -> Self {
         match self {
-            Self::ByteArray(a) => a.toVec().into(),
-            Self::ShortArray(a) => a.toVec().into(),
-            Self::IntArray(a) => a.toVec().into(),
-            Self::FloatArray(a) => a.toVec().into(),
+            Self::ByteArray(a) => Self::ByteArray(a.deep_copy()),
+            Self::ShortArray(a) => Self::ShortArray(a.deep_copy()),
+            Self::IntArray(a) => Self::IntArray(a.deep_copy()),
+            Self::FloatArray(a) => Self::FloatArray(a.deep_copy()),
             _ => self.clone(),
         }
     }

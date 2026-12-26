@@ -80,12 +80,19 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
         })
     }
 
-    fn open(
-        path: &str,
-    ) -> io::Result<PositionalBufferedStream<BlockCompressedInputStream<'static>>> {
-        Ok(PositionalBufferedStream::new(
+    fn open(path: &str) -> io::Result<PositionalBufferedStream<impl io::Read>> {
+        // The positional text reader refills via Java's bulk read. It can
+        // receive a short prefix before an empty BGZF member, then refill
+        // again. Indexed queries use the separate TabixReader.
+        struct Bulk(BlockCompressedInputStream<'static>);
+        impl io::Read for Bulk {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.0.readBuffer(dst).map(|n| n.max(0) as usize)
+            }
+        }
+        Ok(PositionalBufferedStream::new(Bulk(
             BlockCompressedInputStream::fromFile(local_path(path)?)?,
-        ))
+        )))
     }
 
     fn readHeader(path: &str, codec: &mut C) -> io::Result<FeatureCodecHeader<C::Header>> {

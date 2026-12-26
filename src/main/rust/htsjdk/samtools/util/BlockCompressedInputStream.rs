@@ -269,15 +269,37 @@ impl State<'_> {
             .map_or(&[], |b| &b.bytes[self.offset..])
     }
 
-    fn load_block(&mut self, check_error: bool) -> io::Result<()> {
+    fn advance(&mut self) -> io::Result<Option<io::Error>> {
         let mut block = self.process_next_block()?;
         self.offset = 0;
         let error = block.exception.take();
         self.current = Some(block);
-        if let (true, Some(error)) = (check_error, error) {
+        Ok(error)
+    }
+
+    fn load_block(&mut self, check_error: bool) -> io::Result<()> {
+        if let (true, Some(error)) = (check_error, self.advance()?) {
             return Err(error);
         }
         Ok(())
+    }
+
+    // StreamDecoder.inReady calls available between byte reads. Java
+    // treats a checked IOException here as not ready. A truncated body
+    // or failed inflation is a runtime error and must still propagate.
+    fn text_ready(&mut self) -> io::Result<bool> {
+        if self.current.is_none() || self.end_of_block() {
+            if let Some(error) = self.advance()? {
+                if error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<FileTruncatedException>())
+                {
+                    return Err(error);
+                }
+                return Ok(false);
+            }
+        }
+        Ok(!self.remaining().is_empty())
     }
 
     fn read_member(&mut self) -> io::Result<WireBlock> {
@@ -380,12 +402,8 @@ impl State<'_> {
         length: usize,
         size: usize,
     ) -> io::Result<DecompressedBlock> {
-        let mut bytes = current.take().map(|b| b.bytes).unwrap_or_default();
-        if bytes.len() != size {
-            bytes.clear();
-            bytes.resize(size, 0);
-        }
-        gunzipper.unzipBlock(&mut bytes, wire, length)?;
+        let previous = current.take().map(|b| b.bytes).unwrap_or_default();
+        let bytes = gunzipper.unzip_owned(previous, &wire[..length], size)?;
         Ok(DecompressedBlock::new(address, bytes, length as i32))
     }
 
@@ -626,9 +644,32 @@ impl<'a> BlockCompressedInputStream<'a> {
         state.inflate.is_some()
     }
 
+    /// Reproduce the JDK 17 InputStreamReader read boundaries for text.
+    /// A short bulk read can end at an empty BGZF member. The readiness
+    /// probe may consume the next member, then a later read can resume.
+    /// Never loop looking for data after a zero-byte bulk read.
+    pub(in crate::htsjdk::samtools) fn into_text_reader(self) -> impl Read + 'a {
+        BgzfText {
+            stream: self,
+            ready_fn: |r| r.state.get_mut().text_ready(),
+            read_fn: |r, bytes| r.readBuffer(bytes),
+            char_limit: crate::htsjdk::samtools::Defaults::NON_ZERO_BUFFER_SIZE as usize,
+            bytes: Vec::new(),
+            ready: 0,
+        }
+    }
+
     /// Number of unread bytes in the current block. If exhausted, load one block.
     pub fn available(&self) -> io::Result<i32> {
         Ok(self.state.borrow_mut().available()? as i32)
+    }
+
+    pub(super) fn is_empty_member(&self) -> bool {
+        self.state
+            .borrow()
+            .current
+            .as_ref()
+            .is_some_and(|b| b.bytes.is_empty() && b.compressed_size > 0)
     }
 
     pub fn endOfBlock(&self) -> bool {
@@ -935,7 +976,55 @@ impl CramInput for BlockCompressedInputStream<'_> {
     }
 }
 
+// JDK 17 readAllBytes fills 8192-byte windows. An empty BGZF member
+// following a partial window makes readRange return a short positive count,
+// so the JDK retries. At the start of a read, it instead returns -1.
+// Append directly from decoded blocks and never retry a physical EOF.
+pub(super) fn read_all_members<S>(
+    state: &mut S,
+    dst: &mut Vec<u8>,
+    mut load: impl FnMut(&mut S) -> io::Result<Option<(&[u8], &mut usize)>>,
+) -> io::Result<usize> {
+    let initial = dst.len();
+    let mut partial = false;
+    loop {
+        let (block, offset) = match load(state) {
+            Ok(Some(parts)) => parts,
+            Ok(None) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let bytes = &block[*offset..];
+        if bytes.is_empty() {
+            if !partial {
+                break;
+            }
+            partial = false;
+            continue;
+        }
+        dst.try_reserve(bytes.len())
+            .map_err(|_| io::Error::from(ErrorKind::OutOfMemory))?;
+        dst.extend_from_slice(bytes);
+        *offset = block.len();
+        partial = !(dst.len() - initial).is_multiple_of(8192);
+    }
+    Ok(dst.len() - initial)
+}
+
 impl Read for BlockCompressedInputStream<'_> {
+    fn read_to_end(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
+        read_all_members(self.state.get_mut(), dst, |state| {
+            state.available()?;
+            let Some(block) = state.current.as_ref() else {
+                return Ok(None);
+            };
+            if block.compressed_size == 0 {
+                return Ok(None);
+            }
+            Ok(Some((block.bytes.as_slice(), &mut state.offset)))
+        })
+    }
+
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         // Limit an individual native Read to one block. A failing next
         // block cannot erase the byte count of an already successful read.
@@ -947,5 +1036,116 @@ impl Read for BlockCompressedInputStream<'_> {
         dst[..n].copy_from_slice(&state.remaining()[..n]);
         state.offset += n;
         Ok(n)
+    }
+}
+
+// The private adapter leaves binary reads unchanged. R is the original
+// reader type so FastqReader can retain its existing API and close handling.
+pub(in crate::htsjdk::samtools) struct BgzfText<R> {
+    stream: R,
+    ready_fn: fn(&mut R) -> io::Result<bool>,
+    read_fn: fn(&mut R, &mut [u8]) -> io::Result<i32>,
+    char_limit: usize,
+    // UTF-8 occupies up to three bytes per UTF-16 code unit. Keep
+    // both decoded excess bytes and the next decoder input here.
+    bytes: Vec<u8>,
+    ready: usize,
+}
+impl<'a> BgzfText<BufReader<BlockCompressedInputStream<'a>>> {
+    pub(in crate::htsjdk::samtools) fn fastq(stream: BlockCompressedInputStream<'a>) -> Self {
+        Self {
+            // The outer BufReader owns the actual FASTQ line buffer.
+            stream: BufReader::with_capacity(0, stream),
+            ready_fn: |r| r.get_mut().state.get_mut().text_ready(),
+            read_fn: |r, bytes| r.get_mut().readBuffer(bytes),
+            char_limit: 8192,
+            bytes: Vec::new(),
+            ready: 0,
+        }
+    }
+}
+
+impl<R> BgzfText<R> {
+    pub(in crate::htsjdk::samtools) fn into_inner(self) -> R {
+        self.stream
+    }
+
+    // Return raw bytes, UTF-16 units and whether another character
+    // would overflow the JDK reader's character buffer.
+    fn prefix(data: &[u8], room: usize) -> (usize, usize, bool) {
+        if data.is_ascii() {
+            let n = data.len().min(room);
+            return (n, n, n < data.len());
+        }
+        let (mut n, mut units) = (0, 0);
+        for chunk in data.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if units + c.len_utf16() > room {
+                    return (n, units, true);
+                }
+                n += c.len_utf8();
+                units += c.len_utf16();
+            }
+            let bad = chunk.invalid();
+            if !bad.is_empty() {
+                // Leave an incomplete UTF-8 sequence for the next read.
+                if std::str::from_utf8(&data[n..]).is_err_and(|e| e.error_len().is_none()) {
+                    break;
+                }
+                if units == room {
+                    return (n, units, true);
+                }
+                n += bad.len();
+                units += 1;
+            }
+        }
+        (n, units, false)
+    }
+}
+impl<R> Read for BgzfText<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() || self.ready != 0 {
+            let n = output.len().min(self.ready);
+            output[..n].copy_from_slice(&self.bytes[..n]);
+            self.bytes.drain(..n);
+            self.ready -= n;
+            return Ok(n);
+        }
+        let mut block = [0; 8192];
+        let mut len = self.bytes.len();
+        block[..len].copy_from_slice(&self.bytes);
+        self.bytes.clear();
+        let (mut written, mut chars) = (0, 0);
+        let mut eof = false;
+        loop {
+            let (n, units, full) = if eof {
+                (len, 0, true)
+            } else {
+                Self::prefix(&block[..len], self.char_limit - chars)
+            };
+            chars += units;
+            // Copy only bytes that spill past the output buffer
+            // into the small carry buffer. ASCII needs no allocation.
+            let copy = n.min(output.len() - written);
+            output[written..written + copy].copy_from_slice(&block[..copy]);
+            written += copy;
+            self.bytes.extend_from_slice(&block[copy..n]);
+            if full
+                || chars == self.char_limit
+                || (chars != 0 && !(self.ready_fn)(&mut self.stream)?)
+            {
+                self.ready = self.bytes.len();
+                self.bytes.extend_from_slice(&block[n..len]);
+                return Ok(written);
+            }
+            block.copy_within(n..len, 0);
+            len -= n;
+            let count = (self.read_fn)(&mut self.stream, &mut block[len..])?;
+            if count <= 0 {
+                eof = true;
+            } else {
+                len += count as usize;
+            }
+        }
     }
 }

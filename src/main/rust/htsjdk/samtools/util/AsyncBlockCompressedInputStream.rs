@@ -64,6 +64,7 @@ struct Block {
     start: i64,
     next: i64,
     data: Vec<u8>,
+    empty_member: bool,
     exception: Option<io::Error>,
 }
 impl Block {
@@ -87,6 +88,7 @@ impl Block {
         Self {
             start,
             next: input.getFilePointer(),
+            empty_member: data.is_empty() && exception.is_none() && input.is_empty_member(),
             data,
             exception,
         }
@@ -532,6 +534,19 @@ impl CramInput for AsyncBlockCompressedInputStream {
     }
 }
 impl Read for AsyncBlockCompressedInputStream {
+    fn read_to_end(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
+        super::block_compressed_input_stream::read_all_members(self.state.get_mut(), dst, |state| {
+            state.available()?;
+            let Some(block) = state.current.as_ref() else {
+                return Ok(None);
+            };
+            if block.data.is_empty() && !block.empty_member {
+                return Ok(None);
+            }
+            Ok(Some((block.data.as_slice(), &mut state.offset)))
+        })
+    }
+
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);

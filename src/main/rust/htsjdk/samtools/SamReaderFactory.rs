@@ -679,7 +679,7 @@ impl SamReaderFactory {
         let input = Cursor::new(prefix).chain(data);
         match format {
             Format::Bam | Format::Cram => unreachable!(),
-            Format::Bgzf => self.text(BlockCompressedInputStream::new(input)),
+            Format::Bgzf => self.text(BlockCompressedInputStream::new(input).into_text_reader()),
             Format::Gzip => self.text(MultiGzDecoder::new(input)),
             Format::Text => {
                 if index.is_some() {
