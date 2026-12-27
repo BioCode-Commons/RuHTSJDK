@@ -51,7 +51,6 @@ use super::{
     SamInputResource, SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
     SamStreams, ValidationStringency,
 };
-use flate2::read::MultiGzDecoder;
 use std::{
     cell::OnceCell,
     fmt,
@@ -730,7 +729,7 @@ impl SamReaderFactory {
         match format {
             Format::Bam | Format::Cram => unreachable!(),
             Format::Bgzf => self.text(BlockCompressedInputStream::new(input).into_text_reader()),
-            Format::Gzip => self.text(MultiGzDecoder::new(input)),
+            Format::Gzip => self.text(SamGzip::new(input)?),
             Format::Text => {
                 if index.is_some() {
                     return Err(SamReaderFactoryError::Runtime(
@@ -755,6 +754,125 @@ impl SamReaderFactory {
     }
     pub fn getFileHeaderPath(&self, path: impl AsRef<Path>) -> Result<SAMFileHeader> {
         copy_header(self.openPath(path)?)
+    }
+}
+
+// Java checks the entire previous member before probing for a following
+// header. A failed probe ends the stream. Errors in a body or trailer never
+// go through this branch, even for the last member. This gzip SAM reader
+// is independent of BGZF framing and its virtual offsets.
+struct SamGzip<R: Read> {
+    body: flate2::CrcReader<flate2::bufread::DeflateDecoder<std::io::BufReader<R>>>,
+    finished: bool,
+}
+
+impl<R: Read> SamGzip<R> {
+    fn new(input: R) -> std::io::Result<Self> {
+        // Keep compressed read-ahead bounded while feeding a larger input slice.
+        let mut source = std::io::BufReader::with_capacity(64 * 1024, input);
+        Self::header(&mut source)?;
+        Ok(Self {
+            body: flate2::CrcReader::new(flate2::bufread::DeflateDecoder::new(source)),
+            finished: false,
+        })
+    }
+
+    fn header(source: &mut impl std::io::BufRead) -> std::io::Result<()> {
+        use std::io::{BufRead, Error, ErrorKind};
+        let mut header = flate2::CrcReader::new(source);
+        // Stop as soon as a probe fails. Waiting for all ten bytes can
+        // block on a stream even after a non-gzip signature is known.
+        let mut magic = [0; 2];
+        header.read_exact(&mut magic)?;
+        if magic != [31, 139] {
+            return Err(Error::new(ErrorKind::InvalidData, "Invalid GZIP header"));
+        }
+        let mut byte = [0; 1];
+        header.read_exact(&mut byte)?;
+        if byte[0] != 8 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Unsupported compression method",
+            ));
+        }
+        header.read_exact(&mut byte)?;
+        let flags = byte[0];
+        header.read_exact(&mut [0; 6])?;
+        if flags & 4 != 0 {
+            let mut length = [0; 2];
+            header.read_exact(&mut length)?;
+            let mut remaining = usize::from(u16::from_le_bytes(length));
+            while remaining > 0 {
+                let n = header.fill_buf()?.len().min(remaining);
+                if n == 0 {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                header.consume(n);
+                remaining -= n;
+            }
+        }
+        // The name and comment are NUL-terminated. Like GZIPInputStream
+        // discard both incrementally and include them in the header CRC.
+        for flag in [8, 16] {
+            if flags & flag == 0 {
+                continue;
+            }
+            loop {
+                let bytes = header.fill_buf()?;
+                if bytes.is_empty() {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                if let Some(end) = bytes.iter().position(|&b| b == 0) {
+                    header.consume(end + 1);
+                    break;
+                }
+                let count = bytes.len();
+                header.consume(count);
+            }
+        }
+        if flags & 2 != 0 {
+            let expected = header.crc().sum() as u16;
+            let mut checksum = [0; 2];
+            header.read_exact(&mut checksum)?;
+            if expected != u16::from_le_bytes(checksum) {
+                return Err(Error::new(ErrorKind::InvalidData, "Corrupt GZIP header"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for SamGzip<R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        if self.finished || output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.body.read(output)?;
+            if n != 0 {
+                return Ok(n);
+            }
+            self.finished = true;
+            let crc = self.body.crc().sum();
+            let size = self.body.crc().amount();
+            let input = self.body.get_mut().get_mut();
+            // Check CRC before requesting the length, just as readTrailer
+            // does on a short underlying stream.
+            for expected in [crc, size] {
+                let mut actual = [0; 4];
+                input.read_exact(&mut actual)?;
+                if u32::from_le_bytes(actual) != expected {
+                    return Err(Error::new(ErrorKind::InvalidData, "Corrupt GZIP trailer"));
+                }
+            }
+            if Self::header(input).is_err() {
+                return Ok(0);
+            }
+            self.body.get_mut().reset_data();
+            self.body.reset();
+            self.finished = false;
+        }
     }
 }
 
