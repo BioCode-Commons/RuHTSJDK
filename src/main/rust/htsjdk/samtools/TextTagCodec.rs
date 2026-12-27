@@ -76,15 +76,32 @@ impl TextTagCodec {
     }
 
     pub fn encode(&self, name: &str, value: &Value) -> Result<String, String> {
+        let mut text = String::with_capacity(name.len() + 16);
+        self.encode_into(&mut text, name, value, false)?;
+        Ok(text)
+    }
+
+    /// Append directly to a SAM line and preserve the ordinary codec's
+    /// validation and numeric formatting. Discard the line on error.
+    pub(super) fn encode_into(
+        &self,
+        text: &mut String,
+        name: &str,
+        value: &Value,
+        unsigned: bool,
+    ) -> Result<(), String> {
+        if unsigned {
+            text.push_str(name);
+            return append_array(text, value, true);
+        }
         if value.is_text_unsigned() {
             return Err("When writing BAM, unrecognized tag type htsjdk.samtools.TagValueAndUnsignedArrayFlag".to_owned());
         }
-        let mut text = String::with_capacity(name.len() + 16);
         text.push_str(name);
         if let Some(number) = value.asInteger() {
             BinaryTagCodec::getTagValueType(value).map_err(|e| e.to_string())?;
             let _ = write!(text, ":i:{number}");
-            return Ok(text);
+            return Ok(());
         }
         match value {
             Value::String(s) => {
@@ -100,11 +117,11 @@ impl TextTagCodec {
             }
             Value::Float(n) => {
                 text.push_str(":f:");
-                format_float(*n, &mut text);
+                format_float(*n, text);
             }
-            _ => append_array(&mut text, value, false)?,
+            _ => append_array(text, value, false)?,
         }
-        Ok(text)
+        Ok(())
     }
     /// Preserve a single Java surrogate code unit in a character tag.
     pub fn encodeUtf16(&self, name: &str, value: &Value) -> Result<Vec<u16>, String> {
@@ -116,8 +133,8 @@ impl TextTagCodec {
         Ok(self.encode(name, value)?.encode_utf16().collect())
     }
     pub fn encodeUnsignedArray(&self, name: &str, array: &Value) -> Result<String, String> {
-        let mut text = name.to_owned();
-        append_array(&mut text, array, true)?;
+        let mut text = String::with_capacity(name.len() + 16);
+        self.encode_into(&mut text, name, array, true)?;
         Ok(text)
     }
     pub fn encodeUntypedTag(&self, name: &str, value: impl Display) -> String {

@@ -3183,9 +3183,13 @@ impl SAMRecord {
             }
             _ => result.push_str(self.getBaseQualityString()?.as_deref().unwrap_or("null")),
         }
-        for tag in self.textTags()? {
+        let codec = TextTagCodec::new();
+        for node in self.tryGetBinaryAttributes()?.into_iter().flat_map(Node::iter) {
+            let name = SAMTag::makeStringTag(node.tag()).map_err(Error::Index)?;
             result.push('\t');
-            result.push_str(&tag);
+            codec
+                .encode_into(&mut result, name, node.value(), node.isUnsignedArray())
+                .map_err(Error::IllegalArgument)?;
         }
         Ok(result)
     }
