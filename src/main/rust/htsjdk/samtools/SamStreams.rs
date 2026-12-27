@@ -34,7 +34,9 @@ impl SamStreams {
         read_prefix(stream, &mut compressed)?;
         let mut bgzf = BlockCompressedInputStream::new(compressed.as_slice());
         let mut prefix = [0; BAMFileConstants::BAM_MAGIC.len()];
-        let n = bgzf.readBuffer(&mut prefix)?;
+        // A short positive read at an empty member is not EOF. Use the
+        // same loop for the decoded magic and the compressed window.
+        let n = read_bytes(&mut bgzf, &mut prefix)?;
         bgzf.close()?;
         Ok(n == prefix.len() as i32 && prefix == BAMFileConstants::BAM_MAGIC)
     }
@@ -73,8 +75,13 @@ impl SamStreams {
 }
 
 fn read_prefix(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io::Result<()> {
+    stream.mark_input(buffer.len() as i32)?;
+    read_bytes(stream, buffer)?;
+    stream.reset_input()
+}
+
+fn read_bytes(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io::Result<i32> {
     let length = buffer.len() as i32;
-    stream.mark_input(length)?;
     let mut offset = 0;
     while offset < length {
         let count = stream.read_range(buffer, offset, length - offset)?;
@@ -83,7 +90,7 @@ fn read_prefix(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io:
         }
         offset += count;
     }
-    stream.reset_input()
+    Ok(offset)
 }
 
 struct StreamReader<'a, S: ?Sized>(&'a mut S);
@@ -116,4 +123,44 @@ fn matches_source(source: &str, extension: &str) -> bool {
         }
     }
     matches(&source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SamStreams;
+    use crate::htsjdk::samtools::{
+        cram::io::CRAMByteReader,
+        util::{BlockCompressedOutputStream, BlockCompressedStreamConstants},
+        BAMFileConstants,
+    };
+
+    fn part(bytes: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        {
+            let mut output = BlockCompressedOutputStream::new(&mut data, None).unwrap();
+            output.write(bytes).unwrap();
+            output.close().unwrap();
+        }
+        data
+    }
+
+    #[test]
+    fn split_bam_magic_respects_short_reads_and_reset() {
+        let magic = BAMFileConstants::BAM_MAGIC;
+        for split in 1..magic.len() {
+            let first = part(&magic[..split]);
+            let second = part(&magic[split..]);
+            let mut bytes = first.clone();
+            bytes.extend_from_slice(&second);
+            let mut input = CRAMByteReader::new(&bytes);
+            assert!(SamStreams::isBAMFile(&mut input).unwrap());
+            assert!(SamStreams::isBAMFile(&mut input).unwrap());
+
+            // Two empty members in a row make the next read return -1.
+            let mut twice = first;
+            twice.extend_from_slice(&BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK);
+            twice.extend_from_slice(&second);
+            assert!(!SamStreams::isBAMFile(&mut CRAMByteReader::new(&twice)).unwrap());
+        }
+    }
 }

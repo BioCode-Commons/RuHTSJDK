@@ -255,6 +255,7 @@ struct State<'a> {
     compressed: Vec<u8>,
     stream_offset: i64,
     current: Option<DecompressedBlock>,
+    pending_read_error: Option<io::Error>,
     offset: usize,
 }
 
@@ -266,10 +267,24 @@ impl State<'_> {
     }
 
     fn available(&mut self) -> io::Result<usize> {
+        if let Some(error) = self.pending_read_error.take() {
+            return Err(error);
+        }
         if self.current.is_none() || self.end_of_block() {
             self.load_block(true)?;
         }
         Ok(self.remaining().len())
+    }
+
+    fn decoded_member(&mut self) -> io::Result<Option<(&[u8], &mut usize)>> {
+        self.available()?;
+        let Some(block) = self.current.as_ref() else {
+            return Ok(None);
+        };
+        if block.compressed_size == 0 {
+            return Ok(None);
+        }
+        Ok(Some((block.bytes.as_slice(), &mut self.offset)))
     }
 
     fn remaining(&self) -> &[u8] {
@@ -297,6 +312,9 @@ impl State<'_> {
     // treats a checked IOException here as not ready. A truncated body
     // or failed inflation is a runtime error and must still propagate.
     fn text_ready(&mut self) -> io::Result<bool> {
+        if let Some(error) = self.pending_read_error.take() {
+            return Err(error);
+        }
         if self.current.is_none() || self.end_of_block() {
             if let Some(error) = self.advance()? {
                 if error
@@ -557,6 +575,7 @@ impl<'a> BlockCompressedInputStream<'a> {
                 compressed: Vec::new(),
                 stream_offset: 0,
                 current: None,
+                pending_read_error: None,
                 offset: 0,
             }),
         }
@@ -736,6 +755,7 @@ impl<'a> BlockCompressedInputStream<'a> {
         }
         state.inflate = None;
         state.source = Source::Closed;
+        state.pending_read_error = None;
         state.current = None;
         state.compressed = Vec::new();
         Ok(())
@@ -834,6 +854,7 @@ impl<'a> BlockCompressedInputStream<'a> {
             block.bytes.len()
         } else {
             file.seek(address)?;
+            state.pending_read_error = None;
             state.inflate = None;
             state.stream_offset = address;
             // Java's direct nextBlock call during seek bypasses the normal
@@ -851,6 +872,7 @@ impl<'a> BlockCompressedInputStream<'a> {
                 ),
             ));
         }
+        state.pending_read_error = None;
         state.offset = within;
         Ok(())
     }
@@ -1000,6 +1022,38 @@ impl CramInput for BlockCompressedInputStream<'_> {
     }
 }
 
+// Like Java read(byte[], off, len), stop at the first empty member and
+// return any prefix copied in this call. Rust Read cannot report both a
+// byte count and an error, so surface a later failure on the next read.
+pub(super) fn read_members<S>(
+    state: &mut S,
+    dst: &mut [u8],
+    mut load: impl FnMut(&mut S) -> io::Result<Option<(&[u8], &mut usize)>>,
+    defer: impl FnOnce(&mut S, io::Error),
+) -> io::Result<usize> {
+    let mut copied = 0;
+    while copied < dst.len() {
+        let (block, offset) = match load(state) {
+            Ok(Some(parts)) => parts,
+            Ok(None) => break,
+            Err(error) if copied > 0 => {
+                defer(state, error);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let bytes = &block[*offset..];
+        if bytes.is_empty() {
+            break;
+        }
+        let n = bytes.len().min(dst.len() - copied);
+        dst[copied..copied + n].copy_from_slice(&bytes[..n]);
+        *offset += n;
+        copied += n;
+    }
+    Ok(copied)
+}
+
 // JDK 17 readAllBytes fills 8192-byte windows. An empty BGZF member
 // following a partial window makes readRange return a short positive count,
 // so the JDK retries. At the start of a read, it instead returns -1.
@@ -1037,29 +1091,18 @@ pub(super) fn read_all_members<S>(
 
 impl Read for BlockCompressedInputStream<'_> {
     fn read_to_end(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
-        read_all_members(self.state.get_mut(), dst, |state| {
-            state.available()?;
-            let Some(block) = state.current.as_ref() else {
-                return Ok(None);
-            };
-            if block.compressed_size == 0 {
-                return Ok(None);
-            }
-            Ok(Some((block.bytes.as_slice(), &mut state.offset)))
-        })
+        read_all_members(self.state.get_mut(), dst, State::decoded_member)
     }
 
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        // Limit an individual native Read to one block. A failing next
-        // block cannot erase the byte count of an already successful read.
-        if dst.is_empty() {
-            return Ok(0);
-        }
-        let state = self.state.get_mut();
-        let n = state.available()?.min(dst.len());
-        dst[..n].copy_from_slice(&state.remaining()[..n]);
-        state.offset += n;
-        Ok(n)
+        read_members(
+            self.state.get_mut(),
+            dst,
+            State::decoded_member,
+            |state, error| {
+                state.pending_read_error = Some(error);
+            },
+        )
     }
 }
 
@@ -1170,6 +1213,67 @@ impl<R> Read for BgzfText<R> {
             } else {
                 len += count as usize;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_read_tests {
+    use crate::htsjdk::samtools::util::{
+        AsyncBlockCompressedInputStream, BlockCompressedInputStream, BlockCompressedOutputStream,
+    };
+    use std::io::{Cursor, Read};
+
+    fn encode(data: &[u8], terminate: bool) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        {
+            let mut out = BlockCompressedOutputStream::new(&mut encoded, None).unwrap();
+            out.write(data).unwrap();
+            out.closeWithTerminator(terminate).unwrap();
+        }
+        encoded
+    }
+
+    fn readers(input: Vec<u8>) -> [Box<dyn Read>; 2] {
+        [
+            Box::new(BlockCompressedInputStream::new(Cursor::new(input.clone()))),
+            Box::new(AsyncBlockCompressedInputStream::new(Cursor::new(input))),
+        ]
+    }
+
+    #[test]
+    fn partial_window_and_exact_boundary() {
+        let mut input = encode(b"ab", false);
+        input.extend(encode(b"c", true));
+        input.extend(encode(b"de", true));
+        for mut r in readers(input.clone()) {
+            let mut dst = [0; 4];
+            assert_eq!(r.read(&mut dst).unwrap(), 3);
+            assert_eq!(&dst[..3], b"abc");
+            assert_eq!(r.read(&mut dst).unwrap(), 2);
+            assert_eq!(&dst[..2], b"de");
+            assert_eq!(r.read(&mut dst).unwrap(), 0);
+        }
+        for mut r in readers(input) {
+            let mut dst = [0; 3];
+            assert_eq!(r.read(&mut dst).unwrap(), 3);
+            assert_eq!(&dst, b"abc");
+            assert_eq!(r.read(&mut dst).unwrap(), 0);
+            assert_eq!(r.read(&mut dst).unwrap(), 2);
+            assert_eq!(&dst[..2], b"de");
+        }
+    }
+
+    #[test]
+    fn report_failure_after_returning_prefix() {
+        let mut input = encode(b"abc", false);
+        input.extend_from_slice(&[0x1f, 0x8b, 8]);
+        for mut r in readers(input) {
+            let mut dst = [0; 16];
+            assert_eq!(r.read(&mut dst).unwrap(), 3);
+            assert_eq!(&dst[..3], b"abc");
+            assert_eq!(r.read(&mut []).unwrap(), 0);
+            assert!(r.read(&mut dst).is_err());
         }
     }
 }

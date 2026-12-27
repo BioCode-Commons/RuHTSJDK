@@ -200,6 +200,7 @@ struct State {
     depth: usize,
     file: Option<FileInfo>,
     current: Option<Block>,
+    pending_read_error: Option<io::Error>,
     offset: usize,
     closed: bool,
 }
@@ -213,6 +214,7 @@ impl State {
     }
     fn close(&mut self) -> io::Result<()> {
         self.closed = true;
+        self.pending_read_error = None;
         self.current = None;
         self.offset = 0;
         if let Some(worker) = self.worker.take() {
@@ -228,12 +230,26 @@ impl State {
             .as_ref()
             .is_some_and(|b| b.data.len() == self.offset)
     }
+    fn decoded_member(&mut self) -> io::Result<Option<(&[u8], &mut usize)>> {
+        self.available()?;
+        let Some(block) = self.current.as_ref() else {
+            return Ok(None);
+        };
+        if block.data.is_empty() && !block.empty_member {
+            return Ok(None);
+        }
+        Ok(Some((block.data.as_slice(), &mut self.offset)))
+    }
+
     fn remaining(&self) -> &[u8] {
         self.current
             .as_ref()
             .map_or(&[], |b| &b.data[self.offset..])
     }
     fn available(&mut self) -> io::Result<usize> {
+        if let Some(error) = self.pending_read_error.take() {
+            return Err(error);
+        }
         if self.closed {
             return Ok(0);
         }
@@ -270,6 +286,7 @@ impl State {
         let offset = Pointer::getBlockOffset(position) as usize;
         if self.current.as_ref().is_none_or(|b| b.start != start) {
             self.worker()?.seek(start)?;
+            self.pending_read_error = None;
             self.current = None;
             self.offset = 0;
             self.available()?;
@@ -287,6 +304,7 @@ impl State {
                 format!("{}{position} for {}", Bgzf::INVALID_FILE_PTR_MSG, file.name),
             ));
         }
+        self.pending_read_error = None;
         self.offset = offset;
         Ok(())
     }
@@ -312,6 +330,7 @@ impl AsyncBlockCompressedInputStream {
                 depth,
                 file,
                 current: None,
+                pending_read_error: None,
                 offset: 0,
                 closed: false,
             }),
@@ -535,26 +554,21 @@ impl CramInput for AsyncBlockCompressedInputStream {
 }
 impl Read for AsyncBlockCompressedInputStream {
     fn read_to_end(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
-        super::block_compressed_input_stream::read_all_members(self.state.get_mut(), dst, |state| {
-            state.available()?;
-            let Some(block) = state.current.as_ref() else {
-                return Ok(None);
-            };
-            if block.data.is_empty() && !block.empty_member {
-                return Ok(None);
-            }
-            Ok(Some((block.data.as_slice(), &mut state.offset)))
-        })
+        super::block_compressed_input_stream::read_all_members(
+            self.state.get_mut(),
+            dst,
+            State::decoded_member,
+        )
     }
 
-    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let state = self.state.get_mut();
-        let n = state.available()?.min(data.len());
-        data[..n].copy_from_slice(&state.remaining()[..n]);
-        state.offset += n;
-        Ok(n)
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        super::block_compressed_input_stream::read_members(
+            self.state.get_mut(),
+            dst,
+            State::decoded_member,
+            |state, error| {
+                state.pending_read_error = Some(error);
+            },
+        )
     }
 }
