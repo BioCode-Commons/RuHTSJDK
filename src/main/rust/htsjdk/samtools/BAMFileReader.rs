@@ -940,11 +940,14 @@ impl<'a> BAMFileReader<'a> {
         Ok(header)
     }
     pub fn getIterator(&mut self) -> Result<BAMFileIterator<'_, 'a>> {
+        self.full_iterator(false)
+    }
+    pub(super) fn full_iterator(&mut self, final_tags: bool) -> Result<BAMFileIterator<'_, 'a>> {
         self.open_header()?;
         if self.seekable {
             self.stream.seek(self.first)?;
         }
-        BAMFileIterator::new(self, None, None, false)
+        BAMFileIterator::with_tag_policy(self, None, None, false, final_tags)
     }
     pub fn getIteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<BAMFileIterator<'_, 'a>> {
         self.open_header()?;
@@ -1272,6 +1275,7 @@ pub struct BAMFileIterator<'reader, 'input> {
     underlying: Option<BAMRecord>,
     underlying_chunk: Option<Chunk>,
     deferred_eager: bool,
+    final_tags: bool,
     decode_queue: Option<Box<DecodeQueue>>,
     ordinal: i64,
     empty: bool,
@@ -1287,6 +1291,25 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         filter: Option<Box<dyn BAMIteratorFilter>>,
         empty: bool,
     ) -> Result<Self> {
+        Self::with_tag_policy(reader, pointers, filter, empty, false)
+    }
+    fn with_tag_policy(
+        reader: &'reader mut BAMFileReader<'input>,
+        pointers: Option<Vec<i64>>,
+        filter: Option<Box<dyn BAMIteratorFilter>>,
+        empty: bool,
+        final_tags: bool,
+    ) -> Result<Self> {
+        let final_tags = final_tags
+            && reader.stringency == ValidationStringency::STRICT
+            && reader.input_file_name.is_some()
+            && reader.seekable
+            && !reader.eager
+            && reader.source.is_none()
+            && !empty
+            && pointers.is_none()
+            && filter.is_none()
+            && reader.factory.supports_read_end_projection();
         let codec = BAMRecordCodec::withFactory(reader.header.clone(), reader.factory.clone());
         // Keep the frame and all record allocations on the consuming
         // thread. Only independent BGZF members cross a thread boundary.
@@ -1330,6 +1353,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             underlying: None,
             underlying_chunk: None,
             deferred_eager: false,
+            final_tags,
             ordinal: 0,
             empty,
             closed: false,
@@ -1770,7 +1794,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 && self.reader.source.is_none()
                 && self.decode_queue.is_none()
                 && self.reader.factory.supports_read_end_projection();
-            if let Some(errors) = SAMRecord::validateFields(record, strict, packed)? {
+            if let Some(errors) = SAMRecord::validateFields(record, strict, packed, self.final_tags)? {
                 for mut e in errors {
                     e.setRecordNumber(self.ordinal);
                     if strict {

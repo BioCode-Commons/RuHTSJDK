@@ -466,7 +466,7 @@ impl<'r> SamReadIterator<'r> {
             checker: None,
         }
     }
-    fn from_bam(it: BAMFileIterator<'r, '_>) -> Self {
+    pub(super) fn from_bam(it: BAMFileIterator<'r, '_>) -> Self {
         Self {
             inner: Box::new(Materialize(it)),
             checker: None,

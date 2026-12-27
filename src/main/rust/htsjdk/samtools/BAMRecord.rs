@@ -29,6 +29,7 @@
 #![allow(non_snake_case)]
 
 use super::{
+    sam_record::TagProof,
     util::{BinaryCodec, StringUtil},
     BinaryCigarCodec, BinaryTagCodec, Cigar, CigarOperator, SAMAttributeError, SAMAttributeKey,
     SAMBinaryTagAndValue, SAMFileHeader, SAMRecord, SAMRecordError, SAMTag, SAMTagAndValue,
@@ -132,7 +133,7 @@ pub struct BAMRecord {
     read_length_valid: bool,
     cigar_decoded: bool,
     attributes_decoded: bool,
-    checked_group: Option<bool>,
+    tag_proof: Option<TagProof>,
     stale: bool,
 }
 
@@ -186,7 +187,7 @@ impl BAMRecord {
             read_length_valid: true,
             cigar_decoded: false,
             attributes_decoded: false,
-            checked_group: None,
+            tag_proof: None,
             stale: false,
         })
     }
@@ -666,10 +667,10 @@ impl BAMRecord {
     #[inline]
     pub(super) fn intoReaderRecord(self) -> Result<SAMRecord> {
         let offset = (!self.attributes_decoded).then(|| self.tagOffset());
-        let checked_group = if self.stale { None } else { self.checked_group };
+        let tag_proof = if self.stale { None } else { self.tag_proof };
         let mut record = self.intoRetainedRecord();
         if let Some(offset) = offset {
-            record.deferBAMAttributes(offset, checked_group);
+            record.deferBAMAttributes(offset, tag_proof);
         }
         Ok(record)
     }
@@ -720,8 +721,8 @@ impl super::sam_record::ValidationInput for BAMRecord {
     fn loadAttributes(&mut self) -> Result<()> {
         self.decodeAttributes()
     }
-    fn validPackedGroup(&mut self) -> bool {
-        self.checked_group = None;
+    fn validPackedGroup(&mut self, final_tags: bool) -> bool {
+        self.tag_proof = None;
         if self.stale
             || self.attributes_decoded
             || self.cigar_decoded
@@ -739,10 +740,49 @@ impl super::sam_record::ValidationInput for BAMRecord {
         if data.len() > i32::MAX as usize || offset > data.len() as i64 {
             return false;
         }
+        // Only the final private iterator may leave arrays pending. Its proof
+        // is only for that exact byte slice and cannot answer scalar queries.
+        if final_tags {
+            let bytes = &data[offset as usize..];
+            if bytes.len() > 256 {
+                let mut group = None;
+                let mut proof = TagProof::PrintableTable;
+                let mut run = 0;
+                let mut first = 0;
+                let width = self.read_length as usize;
+                let complete = BinaryTagCodec::scan_ascii_tags::<false>(bytes, |key, text, start| {
+                    // Track adjacent same-width text while visiting every
+                    // tag for validation. No specific tag name is assumed.
+                    if text.is_some_and(|s| s.len() == width) {
+                        if run == 0 {
+                            first = start;
+                        }
+                        run += 1;
+                        if run == 4 {
+                            if let Ok(offset) = u16::try_from(first) {
+                                proof = TagProof::SequenceRun(offset.to_le_bytes());
+                            }
+                        }
+                    } else {
+                        run = 0;
+                    }
+                    if key == i16::from_le_bytes(*b"RG") {
+                        group = Some(std::str::from_utf8(text?).ok()?);
+                    }
+                    Some(())
+                });
+                let valid = complete.is_some()
+                    && group.is_none_or(|id| self.getHeader().is_some_and(|h| h.getReadGroup(id).is_some()));
+                if valid {
+                    self.tag_proof = Some(proof);
+                }
+                return valid;
+            }
+        }
         // scalar_ids consumes the *entire* payload. Arrays, CG, duplicate
         // keys, malformed tails, non-string RG or unknown group IDs return
         // to readTags, preserving its exceptions and replacement order.
-        self.checked_group = match BinaryTagCodec::scalar_ids(&data[offset as usize..]) {
+        let checked = match BinaryTagCodec::scalar_ids(&data[offset as usize..]) {
             Some((None, _)) => Some(false),
             Some((Some(rg), _))
                 if self
@@ -753,7 +793,10 @@ impl super::sam_record::ValidationInput for BAMRecord {
             }
             _ => None,
         };
-        self.checked_group.is_some()
+        if !final_tags {
+            self.tag_proof = checked.map(TagProof::ScalarGroup);
+        }
+        checked.is_some()
     }
     fn checkedMatchLengths(&mut self) -> Option<(i32, i32)> {
         // The only alignment block of a single positive M must fit on
@@ -796,6 +839,19 @@ impl super::sam_record::ValidationInput for BAMRecord {
         self.record.setCigar(cigar);
         self.cigar_decoded = true;
         Some((qualities, self.read_length))
+    }
+    fn checkedQualityLength(&self) -> Option<i32> {
+        // validPackedGroup checked all offsets, the tag table and the
+        // absence of CG. Only the first quality byte distinguishes missing
+        // qualities from a complete array. Do not touch the CIGAR here.
+        if !self.read_length_valid || self.record.getBaseQualities().is_some() {
+            return None;
+        }
+        let data = self.getVariableBinaryRepresentation()?;
+        let start = usize::try_from(self.qualsOffset()).ok()?;
+        let n = usize::try_from(self.read_length).ok()?;
+        let first = data.get(start..)?.get(..n)?.first()?;
+        Some(if *first == 0xff { 0 } else { self.read_length })
     }
     fn readLength(&self) -> i32 {
         self.getReadLength()

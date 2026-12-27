@@ -417,11 +417,160 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Some(group)
     }
 
+    // The caller retained an immutable table that already passed the full
+    // validation below, including duplicate keys. A run is just a hint.
+    // Check every key and delimiter before returning the requested order.
+    pub(super) fn sequence_tags<const N: usize>(
+        input: &[u8],
+        keys: [i16; N],
+        start: u16,
+        read_len: i32,
+    ) -> Option<[&[u8]; N]> {
+        if !(1..=8).contains(&N) {
+            return None;
+        }
+        let width = usize::try_from(read_len).ok()?.checked_add(4)?;
+        let bytes = input.get(usize::from(start)..)?.get(..width.checked_mul(4)?)?;
+        let mut found = 0u16;
+        let mut values = [&[][..]; N];
+        for group in bytes.chunks_exact(width) {
+            let ([a, b, kind], payload) = group.split_first_chunk::<3>()?;
+            if *kind != b'Z' {
+                return None;
+            }
+            let value = payload.strip_suffix(&[0])?;
+            let key = i16::from_le_bytes([*a, *b]);
+            for (j, &want) in keys.iter().enumerate() {
+                if key == want {
+                    values[j] = value;
+                    found |= 1u16 << j;
+                }
+            }
+        }
+        (found == (1u16 << N) - 1).then_some(values)
+    }
+
+    // Validate the entire table, including the suffix after all requested tags.
+    // Duplicate tags can detach a tail in the checked decoder. An ambiguous
+    // table must always fall back, even when the duplicate is unrelated.
+    pub(super) fn ascii_tags<const N: usize, const CHECKED: bool>(input: &[u8], keys: [i16; N]) -> Option<[&[u8]; N]> {
+        if !(1..=8).contains(&N) {
+            return None;
+        }
+        let mut values = [&[][..]; N];
+        let mut found = 0u16;
+        Self::scan_ascii_tags::<CHECKED>(input, |key, text, _| {
+            if let Some(text) = text {
+                for (j, &want) in keys.iter().enumerate() {
+                    if key == want {
+                        values[j] = text;
+                        found |= 1u16 << j;
+                    }
+                }
+            }
+            Some(())
+        })?;
+        (found == (1u16 << N) - 1).then_some(values)
+    }
+
+    pub(super) fn scan_ascii_tags<'a, const CHECKED: bool>(
+        input: &'a [u8],
+        mut visit: impl FnMut(i16, Option<&'a [u8]>, usize) -> Option<()>,
+    ) -> Option<()> {
+        let mut seen = [0i16; 32];
+        let mut occupied = 0u64;
+        let mut bytes = Bytes(input);
+        for i in 0..seen.len() {
+            if bytes.0.is_empty() {
+                break;
+            }
+            let start = input.len() - bytes.0.len();
+            let [a, b, kind] = bytes.fixed::<3>().ok()?;
+            let key = i16::from_le_bytes([a, b]);
+            // A final STRICT iterator already verified these exact bytes.
+            // The checked path still bounds every slice and array length.
+            if !CHECKED {
+                let slot = 1u64 << ((a ^ b.wrapping_shl(3)) & 63);
+                if !a.is_ascii_alphabetic()
+                    || !b.is_ascii_alphanumeric()
+                    || [a, b] == *b"CG"
+                    || (occupied & slot != 0 && seen[..i].contains(&key))
+                    || (kind != b'Z' && matches!([a, b], [b'R' | b'P', b'G']))
+                {
+                    return None;
+                }
+                occupied |= slot;
+                seen[i] = key;
+            }
+            let mut string = None;
+            match kind {
+                b'Z' => {
+                    let n = memchr::memchr(0, bytes.0)?;
+                    let text = &bytes.take(n + 1).ok()?[..n];
+                    if !CHECKED && text.iter().map(|&c| c.wrapping_sub(b' ')).max().unwrap_or(0) > b'~' - b' ' {
+                        return None;
+                    }
+                    string = Some(text);
+                }
+                b'B' => {
+                    let (kind, _) = bytes.array_bytes().ok()?;
+                    if !matches!(kind, b'c' | b'C' | b's' | b'S' | b'i' | b'I' | b'f') {
+                        return None;
+                    }
+                }
+                b'A' if bytes.byte().ok()?.is_ascii_graphic() => {}
+                b'c' | b'C' => {
+                    bytes.take(1).ok()?;
+                }
+                b's' | b'S' => {
+                    bytes.take(2).ok()?;
+                }
+                b'i' | b'I' | b'f' => {
+                    bytes.take(4).ok()?;
+                }
+                _ => return None,
+            }
+            visit(key, string, start)?;
+        }
+        bytes.0.is_empty().then_some(())
+    }
+
     // Only use the view for complete scalar lists with distinct keys.
     // Repeated keys can detach a suffix of the list in HTSJDK. Large,
     // malformed, CG and array-bearing records use the ordinary decoder.
     pub(super) fn scalar_ids(input: &[u8]) -> Option<(Option<&str>, Option<&str>)> {
         Self::scan_scalars(input, |_, _, _| Some(()))
+    }
+
+    // Reuse the complete scalar check for CG, repeats, type and boundaries.
+    // Limit this shortcut to ordinary SAM keys and printable text.
+    pub(super) fn scalar_tags_absent<const CHECKED: bool>(input: &[u8], keys: &[i16]) -> bool {
+        let valid = |[a, b]: [u8; 2]| a.is_ascii_alphabetic() && b.is_ascii_alphanumeric();
+        if !keys.iter().all(|key| valid(key.to_le_bytes())) {
+            return false;
+        }
+        // Most short records have only scalars. A long table may contain
+        // arrays. Prove its full layout before skipping either getter.
+        if input.len() > 256 {
+            return Self::scan_ascii_tags::<CHECKED>(input, |key, _, _| (!keys.contains(&key)).then_some(()))
+                .is_some();
+        }
+        Self::scan_scalars(input, |tag, kind, value| {
+            if !valid(tag) || keys.contains(&i16::from_le_bytes(tag)) {
+                return None;
+            }
+            match kind {
+                b'A' if !value[0].is_ascii_graphic() => None,
+                // Wrapping subtraction maps exactly printable ASCII to 0..=94.
+                // Use a reduction so long values can be checked a vector at a time.
+                b'Z' => {
+                    let max = value.iter().map(|&c| c.wrapping_sub(b' ')).max().unwrap_or(0);
+                    (max <= b'~' - b' ').then_some(())
+                }
+                _ => Some(()),
+            }
+        })
+        .is_some()
     }
 
     /// Borrow MC, MQ and NH only when all tags can be scanned without side effects.
@@ -471,7 +620,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             occupied |= slot;
             seen[i] = key;
             if kind == b'Z' {
-                let end = payload.iter().position(|&c| c == 0)?;
+                let end = memchr::memchr(0, payload)?;
                 input = &payload[end + 1..];
                 visit([a, b], kind, &payload[..end])?;
                 if matches!([a, b], [b'R' | b'P', b'G']) {

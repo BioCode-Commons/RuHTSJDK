@@ -227,6 +227,20 @@ impl<'a> FactorySamReader<'a> {
     pub fn underlyingReader(&mut self) -> &mut dyn ReaderImplementation<'a> {
         self.inner_mut()
     }
+    /// For one final read-only traversal of a local BAM. The caller must not
+    /// share, clone, mutate or retain records beyond this pass. In particular,
+    /// array sharing on shallow clone depends on when attributes were decoded.
+    /// The opt-in is local to the returned iterator and never affects queries.
+    #[doc(hidden)]
+    pub fn final_bam_tag_iterator(&mut self) -> ReadResult<SamReadIterator<'_>> {
+        if !matches!(&self.input, Reader::Bam(_)) {
+            return self.iterator();
+        }
+        let Reader::Bam(input) = &mut self.input else {
+            unreachable!()
+        };
+        Ok(SamReadIterator::from_bam(input.full_iterator(true)?))
+    }
     /// Single-pass BAM indexing. Lazy BAM input with file sources may
     /// bypass materialization for simple rows. Non-silent readers require
     /// factory opt-in and a complete proof of validity. Other inputs use

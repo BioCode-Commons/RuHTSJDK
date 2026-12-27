@@ -147,6 +147,19 @@ impl SAMTagAndValue {
     }
 }
 
+// The scalar and full-table proofs are mutually exclusive. Keep both in
+// the same slot so every existing tag edit invalidates either kind.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TagProof {
+    ScalarGroup(bool),
+    PrintableTable,
+    // Start of four adjacent printable strings of the original read length.
+    // Keep the byte alignment of the other variants. An aligned u16
+    // would add padding to every deferred record, including short ones.
+    SequenceRun([u8; 2]),
+}
+const _: () = assert!(std::mem::size_of::<Option<TagProof>>() == 3);
+
 // A shallow record clone shares the immutable variable bytes. If a clone
 // precedes the first attribute access, it gets an independent decoder. Once
 // decoded, the ordinary Node clone keeps the existing array sharing rules.
@@ -154,7 +167,7 @@ impl SAMTagAndValue {
 struct DeferredTags {
     original: Arc<BAMVariableData>,
     offset: i32,
-    checked_group: Option<bool>,
+    tag_proof: Option<TagProof>,
     policy: ValidationStringency,
     decoded: OnceLock<Result<Option<Node>, Error>>,
     reported: OnceLock<()>,
@@ -1629,6 +1642,22 @@ impl SAMRecord {
         super::BinaryTagCodec::alignment_fields(self.pending_text_tags()?)
     }
 
+    /// Prove that all requested binary tag keys are absent on an untouched
+    /// BAM record without decoding the tag list. A false result is inconclusive.
+    /// Callers must keep the ordinary getters and their original access order.
+    /// Use this instead of getters only on a final read-only pass. Later
+    /// shallow clones share arrays only when tags were already decoded.
+    pub fn pending_bam_tags_absent(&self, keys: &[i16]) -> bool {
+        !keys.is_empty()
+            && self.pending_tag_table().is_some_and(|(bytes, proof, _)| {
+                if matches!(proof, Some(TagProof::PrintableTable | TagProof::SequenceRun(_))) {
+                    super::BinaryTagCodec::scalar_tags_absent::<true>(bytes, keys)
+                } else {
+                    super::BinaryTagCodec::scalar_tags_absent::<false>(bytes, keys)
+                }
+            })
+    }
+
     /// Read a leading c/C attribute without materializing the tag list.
     /// A missing, non-leading, duplicated or unsupported tag returns None,
     /// in which case the caller must use the usual checked getter.
@@ -1694,6 +1723,34 @@ impl SAMRecord {
     /// array. A missing or previously exposed field takes the checked getter.
     pub fn pending_bam_qualities(&self) -> Option<&[u8]> {
         self.pending_sequence_bytes().map(|(_, q)| q)
+    }
+
+    /// Only for a final read-only pass. Decode untouched BAM bases into
+    /// caller storage and borrow their qualities from the same record.
+    /// The regular getters must run on None. Never share or retain the
+    /// record after substituting this for getters that populate its cache.
+    #[doc(hidden)]
+    pub fn pending_bam_bases_and_qualities<'a, 'b>(
+        &'a self,
+        scratch: &'b mut [u8],
+    ) -> Option<(&'b [u8], &'a [u8])> {
+        if self.retained_bam.as_ref()?.stale {
+            return None;
+        }
+        let (packed, qualities) = self.pending_sequence_bytes()?;
+        if qualities.is_empty() {
+            return None;
+        }
+        let bases = scratch.get_mut(..qualities.len())?;
+        let (pairs, tail) = bases.as_chunks_mut::<2>();
+        let (body, last) = packed.split_at(pairs.len());
+        super::SAMUtils::unpack_into_pairs(body, pairs);
+        if let [base] = tail {
+            let mut pair = [[0; 2]];
+            super::SAMUtils::unpack_into_pairs(last, &mut pair);
+            *base = pair[0][0];
+        }
+        Some((bases, qualities))
     }
 
     /// Mask half-open base intervals on a disposable BAM output record.
@@ -1828,7 +1885,7 @@ impl SAMRecord {
         data.attributes_size = (data.bytes.len() - next_tags) as i32;
         deferred.original = retained.original.clone();
         deferred.offset = next_tags as i32;
-        deferred.checked_group = None;
+        deferred.tag_proof = None;
         self.attributes.deferred = Some(deferred);
         self.bam_read_length = Some(length as i32);
         self.bam_cigar_count = Some(count);
@@ -1865,7 +1922,7 @@ impl SAMRecord {
         data.bytes.extend_from_slice(bytes);
         data.attributes_size = bytes.len() as i32;
         deferred.original = raw.original.clone();
-        deferred.checked_group = None;
+        deferred.tag_proof = None;
         self.attributes.deferred = Some(deferred);
         true
     }
@@ -2072,7 +2129,7 @@ impl SAMRecord {
         };
         deferred.original = retained.original.clone();
         if changed {
-            deferred.checked_group = None;
+            deferred.tag_proof = None;
         }
         self.attributes.deferred = Some(deferred);
         changed.then_some(group)
@@ -2085,7 +2142,29 @@ impl SAMRecord {
         if tags.decoded.get().is_some() || tags.callback.get().is_some() {
             return None;
         }
-        tags.checked_group
+        match tags.tag_proof {
+            Some(TagProof::ScalarGroup(group)) => Some(group),
+            _ => None,
+        }
+    }
+
+    /// Borrow requested ASCII Z values in key order from an untouched BAM record.
+    /// None requires the normal checked getters in the original access order.
+    /// This observation leaves the tag cache pending. Only substitute it for
+    /// getters on a final read-only pass, since a later shallow clone shares
+    /// decoded arrays only after the original attributes have been decoded.
+    pub fn pending_bam_ascii_tags<const N: usize>(&self, keys: [i16; N]) -> Option<[&[u8]; N]> {
+        let (bytes, proof, read_len) = self.pending_tag_table()?;
+        if let Some(TagProof::SequenceRun(start)) = proof {
+            if let Some(found) = super::BinaryTagCodec::sequence_tags(bytes, keys, u16::from_le_bytes(start), read_len) {
+                return Some(found);
+            }
+        }
+        if matches!(proof, Some(TagProof::PrintableTable | TagProof::SequenceRun(_))) {
+            super::BinaryTagCodec::ascii_tags::<N, true>(bytes, keys)
+        } else {
+            super::BinaryTagCodec::ascii_tags::<N, false>(bytes, keys)
+        }
     }
 
     /// Borrow RG and PG without materializing a deferred BAM tag list.
@@ -2135,7 +2214,7 @@ impl SAMRecord {
             data.bytes.push(0);
             data.attributes_size = (data.bytes.len() - offset) as i32;
             retained.stale = true;
-            deferred.checked_group = None;
+            deferred.tag_proof = None;
             true
         } else {
             false
@@ -2148,6 +2227,10 @@ impl SAMRecord {
     // Only for a consumed record. The caller must reject incomplete lists,
     // duplicate keys and CG before emitting any bytes from this view.
     pub(super) fn pending_text_tags(&self) -> Option<&[u8]> {
+        self.pending_tag_table().map(|(bytes, _, _)| bytes)
+    }
+
+    fn pending_tag_table(&self) -> Option<(&[u8], Option<TagProof>, i32)> {
         let tags = self.attributes.deferred.as_ref()?;
         if tags.decoded.get().is_some()
             || tags.callback.get().is_some()
@@ -2156,9 +2239,8 @@ impl SAMRecord {
         {
             return None;
         }
-        tags.original
-            .bytes
-            .get(usize::try_from(tags.offset).ok()?..)
+        let start = usize::try_from(tags.offset).ok()?;
+        Some((tags.original.bytes.get(start..)?, tags.tag_proof, tags.original.read_length))
     }
 
     /// A positive single-match MC on an untouched, checked scalar tag list.
@@ -2388,14 +2470,14 @@ impl SAMRecord {
         self.blocks.take();
     }
 
-    pub(super) fn deferBAMAttributes(&mut self, offset: i32, checked_group: Option<bool>) {
+    pub(super) fn deferBAMAttributes(&mut self, offset: i32, tag_proof: Option<TagProof>) {
         if let Some(raw) = &self.retained_bam {
             // Even an empty tag block is pending until the first tag access.
             // This distinction controls whether clear must check the CIGAR.
             self.attributes.deferred = Some(Box::new(DeferredTags {
                 original: raw.original.clone(),
                 offset,
-                checked_group,
+                tag_proof,
                 policy: self.stringency,
                 decoded: OnceLock::new(),
                 reported: OnceLock::new(),
@@ -3327,12 +3409,17 @@ pub(super) trait ValidationInput {
     fn loadAttributes(&mut self) -> Result<(), Self::Error>;
     // A private BAM scan may validate every tag and the header RG lookup
     // without retaining an allocated tag list. All other readers decode.
-    fn validPackedGroup(&mut self) -> bool {
+    fn validPackedGroup(&mut self, _final_tags: bool) -> bool {
         false
     }
     // Called only after validPackedGroup has checked the entire frame.
     // A miss must leave the normal quality and CIGAR getters untouched.
     fn checkedMatchLengths(&mut self) -> Option<(i32, i32)> {
+        None
+    }
+    // Only the final disposable iterator may avoid a quality getter when
+    // the CIGAR still requires the normal decode and validation.
+    fn checkedQualityLength(&self) -> Option<i32> {
         None
     }
     fn readLength(&self) -> i32;
@@ -3460,13 +3547,14 @@ impl SAMRecord {
         firstOnly: bool,
     ) -> RecordResult<Option<Vec<SAMValidationError>>> {
         let mut input = self;
-        Self::validateFields(&mut input, firstOnly, false)
+        Self::validateFields(&mut input, firstOnly, false, false)
     }
 
     pub(super) fn validateFields<I: ValidationInput>(
         input: &mut I,
         firstOnly: bool,
         packed: bool,
+        final_tags: bool,
     ) -> Result<Option<Vec<SAMValidationError>>, I::Error> {
         use SAMValidationErrorType::*;
         let mut errors = Vec::new();
@@ -3598,7 +3686,7 @@ impl SAMRecord {
         }
         // Keep the original diagnostic order: flags and mate coordinates
         // precede RG, primary coordinates and quality lengths follow it.
-        let packed_tags = packed && input.validPackedGroup();
+        let packed_tags = (packed || final_tags) && input.validPackedGroup(final_tags);
         if !packed_tags {
             input.loadAttributes()?;
             if let Some(rg) = input.fields().castString(SAMTag::RG)? {
@@ -3626,8 +3714,13 @@ impl SAMRecord {
         } else {
             None
         };
-        let qual_len = match lengths {
-            Some((qualities, _)) => qualities,
+        let checked_quality = match lengths {
+            Some((qualities, _)) => Some(qualities),
+            None if final_tags && packed_tags => input.checkedQualityLength(),
+            None => None,
+        };
+        let qual_len = match checked_quality {
+            Some(qualities) => qualities,
             None => input.qualities()?.ok_or_else(||RecordError::NullPointer(
                 "Cannot read the array length because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?.len() as i32,
         };
