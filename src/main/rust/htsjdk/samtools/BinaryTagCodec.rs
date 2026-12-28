@@ -816,6 +816,30 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self::scan_scalars(input, |_, _, _| Some(()))
     }
 
+    // An absent MQ is valid. The outer option selects the checked fallback.
+    pub(super) fn scalar_mate_quality(input: &[u8]) -> Option<Option<i32>> {
+        let mut quality = None;
+        Self::scan_scalars(input, |tag, kind, value| {
+            if !matches!(kind, b'Z' | b'c' | b'C') {
+                return None;
+            }
+            match &tag {
+                b"XN" | b"SA" | b"OQ" => return None,
+                b"MQ" => {
+                    let byte = *value.first()?;
+                    quality = Some(match kind {
+                        b'c' => i32::from(byte as i8),
+                        b'C' => i32::from(byte),
+                        _ => return None,
+                    });
+                }
+                _ => {}
+            }
+            Some(())
+        })?;
+        Some(quality)
+    }
+
     // Reuse the complete scalar check for CG, repeats, type and boundaries.
     // Limit this shortcut to ordinary SAM keys and printable text.
     pub(super) fn scalar_tags_absent<const CHECKED: bool>(input: &[u8], keys: &[i16]) -> bool {
@@ -1455,5 +1479,65 @@ mod wide_program_tests {
             output.clear();
             assert!(Codec::stage_wide_program(invalid, 1, "p", &mut output).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod scalar_metric_tests {
+    use super::BinaryTagCodec;
+
+    #[test]
+    fn byte_quality_keeps_signedness_and_absence() {
+        let get = BinaryTagCodec::scalar_mate_quality;
+        assert_eq!(get(b"MCZ151M\0PGZp\0"), Some(None));
+        assert_eq!(get(b"MCZ151M\0MQc\xff"), Some(Some(-1)));
+        assert_eq!(get(b"MCZ151M\0MQC\xff"), Some(Some(255)));
+        assert_eq!(get(b"MCZ5M\0ZZZSAOQXN\0MQC\0"), Some(Some(0)));
+    }
+
+    #[test]
+    fn metrics_filter_falls_back_without_changing_general_ids() {
+        for tail in [
+            b"MQi\x01\0\0\0".as_slice(),
+            b"OQZq\0",
+            b"SAZx\0",
+            b"XNc\x01",
+            b"MQZ60\0",
+        ] {
+            let bytes = [b"MCZ151M\0RGZrg\0".as_slice(), tail].concat();
+            assert!(BinaryTagCodec::scalar_mate_quality(&bytes).is_none());
+            assert_eq!(BinaryTagCodec::scalar_ids(&bytes), Some((Some("rg"), None)));
+        }
+        for tail in [
+            b"MQC".as_slice(),
+            b"MQC\x01MQc\x02",
+            b"CGZx\0",
+            b"RGZ\xff\0",
+            b"PGc\x01",
+            b"ZZZx",
+            b"MCZ5M\0",
+            b"ABC\x01A",
+        ] {
+            let bytes = [b"MCZ151M\0".as_slice(), tail].concat();
+            assert!(BinaryTagCodec::scalar_mate_quality(&bytes).is_none());
+            assert!(BinaryTagCodec::scalar_ids(&bytes).is_none());
+        }
+        let mut bytes = b"MCZ151M\0".to_vec();
+        for i in 0..15 {
+            bytes.extend([b'Z', b'A' + i, b'c', i]);
+        }
+        assert_eq!(BinaryTagCodec::scalar_mate_quality(&bytes), Some(None));
+        bytes.extend(*b"ZZC\0");
+        assert!(BinaryTagCodec::scalar_mate_quality(&bytes).is_none());
+    }
+
+    #[test]
+    fn distinct_tags_sharing_a_slot_remain_eligible() {
+        let bytes = b"MCZ151M\0AAC\x01AIC\x02MQC\x03";
+        assert_eq!(BinaryTagCodec::scalar_mate_quality(bytes), Some(Some(3)));
+        assert_eq!(BinaryTagCodec::scalar_ids(bytes), Some((None, None)));
+        let duplicate = [bytes.as_slice(), b"AAC\x04"].concat();
+        assert!(BinaryTagCodec::scalar_mate_quality(&duplicate).is_none());
+        assert!(BinaryTagCodec::scalar_ids(&duplicate).is_none());
     }
 }

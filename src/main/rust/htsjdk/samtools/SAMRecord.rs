@@ -2456,6 +2456,20 @@ impl SAMRecord {
     /// A positive single-match MC on an untouched, checked scalar tag list.
     /// All other cases, including repeated tags, require normal MC decoding.
     pub fn pending_mate_match_length(&self) -> Option<i32> {
+        let (length, bytes) = self.pending_mate_fields()?;
+        super::BinaryTagCodec::scalar_ids(bytes)?;
+        Some(length)
+    }
+
+    /// The same single-match MC plus an optional byte MQ for read metrics.
+    /// Any extra tag semantics or malformed input require the ordinary getters.
+    #[doc(hidden)]
+    pub fn pending_mate_metrics(&self) -> Option<(i32, Option<i32>)> {
+        let (length, bytes) = self.pending_mate_fields()?;
+        Some((length, super::BinaryTagCodec::scalar_mate_quality(bytes)?))
+    }
+
+    fn pending_mate_fields(&self) -> Option<(i32, &[u8])> {
         let tags = self.attributes.deferred.as_ref()?;
         if tags.decoded.get().is_some()
             || tags.callback.get().is_some()
@@ -2467,11 +2481,14 @@ impl SAMRecord {
             .original
             .bytes
             .get(usize::try_from(tags.offset).ok()?..)?;
+        Some((Self::checked_mate_length(bytes)?, bytes))
+    }
+
+    pub(super) fn checked_mate_length(bytes: &[u8]) -> Option<i32> {
         let text = bytes.strip_prefix(b"MCZ")?;
         let mut length = 0i32;
         for (i, &b) in text.iter().enumerate().take(10) {
             if b == b'M' && length > 0 && text.get(i + 1) == Some(&0) {
-                super::BinaryTagCodec::scalar_ids(bytes)?;
                 return Some(length);
             }
             if !b.is_ascii_digit() {

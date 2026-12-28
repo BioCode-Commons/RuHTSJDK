@@ -909,6 +909,8 @@ pub mod htsjdk {
         pub use sam_pair_util::{PairOrientation, SamPairError, SamPairUtil, SetMateInfoIterator};
         pub use sam_program_record::SAMProgramRecord;
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
+        #[doc(hidden)]
+        pub use sam_reader::{MetricAlignment, MetricQualityView};
         pub use sam_reader::{
             CompactReadEnd, PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReadEndInput,
             FragmentReadEndIterator, ProgramReadEndIterator, ReadEndIterator, ReadQualityInput,

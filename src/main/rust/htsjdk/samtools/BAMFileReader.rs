@@ -717,7 +717,10 @@ impl<'a> BAMFileReader<'a> {
             );
         } else {
             if dict.size() != count {
-                return Err(Error::Format(format!("Number of sequences in text header ({}) != number of sequences in binary header ({count}) for file {source}",dict.size())));
+                return Err(Error::Format(format!(
+                    "Number of sequences in text header ({}) != number of sequences in binary header ({count}) for file {source}",
+                    dict.size()
+                )));
             }
             for (i, text) in dict.getSequences().iter().enumerate() {
                 let binary = Self::readSequenceRecord(stream, source)?;
@@ -1354,6 +1357,33 @@ impl ReadEndTags {
     }
 }
 
+// A quality-only observer consumes every base in the original cycle order.
+// A short clip or an internal indel cannot change that order. Require the
+// exact read and reference spans and leave every other shape to the decoder.
+fn quality_only_span(cigar: &[u8], length: i32) -> Option<i32> {
+    let (ops, tail) = cigar.as_chunks::<4>();
+    if !tail.is_empty() || !(2..=3).contains(&ops.len()) {
+        return None;
+    }
+    let mut parts = [(0_u8, 0_i32); 3];
+    for (part, word) in parts.iter_mut().zip(ops) {
+        let word = u32::from_le_bytes(*word);
+        let n = (word >> 4) as i32;
+        if n == 0 {
+            return None;
+        }
+        *part = ((word & 15) as u8, n);
+    }
+    // Three positive 28-bit lengths fit in an i32, including their sum.
+    match &parts[..ops.len()] {
+        [(4, a), (0, b)] if a + b == length => Some(*b),
+        [(0, a), (4, b)] if a + b == length => Some(*a),
+        [(0, a), (1, b), (0, c)] if a + b + c == length => Some(a + c),
+        [(0, a), (2, b), (0, c)] if a + c == length => Some(a + b + c),
+        _ => None,
+    }
+}
+
 impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     fn empty(reader: &'reader mut BAMFileReader<'input>) -> Result<Self> {
         Self::new(reader, Some(Vec::new()), None, true)
@@ -1878,12 +1908,22 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         Ok(previous)
     }
 
-    // Accept only a complete, unambiguous subset of valid STRICT records.
+    // Name queries retain STRICT validation. Metrics opt in only under SILENT.
     // A miss consumes no bytes, so the ordinary reader owns all diagnostics.
-    fn project_read_quality(&mut self) -> Option<super::ReadQualityInput> {
+    fn project_read_quality(
+        &mut self,
+        scan: super::sam_reader::QualityScan,
+    ) -> Option<super::ReadQualityInput> {
+        use super::sam_reader::QualityScan;
+        let metrics = scan != QualityScan::Name;
+        let stringency = if metrics {
+            ValidationStringency::SILENT
+        } else {
+            ValidationStringency::STRICT
+        };
         if !self.reader.packed_serial_scan
             || self.reader.eager
-            || self.reader.stringency != ValidationStringency::STRICT
+            || self.reader.stringency != stringency
             || self.reader.source.is_some()
             || self.decode_queue.is_some()
             || !self.reader.factory.supports_read_end_projection()
@@ -1898,8 +1938,13 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             let (f, v, rest) = BAMRecordCodec::checked_frame(data)?;
             let flags = u16::from_le_bytes([f[14], f[15]]);
             // Proper, primary, mapped pair with opposite strands, exactly
-            // one end flag and no duplicate, supplementary or QC flags.
-            if !matches!(flags, 83 | 99 | 147 | 163) || u16::from_le_bytes([f[12], f[13]]) != 1 {
+            // one end flag and no supplementary or QC flags. Quality
+            // metrics also count duplicates, but retain the original flag.
+            let required = if metrics { flags & !0x400 } else { flags };
+            let n_ops = usize::from(u16::from_le_bytes([f[12], f[13]]));
+            if !matches!(required, 83 | 99 | 147 | 163)
+                || (n_ops != 1 && (scan != QualityScan::Metrics || !(2..=3).contains(&n_ops)))
+            {
                 return None;
             }
             let int = |i: usize| i32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
@@ -1908,7 +1953,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 return None;
             }
             // BAM positions are zero-based. Both start positions and the
-            // end of the only alignment block must fit on the reference.
+            // alignment span must fit on the reference.
             let sequence = header.getSequenceByIndex(reference)?;
             let contig = sequence.getSequenceName()?;
             let limit = sequence.getSequenceLength();
@@ -1927,16 +1972,47 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if name.is_empty() || !name.is_ascii() || name.contains(&0) {
                 return None;
             }
-            // One positive length M is valid in Cigar.isValid, is not a
-            // long-CIGAR sentinel and consumes exactly the declared bases.
-            let word = u32::from_le_bytes(*v.get(n..)?.first_chunk::<4>()?);
-            if word & 15 != 0 || word >> 4 != length as u32 {
+            // Preserve the single-M requirement for alignment metrics
+            // and the original name-and-quality projection.
+            let cigar = v.get(n..n + n_ops * 4)?;
+            if n_ops == 1 {
+                let word = u32::from_le_bytes(*cigar.first_chunk::<4>()?);
+                if word & 15 != 0 || word >> 4 != length as u32 {
+                    return None;
+                }
+            } else if int(4).checked_add(quality_only_span(cigar, length)?)? > limit {
                 return None;
             }
             let len = length as usize;
-            let (qual, tags) = v.get(n + 4 + len.div_ceil(2)..)?.split_at_checked(len)?;
+            let (qual, tags) = v
+                .get(n + cigar.len() + len.div_ceil(2)..)?
+                .split_at_checked(len)?;
             if qual.first() == Some(&255) {
                 return None;
+            }
+            if metrics {
+                // Reject OQ, CG, duplicate keys and malformed or complex tags.
+                // Coverage of the entire tag list matters even after RG.
+                let mate_quality = super::BinaryTagCodec::scalar_mate_quality(tags)?;
+                let used = data.len() - rest.len();
+                let projected = if scan == QualityScan::Alignment {
+                    // A zero mapping quality still needs the adapter matcher.
+                    if f[9] == 0 {
+                        return None;
+                    }
+                    let mate_length = SAMRecord::checked_mate_length(tags)?;
+                    // checked_frame verified [size, fixed, variable, rest].
+                    // Strip the size and tags, retaining the fixed header.
+                    super::ReadQualityInput::aligned(
+                        &data[4..used - tags.len()],
+                        mate_length,
+                        mate_quality,
+                    )
+                } else {
+                    let payload = &v[..v.len() - tags.len()];
+                    super::ReadQualityInput::metric(payload, name.len(), len, flags)
+                };
+                return Some((used, projected));
             }
             // Validate *all* tag bytes including the suffix after RG.
             // Duplicate keys, CG, arrays and unknown groups use readTags.
@@ -1956,13 +2032,14 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     pub(super) fn advance_read_quality(
         &mut self,
         pending: &mut Option<super::ReadQualityInput>,
+        metrics: super::sam_reader::QualityScan,
     ) -> Result<Option<BAMRecord>> {
         if self.filter.is_some() || self.pointers.is_some() || !self.reader.packed_serial_scan {
             return self.nextRecord();
         }
         // Advance before exposing the predecessor, including across BGZF
         // boundaries. Validation failures retain the ordinary lookahead.
-        if let Some(projected) = self.project_read_quality() {
+        if let Some(projected) = self.project_read_quality(metrics) {
             self.ordinal = self.ordinal.wrapping_add(1);
             *pending = Some(projected);
             Ok(self.next.take())
@@ -2233,5 +2310,53 @@ mod read_end_span_tests {
         assert_eq!(project(27, 20, 41, true), None);
         assert_eq!(project(27, -1, 42, false), None);
         assert_eq!(project(27, i32::MAX - 22, i32::MAX, true), None);
+    }
+}
+
+#[cfg(test)]
+mod quality_only_tests {
+    use super::quality_only_span;
+    fn words(parts: &[(u32, u32)]) -> Vec<u8> {
+        parts
+            .iter()
+            .flat_map(|&(n, op)| ((n << 4) | op).to_le_bytes())
+            .collect()
+    }
+    #[test]
+    fn projection_requires_declared_length_and_exact_spans() {
+        for (cigar, span) in [
+            (words(&[(2, 4), (5, 0)]), 5),
+            (words(&[(5, 0), (2, 4)]), 5),
+            (words(&[(3, 0), (2, 1), (2, 0)]), 5),
+            (words(&[(3, 0), (2, 2), (4, 0)]), 9),
+        ] {
+            assert_eq!(quality_only_span(&cigar, 7), Some(span));
+            assert_eq!(quality_only_span(&cigar, 6), None);
+            assert_eq!(quality_only_span(&cigar, 8), None);
+            assert_eq!(quality_only_span(&cigar[1..], 7), None);
+        }
+    }
+    #[test]
+    fn unrecognized_shapes_retain_fallback() {
+        for op in 0..16 {
+            if op != 1 && op != 2 {
+                assert_eq!(
+                    quality_only_span(&words(&[(3, 0), (1, op), (2, 0)]), 6),
+                    None
+                );
+            }
+            assert_eq!(
+                quality_only_span(&words(&[(3, 0), (0, op), (2, 0)]), 5),
+                None
+            );
+        }
+        assert_eq!(quality_only_span(&words(&[(3, 4), (5, 3)]), 8), None);
+        assert_eq!(
+            quality_only_span(
+                &words(&[(268435455, 0), (268435455, 2), (268435455, 0)]),
+                536870910
+            ),
+            Some(805306365)
+        );
     }
 }

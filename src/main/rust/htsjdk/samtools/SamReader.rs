@@ -217,6 +217,7 @@ trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
     fn advance_quality(
         &mut self,
         _pending: &mut Option<ReadQualityInput>,
+        _metrics: QualityScan,
     ) -> Option<Result<ReadQualityInput>> {
         self.next().map(|r| r.map(ReadQualityInput::full))
     }
@@ -293,12 +294,13 @@ impl ReadBackend for Materialize<'_, '_> {
     fn advance_quality(
         &mut self,
         pending: &mut Option<ReadQualityInput>,
+        metrics: QualityScan,
     ) -> Option<Result<ReadQualityInput>> {
         if pending.is_none() && !self.hasNext() {
             return None;
         }
         let prev = pending.take();
-        let row = match self.0.advance_read_quality(pending) {
+        let row = match self.0.advance_read_quality(pending, metrics) {
             Err(e) => {
                 // advance_input installs a decoded row before validation.
                 // Only a read/factory failure leaves the compact predecessor
@@ -361,14 +363,58 @@ pub struct SamReadIterator<'r> {
     checker: Option<SAMSortOrderChecker>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QualityScan {
+    Name,
+    Metrics,
+    Alignment,
+}
+
+/// Checked coordinates for one positive-length M, an opposite-strand
+/// mapped mate on the same reference, and a valid single-match MC.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct MetricAlignment {
+    pub start: i32,
+    pub mate_start: i32,
+    pub mate_length: i32,
+    pub insert_size: i32,
+    pub mapping_quality: i32,
+    pub mate_quality: Option<i32>,
+}
+
 /// An owning, read-only name and quality projection. The compact encoding is
 /// limited to checked primary BAM records. Other records retain their usual
 /// lazy getters and secondary/supplementary flags.
 pub struct ReadQualityInput(QualityFields);
 enum QualityFields {
     Compact(Vec<u8>, usize),
+    Packed {
+        data: Vec<u8>,
+        name_len: usize,
+        quality_len: usize,
+        flags: u16,
+    },
+    Aligned {
+        frame: Vec<u8>,
+        mate_length: i32,
+        mate_quality: Option<i32>,
+    },
     Full(Box<SAMRecord>),
 }
+/// Only returned by the quality-metrics iterator. Packed observations
+/// are mapped primary pairs passing QC, with a complete sequence and
+/// matching qualities. Failed projection always retains the SAM record.
+#[doc(hidden)]
+pub enum MetricQualityView<'a> {
+    Full(&'a SAMRecord),
+    Packed {
+        flags: u16,
+        bases: &'a [u8],
+        qualities: &'a [u8],
+    },
+}
+
 impl ReadQualityInput {
     fn full(record: SAMRecord) -> Self {
         Self(QualityFields::Full(Box::new(record)))
@@ -379,21 +425,106 @@ impl ReadQualityInput {
         data.extend_from_slice(qualities);
         Self(QualityFields::Compact(data, name.len()))
     }
+    pub(super) fn metric(payload: &[u8], name_len: usize, quality_len: usize, flags: u16) -> Self {
+        Self(QualityFields::Packed {
+            data: payload.to_vec(),
+            name_len,
+            quality_len,
+            flags,
+        })
+    }
+    // Keep the checked fixed header in the existing payload allocation
+    // only for users of alignment metrics. A quality-only read carries no
+    // optional coordinate fields through the lookahead iterator.
+    pub(super) fn aligned(frame: &[u8], mate_length: i32, mate_quality: Option<i32>) -> Self {
+        Self(QualityFields::Aligned {
+            frame: frame.to_vec(),
+            mate_length,
+            mate_quality,
+        })
+    }
+    #[doc(hidden)]
+    pub fn metric_alignment(&self) -> Option<MetricAlignment> {
+        let QualityFields::Aligned {
+            frame,
+            mate_length,
+            mate_quality,
+        } = &self.0
+        else {
+            return None;
+        };
+        let fixed = frame.first_chunk::<32>()?;
+        let int =
+            |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
+        Some(MetricAlignment {
+            start: int(4) + 1,
+            mate_start: int(24) + 1,
+            mate_length: *mate_length,
+            insert_size: int(28),
+            mapping_quality: i32::from(fixed[9]),
+            mate_quality: *mate_quality,
+        })
+    }
+    #[doc(hidden)]
+    pub fn metric_quality_view(&self) -> Option<MetricQualityView<'_>> {
+        let (data, quality_len, flags) = match &self.0 {
+            QualityFields::Compact(..) => return None,
+            QualityFields::Full(record) => return Some(MetricQualityView::Full(record)),
+            QualityFields::Packed {
+                data,
+                quality_len,
+                flags,
+                ..
+            } => (data, *quality_len, *flags),
+            QualityFields::Aligned { frame, .. } => {
+                let fixed = frame.first_chunk::<32>()?;
+                let n = u32::from_le_bytes(*fixed[16..].first_chunk::<4>()?);
+                (
+                    frame,
+                    n as usize,
+                    u16::from_le_bytes([fixed[14], fixed[15]]),
+                )
+            }
+        };
+        let (prefix, qualities) = data.split_at(data.len() - quality_len);
+        let bases = &prefix[prefix.len() - quality_len.div_ceil(2)..];
+        Some(MetricQualityView::Packed {
+            flags,
+            bases,
+            qualities,
+        })
+    }
     pub fn isSecondaryOrSupplementary(&self) -> bool {
         match &self.0 {
-            QualityFields::Compact(..) => false,
+            QualityFields::Compact(..)
+            | QualityFields::Packed { .. }
+            | QualityFields::Aligned { .. } => false,
             QualityFields::Full(record) => record.isSecondaryOrSupplementary(),
         }
     }
     pub fn getReadName(&self) -> Option<&str> {
         match &self.0 {
-            QualityFields::Compact(data, n) => std::str::from_utf8(&data[..*n]).ok(),
+            QualityFields::Compact(data, n)
+            | QualityFields::Packed {
+                data, name_len: n, ..
+            } => std::str::from_utf8(&data[..*n]).ok(),
+            QualityFields::Aligned { frame, .. } => {
+                let n = usize::from(frame[8]);
+                std::str::from_utf8(&frame[32..32 + n - 1]).ok()
+            }
             QualityFields::Full(record) => record.getReadName(),
         }
     }
     pub fn getBaseQualities(&self) -> Option<&[u8]> {
         match &self.0 {
             QualityFields::Compact(data, n) => Some(&data[*n..]),
+            QualityFields::Packed {
+                data, quality_len, ..
+            } => Some(&data[data.len() - quality_len..]),
+            QualityFields::Aligned { frame, .. } => {
+                let len = u32::from_le_bytes(*frame[16..].first_chunk::<4>()?) as usize;
+                Some(&frame[frame.len() - len..])
+            }
             QualityFields::Full(record) => record.getBaseQualities(),
         }
     }
@@ -403,6 +534,7 @@ impl ReadQualityInput {
 pub struct ReadQualityIterator<'r> {
     records: SamReadIterator<'r>,
     pending: Option<ReadQualityInput>,
+    metrics: QualityScan,
 }
 impl Iterator for ReadQualityIterator<'_> {
     type Item = Result<ReadQualityInput>;
@@ -410,7 +542,9 @@ impl Iterator for ReadQualityIterator<'_> {
         if self.records.checker.is_some() {
             self.records.next().map(|r| r.map(ReadQualityInput::full))
         } else {
-            self.records.inner.advance_quality(&mut self.pending)
+            self.records
+                .inner
+                .advance_quality(&mut self.pending, self.metrics)
         }
     }
 }
@@ -590,6 +724,26 @@ impl<'r> SamReadIterator<'r> {
         ReadQualityIterator {
             records: self,
             pending: None,
+            metrics: QualityScan::Name,
+        }
+    }
+    /// Keep flags and packed bases for read-only cycle and quality metrics.
+    /// The existing iterator remains responsible for lookahead and errors.
+    #[doc(hidden)]
+    pub fn into_metric_qualities(self) -> ReadQualityIterator<'r> {
+        ReadQualityIterator {
+            records: self,
+            pending: None,
+            metrics: QualityScan::Metrics,
+        }
+    }
+    /// Also require checked mate fields for alignment and insert metrics.
+    #[doc(hidden)]
+    pub fn into_alignment_metrics(self) -> ReadQualityIterator<'r> {
+        ReadQualityIterator {
+            records: self,
+            pending: None,
+            metrics: QualityScan::Alignment,
         }
     }
     /// Allocation hint for private streaming BAM transformations. Other
