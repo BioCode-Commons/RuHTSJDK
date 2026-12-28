@@ -1379,6 +1379,13 @@ impl SAMRecord {
         name.is_ascii().then_some(name)
     }
 
+    /// Borrow an unmodified, uncached ASCII name during a private BAM pass.
+    /// A miss leaves the ordinary read-name getter responsible for decoding.
+    #[doc(hidden)]
+    pub fn pending_bam_ascii_name(&self) -> Option<&str> {
+        std::str::from_utf8(self.pending_ascii_name()?).ok()
+    }
+
     /// Private single-pass callers that only need the sign of the file-order
     /// comparison may avoid allocating two Strings. No name is cached on a
     /// miss, so the ordinary comparator still handles null and non-ASCII names.

@@ -187,7 +187,7 @@ impl<R: BufRead> FastqReader<R> {
                     continue;
                 }
             }
-            if let Some(end) = buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+            if let Some(end) = memchr::memchr2(b'\n', b'\r', buf) {
                 self.skipLF = buf[end] == b'\r';
                 bytes.extend_from_slice(&buf[..end]);
                 reader.consume(end + 1);
