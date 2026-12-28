@@ -398,9 +398,9 @@ impl<'a> CRAMIterator<'a> {
         Ok(self.nextRecordMut()?.map(|record| record.clone()))
     }
     pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
-        Err(IteratorError::UnsupportedOperationException(Some(
+        Err(IteratorError::RuntimeException(
             "Removal of records not implemented.",
-        )))
+        ))
     }
     pub fn close(&mut self) {
         self.records.clear();

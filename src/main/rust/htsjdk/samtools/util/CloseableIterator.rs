@@ -35,6 +35,8 @@ pub enum IteratorError {
     UnsupportedOperationException(Option<&'static str>),
     ConcurrentModificationException(&'static str),
     IllegalStateException(&'static str),
+    /// A runtime exception raised directly by the Java iterator (e.g. CRAM removal).
+    RuntimeException(&'static str),
 }
 
 impl IteratorError {
@@ -44,6 +46,7 @@ impl IteratorError {
             Self::UnsupportedOperationException(_) => "java.lang.UnsupportedOperationException",
             Self::ConcurrentModificationException(_) => "java.util.ConcurrentModificationException",
             Self::IllegalStateException(_) => "java.lang.IllegalStateException",
+            Self::RuntimeException(_) => "java.lang.RuntimeException",
         }
     }
 
@@ -52,7 +55,8 @@ impl IteratorError {
             Self::NoSuchElementException => None,
             Self::UnsupportedOperationException(message) => message,
             Self::ConcurrentModificationException(message)
-            | Self::IllegalStateException(message) => Some(message),
+            | Self::IllegalStateException(message)
+            | Self::RuntimeException(message) => Some(message),
         }
     }
 }

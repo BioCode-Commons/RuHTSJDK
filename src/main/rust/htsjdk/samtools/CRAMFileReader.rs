@@ -630,13 +630,11 @@ impl<'a> CRAMIntervalIterator<'a> {
         })
     }
     pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
-        Err(IteratorError::UnsupportedOperationException(Some(
-            match self.filter {
-                Filter::Raw if self.stream.is_none() => "Remove not supported.",
-                Filter::Raw => "Removal of records not implemented.",
-                _ => "Method \"remove\" not implemented for CRAMIntervalIterator.",
-            },
-        )))
+        Err(IteratorError::RuntimeException(match self.filter {
+            Filter::Raw if self.stream.is_none() => "Remove not supported.",
+            Filter::Raw => "Removal of records not implemented.",
+            _ => "Method \"remove\" not implemented for CRAMIntervalIterator.",
+        }))
     }
     pub fn close(&mut self) {
         if let Some(stream) = self.stream.as_mut() {
