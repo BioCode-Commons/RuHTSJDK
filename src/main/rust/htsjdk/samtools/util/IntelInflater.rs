@@ -181,6 +181,9 @@ impl Prefix<'_> {
             115, 131, 163, 195, 227, 258,
         ];
         while self.produced < limit {
+            // The fixed reference uses the wide decoder while two input
+            // words and one maximum copy plus the vector width fit.
+            let wide = bits.bytes.len() >= 16 && limit - self.produced >= 258 + 16;
             let symbol = codes.symbol(bits)?;
             match symbol {
                 0..=255 => self.write(symbol as u8),
@@ -200,7 +203,18 @@ impl Prefix<'_> {
                         }
                         _ => return Err(Fault::Symbol),
                     };
-                    let start = self.produced.checked_sub(dist).ok_or(Fault::Lookback)?;
+                    let Some(start) = self.produced.checked_sub(dist) else {
+                        if wide {
+                            // GKL advances past the pending match before
+                            // checking the distance. Copy only the defined
+                            // bytes of its length symbol into the prefix.
+                            let pending = (len as u64 + 254).to_le_bytes();
+                            for &byte in pending.iter().take(len) {
+                                self.write(byte);
+                            }
+                        }
+                        return Err(Fault::Lookback);
+                    };
                     // Overlapping copies consume the bytes just produced.
                     // Beyond the caller's prefix only distances need validation.
                     let keep = len.min(self.output.len().saturating_sub(self.produced));
@@ -236,7 +250,10 @@ impl Prefix<'_> {
     }
 }
 
-pub(super) fn inflate(input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+pub(super) fn inflate(
+    input: &[u8],
+    output: &mut [u8],
+) -> std::result::Result<usize, (usize, io::Error)> {
     let mut bits = Bits {
         bytes: input,
         word: 0,
@@ -252,7 +269,10 @@ pub(super) fn inflate(input: &[u8], output: &mut [u8]) -> io::Result<usize> {
         Err(Fault::Symbol) => "java.lang.RuntimeException: Invalid deflate symbol found.",
         Err(Fault::Lookback) => "java.lang.RuntimeException: Invalid lookback distance found.",
     };
-    Err(io::Error::new(io::ErrorKind::InvalidData, message))
+    Err((
+        prefix.produced.min(prefix.output.len()),
+        io::Error::new(io::ErrorKind::InvalidData, message),
+    ))
 }
 
 #[cfg(test)]
@@ -278,7 +298,8 @@ mod tests {
     fn invalid_distance_is_detected_even_without_destination_space() {
         // Fixed block starting with a copy before the first literal.
         for size in [0, 1, 32] {
-            let err = inflate(&[3, 2, 0], &mut vec![0; size]).unwrap_err();
+            let (bytes, err) = inflate(&[3, 2, 0], &mut vec![0; size]).unwrap_err();
+            assert_eq!(bytes, 0);
             assert_eq!(
                 err.to_string(),
                 "java.lang.RuntimeException: Invalid lookback distance found."

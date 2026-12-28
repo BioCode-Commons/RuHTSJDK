@@ -116,10 +116,17 @@ impl BlockGunzipper {
             .and_then(|tail| tail.get(..length))
             .ok_or_else(bounds)?;
         let capacity = dest.len().checked_sub(dest_offset);
-        let (written, crc) = self.decode_block(block, capacity)?;
+        // GKL copies its decoded prefix before reporting a bad symbol or
+        // lookback. HTSJDK also checks the reported length after that copy.
+        let mut prefix = 0;
+        let decoded = self.decode_block(block, capacity, &mut prefix);
+        let written = decoded.as_ref().map_or(prefix, |&(count, _)| count);
+        if written != 0 {
+            dest[dest_offset..dest_offset + written].copy_from_slice(&self.scratch[..written]);
+        }
+        let (_, crc) = decoded?;
         let expected = self.scratch.len();
-        let output = &mut dest[dest_offset..dest_offset + expected];
-        output[..written].copy_from_slice(&self.scratch[..written]);
+        let output = &dest[dest_offset..dest_offset + expected];
         self.verify_crc(output, crc)?;
         Ok(expected)
     }
@@ -134,7 +141,7 @@ impl BlockGunzipper {
         block: &[u8],
         size: usize,
     ) -> io::Result<Vec<u8>> {
-        let (written, crc) = self.decode_block(block, Some(size))?;
+        let (written, crc) = self.decode_block(block, Some(size), &mut 0)?;
         if written < size {
             let tail = &mut self.scratch[written..];
             if previous.len() == size {
@@ -181,7 +188,12 @@ impl BlockGunzipper {
         Ok(())
     }
 
-    fn decode_block(&mut self, block: &[u8], capacity: Option<usize>) -> io::Result<(usize, u32)> {
+    fn decode_block(
+        &mut self,
+        block: &[u8],
+        capacity: Option<usize>,
+        failure_prefix: &mut usize,
+    ) -> io::Result<(usize, u32)> {
         Self::validate_header(block)?;
         let footer = block.len() - C::BLOCK_FOOTER_LENGTH;
         let crc = u32::from_le_bytes(block[footer..footer + 4].try_into().unwrap());
@@ -212,16 +224,24 @@ impl BlockGunzipper {
         // the bytes the decoder reports and preserve the tail of a supplied
         // buffer even for an overstated member length.
         self.scratch.resize(expected, 0);
-        let written = self.inflate_member(compressed, block)?;
+        let written = self.inflate_member(compressed, block, failure_prefix)?;
         if matches!(self.mode, InflaterMode::Reporting(_) | InflaterMode::Intel)
             && written != expected
         {
+            if matches!(self.mode, InflaterMode::Intel) {
+                *failure_prefix = written;
+            }
             return Err(invalid("Did not inflate expected amount"));
         }
         Ok((written, crc))
     }
 
-    fn inflate_member(&mut self, compressed: &[u8], block: &[u8]) -> io::Result<usize> {
+    fn inflate_member(
+        &mut self,
+        compressed: &[u8],
+        block: &[u8],
+        failure_prefix: &mut usize,
+    ) -> io::Result<usize> {
         let expected = self.scratch.len();
         if compressed.is_empty() && matches!(self.mode, InflaterMode::Intel) {
             return Err(io::Error::new(
@@ -263,7 +283,12 @@ impl BlockGunzipper {
             }
         }
         if matches!(self.mode, InflaterMode::Intel) {
-            return intel_inflater::inflate(compressed, &mut self.scratch);
+            return intel_inflater::inflate(compressed, &mut self.scratch).map_err(
+                |(count, error)| {
+                    *failure_prefix = count;
+                    error
+                },
+            );
         }
         self.inflater.reset(false);
         let status = self
@@ -287,5 +312,37 @@ impl BlockGunzipper {
             return Err(invalid("Did not inflate expected amount"));
         }
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod intel_output_tests {
+    use super::{BlockGunzipper, InflaterFactory};
+
+    fn member(raw: &[u8], expected: u32) -> Vec<u8> {
+        let mut block = vec![31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0];
+        block.extend_from_slice(&((raw.len() + 25) as u16).to_le_bytes());
+        block.extend_from_slice(raw);
+        block.extend_from_slice(&0u32.to_le_bytes());
+        block.extend_from_slice(&expected.to_le_bytes());
+        block
+    }
+
+    #[test]
+    fn length_failure_publishes_only_the_decoded_prefix() {
+        let mut g = BlockGunzipper::withInflaterFactory(InflaterFactory::forIntelCompatibility());
+        let block = member(&[1, 3, 0, 252, 255, 65, 66, 67], 6);
+        let mut out = [0x9a; 11];
+        let error = g
+            .unzipBlockRange(&mut out, 2, &block, 0, block.len())
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Did not inflate expected amount");
+        assert_eq!(&out[2..5], b"ABC");
+        assert!(out[..2].iter().chain(&out[5..]).all(|&b| b == 0x9a));
+        let mut short = [0x7b; 2];
+        assert!(g
+            .unzipBlockRange(&mut short, 4, &block, 0, block.len())
+            .is_err());
+        assert_eq!(short, [0x7b; 2]);
     }
 }
