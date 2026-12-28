@@ -57,7 +57,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Cursor, Read, Seek},
     path::Path,
-    sync::{Arc, RwLock},
+    sync::{Arc, LazyLock, RwLock},
 };
 
 type Result<T> = std::result::Result<T, SamReaderFactoryError>;
@@ -417,8 +417,16 @@ impl<'a> SamReader<'a> for FactorySamReader<'a> {
     }
 }
 
-static DEFAULT_POLICY: RwLock<ValidationStringency> =
-    RwLock::new(ValidationStringency::DEFAULT_STRINGENCY);
+// The Java DEFAULT factory captures both settings at class initialization.
+// Subsequent changes to BlockGunzipper only affect make() until the next
+// setDefaultValidationStringency call rebuilds that factory.
+static READER_DEFAULTS: LazyLock<RwLock<(ValidationStringency, InflaterFactory)>> =
+    LazyLock::new(|| {
+        RwLock::new((
+            ValidationStringency::DEFAULT_STRINGENCY,
+            BlockGunzipper::getDefaultInflaterFactory(),
+        ))
+    });
 
 pub struct SamReaderFactory {
     options: [bool; 5],
@@ -437,27 +445,32 @@ impl Default for SamReaderFactory {
 }
 impl SamReaderFactory {
     pub fn make() -> Self {
+        LazyLock::force(&READER_DEFAULTS);
+        Self::with_settings(
+            ValidationStringency::DEFAULT_STRINGENCY,
+            BlockGunzipper::getDefaultInflaterFactory(),
+        )
+    }
+    fn with_settings(policy: ValidationStringency, inflater: InflaterFactory) -> Self {
         Self {
             options: [false; 5],
-            policy: ValidationStringency::DEFAULT_STRINGENCY,
+            policy,
             asynchronous: Defaults::USE_ASYNC_IO_READ_FOR_SAMTOOLS,
             records: Arc::new(DefaultSAMRecordFactory::new()),
             builtin_text_records: true,
-            inflater: BlockGunzipper::getDefaultInflaterFactory(),
+            inflater,
             htsget_transport: Arc::new(NativeHttpTransport),
             reference: OnceCell::new(),
         }
     }
     pub fn makeDefault() -> Self {
-        let policy = *DEFAULT_POLICY.read().unwrap_or_else(|e| e.into_inner());
-        Self {
-            policy,
-            ..Self::make()
-        }
+        let (policy, inflater) = *READER_DEFAULTS.read().unwrap_or_else(|e| e.into_inner());
+        Self::with_settings(policy, inflater)
     }
-    /// Explicitly set the policy for future makeDefault calls only.
+    /// Capture the current inflater and policy for future makeDefault calls.
     pub fn setDefaultValidationStringency(policy: ValidationStringency) {
-        *DEFAULT_POLICY.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        *READER_DEFAULTS.write().unwrap_or_else(|e| e.into_inner()) =
+            (policy, BlockGunzipper::getDefaultInflaterFactory());
     }
     pub fn validationStringency(&self) -> ValidationStringency {
         self.policy
