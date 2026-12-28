@@ -82,6 +82,14 @@ impl AbstractFastaSequenceFile {
         let alternate = PathBuf::from(alternate);
         Ok(alternate.exists().then_some(alternate))
     }
+    pub(super) fn findAndLoadSequenceDictionary(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), SAMException> {
+        let dictionary = Self::findSequenceDictionary(path)?;
+        self.dictionary = Self::loadSequenceDictionary(dictionary.as_deref())?;
+        Ok(())
+    }
     pub fn loadSequenceDictionary(
         path: Option<&Path>,
     ) -> Result<Option<SAMSequenceDictionary>, SAMException> {

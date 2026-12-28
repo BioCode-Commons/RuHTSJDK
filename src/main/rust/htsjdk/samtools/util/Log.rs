@@ -28,6 +28,7 @@
 
 use super::date_parser::date_parts;
 use std::{
+    cell::Cell,
     fmt::{self, Display, Write as _},
     io::{self, Write},
     sync::{
@@ -102,6 +103,9 @@ impl Write for LogStream {
 }
 
 static LEVEL: AtomicU8 = AtomicU8::new(LogLevel::INFO as u8);
+thread_local! {
+    static SCOPED_LEVEL: Cell<Option<LogLevel>> = const { Cell::new(None) };
+}
 fn output() -> &'static Mutex<LogStream> {
     static OUT: OnceLock<Mutex<LogStream>> = OnceLock::new();
     OUT.get_or_init(|| Mutex::new(LogStream::new(io::stderr())))
@@ -241,6 +245,18 @@ impl Log {
     pub fn getGlobalLogLevel() -> LogLevel {
         LogLevel::values()[LEVEL.load(Ordering::Relaxed) as usize]
     }
+    /// Apply a caller's verbosity for this thread without changing the process
+    /// default or the verbosity of another reader running concurrently.
+    pub fn withLogLevel<T>(level: LogLevel, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<LogLevel>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPED_LEVEL.set(self.0);
+            }
+        }
+        let _restore = Restore(SCOPED_LEVEL.replace(Some(level)));
+        run()
+    }
     pub fn setGlobalPrintStream(stream: LogStream) {
         let previous = {
             let mut global = output().lock().unwrap_or_else(|e| e.into_inner());
@@ -252,7 +268,7 @@ impl Log {
         output().lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn isEnabled(level: LogLevel) -> bool {
-        level <= Self::getGlobalLogLevel()
+        level <= SCOPED_LEVEL.get().unwrap_or_else(Self::getGlobalLogLevel)
     }
     pub fn getTimestamp(&self) -> String {
         let [year, month, day, hour, minute, second, _] =

@@ -26,7 +26,7 @@ use super::{
     },
     cram_iterator::Reference,
     seekablestream::{SeekableFileStream, SeekableStream},
-    util::{CloseableIterator, FileExtensions, IteratorError},
+    util::{CloseableIterator, FileExtensions, IteratorError, Log, LogLevel},
     BAMFileSpan, BAMIndex, BAMIteratorFilter, BAMQueryMultipleIntervalsIteratorFilter,
     BAMReaderIndex, BAMStartingAtIteratorFilter, CRAMIterator, CachingBAMFileIndex, Chunk,
     DiskBasedBAMFileIndex, FilteringIteratorState, PrimitiveSamReader, QueryInterval,
@@ -189,13 +189,18 @@ impl<'a> CRAMFileReader<'a> {
                 idx.metadata().and_then(|m| m.modified()),
                 path.metadata().and_then(|m| m.modified()),
             ) {
-                if index_date < cram_date {
+                // File.lastModified() compares millisecond timestamps.
+                let millis = |time: std::time::SystemTime| match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(t) => t.as_millis() as i128,
+                    Err(e) => (-(e.duration().as_nanos() as i128)).div_euclid(1_000_000),
+                };
+                if millis(index_date) < millis(cram_date) && Log::isEnabled(LogLevel::WARNING) {
                     let dir = std::env::current_dir().unwrap_or_default();
-                    eprintln!(
+                    Log::getInstance("CRAMFileReader").warn([format!(
                         "CRAM index file {} is older than CRAM {}",
                         dir.join(idx).display(),
                         dir.join(path).display()
-                    );
+                    )]);
                 }
             }
         }

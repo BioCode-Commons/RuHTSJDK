@@ -75,6 +75,31 @@ fn open(path: &Path) -> Result<Lines<'static>, SAMException> {
 }
 
 impl FastaSequenceFile<'static> {
+    /// Open a path and fetch the first sequence in HTSJDK traversal order.
+    /// The default dictionary is looked up only after a valid first name.
+    /// An empty file, an open failure or a malformed name never consults it.
+    pub fn openWithFirstSequence(
+        path: impl AsRef<Path>,
+        truncateNamesAtWhitespace: bool,
+    ) -> Result<(Self, Option<ReferenceSequence>), SAMException> {
+        use super::super::util::IOUtil;
+        let path = path.as_ref();
+        let metadata = Metadata::fromPaths(path, None)?;
+        let reader = IOUtil::openFileForReading(path)
+            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
+        let mut file = Self {
+            metadata,
+            truncate: truncateNamesAtWhitespace,
+            stream: None,
+            provider: None,
+            lines: FastLineReader::new(reader).map_err(SAMException::withCause)?,
+            ordinal: -1,
+            closed: false,
+        };
+        let first = file.next_sequence(Some(path))?;
+        Ok((file, first))
+    }
+
     /// Open a sequential reader with an explicitly supplied dictionary, if
     /// any. Like the IOPath overload, preserve the original identifier in
     /// diagnostics even when it is a relative path or a file URI.
@@ -274,13 +299,10 @@ impl<'a> FastaSequenceFile<'a> {
         data.shrink_to_fit();
         Ok(data)
     }
-}
-
-impl ReferenceSequenceFile for FastaSequenceFile<'_> {
-    fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
-        self.metadata.getSequenceDictionary()
-    }
-    fn nextSequence(&mut self) -> Result<Option<ReferenceSequence>, SAMException> {
+    fn next_sequence(
+        &mut self,
+        lookup: Option<&Path>,
+    ) -> Result<Option<ReferenceSequence>, SAMException> {
         self.ordinal = self.ordinal.wrapping_add(1);
         if self.closed {
             return Ok(None);
@@ -289,6 +311,9 @@ impl ReferenceSequenceFile for FastaSequenceFile<'_> {
             self.close().map_err(SAMException::withCause)?;
             return Ok(None);
         };
+        if let Some(path) = lookup {
+            self.metadata.findAndLoadSequenceDictionary(path)?;
+        }
         let known = if let Some(dict) = self.getSequenceDictionary() {
             let sequence = dict.getSequenceByIndex(self.ordinal).ok_or_else(|| {
                 SAMException::withMessage(
@@ -301,6 +326,15 @@ impl ReferenceSequenceFile for FastaSequenceFile<'_> {
         };
         let bases = self.read_bases(known).map_err(SAMException::withCause)?;
         Ok(Some(ReferenceSequence::new(name, self.ordinal, bases)))
+    }
+}
+
+impl ReferenceSequenceFile for FastaSequenceFile<'_> {
+    fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
+        self.metadata.getSequenceDictionary()
+    }
+    fn nextSequence(&mut self) -> Result<Option<ReferenceSequence>, SAMException> {
+        self.next_sequence(None)
     }
     fn reset(&mut self) -> Result<(), SAMException> {
         self.ordinal = -1;
