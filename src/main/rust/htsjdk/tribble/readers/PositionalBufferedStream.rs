@@ -249,3 +249,114 @@ impl<R: Read> Read for PositionalBufferedStream<R> {
         Ok(n)
     }
 }
+
+impl PositionalBufferedStream<std::fs::File> {
+    /// Run the local stream timing example with the Java argument order.
+    pub fn main(args: &[String]) -> io::Result<()> {
+        Self::mainTo(args, io::stdout())
+    }
+
+    pub fn mainTo(args: &[String], mut out: impl io::Write) -> io::Result<()> {
+        use crate::htsjdk::beta::plugin::HtsVersion;
+        use std::fs::File;
+        let arg = |i: usize| {
+            args.get(i).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Index {i} out of bounds for length {}", args.len()),
+                )
+            })
+        };
+        let path = arg(0)?;
+        let text = arg(1)?;
+        let iterations = HtsVersion::parseInt(text).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("For input string: \"{text}\""),
+            )
+        })?;
+        let plain = arg(2)?.eq_ignore_ascii_case("true");
+        let chunks = arg(3)?.eq_ignore_ascii_case("true");
+
+        writeln!(out, "Testing {path}")?;
+        for _ in 0..iterations {
+            if plain {
+                let input = File::open(path)?;
+                if chunks {
+                    Self::readFileInChunks("InputStream", &mut out, |dst| (&input).read(dst))?;
+                } else {
+                    Self::readFileByLine("InputStream", input, &mut out)?;
+                }
+            }
+            let mut stream = Self::new(File::open(path)?);
+            if chunks {
+                Self::readFileInChunks("PositionalBufferedStream", &mut out, |dst| {
+                    Ok(stream.readBytes(dst)?.max(0) as usize)
+                })?;
+            } else {
+                Self::readFileByLine("PositionalBufferedStream", stream, &mut out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn readFileByLine(name: &str, input: impl Read, out: &mut impl io::Write) -> io::Result<()> {
+        let mut reader = super::SynchronousLineReader::new(input);
+        let start = std::time::Instant::now();
+        let mut lines = 0_u64;
+        while reader.readLine()?.is_some() {
+            lines += 1;
+        }
+        Self::printStatus(out, name, lines, start.elapsed().as_millis())
+    }
+
+    fn readFileInChunks(
+        name: &str,
+        out: &mut impl io::Write,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let start = std::time::Instant::now();
+        let mut bytes = [0; 4096];
+        let mut count = 0_u64;
+        while read(&mut bytes)? != 0 {
+            count += 1;
+        }
+        Self::printStatus(out, name, count, start.elapsed().as_millis())
+    }
+
+    fn printStatus(out: &mut impl io::Write, name: &str, count: u64, dt: u128) -> io::Result<()> {
+        // The Java example labels both counters as lines and divides by milliseconds.
+        let rate = count as f64 / dt as f64;
+        let formatted = if rate.is_nan() {
+            "NaN".to_owned()
+        } else if rate.is_infinite() {
+            "Infinity".to_owned()
+        } else {
+            let text = format!("{rate:e}");
+            let (digits, exponent) = text.split_once('e').expect("finite exponent");
+            let mut exponent = exponent.parse::<i32>().expect("decimal exponent");
+            // Formatter rounds the decimal significand half up to three digits.
+            let mut digits = digits
+                .bytes()
+                .filter(u8::is_ascii_digit)
+                .chain(std::iter::repeat(b'0'));
+            let mut value = digits
+                .by_ref()
+                .take(3)
+                .fold(0, |v, d| v * 10 + i32::from(d - b'0'));
+            if digits.next().unwrap() >= b'5' {
+                value += 1;
+                if value == 1000 {
+                    value = 100;
+                    exponent += 1;
+                }
+            }
+            format!("{}.{:02}e{exponent:+03}", value / 100, value % 100)
+        };
+        writeln!(
+            out,
+            "{name:>30}: {count} lines read.  Rate = {formatted} lines per second.  DT = {dt}"
+        )?;
+        out.flush()
+    }
+}
