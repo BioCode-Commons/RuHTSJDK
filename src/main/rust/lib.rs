@@ -519,7 +519,7 @@ pub mod htsjdk {
         mod writer;
 
         pub use async_writer_pool::{AsyncWriterPool, PooledWriter, WriterQueue};
-        pub use hts_path::{HtsPath, HtsPathError};
+        pub use hts_path::{GcsFileAttributes, HtsPath, HtsPathError};
         pub use io_path::IOPath;
         pub use writer::{Writer, WriterError};
     }

@@ -369,6 +369,135 @@ fn resolve(key: &UriKey, scheme: &str) -> Result<PathBuf> {
     Ok(clean_path(&bytes))
 }
 
+/// The two basic file types exposed by Google's storage NIO provider.
+/// Only the object's metadata is read. No object contents are requested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GcsFileAttributes {
+    Object,
+    Directory,
+}
+
+impl GcsFileAttributes {
+    pub fn isOther(self) -> bool {
+        match self {
+            Self::Object | Self::Directory => false,
+        }
+    }
+}
+
+// The object name is one path segment in the JSON API, even for nested
+// objects. The prefix parameter may retain '/' but must escape '&' and '+'.
+fn gcs_encode(text: &str, prefix: bool) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut result = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        let safe = if prefix {
+            b"-_.~!$'()*,;:@/?".as_slice()
+        } else {
+            b"-_.~!$&'()*+,;=:@".as_slice()
+        };
+        if byte.is_ascii_alphanumeric() || safe.contains(&byte) {
+            result.push(byte as char);
+        } else {
+            result.push('%');
+            result.push(DIGITS[usize::from(byte >> 4)] as char);
+            result.push(DIGITS[usize::from(byte & 15)] as char);
+        }
+    }
+    result
+}
+
+fn gcs_metadata(
+    transport: &dyn HttpTransport,
+    url: &str,
+    object: bool,
+) -> Result<Option<serde_json::Value>> {
+    const STORAGE: &str = "com.google.cloud.storage.StorageException";
+    let response = transport
+        .execute(HttpRequest::new(HttpMethod::Get, url))
+        .map_err(|e| HtsPathError::new(STORAGE, e.getMessage()))?;
+    if object && response.status == 404 {
+        return Ok(None);
+    }
+    let value = serde_json::from_reader::<_, serde_json::Value>(response.body);
+    if !(200..300).contains(&response.status) {
+        let message = value
+            .as_ref()
+            .ok()
+            .and_then(|v| v.pointer("/error/message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&response.reason);
+        return Err(HtsPathError::new(STORAGE, message));
+    }
+    value
+        .map(Some)
+        .map_err(|e| HtsPathError::new(STORAGE, e.to_string()))
+}
+
+impl HtsPath {
+    /// Resolve the default GCS NIO pseudo-directory policy for a validated
+    /// bucket and decoded path. The supplied transport determines authentication.
+    /// Passing NativeHttpTransport reads publicly accessible metadata.
+    pub fn readGcsAttributes(
+        bucket: &str,
+        path: &str,
+        transport: &dyn HttpTransport,
+    ) -> Result<GcsFileAttributes> {
+        if bucket.is_empty()
+            || matches!(bucket, "." | "..")
+            || !bucket
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        {
+            return Err(HtsPathError::argument("Invalid GCS bucket name"));
+        }
+        let key = path.strip_prefix('/').unwrap_or(path);
+        if key.is_empty() {
+            return Ok(GcsFileAttributes::Directory);
+        }
+        let base = format!("https://storage.googleapis.com/storage/v1/b/{bucket}/o");
+        let invalid = key
+            .strip_suffix('/')
+            .unwrap_or(key)
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."));
+        if !invalid {
+            let url = format!("{base}/{}?projection=full", gcs_encode(key, false));
+            if gcs_metadata(transport, &url, true)?
+                .as_ref()
+                .and_then(|metadata| metadata.get("size"))
+                .is_some_and(|size| !size.is_null())
+            {
+                return Ok(GcsFileAttributes::Object);
+            }
+        }
+        // The NIO provider treats trailing separators and terminal dot
+        // components as directories. Otherwise it checks for a child.
+        if matches!(key.rsplit('/').next(), Some("" | "." | "..")) {
+            return Ok(GcsFileAttributes::Directory);
+        }
+        let url = format!(
+            "{base}?maxResults=1&prefix={}/&projection=full",
+            gcs_encode(key, true)
+        );
+        if gcs_metadata(transport, &url, false)?
+            .as_ref()
+            .and_then(|v| v.get("items"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Ok(GcsFileAttributes::Directory);
+        }
+        if invalid {
+            return Err(HtsPathError::argument(format!("I/O not allowed on dot-dirs or extra slashes when !permitEmptyPathComponents: {path}")));
+        }
+        Err(HtsPathError::new(
+            "java.nio.file.NoSuchFileException",
+            format!("gs://{bucket}/{key}"),
+        ))
+    }
+}
+
 #[derive(Clone)]
 struct ProviderTransport(Arc<dyn HttpTransport>);
 impl fmt::Debug for ProviderTransport {
