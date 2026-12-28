@@ -121,6 +121,17 @@ impl IndexType {
                 format!("No enum constant htsjdk.tribble.index.IndexFactory.IndexType.{name}")
             })
     }
+    pub const fn getDefaultBinSize(self) -> i32 {
+        match self {
+            Self::LINEAR => LinearIndexCreator::DEFAULT_BIN_WIDTH,
+            Self::INTERVAL_TREE => IntervalIndexCreator::DEFAULT_FEATURE_COUNT,
+            Self::TABIX => -1,
+        }
+    }
+    pub const fn canCreate(self) -> bool {
+        // Tabix requires a format and cannot use the generic constructor.
+        !matches!(self, Self::TABIX)
+    }
     pub const fn getMagicNumber(self) -> i32 {
         match self {
             Self::LINEAR => LinearIndex::MAGIC_NUMBER,
@@ -607,4 +618,21 @@ fn build<C: FeatureCodec, S: CodecSource<C> + LocationAware, I: IndexCreator>(
     let end = source.getPosition();
     codec.close(&mut source);
     creator.finalizeIndex(end)
+}
+
+#[cfg(test)]
+mod index_type_tests {
+    use super::IndexType;
+
+    #[test]
+    fn factory_index_defaults_match_java() {
+        for (kind, size, generic) in [
+            (IndexType::LINEAR, 8000, true),
+            (IndexType::INTERVAL_TREE, 600, true),
+            (IndexType::TABIX, -1, false),
+        ] {
+            assert_eq!(kind.getDefaultBinSize(), size);
+            assert_eq!(kind.canCreate(), generic);
+        }
+    }
 }

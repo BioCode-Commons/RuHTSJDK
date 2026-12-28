@@ -67,6 +67,17 @@ order!(SortOrder, unsorted, queryname, coordinate, duplicate, unknown);
 order!(GroupOrder, none, query, reference);
 
 impl SortOrder {
+    /// Return the Java comparator class name. The legacy getter calls
+    /// getClass on a null comparator for unsorted and unknown headers.
+    #[deprecated(note = "Use SortOrder::getComparatorInstance")]
+    pub fn getComparator(self) -> Result<&'static str, super::SAMRecordError> {
+        self.comparatorClassName().ok_or_else(|| {
+            super::SAMRecordError::NullPointer(
+                "Cannot invoke \"Object.getClass()\" because the return value of \"java.util.function.Supplier.get()\" is null".into(),
+            )
+        })
+    }
+
     /// Comparator metadata for dispatch by downstream SAMRecord implementations.
     /// No SAMRecord comparison is performed by this header type.
     pub const fn comparatorClassName(self) -> Option<&'static str> {
@@ -478,6 +489,39 @@ impl PgIdGenerator {
                 self.counter = self.counter.wrapping_add(1);
                 None
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod comparator_tests {
+    use super::SortOrder;
+
+    #[test]
+    #[allow(deprecated)]
+    fn legacy_comparator_class_matches_java() {
+        for (order, class) in [
+            (
+                SortOrder::queryname,
+                "htsjdk.samtools.SAMRecordQueryNameComparator",
+            ),
+            (
+                SortOrder::coordinate,
+                "htsjdk.samtools.SAMRecordCoordinateComparator",
+            ),
+            (
+                SortOrder::duplicate,
+                "htsjdk.samtools.SAMRecordDuplicateComparator",
+            ),
+        ] {
+            assert_eq!(order.getComparator().unwrap(), class);
+        }
+        for order in [SortOrder::unsorted, SortOrder::unknown] {
+            assert_eq!(
+                order.getComparator().unwrap_err().className(),
+                "java.lang.NullPointerException"
+            );
+            assert!(order.getComparatorInstance().is_none());
         }
     }
 }
