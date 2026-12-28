@@ -824,13 +824,15 @@ pub mod htsjdk {
         pub use bam_stream_writer::{BAMStreamWriter, BAMStreamWriterError};
         pub use bamsbi_indexer::BAMSBIIndexer;
         pub use bin::Bin;
-        pub use bin_list::BinList;
+        pub use bin_list::{BinIteratorError, BinList};
         pub use bin_with_offset::BinWithOffset;
         pub use binary_bam_index_writer::BinaryBAMIndexWriter;
         pub use binary_cigar_codec::{BinaryCigarCodec, ByteOrder};
         pub use binary_tag_codec::{BinaryTagCodec, SAMTagCodecError};
         pub use binning_index_builder::{BinningIndexBuilder, FeatureToBeIndexed};
-        pub use binning_index_content::{BinningIndexContent, BinningIndexContentBinList};
+        pub use binning_index_content::{
+            BinningIndexContent, BinningIndexContentBinIterator, BinningIndexContentBinList,
+        };
         pub use browseable_bam_index::BrowseableBAMIndex;
         pub use caching_bam_file_index::CachingBAMFileIndex;
         pub use caching_bam_file_index_optimized_for_merging::CachingBamFileIndexOptimizedForMerging;
@@ -2271,7 +2273,7 @@ pub mod htsjdk {
                 pub use deflater_factory::DeflaterFactory;
                 pub(super) use inflater_factory::InflaterMode;
                 pub use inflater_factory::{InflaterFactory, RejectedBlock};
-                pub use libdeflate_deflater::LibdeflateDeflater;
+                pub use libdeflate_deflater::{LibdeflateDeflater, LibdeflateInput};
                 pub use libdeflate_inflater::LibdeflateInflater;
             }
         }
@@ -2696,7 +2698,7 @@ pub mod htsjdk {
 
             pub use allele::{Allele, AlleleError};
             pub use common_info::{CommonInfo, CommonInfoError};
-            pub use fast_genotype::FastGenotype;
+            pub use fast_genotype::{ExtendedAttributesView, FastGenotype};
             pub use genotype::{
                 Genotype, GenotypeError, VariantAttribute, VariantAttributes, VariantLikelihoods,
             };
@@ -2707,11 +2709,11 @@ pub mod htsjdk {
             };
             pub use genotype_num_likelihoods_cache::GenotypeNumLikelihoodsCache;
             pub use genotype_type::GenotypeType;
-            pub use genotypes_context::{GenotypesContext, GenotypesContextError};
+            pub use genotypes_context::{GenotypesContext, GenotypesContextError, InOrderIterator};
             pub use jexl_map::JEXLMap;
             pub use jexl_missing_value_treatment::JexlMissingValueTreatment;
             pub use lazy_genotypes_context::{LazyData, LazyGenotypesContext, LazyParser};
-            pub use simple_allele::SimpleAllele;
+            pub use simple_allele::{AlleleBuffer, AlleleBufferMut, SimpleAllele};
             pub use structural_variant_type::StructuralVariantType;
             pub use variant_context::{
                 VariantAttributeView, VariantBoxedArray, VariantContext, VariantContextError,
@@ -2911,7 +2913,7 @@ pub mod htsjdk {
             pub use vcf_pedigree_header_line::VCFPedigreeHeaderLine;
             pub use vcf_percent_encoded_text_transformer::VCFPercentEncodedTextTransformer;
             pub use vcf_reader::VCFReader;
-            pub use vcf_record_codec::VCFRecordCodec;
+            pub use vcf_record_codec::{VCFRecordCodec, VCFRecordOutput};
             pub use vcf_sample_header_line::VCFSampleHeaderLine;
             pub use vcf_simple_header_line::VCFSimpleHeaderLine;
             pub use vcf_standard_header_lines::{VCFStandardHeaderLines, VCFStandardRegistry};

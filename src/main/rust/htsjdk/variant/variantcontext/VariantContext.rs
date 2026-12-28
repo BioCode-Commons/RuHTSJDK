@@ -858,13 +858,18 @@ impl VariantContext {
         let subset = self.getGenotypesForSamples(names)?;
         let alleles = if rederiveAllelesFromGenotypes {
             let mut observed = HashSet::new();
-            observed.insert(self.getReference());
+            observed.insert(self.getReference().key());
             for g in subset.iterator()? {
-                observed.extend(g.getAlleles().iter().filter(|a| a.isCalled()));
+                observed.extend(
+                    g.getAlleles()
+                        .iter()
+                        .filter(|a| a.isCalled())
+                        .map(Allele::key),
+                );
             }
             self.alleles
                 .iter()
-                .filter(|a| observed.contains(*a))
+                .filter(|a| observed.contains(&a.key()))
                 .cloned()
                 .collect::<Vec<_>>()
         } else {
@@ -1006,13 +1011,19 @@ impl VariantContext {
         if !self.hasGenotypes() {
             return Ok(());
         }
-        let expected: HashSet<_> = self.alleles.iter().filter(|a| !a.isSymbolic()).collect();
-        let mut observed = HashSet::from([self.getReference()]);
+        let expected: HashSet<_> = self
+            .alleles
+            .iter()
+            .filter(|a| !a.isSymbolic())
+            .map(Allele::key)
+            .collect();
+        let mut observed = HashSet::from([self.getReference().key()]);
         for g in self.getGenotypes().iterator()?.filter(|g| g.isCalled()) {
             observed.extend(
                 g.getAlleles()
                     .iter()
-                    .filter(|a| a.isCalled() && !a.isSymbolic()),
+                    .filter(|a| a.isCalled() && !a.isSymbolic())
+                    .map(Allele::key),
             );
         }
         if expected != observed {

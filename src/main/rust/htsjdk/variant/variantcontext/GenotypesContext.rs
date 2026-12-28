@@ -197,6 +197,73 @@ pub(super) fn cache_before_decode<T: Default>(
     });
     failure.map_or(Ok(value), Err)
 }
+/// Java's InOrderIterator, keeping lookup lazy until a name is consumed.
+/// Unknown samples yield Ok(None), distinct from exhaustion of the iterator.
+pub struct InOrderIterator<'ctx, I> {
+    context: &'ctx GenotypesContext,
+    lookup: Option<(&'ctx State, &'ctx Offsets)>,
+    names: I,
+}
+
+impl<'ctx, 'name, I> InOrderIterator<'ctx, I>
+where
+    I: ExactSizeIterator<Item = Option<&'name str>>,
+{
+    pub fn hasNext(&self) -> bool {
+        self.names.len() != 0
+    }
+
+    pub fn nextOrError(&mut self) -> Result<Option<&'ctx Arc<Genotype>>, Error> {
+        self.next().unwrap_or_else(|| {
+            Err(Error::Decode {
+                class: "java.util.NoSuchElementException".into(),
+                message: None,
+            })
+        })
+    }
+
+    pub fn remove(&mut self) -> Result<(), Error> {
+        Err(Error::UnsupportedOperation(None))
+    }
+}
+
+impl<'ctx, 'name, I> Iterator for InOrderIterator<'ctx, I>
+where
+    I: ExactSizeIterator<Item = Option<&'name str>>,
+{
+    type Item = Result<Option<&'ctx Arc<Genotype>>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // The source advances before the lookup, including on a failed lazy decode.
+        self.names.next().map(|name| {
+            // A shared context borrow prevents mutation while this iterator exists.
+            // Cache only a successful parse. The next name can retry a failed parse.
+            let (state, offsets) = match self.lookup {
+                Some(pair) => pair,
+                None => {
+                    let state = self.context.resolved()?;
+                    let pair = (state, state.offsets());
+                    self.lookup = Some(pair);
+                    pair
+                }
+            };
+            offsets.get(name).map(|i| state.item(i)).transpose()
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.names.size_hint()
+    }
+}
+
+impl<'name, I> ExactSizeIterator for InOrderIterator<'_, I> where
+    I: ExactSizeIterator<Item = Option<&'name str>>
+{
+}
+
+type SampleNames<'a> =
+    std::iter::Map<std::slice::Iter<'a, Option<String>>, fn(&'a Option<String>) -> Option<&'a str>>;
+
 impl fmt::Debug for GenotypesContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GenotypesContext")
@@ -639,6 +706,36 @@ impl GenotypesContext {
         let index = self.resolved()?.offsets();
         Ok(samples.into_iter().all(|name| index.get(name).is_some()))
     }
+    /// The Java explicit-order overload defers all genotype access to next().
+    /// An exact-size name iterator lets hasNext inspect the cursor without
+    /// consuming a name. Use None for a null name.
+    pub fn iterateInExplicitOrderLazy<'name, S>(
+        &self,
+        samples: S,
+    ) -> InOrderIterator<'_, S::IntoIter>
+    where
+        S: IntoIterator<Item = Option<&'name str>>,
+        S::IntoIter: ExactSizeIterator,
+    {
+        InOrderIterator {
+            context: self,
+            lookup: None,
+            names: samples.into_iter(),
+        }
+    }
+
+    /// Java obtains the default name order before constructing the iterator.
+    /// A missing lookup is still returned as a null entry on traversal.
+    pub fn iterateInSampleNameOrderLazy(
+        &self,
+    ) -> Result<InOrderIterator<'_, SampleNames<'_>>, Error> {
+        let names: SampleNames<'_> = self
+            .getSampleNamesOrderedByName()?
+            .iter()
+            .map(Option::as_deref);
+        Ok(self.iterateInExplicitOrderLazy(names))
+    }
+
     pub fn iterateInSampleNameOrder(
         &self,
     ) -> Result<impl ExactSizeIterator<Item = &Arc<Genotype>>, Error> {

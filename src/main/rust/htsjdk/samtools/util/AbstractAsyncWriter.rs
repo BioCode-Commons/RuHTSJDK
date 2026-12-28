@@ -8,6 +8,7 @@ use std::{
     sync::{
         atomic::{AtomicI32, Ordering},
         mpsc::{sync_channel, SyncSender},
+        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
 };
@@ -22,11 +23,12 @@ pub trait AsyncWriterSink<T>: Send + 'static {
     fn synchronouslyClose(&mut self) -> io::Result<()>;
 }
 
-type Worker<T> = JoinHandle<io::Result<Box<dyn AsyncWriterSink<T>>>>;
+type Worker<T> = JoinHandle<Box<dyn AsyncWriterSink<T>>>;
 
 pub struct AbstractAsyncWriter<T: Send + 'static> {
     sender: Option<SyncSender<T>>,
     worker: Option<Worker<T>>,
+    failure: Arc<OnceLock<io::Error>>,
 }
 
 impl<T: Send + 'static> AbstractAsyncWriter<T> {
@@ -49,22 +51,29 @@ impl<T: Send + 'static> AbstractAsyncWriter<T> {
         }
         let (sender, receiver) = sync_channel(queue_size as usize);
         let mut sink: Box<dyn AsyncWriterSink<T>> = Box::new(sink);
+        let failure = Arc::new(OnceLock::new());
+        let worker_failure = Arc::clone(&failure);
         let worker = thread::Builder::new().name(name).spawn(move || {
-            // Dropping the receiver on error also wakes a producer blocked
-            // on a full queue. The original failure travels through join.
             for item in receiver {
-                sink.synchronouslyWrite(item)?;
+                if let Err(error) = sink.synchronouslyWrite(item) {
+                    // Publish before dropping the receiver wakes a blocked producer.
+                    let _ = worker_failure.set(error);
+                    break;
+                }
             }
-            Ok(sink)
+            sink
         })?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
+            failure,
         })
     }
 
     fn stopped(&self) -> bool {
-        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| self.failure.get().is_some() || worker.is_finished())
     }
 
     /// Block when the queue is full and report an observed worker failure
@@ -85,11 +94,12 @@ impl<T: Send + 'static> AbstractAsyncWriter<T> {
         Ok(())
     }
 
-    /// Disconnect the producer, drain queued items in order, then run the
-    /// close hook exactly once. Further close calls are harmless.
+    /// A write error observed before close suppresses the close hook. An
+    /// error raised during the drain is reported after the hook instead.
     pub fn close(&mut self) -> io::Result<()> {
-        self.sender = None;
         if let Some(worker) = self.worker.take() {
+            let failed_before_close = self.failure.get().is_some();
+            self.sender = None;
             let mut sink = worker.join().map_err(|panic| {
                 let message = panic
                     .downcast_ref::<&str>()
@@ -97,15 +107,93 @@ impl<T: Send + 'static> AbstractAsyncWriter<T> {
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("Writer thread panicked");
                 io::Error::other(message.to_owned())
-            })??;
-            sink.synchronouslyClose()?;
+            })?;
+            if !failed_before_close {
+                // If this fails, Java leaves the worker error for the next
+                // close. A write on the closed writer must not consume it.
+                sink.synchronouslyClose()?;
+            }
         }
-        Ok(())
+        // The worker was the only other owner and has now joined.
+        match Arc::get_mut(&mut self.failure).and_then(OnceLock::take) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
 impl<T: Send + 'static> Drop for AbstractAsyncWriter<T> {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FailingSink(Arc<AtomicUsize>);
+
+    impl AsyncWriterSink<()> for FailingSink {
+        fn getThreadNamePrefix(&self) -> &str {
+            "FailingSink"
+        }
+
+        fn synchronouslyWrite(&mut self, _: ()) -> io::Result<()> {
+            Err(io::Error::other("write"))
+        }
+
+        fn synchronouslyClose(&mut self) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::other("close"))
+        }
+    }
+
+    #[test]
+    fn failure_before_close_skips_the_hook() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let mut writer = AbstractAsyncWriter::new(FailingSink(closes.clone()), 1).unwrap();
+        let result = writer.write(());
+        let failure = match result {
+            Err(error) => error,
+            Ok(()) => {
+                while !writer.stopped() {
+                    thread::yield_now();
+                }
+                writer.close().unwrap_err()
+            }
+        };
+        assert_eq!(failure.to_string(), "write");
+        writer.close().unwrap();
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn close_failure_takes_precedence_over_an_in_flight_write() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let mut sink = FailingSink(closes.clone());
+        let (sender, receiver) = sync_channel::<()>(1);
+        let failure = Arc::new(OnceLock::new());
+        let slot = failure.clone();
+        // Synchronize with the sender's disconnection instead of sleeping.
+        let worker = thread::spawn(move || {
+            assert!(receiver.recv().is_err());
+            slot.set(sink.synchronouslyWrite(()).unwrap_err()).unwrap();
+            Box::new(sink) as Box<dyn AsyncWriterSink<()>>
+        });
+        let mut writer = AbstractAsyncWriter {
+            sender: Some(sender),
+            worker: Some(worker),
+            failure,
+        };
+        assert_eq!(writer.close().unwrap_err().to_string(), "close");
+        assert_eq!(
+            writer.write(()).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(writer.close().unwrap_err().to_string(), "write");
+        writer.close().unwrap();
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
     }
 }

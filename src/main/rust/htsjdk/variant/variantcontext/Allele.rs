@@ -65,6 +65,19 @@ impl fmt::Display for AlleleError {
 }
 impl std::error::Error for AlleleError {}
 
+// The static is distinct for each expansion, including REF_A and ALT_A.
+macro_rules! singleton {
+    ($byte:literal,$reference:expr) => {{
+        static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new($byte);
+        Self::single(&CELL, $reference)
+    }};
+    ($bytes:expr, $reference:expr, $symbolic:expr) => {{
+        static SLOT: std::sync::OnceLock<crate::htsjdk::samtools::SAMRecordBuffer> =
+            std::sync::OnceLock::new();
+        Self::constant($bytes, $reference, $symbolic, &SLOT)
+    }};
+}
+
 impl SimpleAllele {
     pub const NO_CALL_STRING: &'static str = ".";
     pub const SPAN_DEL_STRING: &'static str = "*";
@@ -76,25 +89,25 @@ impl SimpleAllele {
     pub const NON_REF_STRING: &'static str = "<NON_REF>";
     pub const UNSPECIFIED_ALTERNATE_ALLELE_STRING: &'static str = "<*>";
 
-    pub const REF_A: Self = Self::constant(b"A", true, false);
-    pub const ALT_A: Self = Self::constant(b"A", false, false);
-    pub const REF_C: Self = Self::constant(b"C", true, false);
-    pub const ALT_C: Self = Self::constant(b"C", false, false);
-    pub const REF_G: Self = Self::constant(b"G", true, false);
-    pub const ALT_G: Self = Self::constant(b"G", false, false);
-    pub const REF_T: Self = Self::constant(b"T", true, false);
-    pub const ALT_T: Self = Self::constant(b"T", false, false);
-    pub const REF_N: Self = Self::constant(b"N", true, false);
-    pub const ALT_N: Self = Self::constant(b"N", false, false);
-    pub const SPAN_DEL: Self = Self::constant(b"*", false, false);
-    pub const NO_CALL: Self = Self::constant(b"", false, false);
-    pub const NON_REF_ALLELE: Self = Self::constant(b"<NON_REF>", false, true);
-    pub const UNSPECIFIED_ALTERNATE_ALLELE: Self = Self::constant(b"<*>", false, true);
-    pub const SV_SIMPLE_DEL: Self = Self::constant(b"<DEL>", false, true);
-    pub const SV_SIMPLE_INS: Self = Self::constant(b"<INS>", false, true);
-    pub const SV_SIMPLE_INV: Self = Self::constant(b"<INV>", false, true);
-    pub const SV_SIMPLE_CNV: Self = Self::constant(b"<CNV>", false, true);
-    pub const SV_SIMPLE_DUP: Self = Self::constant(b"<DUP>", false, true);
+    pub const REF_A: Self = singleton!(b'A', true);
+    pub const ALT_A: Self = singleton!(b'A', false);
+    pub const REF_C: Self = singleton!(b'C', true);
+    pub const ALT_C: Self = singleton!(b'C', false);
+    pub const REF_G: Self = singleton!(b'G', true);
+    pub const ALT_G: Self = singleton!(b'G', false);
+    pub const REF_T: Self = singleton!(b'T', true);
+    pub const ALT_T: Self = singleton!(b'T', false);
+    pub const REF_N: Self = singleton!(b'N', true);
+    pub const ALT_N: Self = singleton!(b'N', false);
+    pub const SPAN_DEL: Self = singleton!(b'*', false);
+    pub const NO_CALL: Self = singleton!(b"", false, false);
+    pub const NON_REF_ALLELE: Self = singleton!(b"<NON_REF>", false, true);
+    pub const UNSPECIFIED_ALTERNATE_ALLELE: Self = singleton!(b"<*>", false, true);
+    pub const SV_SIMPLE_DEL: Self = singleton!(b"<DEL>", false, true);
+    pub const SV_SIMPLE_INS: Self = singleton!(b"<INS>", false, true);
+    pub const SV_SIMPLE_INV: Self = singleton!(b"<INV>", false, true);
+    pub const SV_SIMPLE_CNV: Self = singleton!(b"<CNV>", false, true);
+    pub const SV_SIMPLE_DUP: Self = singleton!(b"<DUP>", false, true);
 
     /// String and byte-array overloads. Single bases use shared static storage.
     pub fn create(bases: impl AsRef<[u8]>, isRef: bool) -> Result<Self, AlleleError> {
@@ -180,7 +193,7 @@ impl SimpleAllele {
     /// Allele.create(Allele, boolean) revalidates getBases(). For a symbolic
     /// or no-call input that array is empty and the null-allele check fails.
     pub fn createFromAllele(allele: &Self, ignoreRefState: bool) -> Result<Self, AlleleError> {
-        Self::new(allele.getBases(), allele.isReference() && !ignoreRefState)
+        allele.revalidated_copy(allele.isReference() && !ignoreRefState)
     }
     pub fn extend(left: &Self, right: &[u8]) -> Result<Self, AlleleError> {
         if left.isSymbolic() {

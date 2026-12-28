@@ -130,9 +130,21 @@ impl SAMTextHeaderCodec {
         &self,
         reader: &mut impl LineReader,
         source: Option<&str>,
-        mut warn: impl FnMut(&str),
+        warn: impl FnMut(&str),
     ) -> Result<SAMFileHeader, SAMHeaderError> {
         let mut header = SAMFileHeader::new();
+        self.decodeInto(reader, source, warn, &mut header)?;
+        Ok(header)
+    }
+
+    // The dictionary codec needs the @HD state even if a later record fails.
+    pub(super) fn decodeInto(
+        &self,
+        reader: &mut impl LineReader,
+        source: Option<&str>,
+        mut warn: impl FnMut(&str),
+        header: &mut SAMFileHeader,
+    ) -> Result<(), SAMHeaderError> {
         let mut sequences = Vec::new();
         let mut groups = Vec::new();
         let mut errors = Vec::new();
@@ -296,7 +308,7 @@ impl SAMTextHeaderCodec {
             }
         }
         header.setValidationErrors(errors);
-        Ok(header)
+        Ok(())
     }
 
     pub fn encode(&self, writer: &mut impl Write, header: &SAMFileHeader) -> io::Result<()> {
@@ -355,12 +367,19 @@ impl SAMTextHeaderCodec {
         out
     }
     pub(super) fn headerLine(header: &SAMFileHeader, keep_existing: bool) -> String {
+        Self::headerLineFromAttributes(header.getAttributes(), keep_existing)
+    }
+
+    pub(super) fn headerLineFromAttributes(
+        attributes: &[(String, String)],
+        keep_existing: bool,
+    ) -> String {
         let mut line = String::from("@HD");
         if !keep_existing {
             line.push_str("\tVN:");
             line.push_str(SAMFileHeader::CURRENT_VERSION);
         }
-        for (k, v) in header.getAttributes() {
+        for (k, v) in attributes {
             if !keep_existing && k == "VN" {
                 continue;
             }

@@ -27,8 +27,10 @@
 //! Alleles and inline arrays are read-only. An existing extended attribute
 //! map is shared with the builder unless a shallow copy was requested.
 #![allow(non_snake_case)]
-use super::{Allele, GenotypeError, GenotypeType, VariantAttributes};
-use std::sync::{Arc, OnceLock, RwLock};
+use super::{
+    Allele, GenotypeError, GenotypeType, VariantAttribute, VariantAttributes, VariantContextError,
+};
+use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
 
 #[derive(Clone, Debug)]
 pub struct FastGenotype {
@@ -42,6 +44,85 @@ pub struct FastGenotype {
     pub(super) filters: Option<Arc<str>>,
     pub(super) attributes: Option<Arc<RwLock<VariantAttributes>>>,
     pub(super) kind: OnceLock<GenotypeType>,
+}
+
+/// A retained handle to the map exposed by Java's Genotype.getExtendedAttributes().
+/// Each operation holds a short read or write lock. A missing builder map
+/// represents Java's unmodifiable empty instance, even across clones.
+#[derive(Clone, Debug)]
+pub struct ExtendedAttributesView(Option<Arc<RwLock<VariantAttributes>>>);
+
+impl ExtendedAttributesView {
+    fn write(&self) -> Result<RwLockWriteGuard<'_, VariantAttributes>, VariantContextError> {
+        let map = self.0.as_ref().ok_or_else(|| {
+            VariantContextError::without_message("java.lang.UnsupportedOperationException")
+        })?;
+        Ok(map.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Check reference identity rather than equality of the current contents.
+    pub fn isSameMap(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |map| map.read().unwrap_or_else(|e| e.into_inner()).len())
+    }
+
+    pub fn isEmpty(&self) -> bool {
+        self.size() == 0
+    }
+
+    pub fn containsKey(&self, key: &str) -> bool {
+        self.0.as_ref().is_some_and(|map| {
+            map.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(key)
+        })
+    }
+
+    /// None denotes an absent key. Some(VariantAttribute::Null) denotes
+    /// a present key whose value is the Java null object.
+    pub fn get(&self, key: &str) -> Option<VariantAttribute> {
+        self.0
+            .as_ref()?
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    /// Return the previous value if the key was present.
+    pub fn put(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<VariantAttribute>,
+    ) -> Result<Option<VariantAttribute>, VariantContextError> {
+        let (key, value) = (key.into(), value.into());
+        Ok(self.write()?.insert(key, value))
+    }
+
+    pub fn remove(&self, key: &str) -> Result<Option<VariantAttribute>, VariantContextError> {
+        Ok(self.write()?.remove(key))
+    }
+
+    pub fn clear(&self) -> Result<(), VariantContextError> {
+        self.write()?.clear();
+        Ok(())
+    }
+
+    /// Obtain an owned copy for iteration without holding a lock.
+    pub fn snapshot(&self) -> VariantAttributes {
+        self.0.as_ref().map_or_else(VariantAttributes::new, |map| {
+            map.read().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+    }
 }
 
 impl FastGenotype {
@@ -98,6 +179,13 @@ impl FastGenotype {
     }
     pub fn getPL(&self) -> Option<&[i32]> {
         self.pl.as_deref()
+    }
+
+    /// Keep the Java map alive independently of the genotype or builder.
+    /// An unset map is immutable. A cleared mutable map stays mutable.
+    /// Do not use this view inside a withExtendedAttributes callback on the same map.
+    pub fn getExtendedAttributesView(&self) -> ExtendedAttributesView {
+        ExtendedAttributesView(self.attributes.clone())
     }
 
     /// Return a snapshot of all extended values. Subsequent calls observe

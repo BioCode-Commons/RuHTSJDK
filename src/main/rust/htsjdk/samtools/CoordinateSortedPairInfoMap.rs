@@ -113,6 +113,7 @@ pub(super) struct BucketMap<K, V> {
     items: HashMap<K, (usize, V)>,
     capacity: usize,
     ordinal: usize,
+    cache_order: bool,
 }
 impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
     pub(super) fn new() -> Self {
@@ -120,6 +121,7 @@ impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
             items: HashMap::new(),
             capacity: 16,
             ordinal: 0,
+            cache_order: false,
         }
     }
     pub(super) fn insert(&mut self, key: K, value: V) {
@@ -138,11 +140,33 @@ impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
     }
     pub(super) fn entries(&self) -> Vec<(&K, &V)> {
         let mut entries: Vec<_> = self.items.iter().collect();
-        entries.sort_unstable_by_key(|(key, (ordinal, _))| (bucket(*key, self.capacity), *ordinal));
+        if self.cache_order && entries.len() >= 32 {
+            // Cache the exact same (bucket, insertion ordinal) pair only
+            // for this snapshot. Long names no longer require a full Java
+            // string hash for every comparison. No key outlives the sort.
+            entries
+                .sort_by_cached_key(|(key, (ordinal, _))| (bucket(*key, self.capacity), *ordinal));
+        } else {
+            entries.sort_unstable_by_key(|(key, (ordinal, _))| {
+                (bucket(*key, self.capacity), *ordinal)
+            });
+        }
         entries
             .into_iter()
             .map(|(key, (_, value))| (key, value))
             .collect()
+    }
+}
+
+impl<V> BucketMap<String, V> {
+    pub(super) fn cache_name_order(&mut self) {
+        self.cache_order = true;
+    }
+}
+
+impl<V, C, O> CoordinateSortedPairInfoMap<String, V, C, O> {
+    pub(super) fn cache_name_order(&mut self) {
+        self.resident.cache_name_order();
     }
 }
 

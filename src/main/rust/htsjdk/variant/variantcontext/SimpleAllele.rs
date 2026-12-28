@@ -23,24 +23,120 @@
  * THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-//! Immutable display bytes and reference state for an HTSJDK allele.
+//! Display bytes and reference state for an HTSJDK allele.
 #![allow(non_snake_case, deprecated)]
 
 use super::AlleleError;
 use crate::htsjdk::samtools::util::{decode_utf8, JavaComparable, StringUtil, TupleElement};
+use crate::htsjdk::samtools::{SAMRecordBuffer, SAMRecordBufferMut};
 use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    sync::Arc,
+    ops::{Deref, DerefMut},
+    sync::{
+        atomic::{AtomicU8, Ordering as AtomicOrdering},
+        OnceLock,
+    },
 };
 
-// Constants and single bases are allocation-free. Longer sequences are
-// immutable shared buffers, so cloned genotype entries share their bytes.
+// Each Java singleton owns a distinct array. Read-only users need no
+// allocation. Initialize its shared handle only on the first editable access.
 #[derive(Debug, Clone)]
 enum Bases {
-    Constant(&'static [u8]),
-    Shared(Arc<[u8]>),
+    Single(&'static AtomicU8),
+    Constant(&'static [u8], &'static OnceLock<SAMRecordBuffer>),
+    Shared(SAMRecordBuffer),
+}
+
+impl Bases {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Single(cell) => {
+                // A borrowed slice remains valid after any later byte edit.
+                static VALUES: [[u8; 1]; 256] = {
+                    let mut table = [[0]; 256];
+                    let mut n = 0;
+                    while n < 256 {
+                        table[n] = [n as u8];
+                        n += 1;
+                    }
+                    table
+                };
+                &VALUES[usize::from(cell.load(AtomicOrdering::Relaxed))]
+            }
+            Self::Constant(bytes, slot) => slot.get().map_or(*bytes, SAMRecordBuffer::as_slice),
+            Self::Shared(handle) => handle.as_slice(),
+        }
+    }
+
+    fn handle(&self) -> AlleleBuffer {
+        match self {
+            Self::Constant(bytes, slot) => slot
+                .get_or_init(|| SAMRecordBuffer::new(bytes.to_vec()))
+                .clone()
+                .into(),
+            other => AlleleBuffer(other.clone()),
+        }
+    }
+}
+
+/// A live, fixed-length Java allele array. Clones share all published edits.
+#[derive(Clone, Debug)]
+pub struct AlleleBuffer(Bases);
+
+impl From<SAMRecordBuffer> for AlleleBuffer {
+    fn from(buffer: SAMRecordBuffer) -> Self {
+        Self(Bases::Shared(buffer))
+    }
+}
+
+impl AlleleBuffer {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    /// The guard publishes its final contents when dropped.
+    pub fn edit(&mut self) -> AlleleBufferMut<'_> {
+        AlleleBufferMut(match &mut self.0 {
+            Bases::Shared(buffer) => Edit::Array(buffer.edit()),
+            Bases::Single(cell) => Edit::Single(cell, [cell.load(AtomicOrdering::Relaxed)]),
+            Bases::Constant(..) => unreachable!("constant handles are materialized before editing"),
+        })
+    }
+}
+
+enum Edit<'a> {
+    Array(SAMRecordBufferMut<'a>),
+    Single(&'static AtomicU8, [u8; 1]),
+}
+
+/// Mutable view of a shared allele array.
+pub struct AlleleBufferMut<'a>(Edit<'a>);
+impl Deref for AlleleBufferMut<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Edit::Array(b) => b,
+            Edit::Single(_, b) => b,
+        }
+    }
+}
+impl DerefMut for AlleleBufferMut<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.0 {
+            Edit::Array(b) => b,
+            Edit::Single(_, b) => b,
+        }
+    }
+}
+impl Drop for AlleleBufferMut<'_> {
+    fn drop(&mut self) {
+        if let Edit::Single(cell, b) = &self.0 {
+            cell.store(b[0], AtomicOrdering::Relaxed);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,9 +147,26 @@ pub struct SimpleAllele {
 }
 
 impl SimpleAllele {
-    pub(super) const fn constant(bases: &'static [u8], reference: bool, symbolic: bool) -> Self {
+    pub(super) const fn single(cell: &'static AtomicU8, reference: bool) -> Self {
         Self {
-            bases: Bases::Constant(bases),
+            bases: Bases::Single(cell),
+            reference,
+            symbolic: false,
+        }
+    }
+
+    pub(super) fn key(&self) -> (bool, &[u8]) {
+        (self.reference, self.getDisplayBases())
+    }
+
+    pub(super) const fn constant(
+        bases: &'static [u8],
+        reference: bool,
+        symbolic: bool,
+        slot: &'static OnceLock<SAMRecordBuffer>,
+    ) -> Self {
+        Self {
+            bases: Bases::Constant(bases, slot),
             reference,
             symbolic,
         }
@@ -61,11 +174,75 @@ impl SimpleAllele {
     /// Counterpart to the protected byte-array and string constructors.
     /// The public Allele.create factory also has a single-byte fast path.
     pub fn new(bases: impl AsRef<[u8]>, isRef: bool) -> Result<Self, AlleleError> {
-        Self::fromMutableBases(&mut bases.as_ref().to_vec(), isRef)
+        let mut bytes = bases.as_ref().to_vec();
+        let Some(symbolic) = Self::prepare(&mut bytes, isRef)? else {
+            return Ok(Self::NO_CALL);
+        };
+        Ok(Self {
+            bases: Bases::Shared(bytes.into()),
+            reference: isRef,
+            symbolic,
+        })
     }
-    /// Preserve the original constructor's in-place uppercase conversion.
-    /// Subsequent edits to the supplied buffer cannot mutate the allele.
+
+    /// Uppercase the borrowed input in place. Use fromSharedBases to keep a
+    /// live handle to the original array after the constructor returns.
     pub fn fromMutableBases(bases: &mut [u8], isRef: bool) -> Result<Self, AlleleError> {
+        let Some(symbolic) = Self::prepare(bases, isRef)? else {
+            return Ok(Self::NO_CALL);
+        };
+        Ok(Self {
+            bases: Bases::Shared(bases.to_vec().into()),
+            reference: isRef,
+            symbolic,
+        })
+    }
+
+    /// The protected Java byte-array constructor keeps the caller's storage.
+    /// The public create factory still copies its byte-array argument.
+    pub fn fromSharedBases(
+        bases: impl Into<AlleleBuffer>,
+        isRef: bool,
+    ) -> Result<Self, AlleleError> {
+        Self::from_storage(bases.into().0, isRef)
+    }
+
+    // Allele.create(Allele, boolean) passes getBases() to the constructor.
+    // Revalidate even if the source was valid before a caller edited it.
+    pub(super) fn revalidated_copy(&self, isRef: bool) -> Result<Self, AlleleError> {
+        if self.symbolic {
+            return Err(AlleleError::invalid("Null alleles are not supported"));
+        }
+        Self::from_storage(self.bases.clone(), isRef)
+    }
+
+    fn from_storage(bases: Bases, isRef: bool) -> Result<Self, AlleleError> {
+        let Some(symbolic) = Self::classify(bases.bytes(), isRef)? else {
+            return Ok(Self::NO_CALL);
+        };
+        if !symbolic && bases.bytes().iter().any(u8::is_ascii_lowercase) {
+            StringUtil::toUpperCaseInPlace(&mut bases.handle().edit());
+        }
+        Self::validate(bases.bytes(), isRef)?;
+        Ok(Self {
+            bases,
+            reference: isRef,
+            symbolic,
+        })
+    }
+
+    fn prepare(bases: &mut [u8], isRef: bool) -> Result<Option<bool>, AlleleError> {
+        let Some(symbolic) = Self::classify(bases, isRef)? else {
+            return Ok(None);
+        };
+        if !symbolic {
+            StringUtil::toUpperCaseInPlace(bases);
+        }
+        Self::validate(bases, isRef)?;
+        Ok(Some(symbolic))
+    }
+
+    fn classify(bases: &[u8], isRef: bool) -> Result<Option<bool>, AlleleError> {
         if Self::wouldBeNullAllele(bases) {
             return Err(AlleleError::invalid("Null alleles are not supported"));
         }
@@ -75,30 +252,27 @@ impl SimpleAllele {
                     "Cannot tag a NoCall allele as the reference allele",
                 ));
             }
-            return Ok(Self::NO_CALL);
+            return Ok(None);
         }
         let symbolic = Self::wouldBeSymbolicAllele(bases);
-        if symbolic {
-            if isRef {
-                return Err(AlleleError::invalid(
-                    "Cannot tag a symbolic allele as the reference allele",
-                ));
-            }
-        } else {
-            StringUtil::toUpperCaseInPlace(bases);
+        if symbolic && isRef {
+            return Err(AlleleError::invalid(
+                "Cannot tag a symbolic allele as the reference allele",
+            ));
         }
-        if !Self::acceptableAlleleBases(&*bases, isRef) {
+        Ok(Some(symbolic))
+    }
+
+    fn validate(bases: &[u8], isRef: bool) -> Result<(), AlleleError> {
+        if !Self::acceptableAlleleBases(bases, isRef) {
             return Err(AlleleError::invalid(format!(
                 "Unexpected base in allele bases '{}'",
                 decode_utf8(bases.to_vec())
             )));
         }
-        Ok(Self {
-            bases: Bases::Shared(Arc::from(&*bases)),
-            reference: isRef,
-            symbolic,
-        })
+        Ok(())
     }
+
     /// The protected copy constructor preserves symbolic and no-call state.
     pub fn fromAllele(allele: &Self, ignoreRefState: bool) -> Self {
         let mut copy = allele.clone();
@@ -128,18 +302,24 @@ impl SimpleAllele {
         }
         Ok(true)
     }
+    #[inline]
     pub fn isNoCall(&self) -> bool {
-        self.getDisplayBases().is_empty()
+        // Array edits cannot change the length or the no-call flag.
+        matches!(&self.bases, Bases::Constant(bytes, _) if bytes.is_empty())
     }
+    #[inline]
     pub fn isCalled(&self) -> bool {
         !self.isNoCall()
     }
+    #[inline]
     pub fn isReference(&self) -> bool {
         self.reference
     }
+    #[inline]
     pub fn isNonReference(&self) -> bool {
         !self.reference
     }
+    #[inline]
     pub fn isSymbolic(&self) -> bool {
         self.symbolic
     }
@@ -150,8 +330,18 @@ impl SimpleAllele {
         Self::wouldBeSingleBreakend(self.getDisplayBases())
     }
     pub fn toString(&self) -> String {
-        self.to_string()
+        if self.isNoCall() {
+            return Self::NO_CALL_STRING.into();
+        }
+        let bytes = self.getDisplayBases();
+        let mut rendered = Vec::with_capacity(bytes.len() + usize::from(self.reference));
+        rendered.extend_from_slice(bytes);
+        if self.reference {
+            rendered.push(b'*');
+        }
+        decode_utf8(rendered)
     }
+    #[inline]
     pub fn getBases(&self) -> &[u8] {
         if self.symbolic {
             &[]
@@ -169,15 +359,35 @@ impl SimpleAllele {
     pub fn getDisplayString(&self) -> String {
         decode_utf8(self.getDisplayBases().to_vec())
     }
+    /// A borrowed view remains a snapshot if a handle publishes a later edit.
+    #[inline]
     pub fn getDisplayBases(&self) -> &[u8] {
-        match &self.bases {
-            Bases::Constant(b) => b,
-            Bases::Shared(b) => b,
+        self.bases.bytes()
+    }
+
+    /// Fixed-length array corresponding to Java getBases(). Symbolic alleles
+    /// expose an empty array here. Drop the edit guard to publish changes.
+    pub fn getBasesBuffer(&self) -> AlleleBuffer {
+        if self.symbolic {
+            Self::NO_CALL.getDisplayBasesBuffer()
+        } else {
+            self.getDisplayBasesBuffer()
         }
     }
+
+    /// Live array corresponding to Java getDisplayBases(), including symbols.
+    /// Edits affect aliases and can change equality and hashing. Never edit a
+    /// key in a collection. Single-base factory values are shared globally.
+    pub fn getDisplayBasesBuffer(&self) -> AlleleBuffer {
+        self.bases.handle()
+    }
+
+    /// Compare the allele and its reference state.
+    #[inline]
     pub fn equals(&self, other: &Self) -> bool {
         self == other
     }
+    #[inline]
     pub fn equalsWithReferenceState(&self, other: &Self, ignoreRefState: bool) -> bool {
         (ignoreRefState || self.reference == other.reference)
             && self.getDisplayBases() == other.getDisplayBases()
@@ -189,23 +399,46 @@ impl SimpleAllele {
         hash.wrapping_mul(31)
             .wrapping_add(if self.reference { 1231 } else { 1237 })
     }
+    #[inline]
     pub fn basesMatch(&self, test: &[u8]) -> bool {
         self.getDisplayBases() == test
     }
     pub fn basesMatchString(&self, test: &str) -> bool {
+        if test.is_ascii() {
+            let bases = self.getDisplayBases();
+            return bases.len() == test.len()
+                && bases
+                    .iter()
+                    .zip(test.bytes())
+                    .all(|(&base, b)| base == b.to_ascii_uppercase());
+        }
         self.basesMatch(test.to_uppercase().as_bytes())
     }
+    #[inline]
     pub fn basesMatchAllele(&self, test: &Self) -> bool {
         self.basesMatch(test.getBases())
     }
+    #[inline]
     pub fn length(&self) -> i32 {
-        self.getBases().len() as i32
+        if self.symbolic {
+            return 0;
+        }
+        match &self.bases {
+            Bases::Single(_) => 1,
+            Bases::Constant(bytes, _) => bytes.len() as i32,
+            Bases::Shared(b) => b.as_slice().len() as i32,
+        }
     }
     pub fn compareTo(&self, other: &Self) -> i32 {
         self.cmp(other) as i32
     }
     pub fn isNonRefAllele(&self) -> bool {
-        self == &Self::NON_REF_ALLELE || self == &Self::UNSPECIFIED_ALTERNATE_ALLELE
+        if self.reference {
+            return false;
+        }
+        let bases = self.getDisplayBases();
+        bases == Self::NON_REF_ALLELE.getDisplayBases()
+            || bases == Self::UNSPECIFIED_ALTERNATE_ALLELE.getDisplayBases()
     }
 }
 

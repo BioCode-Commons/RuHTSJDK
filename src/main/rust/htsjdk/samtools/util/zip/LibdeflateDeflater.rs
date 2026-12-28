@@ -25,8 +25,108 @@
 //! Whole-buffer compression. Input and output slices model the active array
 //! ranges. The native handle is reused until end or drop.
 #![allow(non_snake_case)]
+use crate::htsjdk::samtools::SAMRecordBuffer;
 use flate2::{Compress, Compression, FlushCompress, Status};
-use std::io;
+use std::io::{self, Cursor};
+
+/// An opt-in Java input binding. The one-shot codec itself keeps no input
+/// handle, so ordinary slice-based callers pay no additional storage cost.
+pub struct LibdeflateInput<'a, T> {
+    pub(super) codec: &'a mut T,
+    source: Option<(SAMRecordBuffer, usize, usize)>,
+    on_input: fn(&mut T),
+}
+
+impl<'a, T> LibdeflateInput<'a, T> {
+    pub(super) fn new(codec: &'a mut T, on_input: fn(&mut T)) -> Self {
+        Self {
+            codec,
+            source: None,
+            on_input,
+        }
+    }
+
+    /// Keep a fixed-length Java array and resolve its latest contents on each call.
+    /// Use a cloned handle if the original array may change before compression.
+    pub fn setInput(&mut self, input: impl Into<SAMRecordBuffer>, offset: usize, length: usize) {
+        self.source = Some((input.into(), offset, length));
+        (self.on_input)(self.codec);
+    }
+
+    /// Heap-backed ByteBuffer. Positions and the limit are array-relative.
+    pub fn setInputBuffer(
+        &mut self,
+        input: &mut Cursor<SAMRecordBuffer>,
+        limit: usize,
+    ) -> io::Result<()> {
+        let start = buffer_position(input.position(), limit, input.get_ref().as_slice().len())?;
+        self.setInput(input.get_ref().clone(), start, limit - start);
+        input.set_position(limit as u64);
+        Ok(())
+    }
+
+    /// Direct or read-only ByteBuffer. Java copies the remaining bytes.
+    pub fn setInputCopiedBuffer(
+        &mut self,
+        input: &mut Cursor<impl AsRef<[u8]>>,
+        limit: usize,
+    ) -> io::Result<()> {
+        let bytes = input.get_ref().as_ref();
+        let start = buffer_position(input.position(), limit, bytes.len())?;
+        self.setInput(bytes[start..limit].to_vec(), 0, limit - start);
+        input.set_position(limit as u64);
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.source = None;
+    }
+
+    pub(super) fn parts(&mut self) -> io::Result<(&mut T, &[u8])> {
+        let data = match &self.source {
+            None | Some((_, _, 0)) => &[][..],
+            Some((bytes, offset, length)) => bytes
+                .as_slice()
+                .get(*offset..)
+                .and_then(|suffix| suffix.get(..*length))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Invalid input range")
+                })?,
+        };
+        Ok((self.codec, data))
+    }
+}
+
+fn buffer_position(position: u64, limit: usize, capacity: usize) -> io::Result<usize> {
+    if position > limit as u64 || limit > capacity {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid buffer position or limit",
+        ))
+    } else {
+        Ok(position as usize)
+    }
+}
+
+impl LibdeflateInput<'_, LibdeflateDeflater> {
+    pub fn reset(&mut self) {
+        self.clear();
+        self.codec.reset();
+    }
+
+    pub fn finish(&mut self) {
+        self.codec.finish();
+    }
+
+    pub fn finished(&self) -> bool {
+        self.codec.finished()
+    }
+
+    pub fn deflate(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let (codec, input) = self.parts()?;
+        codec.deflate(input, output)
+    }
+}
 
 pub struct LibdeflateDeflater {
     #[cfg(feature = "libdeflate")]
@@ -41,6 +141,11 @@ pub struct LibdeflateDeflater {
 }
 
 impl LibdeflateDeflater {
+    /// Borrow the codec for repeated Java-style input and output calls.
+    pub fn javaInput(&mut self) -> LibdeflateInput<'_, Self> {
+        LibdeflateInput::new(self, |codec| codec.done = false)
+    }
+
     pub fn new(level: i32, nowrap: bool) -> Result<Self, &'static str> {
         let compression = match level {
             -1 => Compression::default(),

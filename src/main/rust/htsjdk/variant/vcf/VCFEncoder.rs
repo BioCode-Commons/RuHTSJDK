@@ -560,6 +560,11 @@ impl VCFEncoder {
         s.bytes().all(|c| matches!(c, b'.' | b','))
     }
 
+    /// The caller must not edit any allele array while its allele is a map key.
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Retain the public Java allele map. Do not edit allele arrays while they are map keys."
+    )]
     pub fn addGenotypeData(
         &self,
         vc: &VariantContext,
@@ -570,6 +575,10 @@ impl VCFEncoder {
         self.append_genotype_data(vc, alleleMap, genotypeFormatKeys, builder, false)
     }
 
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Encoding only borrows the public allele map for lookups and never edits its keys."
+    )]
     fn append_genotype_data<W: fmt::Write + ?Sized>(
         &self,
         vc: &VariantContext,
@@ -705,6 +714,11 @@ impl VCFEncoder {
         Self::formatVCFField(&g.getExtendedAttribute(field).unwrap_or(Value::Missing))
     }
 
+    /// The caller must not edit any allele array while its allele is a map key.
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Retain the public Java allele map. Do not edit allele arrays while they are map keys."
+    )]
     pub fn writeGtField<W: fmt::Write + ?Sized>(
         alleleMap: &HashMap<Allele, String>,
         output: &mut W,
@@ -736,6 +750,11 @@ impl VCFEncoder {
         Ok(builder)
     }
 
+    /// The caller must not edit any allele array while its allele is a map key.
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Retain the public Java allele map. Do not edit allele arrays while they are map keys."
+    )]
     pub fn buildAlleleStrings(vc: &VariantContext) -> HashMap<Allele, String> {
         let mut map = HashMap::with_capacity(vc.getAlleles().len() + 1);
         map.insert(Allele::NO_CALL, C::EMPTY_ALLELE.to_owned());

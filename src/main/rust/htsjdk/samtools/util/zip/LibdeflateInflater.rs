@@ -25,6 +25,7 @@
 //! One complete raw DEFLATE or zlib member per call. A custom factory can
 //! override the default implementation with a streaming decoder.
 #![allow(non_snake_case)]
+use super::LibdeflateInput;
 use flate2::{Decompress, FlushDecompress, Status};
 use std::io;
 pub struct LibdeflateInflater {
@@ -34,7 +35,24 @@ pub struct LibdeflateInflater {
     nowrap: bool,
     closed: bool,
 }
+impl LibdeflateInput<'_, LibdeflateInflater> {
+    pub fn reset(&mut self) {
+        self.clear();
+        self.codec.reset(!self.codec.nowrap);
+    }
+
+    pub fn inflate(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let (codec, input) = self.parts()?;
+        codec.inflate(input, output)
+    }
+}
+
 impl LibdeflateInflater {
+    /// Borrow the codec for repeated Java-style input and output calls.
+    pub fn javaInput(&mut self) -> LibdeflateInput<'_, Self> {
+        LibdeflateInput::new(self, |_| {})
+    }
+
     pub fn new(nowrap: bool) -> Self {
         Self {
             #[cfg(feature = "libdeflate")]

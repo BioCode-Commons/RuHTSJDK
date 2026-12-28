@@ -207,10 +207,13 @@ pub struct SamFileValidator<W, H = ()> {
     errors: i32,
     missing_dictionary: bool,
     quality_count: i32,
+    builtin_order: bool,
 }
 impl<W: Write> SamFileValidator<W> {
     pub fn new(out: W, maxTempFiles: i32) -> Self {
-        Self::newWithHooks(out, maxTempFiles, ())
+        let mut validator = Self::newWithHooks(out, maxTempFiles, ());
+        validator.builtin_order = true;
+        validator
     }
 }
 impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
@@ -232,6 +235,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             errors: 0,
             missing_dictionary: false,
             quality_count: 0,
+            builtin_order: false,
         }
     }
     pub fn intoInner(self) -> W {
@@ -376,6 +380,18 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         }
         Ok(self.histogram.take().ok_or_else(finished)?.isEmpty())
     }
+    fn mate_order(&mut self) -> MateOrder<H::Order> {
+        // Summary-only accumulation never emits a read name or enforces a
+        // verbose limit. Preserve the ordinary traversal in that case. Names
+        // are unique per resident map, so reordering distinct names cannot
+        // change which matching ends are paired across reference partitions.
+        if self.builtin_order && self.verbose {
+            MateOrder::Names(Default::default())
+        } else {
+            MateOrder::Hook(self.hooks.pairOrder())
+        }
+    }
+
     fn run<'a>(
         &mut self,
         reader: &mut (impl SamReader<'a> + ?Sized),
@@ -399,11 +415,17 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             Pairs::Disk(Box::new(CoordinateSortedPairInfoMap::newWithOrder(
                 self.max_temp_files,
                 Codec,
-                self.hooks.pairOrder(),
+                self.mate_order(),
             )?))
         } else {
-            Pairs::Memory(BucketMap::new(), self.hooks.pairOrder())
+            Pairs::Memory(BucketMap::new(), self.mate_order())
         };
+        if self.builtin_order && !self.verbose {
+            match &mut pairs {
+                Pairs::Disk(disk) => disk.cache_name_order(),
+                Pairs::Memory(map, _) => map.cache_name_order(),
+            }
+        }
         let mut walker = reference.map(ReferenceSequenceFileWalker::new);
         let groups = self.validate_header(
             header,
@@ -547,7 +569,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         &mut self,
         iter: &mut super::SamReadIterator<'_>,
         progress: &mut i64,
-        pairs: &mut Pairs<H::Order>,
+        pairs: &mut Pairs<MateOrder<H::Order>>,
         mut walker: Option<&mut ReferenceSequenceFileWalker<'_>>,
         order: SortOrder,
         groups: &HashSet<String>,
@@ -833,7 +855,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         &mut self,
         record: &SAMRecord,
         number: i64,
-        pairs: &mut Pairs<H::Order>,
+        pairs: &mut Pairs<MateOrder<H::Order>>,
     ) -> Result<()> {
         let name = record.getReadName().unwrap_or_default().to_owned();
         let index = record.getReferenceIndex()?;
@@ -861,13 +883,16 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         }
         Ok(())
     }
-    fn unmatched(&mut self, pairs: Pairs<H::Order>) -> Result<()> {
-        let (unmatched, mut order) = match pairs {
+    fn unmatched(&mut self, pairs: Pairs<MateOrder<H::Order>>) -> Result<()> {
+        let (mut unmatched, mut order) = match pairs {
             Pairs::Memory(map, order) => (map, order),
             Pairs::Disk(mut disk) => {
                 // A bad mate reference can place two ends into different partitions.
                 let mut pending = BucketMap::new();
-                let mut order = self.hooks.pairOrder();
+                if self.builtin_order && !self.verbose {
+                    pending.cache_name_order();
+                }
+                let mut order = self.mate_order();
                 let mut iter = disk.iterator()?;
                 for item in &mut iter {
                     let (name, end) = item?;
@@ -883,15 +908,17 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                 (pending, order)
             }
         };
-        let keys = order.keys(false)?;
-        for (name, _) in unmatched.ordered(keys.as_deref())? {
-            self.add(Diagnostic::new(
-                Kind::MATE_NOT_FOUND,
-                Some("Mate not found for paired read"),
-                Some(name),
-            ))?;
-        }
-        Ok(())
+        visit_unmatched(&mut unmatched, &mut order, |it| {
+            while it.hasNext() {
+                let (name, _) = it.next()?;
+                self.add(Diagnostic::new(
+                    Kind::MATE_NOT_FOUND,
+                    Some("Mate not found for paired read"),
+                    Some(name),
+                ))?;
+            }
+            Ok(())
+        })
     }
     fn validate_end<L: AsRef<str>, R: AsRef<str>>(
         &mut self,
@@ -1136,5 +1163,554 @@ impl PairInfoCodec<String, PairEndInfo> for Codec {
                 number,
             },
         ))
+    }
+}
+
+// InMemoryPairEndInfoMap.iterator() returns an anonymous closeable iterator.
+// Borrow the existing sorted snapshot. Only explicit removal copies a name.
+struct MemoryPairIterator<'a, V> {
+    entries: std::vec::IntoIter<(&'a String, &'a V)>,
+    current: Option<&'a String>,
+    removed: Vec<String>,
+}
+
+impl<'a, V> MemoryPairIterator<'a, V> {
+    fn hasNext(&self) -> bool {
+        self.entries.len() != 0
+    }
+    fn next(&mut self) -> std::result::Result<(&'a String, &'a V), PairInfoMapError> {
+        let entry = self.entries.next().ok_or(PairInfoMapError::NoSuchElement)?;
+        self.current = Some(entry.0);
+        Ok(entry)
+    }
+    // The Java validator only reads the iterator. The private iterator itself
+    // supports removal and throws a message-less IllegalStateException.
+    #[allow(dead_code)]
+    fn remove(&mut self) -> std::result::Result<(), &'static str> {
+        let key = self
+            .current
+            .take()
+            .ok_or("java.lang.IllegalStateException")?;
+        self.removed.push(key.clone());
+        Ok(())
+    }
+    fn close(&mut self) {}
+}
+
+// The caller lends both maps exclusively. Apply all removals before returning
+// either a value or an error, once the snapshot no longer borrows their entries.
+fn visit_unmatched<V, O: PairInfoOrder<String>>(
+    map: &mut BucketMap<String, V>,
+    order: &mut MateOrder<O>,
+    visit: impl FnOnce(&mut MemoryPairIterator<'_, V>) -> Result<()>,
+) -> Result<()> {
+    let keys = order.keys(false)?;
+    let mut it = MemoryPairIterator {
+        entries: map.ordered(keys.as_deref())?.into_iter(),
+        current: None,
+        removed: Vec::new(),
+    };
+    let result = visit(&mut it);
+    it.close();
+    let removed = it.removed;
+    drop(it.entries);
+    for key in removed {
+        match order {
+            MateOrder::Names(table) => table.remove_from_iterator(&key),
+            MateOrder::Hook(hook) => hook.update(&key, false)?,
+        }
+        map.remove(&key);
+    }
+    result
+}
+
+// A report may stop on its first unmatched read. For the default validator,
+// HashMap traversal is therefore observable even when all diagnostics have
+// identical kinds. Keep explicit hook implementations as the sole authority
+// over their own name and reference ordering.
+enum MateOrder<O> {
+    Names(Box<mate_names::Table>),
+    Hook(O),
+}
+
+impl<O: PairInfoOrder<String>> PairInfoOrder<String> for MateOrder<O> {
+    fn update(&mut self, key: &String, put: bool) -> io::Result<()> {
+        match self {
+            Self::Names(table) => {
+                table.update(key, put);
+                Ok(())
+            }
+            Self::Hook(order) => order.update(key, put),
+        }
+    }
+    fn keys(&mut self, clear: bool) -> io::Result<Option<Vec<String>>> {
+        match self {
+            Self::Names(table) => Ok(table.keys(clear)),
+            Self::Hook(order) => order.keys(clear),
+        }
+    }
+    fn updateReference(&mut self, index: i32, put: bool) -> io::Result<()> {
+        match self {
+            Self::Names(_) => Ok(()),
+            Self::Hook(order) => order.updateReference(index, put),
+        }
+    }
+    fn references(&mut self, active: Option<i32>) -> io::Result<Option<Vec<i32>>> {
+        match self {
+            Self::Names(_) => Ok(None),
+            Self::Hook(order) => order.references(active),
+        }
+    }
+}
+
+// Copyright (c) 2026 BioCode-Commons contributors. MIT license as above.
+// Rotation and deletion logic adapted from RuPicard's LabelMap. This table
+// retains only the live names, reusing vacant slots as mates are consumed.
+// The iteration chain is distinct from the red-black search tree. A new
+// node follows its parent and the balanced root becomes the first entry.
+mod mate_names {
+    const NIL: usize = usize::MAX;
+    struct Node {
+        key: String,
+        hash: i32,
+        parent: usize,
+        child: [usize; 2],
+        red: bool,
+    }
+    #[derive(Default)]
+    struct Bin {
+        order: Vec<usize>,
+        tree: bool,
+    }
+    #[derive(Default)]
+    pub(super) struct Table {
+        nodes: Vec<Node>,
+        bins: Vec<Bin>,
+        free: Vec<usize>,
+        single: String,
+        occupied: bool,
+    }
+    impl Table {
+        pub(super) fn update(&mut self, key: &str, put: bool) {
+            if self.nodes.len() == self.free.len() {
+                // Adjacent mates require no table and no per-read allocations.
+                if !self.occupied {
+                    if put {
+                        self.single.clear();
+                        self.single.push_str(key);
+                        self.occupied = true;
+                    }
+                    return;
+                }
+                if key == self.single {
+                    self.occupied = put;
+                    return;
+                }
+                if !put {
+                    return;
+                }
+                self.occupied = false;
+                if self.bins.is_empty() {
+                    self.bins.resize_with(16, Bin::default);
+                }
+                let first = std::mem::take(&mut self.single);
+                self.insert(&first);
+                self.single = first;
+            }
+            if put {
+                self.insert(key);
+            } else {
+                self.remove(key, true);
+            }
+        }
+
+        pub(super) fn keys(&mut self, clear: bool) -> Option<Vec<String>> {
+            // A single key already has the right order in the storage map.
+            if self.nodes.len() == self.free.len() {
+                if clear {
+                    self.occupied = false;
+                }
+                return None;
+            }
+            let keys = self
+                .bins
+                .iter()
+                .flat_map(|bin| &bin.order)
+                .map(|&id| self.nodes[id].key.clone())
+                .collect();
+            if clear {
+                // HashMap.clear() retains the expanded bucket count.
+                self.nodes.clear();
+                self.free.clear();
+                for bin in &mut self.bins {
+                    bin.order.clear();
+                    bin.tree = false;
+                }
+            }
+            Some(keys)
+        }
+        fn spread(name: &str) -> i32 {
+            let h = name
+                .encode_utf16()
+                .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
+            (h ^ (h >> 16)) as i32
+        }
+        fn find(&self, b: usize, key: &str) -> Option<usize> {
+            self.bins[b]
+                .order
+                .iter()
+                .copied()
+                .find(|&id| self.nodes[id].key == key)
+        }
+        fn insert(&mut self, key: &str) {
+            let hash = Self::spread(key);
+            let b = hash as usize & (self.bins.len() - 1);
+            if self.find(b, key).is_some() {
+                return;
+            }
+            let x = if let Some(x) = self.free.pop() {
+                let slot = &mut self.nodes[x];
+                slot.key.clear();
+                slot.key.push_str(key);
+                slot.hash = hash;
+                x
+            } else {
+                self.nodes.push(Node {
+                    key: key.to_owned(),
+                    hash,
+                    parent: NIL,
+                    child: [NIL; 2],
+                    red: false,
+                });
+                self.nodes.len() - 1
+            };
+            if self.bins[b].tree {
+                let mut root = self.root(b);
+                let parent = self.attach(&mut root, x);
+                let order = &mut self.bins[b].order;
+                let pos = order.iter().position(|&id| id == parent).unwrap();
+                order.insert(pos + 1, x);
+                self.front(b, root);
+            } else {
+                self.bins[b].order.push(x);
+                if self.bins[b].order.len() > 8 {
+                    if self.bins.len() < 64 {
+                        self.grow();
+                    } else {
+                        self.treeify(b);
+                    }
+                }
+            }
+            if self.nodes.len() - self.free.len() > self.bins.len() / 4 * 3
+                && self.bins.len() < (1 << 30)
+            {
+                self.grow();
+            }
+        }
+        fn grow(&mut self) {
+            let old = std::mem::take(&mut self.bins);
+            let n = old.len();
+            self.bins.resize_with(2 * n, Bin::default);
+            for (i, bin) in old.into_iter().enumerate() {
+                for x in bin.order {
+                    let b = self.nodes[x].hash as usize & (2 * n - 1);
+                    self.bins[b].order.push(x);
+                }
+                if bin.tree {
+                    let split =
+                        !self.bins[i].order.is_empty() && !self.bins[i + n].order.is_empty();
+                    for b in [i, i + n] {
+                        if self.bins[b].order.len() > 6 {
+                            if split {
+                                self.treeify(b);
+                            } else {
+                                self.bins[b].tree = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fn front(&mut self, b: usize, root: usize) {
+            let order = &mut self.bins[b].order;
+            let pos = order.iter().position(|&x| x == root).unwrap();
+            order[..=pos].rotate_right(1);
+        }
+        fn treeify(&mut self, b: usize) {
+            let mut root = NIL;
+            for i in 0..self.bins[b].order.len() {
+                let x = self.bins[b].order[i];
+                self.attach(&mut root, x);
+            }
+            self.bins[b].tree = true;
+            self.front(b, root);
+        }
+        fn red(&self, x: usize) -> bool {
+            x != NIL && self.nodes[x].red
+        }
+        fn side(&self, parent: usize, x: usize) -> usize {
+            usize::from(self.nodes[parent].child[1] == x)
+        }
+        fn replace(&mut self, root: &mut usize, x: usize, y: usize) {
+            let p = self.nodes[x].parent;
+            if p == NIL {
+                *root = y;
+                if y != NIL {
+                    self.nodes[y].red = false;
+                }
+            } else {
+                let d = self.side(p, x);
+                self.nodes[p].child[d] = y;
+            }
+            if y != NIL {
+                self.nodes[y].parent = p;
+            }
+        }
+        // Promote the child on side d. Side 0 is left and side 1 is right.
+        fn rotate(&mut self, root: &mut usize, x: usize, d: usize) {
+            let y = self.nodes[x].child[d];
+            let middle = self.nodes[y].child[1 - d];
+            self.replace(root, x, y);
+            self.nodes[x].child[d] = middle;
+            if middle != NIL {
+                self.nodes[middle].parent = x;
+            }
+            self.nodes[y].child[1 - d] = x;
+            self.nodes[x].parent = y;
+        }
+        fn attach(&mut self, root: &mut usize, mut x: usize) -> usize {
+            self.nodes[x].child = [NIL; 2];
+            self.nodes[x].parent = NIL;
+            self.nodes[x].red = *root != NIL;
+            if *root == NIL {
+                *root = x;
+                return NIL;
+            }
+            let mut parent = *root;
+            loop {
+                let a = &self.nodes[x];
+                let b = &self.nodes[parent];
+                let cmp = a
+                    .hash
+                    .cmp(&b.hash)
+                    .then_with(|| a.key.encode_utf16().cmp(b.key.encode_utf16()));
+                let d = usize::from(cmp.is_gt());
+                let next = self.nodes[parent].child[d];
+                if next == NIL {
+                    self.nodes[parent].child[d] = x;
+                    self.nodes[x].parent = parent;
+                    break;
+                }
+                parent = next;
+            }
+            while self.red(self.nodes[x].parent) {
+                let p = self.nodes[x].parent;
+                let g = self.nodes[p].parent;
+                let d = self.side(g, p);
+                let u = self.nodes[g].child[1 - d];
+                if self.red(u) {
+                    self.nodes[p].red = false;
+                    self.nodes[u].red = false;
+                    self.nodes[g].red = true;
+                    x = g;
+                } else {
+                    let top = if self.nodes[p].child[1 - d] == x {
+                        self.rotate(root, p, 1 - d);
+                        x
+                    } else {
+                        p
+                    };
+                    self.nodes[top].red = false;
+                    self.nodes[g].red = true;
+                    self.rotate(root, g, d);
+                    break;
+                }
+            }
+            self.nodes[*root].red = false;
+            parent
+        }
+        pub(super) fn remove_from_iterator(&mut self, label: &str) {
+            if self.nodes.len() == self.free.len() {
+                self.update(label, false);
+            } else {
+                self.remove(label, false);
+            }
+        }
+        fn root(&self, b: usize) -> usize {
+            // Iterator.remove does not move the new root to the list head.
+            let mut x = self.bins[b].order[0];
+            while self.nodes[x].parent != NIL {
+                x = self.nodes[x].parent;
+            }
+            x
+        }
+        fn remove(&mut self, label: &str, movable: bool) {
+            let b = Self::spread(label) as usize & (self.bins.len() - 1);
+            let Some(mut x) = self.find(b, label) else {
+                return;
+            };
+            self.bins[b].order.retain(|&id| id != x);
+            if !self.bins[b].tree || self.bins[b].order.is_empty() {
+                self.bins[b].tree = false;
+                self.free.push(x);
+                return;
+            }
+            let mut root = self.root(b);
+            // Only ordinary key removal can untreeify based on tree shape.
+            let [left, right] = self.nodes[root].child;
+            if movable && (right == NIL || left == NIL || self.nodes[left].child[0] == NIL) {
+                self.bins[b].tree = false;
+                self.free.push(x);
+                return;
+            }
+            let [l, r] = self.nodes[x].child;
+            if l != NIL && r != NIL {
+                let mut s = r;
+                while self.nodes[s].child[0] != NIL {
+                    s = self.nodes[s].child[0];
+                }
+                // Preserve the successor's iteration position while moving its payload.
+                self.nodes[x].key = std::mem::take(&mut self.nodes[s].key);
+                self.nodes[x].hash = self.nodes[s].hash;
+                let pos = self.bins[b].order.iter().position(|&id| id == s).unwrap();
+                self.bins[b].order[pos] = x;
+                x = s;
+            }
+            let [l, r] = self.nodes[x].child;
+            let replacement = if l != NIL {
+                l
+            } else if r != NIL {
+                r
+            } else {
+                x
+            };
+            if replacement != x {
+                self.replace(&mut root, x, replacement);
+            }
+            if !self.nodes[x].red {
+                self.balance_delete(&mut root, replacement);
+            }
+            if replacement == x {
+                self.replace(&mut root, x, NIL);
+            }
+            if movable {
+                self.front(b, root);
+            }
+            self.free.push(x);
+        }
+        fn balance_delete(&mut self, root: &mut usize, mut x: usize) {
+            while x != *root && !self.red(x) {
+                let p = self.nodes[x].parent;
+                let d = self.side(p, x);
+                let other = 1 - d;
+                let mut s = self.nodes[p].child[other];
+                if self.red(s) {
+                    self.nodes[s].red = false;
+                    self.nodes[p].red = true;
+                    self.rotate(root, p, other);
+                    s = self.nodes[p].child[other];
+                }
+                if s == NIL {
+                    x = p;
+                    continue;
+                }
+                let near = self.nodes[s].child[d];
+                let far = self.nodes[s].child[other];
+                if !self.red(near) && !self.red(far) {
+                    self.nodes[s].red = true;
+                    x = p;
+                    continue;
+                }
+                if !self.red(far) {
+                    self.nodes[near].red = false;
+                    self.nodes[s].red = true;
+                    self.rotate(root, s, d);
+                    s = self.nodes[p].child[other];
+                }
+                self.nodes[s].red = self.nodes[p].red;
+                self.nodes[p].red = false;
+                let far = self.nodes[s].child[other];
+                if far != NIL {
+                    self.nodes[far].red = false;
+                }
+                self.rotate(root, p, other);
+                x = *root;
+            }
+            self.nodes[x].red = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_pair_iterator_tests {
+    use super::*;
+
+    #[test]
+    fn empty_has_no_last_entry() {
+        let mut map = BucketMap::<String, u32>::new();
+        let mut order = MateOrder::<()>::Names(Default::default());
+        visit_unmatched(&mut map, &mut order, |it| {
+            assert!(!it.hasNext());
+            assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
+            assert!(matches!(it.next(), Err(PairInfoMapError::NoSuchElement)));
+            assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_next_retains_the_last_returned_entry() {
+        let mut map = BucketMap::new();
+        let mut order = MateOrder::<()>::Names(Default::default());
+        let key = String::from("one");
+        order.update(&key, true).unwrap();
+        map.insert(key, 17_u32);
+        let result = visit_unmatched(&mut map, &mut order, |it| {
+            assert_eq!(*it.next()?.1, 17);
+            it.close();
+            assert!(matches!(it.next(), Err(PairInfoMapError::NoSuchElement)));
+            assert_eq!(it.remove(), Ok(()));
+            assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
+            Err(Failure::MaxOutputExceeded)
+        });
+        assert!(matches!(result, Err(Failure::MaxOutputExceeded)));
+        assert!(map.entries().is_empty());
+    }
+
+    #[test]
+    fn tree_removal_keeps_the_remaining_iteration_chain() {
+        let mut map = BucketMap::new();
+        let mut order = MateOrder::<()>::Names(Default::default());
+        for i in 0..11_u32 {
+            let key = (0..8)
+                .rev()
+                .map(|j| if i & (1 << j) == 0 { "Aa" } else { "BB" })
+                .collect::<String>();
+            order.update(&key, true).unwrap();
+            map.insert(key, i);
+        }
+        visit_unmatched(&mut map, &mut order, |it| {
+            assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
+            assert_eq!(*it.next()?.1, 3);
+            assert_eq!(it.remove(), Ok(()));
+            assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
+            while it.hasNext() {
+                it.next()?;
+            }
+            assert!(matches!(it.next(), Err(PairInfoMapError::NoSuchElement)));
+            assert_eq!(it.remove(), Ok(()));
+            Ok(())
+        })
+        .unwrap();
+        let keys = order.keys(false).unwrap();
+        let values: Vec<_> = map
+            .ordered(keys.as_deref())
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| *v)
+            .collect();
+        assert_eq!(values, [0, 1, 2, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(map.entries().len(), 9);
     }
 }

@@ -28,7 +28,64 @@ pub struct VCFRecordCodec {
     skip_lf: bool,
 }
 
+/// Explicit compatibility view of the Java PrintStream used for sorting records.
+/// Standard Rust encodeRecord and SortingCollectionCodec still propagate write errors.
+pub struct VCFRecordOutput<'a> {
+    codec: &'a VCFRecordCodec,
+    stream: Option<&'a mut dyn Write>,
+    failed: bool,
+}
+
+impl<'a> VCFRecordOutput<'a> {
+    /// Replacing the stream also replaces the PrintStream's error state.
+    pub fn setOutputStream(&mut self, stream: &'a mut dyn Write) {
+        self.stream = Some(stream);
+        self.failed = false;
+    }
+
+    /// The Java codec does not propagate PrintStream sink failures from encode.
+    /// Call this before rebinding the sink to detect a missing or partial record.
+    pub fn hadOutputError(&self) -> bool {
+        self.failed
+    }
+
+    pub fn encode(&mut self, value: &VariantContext) -> Result<(), Error> {
+        // Java evaluates VCFEncoder.encode before invoking println on the receiver.
+        let mut text = self.codec.encoder.encode(value)?;
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            Error::new(
+                "java.lang.NullPointerException",
+                r#"Cannot invoke "java.io.PrintStream.println(String)" because "this.outputStream" is null"#,
+            )
+        })?;
+        text.push('\n');
+        let mut rest = text.as_str();
+        // Match the reference UTF-8 StreamEncoder's byte buffer. A failed
+        // write sets the error flag without preventing later buffer writes.
+        while !rest.is_empty() {
+            let mut end = rest.len().min(8192);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            if stream.write_all(&rest.as_bytes()[..end]).is_err() {
+                self.failed = true;
+            }
+            rest = &rest[end..];
+        }
+        Ok(())
+    }
+}
+
 impl VCFRecordCodec {
+    /// Opt in to Java PrintStream output semantics without changing native callers.
+    pub fn javaOutput(&self) -> VCFRecordOutput<'_> {
+        VCFRecordOutput {
+            codec: self,
+            stream: None,
+            failed: false,
+        }
+    }
+
     pub fn new(header: impl Into<Arc<VCFHeader>>) -> Result<Self, Error> {
         Self::withMissingFields(header, false)
     }

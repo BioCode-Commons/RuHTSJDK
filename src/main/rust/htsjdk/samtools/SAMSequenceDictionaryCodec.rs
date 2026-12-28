@@ -31,15 +31,19 @@ use super::{
     SAMTextHeaderCodec, ValidationStringency,
 };
 use std::io::{self, Write};
+use std::sync::Mutex;
 
 pub struct SAMSequenceDictionaryCodec<W: Write> {
     writer: Option<W>,
     codec: SAMTextHeaderCodec,
+    // Preserve the shared decode API without retaining the full dictionary.
+    header_attributes: Mutex<Vec<(String, String)>>,
 }
 impl SAMSequenceDictionaryCodec<io::Sink> {
     pub fn forDecoding() -> Self {
         Self {
             writer: None,
+            header_attributes: Mutex::default(),
             codec: SAMTextHeaderCodec::new(),
         }
     }
@@ -48,6 +52,7 @@ impl<W: Write> SAMSequenceDictionaryCodec<W> {
     pub fn new(writer: W) -> Self {
         Self {
             writer: Some(writer),
+            header_attributes: Mutex::new(SAMFileHeader::new().getAttributes().to_vec()),
             codec: SAMTextHeaderCodec::new(),
         }
     }
@@ -65,17 +70,32 @@ impl<W: Write> SAMSequenceDictionaryCodec<W> {
         self.line(&record.getSAMString())
     }
     pub fn encodeHeaderLine(&mut self, keep_existing: bool) -> io::Result<()> {
-        self.line(&SAMTextHeaderCodec::headerLine(
-            &SAMFileHeader::new(),
-            keep_existing,
-        ))
+        let attributes = self
+            .header_attributes
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        let line = SAMTextHeaderCodec::headerLineFromAttributes(attributes, keep_existing);
+        self.line(&line)
     }
     pub fn decode(
         &self,
         reader: &mut impl LineReader,
         source: Option<&str>,
     ) -> Result<SAMSequenceDictionary, SAMHeaderError> {
-        let mut header = self.codec.decode(reader, source)?;
+        let mut header = SAMFileHeader::new();
+        let result = self
+            .codec
+            .decodeInto(reader, source, |s| eprintln!("{s}"), &mut header);
+        if self.writer.is_some() {
+            // Java installs a fresh header before reading the first line.
+            // A bad @SQ after a valid @HD still leaves that @HD visible.
+            let mut attributes = self
+                .header_attributes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            header.getAttributes().clone_into(&mut attributes);
+        }
+        result?;
         Ok(std::mem::take(header.getSequenceDictionaryMut()))
     }
     pub fn encode(&mut self, dictionary: &SAMSequenceDictionary) -> io::Result<()> {

@@ -25,7 +25,10 @@
 //! In-memory binning and linear index for a single BAM or Tabix reference.
 #![allow(non_snake_case)]
 
-use super::{Bin, Chunk, GenomicIndexUtil, LinearIndex};
+use super::{
+    bin_list::unsupported_remove, util::IteratorError, Bin, BinIteratorError, Chunk,
+    GenomicIndexUtil, LinearIndex,
+};
 
 /// HTSJDK's nested `BinningIndexContent.BinList`. The separate top-level
 /// `BinList` describes candidate bins, including those absent from the index.
@@ -71,8 +74,10 @@ impl BinningIndexContentBinList {
     }
 
     /// Iterate over populated slots in ascending order of array index.
-    pub fn iterator(&self) -> impl Iterator<Item = &Bin> {
-        self.bins.iter().filter_map(Option::as_deref)
+    pub fn iterator(&self) -> BinningIndexContentBinIterator<'_> {
+        BinningIndexContentBinIterator {
+            remaining: self.bins.iter(),
+        }
     }
 
     pub fn equals(&self, other: &Self) -> bool {
@@ -87,6 +92,42 @@ impl BinningIndexContentBinList {
             hash_step(array_hash, self.numberOfNonNullBins),
             self.maxBinNumber,
         )
+    }
+}
+
+/// The populated-bin iterator visits array slots, regardless of the supplied count.
+pub struct BinningIndexContentBinIterator<'a> {
+    remaining: std::slice::Iter<'a, Option<Box<Bin>>>,
+}
+
+impl<'a> BinningIndexContentBinIterator<'a> {
+    /// Skip empty slots without consuming the next populated bin.
+    pub fn hasNext(&mut self) -> bool {
+        while matches!(self.remaining.as_slice().first(), Some(None)) {
+            self.remaining.next();
+        }
+        !self.remaining.as_slice().is_empty()
+    }
+
+    /// Java next() returns the original bin, including all of its chunks.
+    pub fn nextOrError(&mut self) -> Result<&'a Bin, BinIteratorError> {
+        self.next().ok_or(BinIteratorError::NoSuchElementException)
+    }
+
+    pub fn remove(&mut self) -> Result<(), IteratorError> {
+        unsupported_remove()
+    }
+}
+
+impl<'a> Iterator for BinningIndexContentBinIterator<'a> {
+    type Item = &'a Bin;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.remaining.find_map(Option::as_deref)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining.len()))
     }
 }
 

@@ -25,7 +25,37 @@
 //! Candidate bins selected by a query on a single reference.
 #![allow(non_snake_case)]
 
-use super::{Bin, CandidateBins};
+use super::{util::IteratorError, Bin, CandidateBins};
+
+/// Exhaustion of either Java bin iterator includes a bin-specific message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinIteratorError {
+    NoSuchElementException,
+}
+
+impl BinIteratorError {
+    pub const fn className(self) -> &'static str {
+        "java.util.NoSuchElementException"
+    }
+
+    pub const fn getMessage(self) -> Option<&'static str> {
+        Some("This BinIterator is currently empty")
+    }
+}
+
+impl std::fmt::Display for BinIteratorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.getMessage().unwrap_or_else(|| self.className()))
+    }
+}
+
+impl std::error::Error for BinIteratorError {}
+
+pub(super) fn unsupported_remove() -> Result<(), IteratorError> {
+    Err(IteratorError::UnsupportedOperationException(Some(
+        "Unable to remove from a bin iterator",
+    )))
+}
 
 /// A set of bin numbers, independent of the bins actually present on disk.
 /// Use `BinningIndexContentBinList` for the populated, sparse index.
@@ -73,6 +103,22 @@ impl<'a> IntoIterator for &'a BinList {
 pub struct BinIterator<'a> {
     list: &'a BinList,
     from: i32,
+}
+
+impl BinIterator<'_> {
+    /// A bit remains precisely while the cursor precedes the exclusive high bit.
+    pub fn hasNext(&self) -> bool {
+        self.from < self.list.bins.length()
+    }
+
+    /// Java next(), including its exception at exhaustion.
+    pub fn nextOrError(&mut self) -> Result<Bin, BinIteratorError> {
+        self.next().ok_or(BinIteratorError::NoSuchElementException)
+    }
+
+    pub fn remove(&mut self) -> Result<(), IteratorError> {
+        unsupported_remove()
+    }
 }
 
 impl Iterator for BinIterator<'_> {
