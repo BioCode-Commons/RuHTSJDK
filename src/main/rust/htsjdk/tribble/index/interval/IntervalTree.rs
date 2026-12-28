@@ -38,6 +38,28 @@ struct Node {
     max: i32,
 }
 
+impl Node {
+    // Java package-local Node.store has no caller in the index writer.
+    // The arena index is the receiver, including the shared NIL slot.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "standalone Java node serializer")
+    )]
+    fn store(nodes: &[Self], id: usize, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        if id == NIL {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "java.lang.NullPointerException",
+            ));
+        }
+        let node = &nodes[id];
+        for value in [node.interval.start, node.interval.end, node.min, node.max] {
+            out.write_all(&value.to_be_bytes())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct IntervalTree {
     root: usize,
@@ -293,5 +315,41 @@ impl fmt::Display for IntervalTree {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn stores_interval_and_subtree_extrema_in_java_byte_order() {
+        let mut tree = IntervalTree::new();
+        tree.insert(Interval::new(0x01020304, 0x11121314));
+        tree.insert(Interval::new(-21, -2));
+        tree.insert(Interval::new(0x21222324, i32::MAX));
+        let mut bytes = Vec::new();
+        Node::store(&tree.nodes, tree.root, &mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            [
+                0x01, 0x02, 0x03, 0x04, 0x11, 0x12, 0x13, 0x14, 0xff, 0xff, 0xff, 0xeb, 0x7f, 0xff,
+                0xff, 0xff,
+            ]
+        );
+    }
+
+    #[test]
+    fn nil_has_no_interval_and_failed_writes_leave_the_prefix() {
+        let mut tree = IntervalTree::new();
+        let mut bytes = Vec::new();
+        let failure = Node::store(&tree.nodes, NIL, &mut bytes).unwrap_err();
+        assert_eq!(failure.to_string(), "java.lang.NullPointerException");
+        assert!(bytes.is_empty());
+
+        tree.insert(Interval::new(3, 7));
+        let mut small = [0; 6];
+        assert!(Node::store(&tree.nodes, tree.root, &mut small.as_mut_slice()).is_err());
+        assert_eq!(small, [0, 0, 0, 3, 0, 0]);
     }
 }
