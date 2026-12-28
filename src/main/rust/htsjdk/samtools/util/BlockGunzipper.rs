@@ -25,6 +25,8 @@
 //! Reusable decoder for a single HTSJDK-style BGZF block.
 //! Input and output may start at arbitrary offsets in larger buffers.
 #![allow(non_snake_case)]
+#[path = "IntelInflater.rs"]
+mod intel_inflater;
 use super::super::SAMFormatException;
 use super::zip::{InflaterFactory, InflaterMode, LibdeflateInflater};
 use super::{BlockCompressedStreamConstants as C, RuntimeIOException};
@@ -260,21 +262,14 @@ impl BlockGunzipper {
                 Err(_) => {}
             }
         }
+        if matches!(self.mode, InflaterMode::Intel) {
+            return intel_inflater::inflate(compressed, &mut self.scratch);
+        }
         self.inflater.reset(false);
         let status = self
             .inflater
             .decompress(compressed, &mut self.scratch, FlushDecompress::None);
         let written = self.inflater.total_out() as usize;
-        if matches!(self.mode, InflaterMode::Intel) {
-            // A malformed block is still an error with a zero-length
-            // destination. GKL permits unfinished output only on success.
-            return status.map(|_| written).map_err(|_| {
-                io::Error::new(
-                    ErrorKind::InvalidData,
-                    "java.lang.RuntimeException: Invalid deflate block found.",
-                )
-            });
-        }
         if let InflaterMode::Reporting(rejected) = self.mode {
             // The reporting inflater stops at the requested length or the
             // end of the member. Only a decode failure invokes the callback.
