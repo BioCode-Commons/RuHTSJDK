@@ -40,6 +40,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, Failure>;
 
+fn create(path: &Path) -> Result<File> {
+    File::create(path).map_err(|cause| Failure::open(path, cause))
+}
+
 #[derive(Default)]
 struct Target<'a> {
     path: Option<PathBuf>,
@@ -59,7 +63,7 @@ impl<'a> Target<'a> {
     }
     fn open(&mut self) -> Result<Option<Output<'a>>> {
         if let Some(path) = &self.path {
-            Ok(Some(Box::new(BufWriter::new(File::create(path)?))))
+            Ok(Some(Box::new(BufWriter::new(create(path)?))))
         } else {
             Ok(self.stream.take())
         }
@@ -205,7 +209,7 @@ impl<'a> FastaReferenceWriterBuilder<'a> {
         Self::checkBasesPerLine(self.width)?;
         let gzi = self.gzi.open()?;
         let output = if let Some(path) = self.fasta.path.as_deref().filter(|_| self.compressed) {
-            let mut fasta = BlockCompressedOutputStream::new(File::create(path)?, Some(path))?;
+            let mut fasta = BlockCompressedOutputStream::new(create(path)?, Some(path))?;
             let indexed = gzi.is_some();
             if let Some(gzi) = gzi {
                 if self.wide {

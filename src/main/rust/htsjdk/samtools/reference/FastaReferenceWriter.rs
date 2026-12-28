@@ -37,8 +37,42 @@ use std::{
     collections::HashSet,
     fmt,
     io::{self, BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+// Only Files.newOutputStream failures carry an NIO path. Errors from a
+// caller-supplied stream and later write/close failures remain IOExceptions.
+#[derive(Debug)]
+struct OpenFailure {
+    path: PathBuf,
+    cause: io::Error,
+}
+impl OpenFailure {
+    fn class_name(&self) -> &'static str {
+        match self.cause.kind() {
+            io::ErrorKind::NotFound => "java.nio.file.NoSuchFileException",
+            io::ErrorKind::PermissionDenied => "java.nio.file.AccessDeniedException",
+            io::ErrorKind::AlreadyExists => "java.nio.file.FileAlreadyExistsException",
+            _ => "java.nio.file.FileSystemException",
+        }
+    }
+}
+impl fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.path.display().fmt(f)?;
+        if self.class_name() == "java.nio.file.FileSystemException" {
+            let text = self.cause.to_string();
+            let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
+            write!(f, ": {reason}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for OpenFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
 
 #[derive(Debug)]
 pub enum FastaReferenceWriterError {
@@ -57,7 +91,10 @@ impl Failure {
             Self::IllegalState(_) => "java.lang.IllegalStateException",
             Self::ArrayIndex(_) => "java.lang.ArrayIndexOutOfBoundsException",
             Self::Sam(e) => e.getClassName(),
-            Self::Io(_) => "java.io.IOException",
+            Self::Io(e) => e
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<OpenFailure>())
+                .map_or("java.io.IOException", OpenFailure::class_name),
         }
     }
     pub fn getMessage(&self) -> Option<String> {
@@ -71,6 +108,10 @@ impl Failure {
     }
     pub(super) fn argument(message: impl Into<String>) -> Self {
         Self::IllegalArgument(message.into())
+    }
+    pub(super) fn open(path: &Path, cause: io::Error) -> Self {
+        let error = OpenFailure { path: path.to_owned(), cause };
+        Self::Io(io::Error::new(error.cause.kind(), error))
     }
     fn state(message: impl Into<String>) -> Self {
         Self::IllegalState(message.into())
