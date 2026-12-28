@@ -336,6 +336,11 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     pub fn getMetrics(&self) -> &[MetricBase] {
         &self.metrics
     }
+    /// Update existing metric rows in place, as a writer retaining its Java
+    /// metric beans would. Adding rows still goes through addMetric.
+    pub fn getMetricsMut(&mut self) -> &mut [MetricBase] {
+        &mut self.metrics
+    }
     /// Labels accumulate only on input, including columns whose resolution fails.
     pub fn getMetricsColumnLabels(&self) -> &HashSet<String> {
         &self.column_labels
