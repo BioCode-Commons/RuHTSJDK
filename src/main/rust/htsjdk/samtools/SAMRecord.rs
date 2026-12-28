@@ -157,6 +157,12 @@ pub(super) enum TagProof {
     // Keep the byte alignment of the other variants. An aligned u16
     // would add padding to every deferred record, including short ones.
     SequenceRun([u8; 2]),
+    // A final read-end iterator checked this original long table for
+    // a single printable RG:Z and no PG. The offset points to the RG key.
+    ReadEndGroup([u8; 2]),
+    // Both strings were found uniquely in the original table. Store no
+    // second offset on every row. Recover the pair only when requested.
+    ReadEndPair,
 }
 const _: () = assert!(std::mem::size_of::<Option<TagProof>>() == 3);
 
@@ -748,7 +754,12 @@ fn encode_phred(data: &[u8]) -> RecordResult<String> {
 fn decode_phred(text: &str) -> RecordResult<Vec<u8>> {
     // Valid SAM qualities have a one-byte representation. Leave unusual
     // input to the UTF-16 path so it reports the first bad Java code unit.
-    if text.bytes().all(|ch| (33..=126).contains(&ch)) {
+    // Let the compiler check valid qualities in parallel. Keep the first
+    // invalid UTF-16 code unit diagnostic in the original slow path.
+    if text
+        .bytes()
+        .fold(true, |valid, ch| valid & (33..=126).contains(&ch))
+    {
         return Ok(text.bytes().map(|ch| ch - 33).collect());
     }
     text.encode_utf16()
@@ -1050,6 +1061,57 @@ struct RetainedBAM {
     eager: OnceLock<()>,
 }
 
+/// A single final BAM pass with an immutable replacement program. Cache
+/// only the last successful bounded tag edit. Each alignment must still
+/// pass the independent prefix, bounds and unique-owner checks.
+#[doc(hidden)]
+pub struct BAMProgramEditor<'p> {
+    program: &'p str,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    length: Option<i32>,
+    group: Option<std::ops::Range<usize>>,
+}
+
+impl<'p> BAMProgramEditor<'p> {
+    pub fn new(program: &'p str) -> Self {
+        Self {
+            program,
+            input: Vec::new(),
+            output: Vec::new(),
+            length: None,
+            group: None,
+        }
+    }
+
+    fn prepare(&mut self, tags: &[u8], length: i32) -> Option<()> {
+        if self.length == Some(length) && self.input == tags {
+            return Some(());
+        }
+        // The normalizer may return early after partially writing output.
+        // Invalidate the previous hit before the first scratch modification.
+        self.length = None;
+        self.output.clear();
+        self.group = SAMRecord::stage_program_tags(
+            tags,
+            length,
+            self.program,
+            &mut self.output,
+            true,
+        )?;
+        self.input.clear();
+        self.input.extend_from_slice(tags);
+        self.length = Some(length);
+        Some(())
+    }
+
+    pub fn stage<'a>(&'a mut self, record: &mut SAMRecord) -> Option<Option<&'a str>> {
+        let (raw, offset) = record.checked_program_prefix(self.program)?;
+        self.prepare(raw.bytes.get(offset..)?, raw.read_length)?;
+        record.commit_bam_program(offset, &self.output, self.group.clone())
+    }
+}
+
 /// An in-memory SAM alignment. Each record shares the immutable header and
 /// the input source. In-place edits affect existing shallow clones. Assigning
 /// a new buffer detaches that field without changing the other clones.
@@ -1174,6 +1236,20 @@ impl SAMRecord {
             Some(Arc::default()),
             Some(Arc::default()),
             OnceLock::from(Box::<str>::from(Self::NO_ALIGNMENT_CIGAR)),
+        )
+    }
+
+    // Only used by the built-in SAM line parser. Every successful parse
+    // assigns CIGAR, sequence and qualities, including their "*" values.
+    // User factories must still observe a fully initialized record.
+    pub(super) fn for_text_line(header: Arc<SAMFileHeader>) -> Self {
+        Self::with_initial_fields(
+            Some(header),
+            Reference::default(),
+            Reference::default(),
+            None,
+            None,
+            OnceLock::new(),
         )
     }
 
@@ -1738,6 +1814,14 @@ impl SAMRecord {
             return None;
         }
         let (packed, qualities) = self.pending_sequence_bytes()?;
+        Self::unpack_final_bases(scratch, packed, qualities)
+    }
+
+    fn unpack_final_bases<'a, 'b>(
+        scratch: &'b mut [u8],
+        packed: &[u8],
+        qualities: &'a [u8],
+    ) -> Option<(&'b [u8], &'a [u8])> {
         if qualities.is_empty() {
             return None;
         }
@@ -2099,16 +2183,115 @@ impl SAMRecord {
         program: &str,
         scratch: &'a mut Vec<u8>,
     ) -> Option<Option<&'a str>> {
+        self.stage_bam_program_impl(program, scratch, false)
+    }
+
+    /// Allow checked mixed tag tables only on a private final BAM pass.
+    /// A rejected record remains untouched for ordinary attribute access.
+    #[doc(hidden)]
+    pub fn try_stage_final_bam_program<'a>(
+        &mut self,
+        program: &str,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<Option<&'a str>> {
+        self.stage_bam_program_impl(program, scratch, true)
+    }
+
+    fn stage_bam_program_impl<'a>(
+        &mut self,
+        program: &str,
+        scratch: &'a mut Vec<u8>,
+        allow_wide: bool,
+    ) -> Option<Option<&'a str>> {
+        let (raw, offset) = self.checked_program_prefix(program)?;
+        let tags = raw.bytes.get(offset..)?;
+        scratch.clear();
+        let range = Self::stage_program_tags(tags, raw.read_length, program, scratch, allow_wide)?;
+        self.commit_bam_program(offset, scratch, range)
+    }
+
+    fn checked_program_prefix(&self, program: &str) -> Option<(&BAMVariableData, usize)> {
         if program.len() > 60 || !program.is_ascii() || program.as_bytes().contains(&0) {
             return None;
         }
         let (raw, offset) = self.validated_output_prefix(true)?;
+        if raw.bytes.len().checked_sub(offset)? > 4096
+            || raw.bytes.len() > i32::MAX as usize - 36 - program.len()
+        {
+            return None;
+        }
+        Some((raw, offset))
+    }
+
+    fn stage_program_tags(
+        tags: &[u8],
+        length: i32,
+        program: &str,
+        scratch: &mut Vec<u8>,
+        allow_wide: bool,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        if allow_wide && tags.len() > 256 {
+            super::BinaryTagCodec::stage_wide_program(
+                tags,
+                usize::try_from(length).ok()?,
+                program,
+                scratch,
+            )
+        } else {
+            super::BinaryTagCodec::stage_program(tags, program, scratch)
+        }
+    }
+
+    /// Replace one existing PG on a clean, private SILENT BAM record, only
+    /// when its exact value is known and DT is absent. An empty PG is a
+    /// value, not an absent tag. On success the inner option borrows RG
+    /// from scratch. Outer None leaves the record untouched for retry.
+    pub fn try_replace_bam_program<'a>(
+        &mut self,
+        previous: &str,
+        replacement: &str,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<Option<&'a str>> {
+        if replacement.len() > 60
+            || !replacement.is_ascii()
+            || replacement.as_bytes().contains(&0)
+            || !previous.is_ascii()
+        {
+            return None;
+        }
+        let (raw, offset) = self.validated_output_prefix(true)?;
         let tags = raw.bytes.get(offset..)?;
-        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 36 - program.len() {
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 36 - replacement.len() {
             return None;
         }
         scratch.clear();
-        let range = super::BinaryTagCodec::stage_program(tags, program, scratch)?;
+        let range = super::BinaryTagCodec::replace_program(tags, previous, replacement, scratch)?;
+        self.commit_bam_program(offset, scratch, range)
+    }
+
+    /// Stage the final BAM tags when removing an absent DT without setting PG.
+    /// Preserve any existing PG. Reject present DT and fall back to the usual
+    /// getter and setter order. The inner option borrows RG from scratch.
+    pub fn try_stage_bam_without_dt<'a>(
+        &mut self,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<Option<&'a str>> {
+        let (raw, offset) = self.validated_output_prefix(true)?;
+        let tags = raw.bytes.get(offset..)?;
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 32 {
+            return None;
+        }
+        scratch.clear();
+        let range = super::BinaryTagCodec::stage_without_dt(tags, scratch)?;
+        self.commit_bam_program(offset, scratch, range)
+    }
+
+    fn commit_bam_program<'a>(
+        &mut self,
+        offset: usize,
+        scratch: &'a [u8],
+        range: Option<std::ops::Range<usize>>,
+    ) -> Option<Option<&'a str>> {
         let group = match range {
             Some(r) => Some(std::str::from_utf8(scratch.get(r)?).ok()?),
             None => None,
@@ -2179,6 +2362,26 @@ impl SAMRecord {
             .original
             .bytes
             .get(usize::try_from(tags.offset).ok()?..)?;
+        if let Some(TagProof::ReadEndGroup(offset)) = tags.tag_proof {
+            if tags.callback.get().is_none() && self.attributes.without_cg.get().is_none() {
+                let field = bytes.get(usize::from(u16::from_le_bytes(offset))..)?;
+                let text = field.strip_prefix(b"RGZ")?;
+                let end = memchr::memchr(0, text)?;
+                return Some((Some(std::str::from_utf8(&text[..end]).ok()?), None));
+            }
+        }
+        if let Some(TagProof::ReadEndPair) = tags.tag_proof {
+            if tags.callback.get().is_none() && self.attributes.without_cg.get().is_none() {
+                let [rg, pg] = super::BinaryTagCodec::ascii_tags::<2, true>(
+                    bytes,
+                    [i16::from_le_bytes(*b"RG"), i16::from_le_bytes(*b"PG")],
+                )?;
+                return Some((
+                    Some(std::str::from_utf8(rg).ok()?),
+                    Some(std::str::from_utf8(pg).ok()?),
+                ));
+            }
+        }
         super::BinaryTagCodec::scalar_ids(bytes)
     }
 
@@ -2524,6 +2727,43 @@ impl SAMRecord {
         self.getIntegerAttribute(SAMTag::HI).ok()
     }
 
+    // Newly parsed, sorted SAM tags can link directly to their predecessor.
+    // Never replace state supplied by the factory or a lazy BAM decoder.
+    pub(super) fn take_sorted_text_tags<'a>(
+        &mut self,
+        codec: &TextTagCodec,
+        fields: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    ) {
+        if self.retained_bam.is_some()
+            || self.attributes.attributes.is_some()
+            || self.attributes.deferred.is_some()
+            || self.attributes.without_cg.get().is_some()
+        {
+            return;
+        }
+        let mut next = |previous: Option<i16>| {
+            let text = *fields.peek()?;
+            if let (Some(last), &[lo, hi, ..]) = (previous, text.as_bytes()) {
+                if i16::from_le_bytes([lo, hi]) <= last {
+                    return None;
+                }
+            }
+            // Only signed i32 and String succeed. Keep the first duplicate,
+            // unordered or unsupported tag for the original setter.
+            let (key, value) = codec.simple_record_tag(text)?;
+            fields.next();
+            Some(Node::decoded(key, value, false))
+        };
+        let Some(mut head) = next(None) else {
+            return;
+        };
+        let mut tail = &mut head;
+        while let Some(node) = next(Some(tail.tag())) {
+            tail = tail.append(node);
+        }
+        self.attributes.setAttributes(Some(head));
+    }
+
     fn prepareTags(&self) -> Result<(), Error> {
         let Some(tags) = self.attributes.deferred.as_deref() else {
             return Ok(());
@@ -2799,6 +3039,12 @@ impl SAMRecord {
         let name=name.into().ok_or_else(||RecordError::IllegalArgument(
             "Mate reference name must not be null. Use SAMRecord.NO_ALIGNMENT_REFERENCE_NAME to reset the mate reference name.".into()))?;
         self.mate.set_name(name, self.header.as_deref())
+    }
+    // SAM uses "=" to name the read's own reference. Keep the same
+    // dictionary lookup as setMateReferenceName, without a temporary String.
+    pub(super) fn set_mate_reference_from_read(&mut self) -> RecordResult<()> {
+        self.mate
+            .set_name(self.reference.name.as_ref(), self.header.as_deref())
     }
     pub(super) fn resolved_bam_indices(&self) -> Option<(i32, i32)> {
         Some((*self.reference.index.get()?, *self.mate.index.get()?))
@@ -3134,57 +3380,459 @@ impl SAMRecord {
 }
 
 impl SAMRecord {
+    // Signed decimal field, including its leading tab. Format the
+    // magnitudes in triples so i32::MIN needs only three divisions.
+    fn append_sam_int(line: &mut String, value: i32) {
+        line.push('\t');
+        Self::append_sam_number(line, value);
+    }
+
+    pub(super) fn append_sam_number(line: &mut String, value: i32) {
+        // BAM byte-valued tags, short CIGAR operations and mapping
+        // qualities share the same decimal spellings. Resolve their slices
+        // once at compile time, including the single zero digit.
+        const BYTE_TEXT: [&str; 256] = {
+            const DIGITS: [[u8; 3]; 256] = {
+                let mut digits = [[0u8; 3]; 256];
+                let mut i = 0;
+                while i < 256 {
+                    let b = i as u8;
+                    digits[i] = [b'0' + b / 100, b'0' + b / 10 % 10, b'0' + b % 10];
+                    i += 1;
+                }
+                digits
+            };
+            let mut table = [""; 256];
+            let mut i = 0;
+            while i < 256 {
+                let skip = if i < 10 { 2 } else if i < 100 { 1 } else { 0 };
+                table[i] = match std::str::from_utf8(DIGITS[i].split_at(skip).1) {
+                    Ok(s) => s,
+                    Err(_) => panic!("non-ASCII digit"),
+                };
+                i += 1;
+            }
+            table
+        };
+        if let Ok(byte) = u8::try_from(value) {
+            line.push_str(BYTE_TEXT[usize::from(byte)]);
+            return;
+        }
+        // Decimal triples need at most three lookups beyond the leading group.
+        const TRIPLES: [[u8; 3]; 1000] = {
+            let mut digits = [[0u8; 3]; 1000];
+            let mut i = 0;
+            while i < 1000 {
+                digits[i] = [
+                    b'0' + (i / 100) as u8,
+                    b'0' + (i / 10 % 10) as u8,
+                    b'0' + (i % 10) as u8,
+                ];
+                i += 1;
+            }
+            digits
+        };
+        let mut n = value.unsigned_abs();
+        let mut buf = [0u8; 13];
+        let mut i = buf.len();
+        while n >= 1000 {
+            i -= 3;
+            buf[i..i + 3].copy_from_slice(&TRIPLES[(n % 1000) as usize]);
+            n /= 1000;
+        }
+        i -= 3;
+        buf[i..i + 3].copy_from_slice(&TRIPLES[n as usize]);
+        i += usize::from(n < 100) + usize::from(n < 10);
+        if value < 0 {
+            i -= 1;
+            buf[i] = b'-';
+        }
+        line.push_str(std::str::from_utf8(&buf[i..]).expect("ASCII integer field"));
+    }
+
     pub fn getSAMString(&self) -> RecordResult<String> {
+        self.sam_text::<false>(String::new())
+    }
+
+    /// Format a final owned record without populating unobserved BAM
+    /// caches. Ordinary getters still expose the usual shared buffers.
+    #[doc(hidden)]
+    pub fn into_sam_string_buffer(self, mut line: String) -> RecordResult<String> {
+        line.clear();
+        self.sam_text::<true>(line)
+    }
+
+    /// Write a consumed line. Only fully checked ASCII fields may bypass
+    /// the UTF-16 conversion, and no part is sent before all checks finish.
+    /// The returned String is scratch for the next call, not a line value.
+    #[doc(hidden)]
+    pub fn write_final_sam_line<W: std::io::Write>(
+        self,
+        mut line: String,
+        writer: &mut super::util::AsciiWriter<W>,
+    ) -> RecordResult<std::io::Result<String>> {
+        line.clear();
+        if self.cigar.get().is_some()
+            || (self.stringency == ValidationStringency::SILENT && self.bam_cigar_count == Some(1))
+        {
+            let mut bases = [0; 256];
+            let mut qualities = [0; 257];
+            let mut suffix = [0; 337];
+            if let Some((n, k)) =
+                self.stage_ascii_line(&mut line, &mut bases, &mut qualities, &mut suffix)
+            {
+                drop(self);
+                let status = writer.write_ascii_row([
+                    line.as_bytes(),
+                    &bases[..n],
+                    &qualities[..=n],
+                    &suffix[..k],
+                ]);
+                return Ok(status.map(|_| line));
+            }
+        }
+        let text = self.into_sam_string_buffer(line)?;
+        Ok(writer
+            .writeString(&text)
+            .and_then(|_| {
+                if text.ends_with('\n') {
+                    Ok(())
+                } else {
+                    writer.writeChar(10)
+                }
+            })
+            .map(|_| text))
+    }
+
+    // Keep the usual iterator lookahead and validation. If any field needs
+    // lazy getters, transfer the unmodified frame to the ordinary adapter.
+    pub(super) fn write_final_bam_line<W: std::io::Write>(
+        record: super::BAMRecord,
+        mut line: String,
+        bases: &mut [u8; 256],
+        qualities: &mut [u8; 257],
+        suffix: &mut [u8; 337],
+        writer: &mut super::util::AsciiWriter<W>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        line.clear();
+        if let Some(frame) = record.pending_text_frame() {
+            if let Some((n, k)) = record.encodingFields().stage_ascii_body(
+                &mut line,
+                bases,
+                qualities,
+                suffix,
+                Some(frame),
+            ) {
+                drop(record);
+                writer.write_ascii_row([
+                    line.as_bytes(),
+                    &bases[..n],
+                    &qualities[..=n],
+                    &suffix[..k],
+                ])?;
+                return Ok(line);
+            }
+        }
+        let rec = record
+            .intoReaderRecord()
+            .map_err(|e| super::SamReaderError::from(super::BAMFileReaderError::from(e)))?;
+        Ok(rec.write_final_sam_line(line, writer)??)
+    }
+
+    fn stage_ascii_line(
+        &self,
+        line: &mut String,
+        bases: &mut [u8; 256],
+        qualities: &mut [u8; 257],
+        suffix: &mut [u8; 337],
+    ) -> Option<(usize, usize)> {
+        self.stage_ascii_body(line, bases, qualities, suffix, None)
+    }
+
+    fn stage_ascii_body(
+        &self,
+        line: &mut String,
+        bases: &mut [u8; 256],
+        qualities: &mut [u8; 257],
+        suffix: &mut [u8; 337],
+        frame: Option<(usize, usize, &[u8])>,
+    ) -> Option<(usize, usize)> {
+        // A silent scan may not have decoded the CIGAR. A single positive
+        // M is never a CG sentinel. Leave the lazy cache and callbacks alone
+        // so that an unsuccessful attempt retains normal getter order.
+        if self.cigar_text.get().is_some() {
+            return None;
+        }
+        let single;
+        let cigar = if let Some(decoded) = self.cigar.get() {
+            decoded
+        } else if let Some((n, _, data)) = frame {
+            if self.stringency != ValidationStringency::SILENT {
+                return None;
+            }
+            single = super::BinaryCigarCodec::decodeBytes(data.get(n..n + 4)?).ok()?;
+            &single
+        } else {
+            if self.stringency != ValidationStringency::SILENT
+                || self.bam_cigar_count != Some(1)
+                || self.retained_bam.as_ref()?.stale
+            {
+                return None;
+            }
+            let bytes = self.wireCigarWords().ok()??;
+            if bytes.len() != 4 || bytes[0] & 15 != 0 {
+                return None;
+            }
+            single = super::BinaryCigarCodec::decodeBytes(bytes).ok()?;
+            &single
+        };
+        let [op] = cigar.getCigarElements() else {
+            return None;
+        };
+        if op.getOperator() != super::CigarOperator::M || op.getLength() <= 0 {
+            return None;
+        }
+        let name = if let Some((n, _, data)) = frame {
+            let name = data.get(..n)?.strip_suffix(&[0])?;
+            if name.is_empty() || name.contains(&0) || !name.is_ascii() {
+                return None;
+            }
+            std::str::from_utf8(name).ok()?
+        } else {
+            std::str::from_utf8(self.pending_ascii_name()?).ok()?
+        };
         let mate = if self.reference.name == self.mate.name && self.reference.name.as_ref() != "*" {
             "="
         } else {
             self.getMateReferenceName()
         };
-        let name = self.tryGetReadName()?.unwrap_or("null");
-        let cigar = self.tryGetCigarString()?.unwrap_or("null");
+        if !self.reference.name.is_ascii() || !mate.is_ascii() {
+            return None;
+        }
+        let (sequence, q, tags) = if let Some((n, len, data)) = frame {
+            let (packed, rest) = data.get(n + 4..)?.split_at_checked(len.div_ceil(2))?;
+            let (q, tags) = rest.split_at_checked(len)?;
+            if (len % 2 == 1 && packed.last()? & 15 != 0) || q.first() == Some(&0xff) {
+                return None;
+            }
+            let (seq, q) = Self::unpack_final_bases(bases, packed, q)?;
+            (seq, q, tags)
+        } else {
+            let (seq, q) = self.pending_bam_bases_and_qualities(bases)?;
+            (seq, q, self.pending_text_tags()?)
+        };
+        if op.getLength() as usize != sequence.len() {
+            return None;
+        }
+        let mut maximum = 0u8;
+        qualities[0] = b'\t';
+        for (dst, &score) in qualities[1..].iter_mut().zip(q) {
+            maximum = maximum.max(score);
+            *dst = score.wrapping_add(33);
+        }
+        if maximum > 93 {
+            return None;
+        }
+        let mut size = super::BinaryTagCodec::ordered_ascii_suffix(tags, suffix)?;
+        if !suffix[..size].ends_with(b"\n") {
+            suffix[size] = b'\n';
+            size += 1;
+        }
+        self.append_final_prefix(line, name, mate, "", Some(cigar));
+        Some((sequence.len(), size))
+    }
+
+    fn append_final_prefix(
+        &self,
+        result: &mut String,
+        name: &str,
+        mate: &str,
+        cigar: &str,
+        decoded: Option<&Cigar>,
+    ) {
+        result.push_str(name);
+        Self::append_sam_int(result, self.flags);
+        result.push('\t');
+        result.push_str(&self.reference.name);
+        Self::append_sam_int(result, self.start);
+        Self::append_sam_int(result, self.mapq);
+        result.push('\t');
+        // A supplied string is authoritative. A freshly decoded CIGAR
+        // can go straight into the final line without a temporary box.
+        match decoded {
+            None => result.push_str(cigar),
+            Some(c) if c.isEmpty() => result.push('*'),
+            Some(c) => {
+                for op in c {
+                    Self::append_sam_number(result, op.getLength());
+                    result.push(char::from(op.getOperator().enumToCharacter()));
+                }
+            }
+        }
+        result.push('\t');
+        result.push_str(mate);
+        Self::append_sam_int(result, self.mate_start);
+        Self::append_sam_int(result, self.insert_size);
+        result.push('\t');
+    }
+
+    fn sam_text<const CONSUMED: bool>(&self, mut result: String) -> RecordResult<String> {
+        let mate = if self.reference.name == self.mate.name && self.reference.name.as_ref() != "*" {
+            "="
+        } else {
+            self.getMateReferenceName()
+        };
+        let borrowed = if CONSUMED && self.retained_bam.as_ref().is_some_and(|raw| !raw.stale) {
+            self.pending_ascii_name().and_then(|s| std::str::from_utf8(s).ok())
+        } else {
+            None
+        };
+        let name = match borrowed {
+            Some(name) => name,
+            None => self.tryGetReadName()?.unwrap_or("null"),
+        };
+        // Never retry a failed CIGAR or tag read. A malformed CG must
+        // fail before writing any bytes of this line.
+        let (cigar, decoded) = if CONSUMED && self.cigar_text.get().is_none() {
+            match self.getCigarOrNull()? {
+                Some(decoded) => ("", Some(decoded)),
+                None => ("null", None),
+            }
+        } else {
+            (self.tryGetCigarString()?.unwrap_or("null"), None)
+        };
         // Resolve fields in SAM order. Write ordinary byte fields straight
         // into the line, preserving the existing null and error behavior.
-        let bases = self.getReadBases();
+        let mut scratch = [0; 256];
+        let pending = if CONSUMED {
+            self.pending_bam_bases_and_qualities(&mut scratch)
+        } else {
+            None
+        };
+        let bases = match pending {
+            Some((bases, _)) => Some(bases),
+            None => self.getReadBases(),
+        };
         let sequence = match bases {
             Some([]) => Self::NULL_SEQUENCE_STRING,
             Some(seq) if seq.is_ascii() => std::str::from_utf8(seq).unwrap(),
             _ => &self.getReadString()?,
         };
-        let qualities = self.getBaseQualities();
-        let mut result = String::with_capacity(
+        let qualities = match pending {
+            Some((_, qualities)) => Some(qualities),
+            None => self.getBaseQualities(),
+        };
+        // Allow room for numeric columns, tabs and typical scalar tags.
+        // Do not decode or measure the tags before validating qualities.
+        let has_tags = !CONSUMED && (self.attributes.attributes.is_some()
+            || self
+                .attributes
+                .deferred
+                .as_ref()
+                .is_some_and(|t| t.original.attributes_size > 0));
+        let extra = if has_tags { 160 } else { 48 };
+        result.reserve(
             name.len()
                 + self.reference.name.len()
                 + cigar.len()
                 + mate.len()
                 + sequence.len()
                 + qualities.map_or(0, <[u8]>::len)
-                + 48,
+                + extra,
         );
-        use std::fmt::Write;
-        write!(
-            result,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t",
-            name,
-            self.flags,
-            self.reference.name,
-            self.start,
-            self.mapq,
-            cigar,
-            mate,
-            self.mate_start,
-            self.insert_size,
-            sequence
-        )
-        .expect("writing to a String is infallible");
+        if CONSUMED {
+            self.append_final_prefix(&mut result, name, mate, cigar, decoded);
+            result.push_str(sequence);
+            result.push('\t');
+        } else {
+            result.push_str(name);
+            result.push('\t');
+            TextTagCodec::append_decimal(&mut result, i64::from(self.flags));
+            result.push('\t');
+            result.push_str(&self.reference.name);
+            result.push('\t');
+            TextTagCodec::append_decimal(&mut result, i64::from(self.start));
+            result.push('\t');
+            TextTagCodec::append_decimal(&mut result, i64::from(self.mapq));
+            result.push('\t');
+            result.push_str(cigar);
+            result.push('\t');
+            result.push_str(mate);
+            result.push('\t');
+            TextTagCodec::append_decimal(&mut result, i64::from(self.mate_start));
+            result.push('\t');
+            TextTagCodec::append_decimal(&mut result, i64::from(self.insert_size));
+            result.push('\t');
+            result.push_str(sequence);
+            result.push('\t');
+        }
         match qualities {
             Some([]) => result.push_str(Self::NULL_QUALS_STRING),
-            Some(q) if q.iter().all(|&b| b <= 93) => {
-                result.extend(q.iter().map(|&b| char::from(b + 33)));
+            Some(q) if CONSUMED && q.len() <= scratch.len() => {
+                // The sequence has already been copied into the line.
+                // Convert short quality fields in its former scratch space.
+                let dst = &mut scratch[..q.len()];
+                let mut maximum = 0u8;
+                for (out, &score) in dst.iter_mut().zip(q) {
+                    *out = score.wrapping_add(33);
+                    maximum = maximum.max(score);
+                }
+                if maximum <= 93 {
+                    result.push_str(std::str::from_utf8(dst).expect("validated ASCII qualities"));
+                } else {
+                    result.push_str(self.getBaseQualityString()?.as_deref().unwrap_or("null"));
+                }
+            }
+            Some(q) if q.iter().copied().max().is_some_and(|b| b <= 93) => {
+                // Each validated Phred score becomes exactly one ASCII byte.
+                // Convert bounded slices so long reads need no extra allocation.
+                let mut fastq = [0u8; 256];
+                for chunk in q.chunks(fastq.len()) {
+                    let bytes = &mut fastq[..chunk.len()];
+                    for (dst, &score) in bytes.iter_mut().zip(chunk) {
+                        *dst = score + 33;
+                    }
+                    result.push_str(std::str::from_utf8(bytes).expect("valid Phred ASCII"));
+                }
             }
             _ => result.push_str(self.getBaseQualityString()?.as_deref().unwrap_or("null")),
         }
+        // Only a validated scalar table can contribute a suffix.
+        // Other layouts and deferred errors keep the ordinary tag getter.
+        if CONSUMED
+            && self
+                .pending_text_tags()
+                .is_some_and(|tags| super::BinaryTagCodec::append_text_scalars(tags, &mut result))
+        {
+            return Ok(result);
+        }
         let codec = TextTagCodec::new();
         for node in self.tryGetBinaryAttributes()?.into_iter().flat_map(Node::iter) {
+            // For two ASCII bytes the signed index is always within the Java
+            // tag table. The plain i32 and String variants cannot be wrapped
+            // unsigned arrays. Other types still use the checked codec.
+            let [lo, hi] = node.tag().to_le_bytes();
+            if lo.is_ascii() && hi.is_ascii() && !node.isUnsignedArray() {
+                match node.value() {
+                    Value::Integer(n) => {
+                        result.push('\t');
+                        result.push(char::from(lo));
+                        result.push(char::from(hi));
+                        result.push_str(":i:");
+                        TextTagCodec::append_decimal(&mut result, i64::from(*n));
+                        continue;
+                    }
+                    Value::String(text) => {
+                        result.push('\t');
+                        result.push(char::from(lo));
+                        result.push(char::from(hi));
+                        result.push_str(":Z:");
+                        result.push_str(text);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let name = SAMTag::makeStringTag(node.tag()).map_err(Error::Index)?;
             result.push('\t');
             codec
@@ -3316,12 +3964,31 @@ type TransientValue = Arc<dyn Any + Send + Sync>;
 // allocating two hash tables, a boxed inner table and an Arc per score.
 #[derive(Default, Debug)]
 struct TransientCache {
+    // The comparator's keys are private. Preserve the same shared cache
+    // and permit a partially initialized record after a failed comparison.
+    duplicate_order: [Option<i32>; 3],
     duplicate_score: Option<i16>,
     attributes: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 type TransientMap<K> = HashMap<K, Option<TransientValue>>;
 
 impl SAMRecord {
+    pub(super) fn duplicate_order_key(&self, index: usize) -> Option<i32> {
+        self.transient
+            .get()?
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .duplicate_order[index]
+    }
+
+    pub(super) fn set_duplicate_order_key(&self, index: usize, value: i32) {
+        self.transient
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .duplicate_order[index] = Some(value);
+    }
+
     pub(super) fn duplicate_score(&self) -> Option<i16> {
         self.transient
             .get()?
@@ -3418,7 +4085,7 @@ pub(super) trait ValidationInput {
     }
     // Called only after validPackedGroup has checked the entire frame.
     // A miss must leave the normal quality and CIGAR getters untouched.
-    fn checkedMatchLengths(&mut self) -> Option<(i32, i32)> {
+    fn checkedMatchLengths(&mut self, _final_tags: bool) -> Option<(i32, i32)> {
         None
     }
     // Only the final disposable iterator may avoid a quality getter when
@@ -3714,7 +4381,7 @@ impl SAMRecord {
         }
         let read_len = input.readLength();
         let lengths = if packed_tags {
-            input.checkedMatchLengths()
+            input.checkedMatchLengths(final_tags)
         } else {
             None
         };
@@ -3940,5 +4607,39 @@ impl SAMRecord {
             self.setAttribute(tag, value)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod program_editor_tests {
+    use super::{BAMProgramEditor, SAMRecord};
+
+    #[test]
+    fn adjacent_reuse_and_failed_edits_preserve_exact_tag_bytes() {
+        let wide = [b"ZZZ".as_slice(), &[b'x'; 291], b"\0RGZread\0"].concat();
+        let inputs: &[&[u8]] = &[
+            b"", b"RGZsample\0", b"RGZ\0", b"MCZ1M\0RGZread\0NMC\x02",
+            b"MCZ1M\0RGZread\0NMC\x03", b"RGZsample\0DTZLB\0", b"PGZold\0",
+            b"XAZbad", b"RGZbad\xff\0", b"CGZbad\0", b"RGZa\0RGZb\0", &wide,
+        ];
+        for pg in ["", "MarkDuplicates", "other"] {
+            let mut editor = BAMProgramEditor::new(pg);
+            for a in inputs {
+                for b in inputs {
+                    for (tag, len) in [(*a, 3), (*a, 3), (*b, 3), (*a, 3), (*a, 4)] {
+                        let mut scratch = Vec::new();
+                        let before = SAMRecord::stage_program_tags(tag, len, pg, &mut scratch, true);
+                        let after = editor.prepare(tag, len);
+                        assert_eq!(before.is_some(), after.is_some());
+                        if let Some(range) = before {
+                            assert_eq!(editor.output, scratch);
+                            assert_eq!(editor.group, range);
+                        } else {
+                            assert_eq!(editor.length, None);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

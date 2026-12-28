@@ -391,6 +391,7 @@ pub struct BAMFileReader<'a> {
     eager: bool,
     pub(super) decode_workers: usize,
     pub(super) packed_serial_scan: bool,
+    pub(super) text_inflate: bool,
     pub(super) packed_interval_queries: bool,
     pub(super) inflate_workers: usize,
     stringency: ValidationStringency,
@@ -648,6 +649,7 @@ impl<'a> BAMFileReader<'a> {
             map: true,
             decode_workers: 0,
             packed_serial_scan: false,
+            text_inflate: false,
             packed_interval_queries: false,
             inflate_workers: 0,
             eager,
@@ -943,11 +945,21 @@ impl<'a> BAMFileReader<'a> {
         self.full_iterator(false)
     }
     pub(super) fn full_iterator(&mut self, final_tags: bool) -> Result<BAMFileIterator<'_, 'a>> {
+        self.full_traversal(if final_tags {
+            TagTraversal::Final
+        } else {
+            TagTraversal::Normal
+        })
+    }
+    pub(super) fn coordinate_sort_iterator(&mut self) -> Result<BAMFileIterator<'_, 'a>> {
+        self.full_traversal(TagTraversal::CoordinateSort)
+    }
+    fn full_traversal(&mut self, traversal: TagTraversal) -> Result<BAMFileIterator<'_, 'a>> {
         self.open_header()?;
         if self.seekable {
             self.stream.seek(self.first)?;
         }
-        BAMFileIterator::with_tag_policy(self, None, None, false, final_tags)
+        BAMFileIterator::with_tag_policy(self, None, None, false, traversal)
     }
     pub fn getIteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<BAMFileIterator<'_, 'a>> {
         self.open_header()?;
@@ -1263,6 +1275,14 @@ pub(super) enum IndexFrame {
     Projected(super::BAMIndexInput),
 }
 
+// Keep the packed tag proof local to a private traversal. A normal
+// reader must still expose the original eager attribute-sharing behavior.
+enum TagTraversal {
+    Normal,
+    Final,
+    CoordinateSort,
+}
+
 /// Native iterator over a reader. Filtered iteration retains the underlying
 /// iterator's one-record lookahead so observed stream positions match HTSJDK.
 pub struct BAMFileIterator<'reader, 'input> {
@@ -1281,6 +1301,59 @@ pub struct BAMFileIterator<'reader, 'input> {
     empty: bool,
     closed: bool,
 }
+// One private iterator can encounter identical scalar tables on adjacent
+// records. Reuse only a complete byte match, including the types, terminators
+// and order. The caller still validates the group against the current header.
+#[derive(Default)]
+pub(super) struct ReadEndTags {
+    table: Vec<u8>,
+    group: String,
+    cached_program: Option<Box<str>>,
+    pub(super) fragments: bool,
+    pub(super) capture_program: bool,
+    pub(super) score_reference_span: bool,
+    pub(super) pending_program: Option<Box<str>>,
+}
+
+impl ReadEndTags {
+    fn read_group<'a>(
+        &'a mut self,
+        tags: &'a [u8],
+        width: usize,
+    ) -> Option<(&'a str, Option<&'a str>)> {
+        if !tags.is_empty() && self.table == tags {
+            if self.cached_program.is_some() && !self.capture_program {
+                return None;
+            }
+            return Some((&self.group, self.cached_program.as_deref()));
+        }
+        let (Some(group), program) = super::BinaryTagCodec::scalar_ids(tags)? else {
+            return None;
+        };
+        let (group, program) = if program.is_some() {
+            if !self.capture_program {
+                return None;
+            }
+            BAMFileIterator::fragment_ids(tags, width, true)?
+        } else {
+            (group, None)
+        };
+        // Store only the last short table. Exact equality reuses both IDs,
+        // including the distinction between an empty and an absent PG.
+        if tags.len() <= 256 {
+            self.table.clear();
+            self.table.extend_from_slice(tags);
+            if self.group != group {
+                group.clone_into(&mut self.group);
+            }
+            if self.cached_program.as_deref() != program {
+                self.cached_program = program.map(Box::from);
+            }
+        }
+        Some((group, program))
+    }
+}
+
 impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     fn empty(reader: &'reader mut BAMFileReader<'input>) -> Result<Self> {
         Self::new(reader, Some(Vec::new()), None, true)
@@ -1291,17 +1364,24 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         filter: Option<Box<dyn BAMIteratorFilter>>,
         empty: bool,
     ) -> Result<Self> {
-        Self::with_tag_policy(reader, pointers, filter, empty, false)
+        Self::with_tag_policy(reader, pointers, filter, empty, TagTraversal::Normal)
     }
     fn with_tag_policy(
         reader: &'reader mut BAMFileReader<'input>,
         pointers: Option<Vec<i64>>,
         filter: Option<Box<dyn BAMIteratorFilter>>,
         empty: bool,
-        final_tags: bool,
+        traversal: TagTraversal,
     ) -> Result<Self> {
-        let final_tags = final_tags
-            && reader.stringency == ValidationStringency::STRICT
+        // This only permits the existing checked fast path. validateFields
+        // still evaluates all LENIENT diagnostics, in their original order.
+        // Unproven tags and unknown read groups use the ordinary decoder.
+        let allow_proof = match traversal {
+            TagTraversal::Normal => false,
+            TagTraversal::Final => reader.stringency == ValidationStringency::STRICT,
+            TagTraversal::CoordinateSort => reader.stringency != ValidationStringency::SILENT,
+        };
+        let final_tags = allow_proof
             && reader.input_file_name.is_some()
             && reader.seekable
             && !reader.eager
@@ -1313,8 +1393,13 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         let codec = BAMRecordCodec::withFactory(reader.header.clone(), reader.factory.clone());
         // Keep the frame and all record allocations on the consuming
         // thread. Only independent BGZF members cross a thread boundary.
+        // Only a private, seekable coordinate pass opts into overlapping
+        // inflation with validation. Both the iterator lookahead and record
+        // validation remain on the caller thread, in file order.
+        let sorted_scan = matches!(traversal, TagTraversal::CoordinateSort) && final_tags;
         if reader.inflate_workers > 0
-            && reader.stringency == ValidationStringency::SILENT
+            && !reader.text_inflate
+            && (reader.stringency == ValidationStringency::SILENT || sorted_scan)
             && reader.input_file_name.is_some()
             && !empty
             && pointers.is_none()
@@ -1362,6 +1447,31 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             it.advance_input()?;
         }
         it.advance()?;
+        // A disposable text pass accepts the first record synchronously.
+        // Only independent BGZF members enter the existing ordered queue.
+        // SAM validation and traversal errors stay on the consuming thread.
+        if it.reader.text_inflate
+            && it.reader.inflate_workers > 0
+            && it.reader.packed_serial_scan
+            && it.reader.decode_workers == 0
+            && !it.reader.eager
+            && !it.final_tags
+            && matches!(
+                it.reader.stringency,
+                ValidationStringency::STRICT | ValidationStringency::SILENT
+            )
+            && it.reader.input_file_name.is_some()
+            && it.reader.source.is_none()
+            && it.pointers.is_none()
+            && it.filter.is_none()
+            && !it.empty
+            && it.next.is_some()
+            && it.reader.factory.supports_read_end_projection()
+        {
+            if let BamInput::Sync(stream) = &mut it.reader.stream {
+                stream.start_inflate(it.reader.inflate_workers);
+            }
+        }
         Ok(it)
     }
     fn project_index_alignment(&mut self, previous: i32) -> Option<super::BAMIndexInput> {
@@ -1508,18 +1618,106 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             full.map(|row| Ok(IndexFrame::Decoded(row)))
         })
     }
-    // Peek only within an already decompressed block. A miss consumes
-    // nothing, including on truncated, unusual or cross-block frames.
-    fn project_read_end(&mut self) -> Option<super::CompactReadEnd> {
-        if !self.reader.packed_serial_scan
-            || !self.reader.eager
-            || self.reader.stringency != ValidationStringency::SILENT
-            || self.reader.source.is_some()
-            || self.decode_queue.is_some()
-            || !self.reader.factory.supports_read_end_projection()
-        {
+    // Only S? M ([ID] M)* S? with positive lengths. Restrict the shortcut to
+    // matching query lengths and in-bounds alignments. In particular no CG
+    // sentinel or unusual operator can bypass the normal lookahead decoder.
+    fn project_cigar_coordinate(
+        cigar: &[u8],
+        len: usize,
+        pos: i32,
+        limit: i32,
+        reverse: bool,
+    ) -> Option<(i32, i32)> {
+        let (ops, rest) = cigar.as_chunks::<4>();
+        if !rest.is_empty() || pos < 0 {
             return None;
         }
+        let mut leading = 0;
+        let mut trailing = 0;
+        let mut query = 0usize;
+        let mut end = pos;
+        let mut need_match = true;
+        for (i, &bytes) in ops.iter().enumerate() {
+            let word = u32::from_le_bytes(bytes);
+            let n = (word >> 4) as i32;
+            if n == 0 {
+                return None;
+            }
+            match word & 15 {
+                0 if need_match => {
+                    end = end.checked_add(n)?;
+                    query += n as usize;
+                    need_match = false;
+                }
+                1 if !need_match => {
+                    query += n as usize;
+                    need_match = true;
+                }
+                2 if !need_match => {
+                    end = end.checked_add(n)?;
+                    need_match = true;
+                }
+                4 if i == 0 => {
+                    leading = n;
+                    query += n as usize;
+                }
+                4 if i + 1 == ops.len() && !need_match => {
+                    trailing = n;
+                    query += n as usize;
+                }
+                _ => return None,
+            }
+        }
+        if need_match || query != len || end > limit {
+            return None;
+        }
+        // POS is zero-based in BAM. SAMRecord uses one-based inclusive ends.
+        let coordinate = if reverse {
+            end.checked_add(trailing)
+        } else {
+            pos.checked_add(1)?.checked_sub(leading)
+        }?;
+        // Only the M and D operations above consume reference positions.
+        // Clipping affects the coordinate but never the duplicate score.
+        Some((coordinate, end - pos))
+    }
+
+    // Check the complete table before using any field. An unusual type,
+    // multiple keys, missing group or an unrequested program leaves the
+    // original decoder in charge.
+    fn fragment_ids(
+        tags: &[u8],
+        width: usize,
+        capture_program: bool,
+    ) -> Option<(&str, Option<&str>)> {
+        let mut group = None;
+        let mut program = None;
+        super::BinaryTagCodec::scan_ascii_tags::<false>(tags, width, |key, value, _| {
+            match key.to_le_bytes() {
+                [b'P', b'G'] => {
+                    if !capture_program {
+                        return None;
+                    }
+                    program = Some(std::str::from_utf8(value?).ok()?);
+                }
+                [b'R', b'G'] => group = Some(value?),
+                _ => {}
+            }
+            Some(())
+        })?;
+        let group = group?;
+        if group.is_empty() {
+            return None;
+        }
+        Some((std::str::from_utf8(group).ok()?, program))
+    }
+
+    // Peek only within an already decompressed block. A miss consumes
+    // nothing, including on truncated, unusual or cross-block frames.
+    fn project_read_end(
+        &mut self,
+        mut checked_tags: Option<&mut ReadEndTags>,
+    ) -> Option<(super::CompactReadEnd, bool)> {
         let header = self.reader.header.as_deref()?;
         let BamInput::Sync(input) = &mut self.reader.stream else {
             return None;
@@ -1527,35 +1725,83 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         input.takeBuffered(|data| {
             let (f, v, rest) = BAMRecordCodec::checked_frame(data)?;
             let flags = u16::from_le_bytes([f[14], f[15]]);
-            // Exclude unmapped, secondary, supplementary and QC failures.
-            if flags & 0xb0d != 1
+            let count = usize::from(u16::from_le_bytes([f[12], f[13]]));
+            let int = |i: usize| i32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
+            let reference = int(0);
+            if reference < 0 || (count != 1 && !(checked_tags.is_some() && (2..=16).contains(&count))) {
+                return None;
+            }
+            // Fragments must be primary, mapped and unpaired. Exclude any
+            // mate fields, inconsistent flags and failed quality checks.
+            let fragment = flags & 1 == 0;
+            if fragment {
+                if !checked_tags.as_ref().is_some_and(|t| t.fragments)
+                    || flags & !0x410 != 0
+                    || int(20) != -1
+                    || int(24) != -1
+                    || int(28) != 0
+                {
+                    return None;
+                }
+            } else if flags & 0xb0d != 1
                 || !matches!(flags & 0xc0, 0x40 | 0x80)
-                || u16::from_le_bytes([f[12], f[13]]) != 1
+                || int(20) != reference
             {
                 return None;
             }
-            let int = |i: usize| i32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
-            let reference = int(0);
-            if reference < 0 || int(20) != reference {
-                return None;
-            }
-            header.getSequenceByIndex(reference)?;
+            let sequence = header.getSequenceByIndex(reference)?;
             let len = usize::try_from(int(16)).ok()?;
             let n = usize::from(f[8]);
             let name = v.get(..n)?.strip_suffix(&[0])?;
             if name.is_empty() || !name.is_ascii() || name.contains(&0) || len == 0 {
                 return None;
             }
-            let word = u32::from_le_bytes(*v.get(n..)?.first_chunk::<4>()?);
-            if word & 15 != 0 || (word >> 4) as usize != len {
-                return None;
-            }
-            let (qual, tags) = v.get(n + 4 + len.div_ceil(2)..)?.split_at_checked(len)?;
+            let reverse = flags & 16 != 0;
+            let after_cigar = n + 4 * count;
+            let score_span = checked_tags.as_ref().is_some_and(|t| t.score_reference_span);
+            let (coordinate, span) = if count == 1 && !fragment && !score_span {
+                let word = u32::from_le_bytes(*v.get(n..)?.first_chunk::<4>()?);
+                if word & 15 != 0 || (word >> 4) as usize != len {
+                    return None;
+                }
+                (int(4).wrapping_add(if reverse { len as i32 } else { 1 }), len as i32)
+            } else {
+                Self::project_cigar_coordinate(
+                    v.get(n..after_cigar)?,
+                    len,
+                    int(4),
+                    sequence.getSequenceLength(),
+                    reverse,
+                )?
+            };
+            let (qual, tags) = v
+                .get(after_cigar + len.div_ceil(2)..)?
+                .split_at_checked(len)?;
             if qual.first() == Some(&255) {
                 return None;
             }
-            let (Some(group), None) = super::BinaryTagCodec::scalar_ids(tags)? else {
+            if fragment
+                && (name == b"*"
+                    || !name.iter().all(|&c| (b'!'..=b'~').contains(&c) && c != b'@')
+                    || qual.iter().copied().max()? > 93)
+            {
                 return None;
+            }
+            // The one-shot fragment reader can apply the complete table
+            // check to primary pairs too. Large tables often have arrays
+            // the ordinary short scalar projection cannot represent.
+            let (group, program) = if fragment
+                || (tags.len() > 256 && checked_tags.as_ref().is_some_and(|t| t.fragments))
+            {
+                let capture = checked_tags.as_ref().is_some_and(|t| t.capture_program);
+                Self::fragment_ids(tags, len, capture)?
+            } else if let Some(cache) = checked_tags.as_deref_mut() {
+                cache.read_group(tags, len)?
+            } else {
+                let (Some(group), None) = super::BinaryTagCodec::scalar_ids(tags)? else {
+                    return None;
+                };
+                (group, None)
             };
             let id = header.getReadGroup(group)?.getReadGroupId()?;
             if id != group {
@@ -1564,40 +1810,72 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             let mut key = String::with_capacity(id.len() + name.len());
             key.push_str(id);
             key.push_str(std::str::from_utf8(name).ok()?);
-            let reverse = flags & 16 != 0;
-            let coordinate = int(4).wrapping_add(if reverse { len as i32 } else { 1 });
-            let score = super::DuplicateScoringStrategy::sum_quality_score(qual);
+            // Both compact paths exclude QC failures and unmapped reads.
+            // The first pass scores each end separately without a mate CIGAR.
+            let score = if score_span {
+                span.min(i32::from(i16::MAX / 2)) as i16
+            } else {
+                super::DuplicateScoringStrategy::sum_quality_score(qual)
+            };
+            if let Some(pg) = program {
+                // Do not publish a PG for a failed projection. A Full row
+                // always retains its original checked attributes.
+                checked_tags?.pending_program = Some(Box::from(pg));
+            }
             Some((
                 data.len() - rest.len(),
-                super::CompactReadEnd {
-                    reference,
-                    coordinate,
-                    reverse,
-                    first: flags & 64 != 0,
-                    score,
-                    key,
-                    group_len: id.len(),
-                },
+                (
+                    super::CompactReadEnd {
+                        reference,
+                        coordinate,
+                        reverse,
+                        first: flags & 64 != 0,
+                        score,
+                        key,
+                        group_len: id.len(),
+                    },
+                    fragment,
+                ),
             ))
         })
     }
 
     pub(super) fn advance_read_end(
         &mut self,
-        pending: &mut Option<super::CompactReadEnd>,
+        pending: &mut Option<(super::CompactReadEnd, bool)>,
+        checked_tags: Option<&mut ReadEndTags>,
     ) -> Result<Option<BAMRecord>> {
         if self.filter.is_some() || self.pointers.is_some() || !self.reader.packed_serial_scan {
             return self.nextRecord();
         }
+        if !self.reader.eager
+            || self.reader.stringency != ValidationStringency::SILENT
+            || self.reader.source.is_some()
+            || self.decode_queue.is_some()
+            || !self.reader.factory.supports_read_end_projection()
+            || self.reader.header.is_none()
+            || !matches!(self.reader.stream, BamInput::Sync(_))
+        {
+            return self.advance_input();
+        }
         // Advance before exposing the predecessor. An invalid next record
         // must fail at exactly the same point as ordinary eager iteration.
-        if let Some(projected) = self.project_read_end() {
+        let extended = checked_tags.is_some();
+        let mut previous = if let Some(projected) = self.project_read_end(checked_tags) {
             self.ordinal = self.ordinal.wrapping_add(1);
             *pending = Some(projected);
-            Ok(self.next.take())
+            self.next.take()
         } else {
-            self.advance_input()
+            self.advance_for_read_end(extended)?
+        };
+        if extended {
+            // The initial lookahead may predate the opt-in. A row already
+            // checked during eager advancement retains its original offset.
+            if let Some(row) = &mut previous {
+                row.remember_read_end_group();
+            }
         }
+        Ok(previous)
     }
 
     // Accept only a complete, unambiguous subset of valid STRICT records.
@@ -1693,6 +1971,31 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         }
     }
 
+    // Only the single-pass local reader opts into direct, final output.
+    // Filtered and asynchronous readers retain the normal adapter.
+    pub(super) fn can_consume_text(&self) -> bool {
+        self.reader.packed_serial_scan
+            && self.reader.seekable
+            && self.reader.input_file_name.is_some()
+            && !self.reader.eager
+            && self.reader.source.is_none()
+            // The private text scan prefetches only compressed members.
+            // Validation and one-record lookahead stay on the caller.
+            && (self.reader.inflate_workers == 0
+                || (self.reader.text_inflate && self.reader.inflate_workers == 1))
+            && self.reader.decode_workers == 0
+            && matches!(self.reader.stream, BamInput::Sync(_))
+            && self.reader.factory.supports_read_end_projection()
+            && self.reader.factory.supports_checked_index_projection()
+            && matches!(
+                self.reader.stringency,
+                ValidationStringency::STRICT | ValidationStringency::SILENT
+            )
+            && self.decode_queue.is_none()
+            && self.pointers.is_none()
+            && self.filter.is_none()
+            && !self.final_tags
+    }
     pub(super) fn reserve_output_tags(&mut self, bytes: usize) {
         self.codec.output_reserve = bytes.min(64);
     }
@@ -1767,6 +2070,10 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     // failure retains the previous lookahead, while a validation failure
     // leaves the newly decoded record available to the next call.
     fn advance_input(&mut self) -> Result<Option<BAMRecord>> {
+        self.advance_for_read_end(false)
+    }
+
+    fn advance_for_read_end(&mut self, read_end: bool) -> Result<Option<BAMRecord>> {
         let decoded = self.read_record()?;
         let slot = if self.filter.is_some() {
             &mut self.underlying
@@ -1819,7 +2126,11 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 && self.reader.source.is_none()
                 && policy == ValidationStringency::SILENT
                 && matches!(self.reader.stream, BamInput::Sync(_))
-                && record.can_defer_fields(true)?;
+                && if read_end {
+                    record.can_defer_read_end_fields()?
+                } else {
+                    record.can_defer_fields(true)?
+                };
             if !self.deferred_eager && !packed {
                 record.eagerDecode()?;
             }
@@ -1900,5 +2211,27 @@ impl Iterator for BAMFileIterator<'_, '_> {
             return None;
         }
         self.advance().transpose()
+    }
+}
+
+#[cfg(test)]
+mod read_end_span_tests {
+    use super::BAMFileIterator;
+
+    #[test]
+    fn reference_span_keeps_deletions_but_ignores_insertions_and_clips() {
+        let cigar: Vec<u8> = [(2u32, 4), (7, 0), (1, 1), (4, 0), (3, 2), (8, 0), (5, 4)]
+            .into_iter()
+            .flat_map(|(n, op)| ((n << 4) | op).to_le_bytes())
+            .collect();
+        let project = |len, pos, limit, rev| {
+            BAMFileIterator::project_cigar_coordinate(&cigar, len, pos, limit, rev)
+        };
+        assert_eq!(project(27, 20, 42, false), Some((19, 22)));
+        assert_eq!(project(27, 20, 42, true), Some((47, 22)));
+        assert_eq!(project(26, 20, 42, true), None);
+        assert_eq!(project(27, 20, 41, true), None);
+        assert_eq!(project(27, -1, 42, false), None);
+        assert_eq!(project(27, i32::MAX - 22, i32::MAX, true), None);
     }
 }

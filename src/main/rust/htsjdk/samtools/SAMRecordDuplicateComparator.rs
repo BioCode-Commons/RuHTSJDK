@@ -30,10 +30,7 @@ use super::{
     DuplicateScoringStrategy, SAMAttributeError, SAMFileHeader, SAMRecord, SAMRecordComparator,
     SAMRecordError, SAMRecordQueryNameComparator, ScoringStrategy,
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Mutex};
 
 type CompareResult<T> = Result<T, SAMRecordError>;
 
@@ -85,7 +82,10 @@ impl State {
         }
     }
     fn cache(&mut self, record: &SAMRecord) -> CompareResult<()> {
-        if record.getTransientAttribute(Attr::LibraryId).is_some() {
+        if record
+            .duplicate_order_key(Attr::LibraryId as usize)
+            .is_some()
+        {
             return Ok(());
         }
         if self.ids.is_empty() {
@@ -99,27 +99,22 @@ impl State {
             .unwrap_or(SAMRecordDuplicateComparator::UNKNOWN_LIBRARY_STRING);
         let library = self.library_id(name);
         // Preserve the order of stores, including a partial cache on failure.
-        record.setTransientAttribute(Attr::LibraryId, Some(Arc::new(library)));
+        record.set_duplicate_order_key(Attr::LibraryId as usize, i32::from(library));
         let coordinate = if record.getReadNegativeStrandFlag() {
             record.getUnclippedEnd()?
         } else {
             record.getUnclippedStart()?
         };
-        record.setTransientAttribute(Attr::ReadCoordinate, Some(Arc::new(coordinate)));
+        record.set_duplicate_order_key(Attr::ReadCoordinate as usize, coordinate);
         let mate = mate_coordinate(record)?;
-        record.setTransientAttribute(Attr::MateCoordinate, Some(Arc::new(mate)));
+        record.set_duplicate_order_key(Attr::MateCoordinate as usize, mate);
         Ok(())
     }
 }
 
 fn cached(record: &SAMRecord, key: Attr) -> CompareResult<i32> {
-    if let Some(value) = record.getTransientAttribute(key) {
-        if let Some(&n) = value.downcast_ref::<i32>() {
-            return Ok(n);
-        }
-        if let Some(&n) = value.downcast_ref::<i16>() {
-            return Ok(i32::from(n));
-        }
+    if let Some(n) = record.duplicate_order_key(key as usize) {
+        return Ok(n);
     }
     Err(SAMRecordError::NullPointer(
         "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"htsjdk.samtools.SAMRecord.getTransientAttribute(Object)\" is null".into()))
@@ -304,5 +299,31 @@ impl SAMRecordComparator for SAMRecordDuplicateComparator {
             cmp = b.getFirstOfPairFlag()?.cmp(&a.getFirstOfPairFlag()?) as i32;
         }
         Ok(cmp)
+    }
+}
+
+#[cfg(test)]
+mod duplicate_order_tests {
+    use super::*;
+
+    #[test]
+    fn shared_partial_keys_and_independent_copy() {
+        let rec = SAMRecord::new(None);
+        let early = rec.clone();
+        rec.set_duplicate_order_key(Attr::LibraryId as usize, i32::from(i16::MIN));
+        let shared = rec.clone();
+        assert!(cached(&early, Attr::LibraryId).is_err());
+        assert_eq!(cached(&shared, Attr::LibraryId).unwrap(), -32768);
+        assert!(cached(&shared, Attr::ReadCoordinate).is_err());
+        shared.set_duplicate_order_key(Attr::ReadCoordinate as usize, i32::MIN);
+        assert_eq!(cached(&rec, Attr::ReadCoordinate).unwrap(), i32::MIN);
+        assert!(cached(&rec, Attr::MateCoordinate).is_err());
+        rec.set_duplicate_order_key(Attr::MateCoordinate as usize, i32::MAX);
+        assert_eq!(cached(&shared, Attr::MateCoordinate).unwrap(), i32::MAX);
+        assert!(cached(&rec.deepCopy().unwrap(), Attr::LibraryId).is_err());
+        assert_eq!(rec.duplicate_score(), None);
+        rec.set_duplicate_score(-17);
+        assert_eq!(shared.duplicate_score(), Some(-17));
+        assert_eq!(cached(&rec, Attr::LibraryId).unwrap(), -32768);
     }
 }

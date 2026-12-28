@@ -51,6 +51,11 @@ impl BCF2Encoder {
         self.bytes.clear();
         bytes
     }
+    // The writer owns this encoder exclusively. It can write both sections
+    // before clearing the same allocation, without taking two snapshots.
+    pub(super) fn pending_record(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
     pub fn encodeTypedMissing(&mut self, ty: Type) -> Result<(), Error> {
         self.encodeType(0, ty)
     }

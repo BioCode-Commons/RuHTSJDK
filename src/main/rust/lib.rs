@@ -911,12 +911,15 @@ pub mod htsjdk {
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
         pub use sam_reader::{
             CompactReadEnd, PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReadEndInput,
-            ReadEndIterator, ReadQualityInput, ReadQualityIterator, ReaderImplementation,
+            FragmentReadEndIterator, ProgramReadEndIterator, ReadEndIterator, ReadQualityInput,
+            ReadQualityIterator, ReaderImplementation,
             SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
         };
         pub use sam_reader_factory::{
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
         };
+        #[doc(hidden)]
+        pub use sam_record::BAMProgramEditor;
         pub(crate) use sam_record::RecordBytes;
         pub use sam_record::{
             SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBuffer,
@@ -2179,6 +2182,8 @@ pub mod htsjdk {
                 SnappyInputStream, SnappyLoaderInternal, SnappyOutputStream,
             };
             pub use solexa_quality_converter::SolexaQualityConverter;
+            #[doc(hidden)]
+            pub use sorting_collection::OrderedSpill;
             pub(crate) use sorting_collection::{sort_projected, sort_projected_with_leaf};
             pub use sorting_collection::{
                 SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
@@ -2607,6 +2612,7 @@ pub mod htsjdk {
             #[path = "BCFVersion.rs"]
             mod bcf_version;
 
+            pub(crate) use bcf2_codec::transfer;
             pub use bcf2_codec::{BCF2Codec, BCF2LazyData};
             pub use bcf2_decoder::BCF2Decoder;
             pub use bcf2_genotype_field_decoders::{BCF2FieldDecoder, BCF2GenotypeFieldDecoders};
@@ -2869,14 +2875,22 @@ pub mod htsjdk {
             pub use vcf3_codec::VCF3Codec;
             pub use vcf_alt_header_line::VCFAltHeaderLine;
             pub use vcf_codec::VCFCodec;
-            pub use vcf_codec::{VCFReferenceBlock, VCFStreamRecord};
+            pub(crate) use vcf_codec::VCFSiteInfo;
+            pub use vcf_codec::{
+                VCFCallBlock, VCFCallRecord, VCFPlainSite, VCFProjectedInfo, VCFReferenceBlock,
+                VCFSelectedSamples, VCFSiteRecord, VCFStreamRecord,
+            };
             pub use vcf_compound_header_line::{
                 SupportedHeaderLineType, VCFCompoundHeaderLine, VCFFieldCount,
             };
             pub use vcf_constants::VCFConstants;
             pub use vcf_contig_header_line::VCFContigHeaderLine;
             pub use vcf_encoder::{VCFEncoder, VCFEncoderError};
-            pub use vcf_file_reader::{VCFFileReader, VCFStreamCursor, VCFStreamReader};
+            #[doc(hidden)]
+            pub use vcf_file_reader::BCFCopyReader;
+            pub use vcf_file_reader::{
+                VCFCallsReader, VCFFileReader, VCFSiteReader, VCFStreamCursor, VCFStreamReader,
+            };
             pub use vcf_filter_header_line::VCFFilterHeaderLine;
             pub use vcf_format_header_line::VCFFormatHeaderLine;
             pub use vcf_header::{VCFHeader, VCFMetadataLine, HEADER_FIELDS};

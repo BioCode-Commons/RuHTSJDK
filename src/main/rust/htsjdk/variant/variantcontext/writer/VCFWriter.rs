@@ -34,12 +34,16 @@ use super::{
 use crate::htsjdk::{
     samtools::{util::RuntimeIOException, SAMSequenceDictionary},
     tribble::index::{DynamicIndexCreator, IndexCreator},
-    variant::vcf::{VCFEncoder, VCFHeader, VCFHeaderLineType, VCFHeaderVersion, VCFStreamRecord},
+    variant::vcf::{
+        BCFCopyReader, VCFCallBlock, VCFEncoder, VCFHeader, VCFHeaderLineType, VCFHeaderVersion, VCFPlainSite,
+        VCFSiteInfo, VCFStreamRecord,
+    },
 };
 use std::{
     fmt,
     io::{self, Write},
     path::Path,
+    sync::Arc,
 };
 
 pub struct VCFWriter<W, I = DynamicIndexCreator> {
@@ -51,6 +55,8 @@ pub struct VCFWriter<W, I = DynamicIndexCreator> {
     written: bool,
     closed: bool,
     pending: String,
+    checked_info: Option<Arc<VCFSiteInfo>>,
+    prior_info: Vec<std::sync::Weak<VCFSiteInfo>>,
 }
 fn state(message: &str) -> io::Error {
     io::Error::other(VariantContextError::state(message))
@@ -131,6 +137,8 @@ impl<W: Write, I: IndexCreator> VCFWriter<W, I> {
             written: false,
             closed: false,
             pending: String::with_capacity(16 * 1024),
+            checked_info: None,
+            prior_info: Vec::new(),
         }
     }
     pub fn getHeader(&self) -> Option<&VCFHeader> {
@@ -260,12 +268,26 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         } else {
             header.clone()
         };
+        self.checked_info = None;
+        self.prior_info.clear();
         self.encoder = Some(VCFEncoder::new(
             active,
             self.allow_missing,
             self.full_format,
         ));
         Ok(())
+    }
+    fn copyBCF(&mut self, input: BCFCopyReader) -> io::Result<()> {
+        if self.written && !self.closed && !self.no_genotypes && self.pending.is_empty() {
+            if let Some(header) = self.getHeader() {
+                input.project_to_text(header);
+            }
+        }
+        input.copy(self, None, |writer, record| {
+            writer.base.addFeature(&record)?;
+            writer.pending = record.rendered.expect("text plan installed");
+            writer.finish_variant()
+        })
     }
     fn add(&mut self, vc: VariantContext) -> io::Result<()> {
         self.base.add(&vc)?;
@@ -366,6 +388,118 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             for _ in 0..samples { line.push_str("\t./."); }
         }
         self.finish_variant()?;
+        Ok(true)
+    }
+    fn tryWriteFilteredCalls(
+        &mut self,
+        block: &VCFCallBlock,
+        site: &str,
+        gt: &str,
+    ) -> io::Result<bool> {
+        let Some(header) = self.getHeader() else {
+            return Ok(false);
+        };
+        let label = |text: &str| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        if self.no_genotypes
+            || self.full_format
+            || !block.matches_header(header)
+            || !header.hasFormatLine("GT")
+            || !header.hasFormatLine("FT")
+            || if let Some(filter) = block.projectedSiteFilter() {
+                !gt.is_empty()
+                    || site != filter
+                    || !(site == "PASS"
+                        || site
+                            .split(';')
+                            .all(|name| label(name) && header.hasFilterLine(name)))
+            } else {
+                !(site == "PASS" || label(site) && header.hasFilterLine(site))
+            }
+            || (!gt.is_empty() && !gt.split(';').all(label))
+        {
+            return Ok(false);
+        }
+        self.base.addFeature(block)?;
+        block.append_filtered(&mut self.pending, site, gt);
+        self.finish_variant()?;
+        Ok(true)
+    }
+    fn tryWritePlainSite(&mut self, site: &VCFPlainSite) -> io::Result<bool> {
+        if self.no_genotypes
+            || self.full_format
+            || self.getHeader().is_none_or(|h| !site.compatible_samples(h))
+        {
+            return Ok(false);
+        }
+        if let Some(keys) = site.info_keys().filter(|keys| {
+            self.checked_info
+                .as_ref()
+                .is_none_or(|plan| !Arc::ptr_eq(plan, keys) && !plan.same_declarations(keys))
+                && !(keys.canonical() && self.prior_info.iter().any(|known| {
+                    std::ptr::eq(known.as_ptr(), Arc::as_ptr(keys))
+                }))
+        }) {
+            let header = self.getHeader().expect("checked header");
+            if !keys.compatible(header) {
+                return Ok(false);
+            }
+            // Merging alternates between readers. Each reader shares one
+            // immutable declaration plan, so a previously accepted plan
+            // needs no second scan of all its filter and INFO lines.
+            // Retain only weak identities, never a retired input header.
+            if let Some(previous) = self.checked_info.replace(Arc::clone(keys)) {
+                if previous.canonical() && Arc::strong_count(&previous) > 1 {
+                    const LIMIT: usize = 16;
+                    if self.prior_info.len() == LIMIT {
+                        self.prior_info.retain(|known| known.strong_count() != 0);
+                    }
+                    if self.prior_info.len() < LIMIT {
+                        self.prior_info.push(Arc::downgrade(&previous));
+                    }
+                }
+            }
+        }
+        self.base.addFeature(site)?;
+        self.pending.push_str(site.text());
+        self.finish_variant()?;
+        Ok(true)
+    }
+    fn tryWriteOrderedRun(
+        &mut self,
+        header: &VCFHeader,
+        input: &mut crate::htsjdk::samtools::util::OrderedSpill<'_>,
+        count: usize,
+    ) -> io::Result<bool> {
+        if self.no_genotypes
+            || self.full_format
+            || self.closed
+            || !self.written
+            || self.base.has_index()
+            || !self.pending.is_empty()
+            || self.getHeader().is_none_or(|active| {
+                active.getGenotypeSamples() != header.getGenotypeSamples()
+                    || (active.hasGenotypingData() && !active.hasFormatLine("GT"))
+            })
+        {
+            return Ok(false);
+        }
+        // Preserve the writer's original error boundary and reuse its
+        // pending line allocation. The collection verifies each run's end.
+        for _ in 0..count {
+            input.read_line(&mut self.pending)?;
+            if self.pending.pop() != Some('\n') || !self.pending.is_ascii() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid private VCF run",
+                ));
+            }
+            self.finish_variant()?;
+        }
         Ok(true)
     }
     fn tryWriteReferenceBlock(

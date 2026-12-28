@@ -37,7 +37,7 @@ use super::{
     BufferedLineReader, FileExtensions, Interval, IntervalCoordinateComparator, IntervalListWriter,
     Locatable, OverlapDetector,
 };
-use crate::htsjdk::tribble::{IntervalList::IntervalListCodec, MutableFeature};
+use crate::htsjdk::tribble::IntervalList::IntervalListCodec;
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read},
@@ -110,6 +110,7 @@ impl IntervalList {
             return Err("Padding values must be >= 0.".to_owned());
         }
         let mut result = self.empty_copy()?;
+        result.intervals.reserve_exact(self.intervals.len());
         for interval in self {
             let record = result
                 .header
@@ -120,13 +121,21 @@ impl IntervalList {
                 .getEnd()
                 .wrapping_add(after)
                 .min(record.getSequenceLength());
-            result.add(Interval::withStrandAndName(
-                interval.getContig(),
-                start,
-                end,
-                interval.isNegativeStrand(),
-                interval.getName(),
-            ))?;
+            // Clamp and validate first, even with zero padding. An unchanged
+            // interval can share its immutable contig and name with the input.
+            let padded = if start == interval.getStart() && end == interval.getEnd() {
+                interval.clone()
+            } else {
+                Interval::withStrandAndName(
+                    interval.getContig(),
+                    start,
+                    end,
+                    interval.isNegativeStrand(),
+                    interval.getName(),
+                )
+            };
+            // The lookup above checked the same contig against this header.
+            result.intervals.push(padded);
         }
         Ok(result)
     }
@@ -621,7 +630,7 @@ pub struct IntervalMergerIterator<I: Iterator<Item = Interval>> {
     enforce_same_strand: bool,
     concatenate_names: bool,
     pending: Vec<Interval>,
-    current: Option<(MutableFeature, Interval)>,
+    current: Option<Interval>,
 }
 
 impl<I: Iterator<Item = Interval>> IntervalMergerIterator<I> {
@@ -652,27 +661,17 @@ impl<I: Iterator<Item = Interval>> IntervalMergerIterator<I> {
     }
 
     fn begin(&mut self, interval: Interval) {
-        if self.concatenate_names {
-            self.pending.push(interval.clone());
-        }
-        self.current = Some((MutableFeature::fromFeature(&interval), interval));
+        self.current = Some(interval);
     }
 
     fn finish(&mut self) -> Option<Interval> {
-        let (current, first) = self.current.take()?;
-        if self.concatenate_names {
-            let merged = IntervalList::merge(&self.pending, true);
-            self.pending.clear();
-            Some(merged)
-        } else {
-            Some(Interval::withStrandAndName(
-                current.getContig(),
-                current.start,
-                current.end,
-                first.isNegativeStrand(),
-                first.getName(),
-            ))
+        let current = self.current.take()?;
+        if self.pending.is_empty() {
+            return Some(current);
         }
+        let merged = IntervalList::merge(&self.pending, true);
+        self.pending.clear();
+        Some(merged)
     }
 }
 
@@ -681,27 +680,34 @@ impl<I: Iterator<Item = Interval>> Iterator for IntervalMergerIterator<I> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(next) = self.input.next() {
-            let Some((current, first)) = self.current.as_mut() else {
+            let Some(current) = self.current.as_mut() else {
                 self.begin(next);
                 continue;
             };
             if current.overlaps(Some(&next))
                 || (self.combine_abutting && current.withinDistanceOf(Some(&next), 1))
             {
-                if self.enforce_same_strand && first.isNegativeStrand() != next.isNegativeStrand() {
+                if self.enforce_same_strand && current.isNegativeStrand() != next.isNegativeStrand() {
                     // The JVM uses MutableFeature's process-specific identity
                     // here. Include the current span in the native diagnostic.
                     return Some(Err(format!(
                         "Strands were not equal for: {}:{}-{} and {next}",
                         current.getContig().unwrap_or("null"),
-                        current.start,
-                        current.end
+                        current.getStart(),
+                        current.getEnd()
                     )));
                 }
-                current.end = current.end.max(next.getEnd());
+                // Keep the original first coordinate and strand for the
+                // overlap check. Only a group with two or more intervals
+                // and concatenated names needs a copy of the first row.
+                let end = next.getEnd();
                 if self.concatenate_names {
+                    if self.pending.is_empty() {
+                        self.pending.push(current.clone());
+                    }
                     self.pending.push(next);
                 }
+                current.extend_end(end);
             } else {
                 let previous = self.finish();
                 self.begin(next);

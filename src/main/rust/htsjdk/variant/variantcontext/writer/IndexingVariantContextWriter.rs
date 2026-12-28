@@ -144,6 +144,9 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
     pub fn add(&mut self, vc: &VariantContext) -> io::Result<()> {
         self.addFeature(vc)
     }
+    pub(super) fn has_index(&self) -> bool {
+        self.index.is_some()
+    }
     pub(super) fn addFeature(
         &mut self,
         feature: &dyn crate::htsjdk::tribble::Feature,

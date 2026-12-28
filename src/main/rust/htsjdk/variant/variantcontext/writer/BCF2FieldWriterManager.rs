@@ -36,8 +36,64 @@ use crate::htsjdk::variant::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+// Each key still owns a distinct writer. A small INFO dictionary can
+// route a lookup using the length and first three bytes of its name. Keep
+// the full map for dense buckets and require an exact name match on hits.
+struct SmallSiteTable {
+    slots: [[u8; 2]; 256],
+    entries: Vec<(String, BCF2FieldWriter)>,
+}
+
+impl SmallSiteTable {
+    fn bucket(key: &str) -> usize {
+        let mut h = key.len() as u8;
+        for &b in key.as_bytes().iter().take(3) {
+            h = h.wrapping_mul(31).wrapping_add(b);
+        }
+        usize::from(h)
+    }
+
+    fn build(map: &mut HashMap<String, BCF2FieldWriter>) -> Option<Box<Self>> {
+        if map.is_empty() || map.len() > 128 {
+            return None;
+        }
+        let mut slots = [[u8::MAX; 2]; 256];
+        let mut used = [0u8; 256];
+        for key in map.keys() {
+            let count = &mut used[Self::bucket(key)];
+            if *count == 2 {
+                return None;
+            }
+            *count += 1;
+        }
+        let entries: Vec<_> = std::mem::take(map).into_iter().collect();
+        for (id, (name, _)) in entries.iter().enumerate() {
+            let bucket = &mut slots[Self::bucket(name)];
+            let offset = usize::from(bucket[0] != u8::MAX);
+            bucket[offset] = id as u8;
+        }
+        Some(Box::new(Self { slots, entries }))
+    }
+
+    fn get(&mut self, key: &str) -> Option<&mut BCF2FieldWriter> {
+        let [first, second] = self.slots[Self::bucket(key)];
+        let first = usize::from(first);
+        let index = if self.entries.get(first)?.0 == key {
+            first
+        } else {
+            let second = usize::from(second);
+            if self.entries.get(second)?.0 != key {
+                return None;
+            }
+            second
+        };
+        Some(&mut self.entries[index].1)
+    }
+}
+
 #[derive(Default)]
 pub struct BCF2FieldWriterManager {
+    small_site: Option<Box<SmallSiteTable>>,
     site: HashMap<String, BCF2FieldWriter>,
     genotypes: HashMap<String, BCF2FieldWriter>,
 }
@@ -53,12 +109,18 @@ impl BCF2FieldWriterManager {
         dictionary: &HashMap<String, i32>,
     ) -> Result<(), Error> {
         let header = header.into();
+        // A repeated setup resumes the original map, including any partial
+        // state after a rejected declaration or a previous setup failure.
+        if let Some(sites) = self.small_site.take() {
+            self.site.extend(sites.entries);
+        }
         for line in header.getInfoHeaderLines() {
             let field = Self::create_encoder(line, dictionary, false)?;
             let writer =
                 BCF2FieldWriter::new(header.clone(), field, WriterKind::GenericSiteWriter)?;
             Self::add(&mut self.site, writer)?;
         }
+        self.small_site = SmallSiteTable::build(&mut self.site);
         for line in header.getFormatHeaderLines() {
             let field = Self::create_encoder(line, dictionary, true)?;
             let kind = match line.getID() {
@@ -116,7 +178,10 @@ impl BCF2FieldWriterManager {
         BCF2FieldEncoder::new(line, dictionary, kind)
     }
     pub fn getSiteFieldWriter(&mut self, field: &str) -> Option<&mut BCF2FieldWriter> {
-        self.site.get_mut(field)
+        match &mut self.small_site {
+            Some(sites) => sites.get(field),
+            None => self.site.get_mut(field),
+        }
     }
     pub fn getGenotypeFieldWriter(&mut self, field: &str) -> Option<&mut BCF2FieldWriter> {
         self.genotypes.get_mut(field)

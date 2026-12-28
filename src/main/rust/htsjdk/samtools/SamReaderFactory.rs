@@ -207,6 +207,26 @@ pub struct FactorySamReader<'a> {
     identity: Arc<String>,
 }
 impl<'a> FactorySamReader<'a> {
+    /// Consume an unfiltered SAM text input in file order. The resulting
+    /// strings use the spelling of getSAMString and have no line ending.
+    /// A non-text input, custom record factory or source callback returns
+    /// None without requesting the iterator or advancing the reader.
+    #[doc(hidden)]
+    pub fn try_text_sam_lines(
+        &mut self,
+    ) -> ReadResult<Option<Box<dyn Iterator<Item = ReadResult<String>> + '_>>> {
+        let Reader::Text(reader) = &mut self.input else {
+            return Ok(None);
+        };
+        if !reader.can_render_lines() {
+            return Ok(None);
+        }
+        let mut records = reader.getIterator()?;
+        Ok(Some(Box::new(std::iter::from_fn(move || {
+            records.hasNext().then(|| records.next_rendered())
+        }))))
+    }
+
     fn inner(&self) -> &dyn ReaderImplementation<'a> {
         match &self.input {
             Reader::Text(r) => r.as_ref(),
@@ -240,6 +260,19 @@ impl<'a> FactorySamReader<'a> {
         };
         Ok(SamReadIterator::from_bam(input.full_iterator(true)?))
     }
+    /// For a private coordinate sort into BAM. Consume each record once,
+    /// without observer callbacks or attribute edits. The sorter may retain
+    /// records until it closes, but must not expose them to other callers.
+    #[doc(hidden)]
+    pub fn coordinate_sort_iterator(&mut self) -> ReadResult<SamReadIterator<'_>> {
+        if !matches!(&self.input, Reader::Bam(_)) {
+            return self.iterator();
+        }
+        let Reader::Bam(input) = &mut self.input else {
+            unreachable!()
+        };
+        Ok(SamReadIterator::from_bam(input.coordinate_sort_iterator()?))
+    }
     /// Single-pass BAM indexing. Lazy BAM input with file sources may
     /// bypass materialization for simple rows. Non-silent readers require
     /// factory opt-in and a complete proof of validity. Other inputs use
@@ -266,6 +299,7 @@ impl<'a> FactorySamReader<'a> {
     /// The reader may read ahead. Close and discard it after this scan.
     pub fn prepare_sequential_bam_scan(&mut self, workers: usize) {
         if let Reader::Bam(input) = &mut self.input {
+            input.text_inflate = false;
             input.decode_workers = workers.min(31);
         }
     }
@@ -273,6 +307,7 @@ impl<'a> FactorySamReader<'a> {
     /// eager decoding, record ownership and validation on the caller thread.
     pub fn prepare_bam_inflate_ahead(&mut self, workers: usize) {
         if let Reader::Bam(input) = &mut self.input {
+            input.text_inflate = false;
             input.inflate_workers = workers.min(4);
         }
     }
@@ -280,15 +315,26 @@ impl<'a> FactorySamReader<'a> {
     /// validated lazy representation can retain the original variable bytes.
     pub fn prepare_packed_bam_scan(&mut self, workers: usize) {
         if let Reader::Bam(input) = &mut self.input {
+            input.text_inflate = false;
             input.packed_serial_scan = true;
             input.inflate_workers = workers.min(4);
             input.decode_workers = 0;
+        }
+    }
+    /// Only for a new single-use local reader. Consume one full text pass
+    /// and discard the reader, including when output or validation fails.
+    #[doc(hidden)]
+    pub fn prepare_bam_text_scan(&mut self, workers: usize) {
+        self.prepare_packed_bam_scan(workers);
+        if let Reader::Bam(input) = &mut self.input {
+            input.text_inflate = workers > 0;
         }
     }
     /// Let a private read-only indexed BAM traversal retain validated
     /// scalar tags until needed. Never change query bounds or read-ahead.
     pub fn prepare_packed_bam_queries(&mut self) {
         if let Reader::Bam(input) = &mut self.input {
+            input.text_inflate = false;
             input.packed_interval_queries = true;
         }
     }
@@ -379,6 +425,7 @@ pub struct SamReaderFactory {
     policy: ValidationStringency,
     asynchronous: bool,
     records: RecordFactory,
+    builtin_text_records: bool,
     inflater: InflaterFactory,
     htsget_transport: Arc<dyn HttpTransport>,
     reference: OnceCell<SharedReference>,
@@ -395,6 +442,7 @@ impl SamReaderFactory {
             policy: ValidationStringency::DEFAULT_STRINGENCY,
             asynchronous: Defaults::USE_ASYNC_IO_READ_FOR_SAMTOOLS,
             records: Arc::new(DefaultSAMRecordFactory::new()),
+            builtin_text_records: true,
             inflater: BlockGunzipper::getDefaultInflaterFactory(),
             htsget_transport: Arc::new(NativeHttpTransport),
             reference: OnceCell::new(),
@@ -420,6 +468,7 @@ impl SamReaderFactory {
     }
     pub fn samRecordFactory(&mut self, factory: RecordFactory) -> &mut Self {
         self.records = factory;
+        self.builtin_text_records = false;
         self
     }
     pub fn inflaterFactory(&mut self, factory: InflaterFactory) -> &mut Self {
@@ -656,11 +705,15 @@ impl SamReaderFactory {
         Ok(Reader::Bam(Box::new(reader)))
     }
     fn text<'a>(&self, input: impl Read + 'a) -> Result<Reader<'a>> {
-        Ok(Reader::Text(Box::new(SAMTextReader::new(
-            input,
-            self.policy,
-            self.records.clone(),
-        )?)))
+        let reader = SAMTextReader::new(input, self.policy, self.records.clone())?;
+        Ok(self.text_reader(reader))
+    }
+
+    fn text_reader<'a>(&self, mut reader: SAMTextReader<'a>) -> Reader<'a> {
+        if self.builtin_text_records {
+            reader.use_builtin_text_records();
+        }
+        Reader::Text(Box::new(reader))
     }
     fn detect<'a>(
         &self,
@@ -737,12 +790,12 @@ impl SamReaderFactory {
                     ));
                 }
                 if let Some(path) = file {
-                    Ok(Reader::Text(Box::new(SAMTextReader::withFile(
+                    Ok(self.text_reader(SAMTextReader::withFile(
                         input,
                         path,
                         self.policy,
                         self.records.clone(),
-                    )?)))
+                    )?))
                 } else {
                     self.text(input)
                 }

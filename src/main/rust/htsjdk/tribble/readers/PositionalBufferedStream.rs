@@ -132,6 +132,18 @@ impl<R: Read> PositionalBufferedStream<R> {
         Ok(Some(text))
     }
 
+    // Consume a complete buffered request without refilling. A larger
+    // request leaves the cursor untouched for the regular Read path.
+    pub(crate) fn take_buffered(&mut self, length: usize) -> Option<&[u8]> {
+        if length > self.end - self.next {
+            return None;
+        }
+        let begin = self.next;
+        self.next += length;
+        self.position = self.position.wrapping_add(length as i64);
+        Some(&self.buffer[begin..self.next])
+    }
+
     pub fn getPosition(&self) -> i64 {
         self.position
     }

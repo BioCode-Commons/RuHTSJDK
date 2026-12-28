@@ -115,6 +115,19 @@ where
         self.set_run_order(Sorter::mate_query_keys);
     }
 
+    /// Opt in to the self-comparison made by a Java TreeSet on each
+    /// insertion into an empty merge tree. For SAMRecordQueryNameComparator
+    /// this can expose a malformed HI on an otherwise unique name.
+    #[doc(hidden)]
+    pub fn query_name_iterator(
+        &mut self,
+    ) -> std::result::Result<
+        super::util::SortingCollectionIterator<'_, SAMRecord, C, F>,
+        super::util::SortingError,
+    > {
+        self.iterator_with_singleton_check(true)
+    }
+
     /// Only for private BAM runs decoded with decode_query_spill and
     /// this exact shared header. The same decoder is used synchronously
     /// for small runs and when parallel reading is unavailable.

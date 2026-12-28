@@ -230,14 +230,34 @@ impl VariantContext {
         if fields < 32 {
             return Vec::new();
         }
+        Self::take_info_buffers()
+    }
+
+    pub(crate) fn takeInfoKeyBuffers(fields: usize) -> Vec<String> {
+        if !(16..=256).contains(&fields) {
+            return Vec::new();
+        }
+        Self::take_info_buffers()
+    }
+
+    fn take_info_buffers() -> Vec<String> {
         INFO_TEXT
             .try_with(|slot| slot.replace(Some(Vec::new())).unwrap_or_default())
             .unwrap_or_default()
     }
 
-    pub(crate) fn recycleInfoText(mut self) {
+    pub(crate) fn recycleInfoText(self) {
+        self.recycle_info_storage(true);
+    }
+
+    pub(crate) fn recycleInfoKeys(self) {
+        self.recycle_info_storage(false);
+    }
+
+    fn recycle_info_storage(mut self, include_values: bool) {
         let n = self.info_order.len();
-        if !(32..=256).contains(&n)
+        let minimum = if include_values { 32 } else { 16 };
+        if !(minimum..=256).contains(&n)
             || self.info_order.capacity() > 768
             || self.getAttributes().len() != n
         {
@@ -256,11 +276,14 @@ impl VariantContext {
                 s.clear();
                 s.capacity() <= 64
             });
-            spare.reserve_exact(n * 2);
+            spare.reserve_exact(if include_values { n * 2 } else { n });
             for (mut key, value) in self.common.take_attributes() {
                 if key.capacity() <= 64 {
                     key.clear();
                     spare.push(key);
+                }
+                if !include_values {
+                    continue;
                 }
                 if let Value::String(mut text) = value {
                     if text.capacity() <= 64 {
@@ -1073,17 +1096,23 @@ impl VariantContext {
             .cloned()
             .collect();
         builder.decoded_attributes(info, keys, 10);
-        let mut genotypes = GenotypesContext::create();
-        for g in self.getGenotypes().iterator()? {
-            let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
-            genotypes.add(
-                GenotypeBuilder::fromGenotype(g)
-                    .attributes(&decoded)?
-                    .make(),
-            )?;
+        let calls = self.getGenotypes().iterator()?;
+        let mut genotypes = Vec::with_capacity(calls.len());
+        for g in calls {
+            // An absent map has no shared state and no extended fields to
+            // decode. For a present map keep both snapshots and merge order.
+            let call = if g.attributes.is_none() {
+                GenotypeBuilder::fromGenotypeWithAttributes(g, VariantAttributes::new())
+            } else {
+                let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
+                let mut call = GenotypeBuilder::fromGenotype(g);
+                call.attributes(&decoded)?;
+                call
+            };
+            genotypes.push(Arc::new(call.into_genotype()));
         }
         builder
-            .genotypesNoValidation(genotypes)
+            .genotypesNoValidation(GenotypesContext::fromGenotypes(genotypes))
             .fullyDecoded(true)
             .make()
     }
@@ -1315,7 +1344,61 @@ impl VariantContext {
         if !value.is_finite() {
             return Value::Double(value).to_string();
         }
+        // Decoded BCF FLOATs are exact widenings. In the integral range
+        // the shortest Rust decimal can differ from Java Formatter even
+        // before any of the requested fractional digits are considered.
+        if precision == 2 && value >= (1u64 << 53) as f64 && f64::from(value as f32) == value {
+            return format!("{}.00", Self::legacy_integer(value));
+        }
         Self::format_decimal_digits(&value.to_string(), precision)
+    }
+
+    // HTSJDK on JDK 17 formats widening conversions of very large binary32
+    // values with its legacy integer-to-decimal digit choice. An equally
+    // round-trippable shortest decimal may change the visible integral suffix.
+    fn legacy_integer(value: f64) -> u128 {
+        // Exact positive binary32 integer in [2^53, 2^128). Even the
+        // largest value leaves room for a carry in this u128 accumulator.
+        let n = value as u128;
+        let exp = n.ilog2();
+        if exp < 63 {
+            // Up to signed-long range JDK 17 drops zero, one, or two
+            // insignificant digits according to the binary spacing.
+            let step = match exp {
+                0..=57 => 1,
+                58..=60 => 10,
+                _ => 100,
+            };
+            return (n + step / 2) / step * step;
+        }
+        // Start with fifteen significant digits. Try more until the
+        // platform's decimal rounding interval contains a candidate.
+        let half = 1u128 << (exp - 53 - u32::from(n.is_power_of_two()));
+        let places = n.ilog10();
+        let mut step = 10u128.pow(places - 14);
+        loop {
+            let lower = n / step;
+            let rem = n % step;
+            let mut low = rem < half;
+            let mut high = step - rem <= half;
+            // This is the range in which the JDK's signed-long digit loop
+            // can observe a carry overflow. Reduce by the shared binary power
+            // before comparing the scaled remainder and rounding margin.
+            if places <= 25 && (low || high) {
+                let unit = 10u128.pow(places);
+                let shift = places.min(half.ilog2());
+                let den = (unit >> shift) * 10;
+                let margin = (den * half / step) as i64;
+                let residual = (den * rem / step) as i64;
+                low = margin <= 0 || residual < margin;
+                high = margin <= 0 || residual.wrapping_add(margin) > den as i64;
+            }
+            if low || high {
+                let up = high && (!low || rem * 2 > step || (rem * 2 == step && lower % 2 == 1));
+                return (lower + u128::from(up)) * step;
+            }
+            step /= 10;
+        }
     }
 
     // Work on the original decimal digits. Converting a normalized
@@ -1569,5 +1652,26 @@ impl VariantContextWithBoxedArrays {
         let mut arrays = self.arrays.clone();
         arrays.retain(|k, _| record.hasAttribute(k));
         Ok(Self { record, arrays })
+    }
+}
+
+
+#[cfg(test)]
+mod large_qual_tests {
+    use super::VariantContext;
+
+    #[test]
+    fn widened_bcf_qual_matches_java_17() {
+        for (bits, expected) in [
+            (0x5a800001, "18014400656965632.00"),
+            (0x5c800001, "288230410511450110.00"),
+            (0x5e000001, "2305843284091600900.00"),
+            (0x61469054, "228928454002124780000.00"),
+            (0x69b7c3dc, "27769793092166616000000000.00"),
+            (0x7c800000, "5316911983139663500000000000000000000.00"),
+        ] {
+            let quality = f64::from(f32::from_bits(bits));
+            assert_eq!(VariantContext::format_decimal(quality, 2), expected);
+        }
     }
 }

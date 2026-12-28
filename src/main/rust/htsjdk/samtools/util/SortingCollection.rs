@@ -190,6 +190,14 @@ const BUFFER_SIZE: i32 = 128 * 1024;
 /// so a codec cannot retain a closed file. The hooks run once per new stream.
 /// Return Ok(None) only at a clean record boundary.
 pub trait SortingCollectionCodec<T>: Clone {
+    /// Optional stable permutation for a private spill. Return None unless
+    /// the codec knows the exact comparator and can preserve its diagnostics.
+    /// In-memory sorting and explicit sort overrides keep their usual path.
+    #[doc(hidden)]
+    fn spillOrder(_rows: &[T]) -> Option<Vec<usize>> {
+        None
+    }
+
     fn setOutputStream(&mut self, _stream: &mut dyn Write) -> io::Result<()> {
         Ok(())
     }
@@ -634,6 +642,17 @@ pub struct SortingCollection<T, C, F> {
     last_sample: Option<(usize, usize)>,
 }
 
+/// Opaque view over one temporary run created by this collection.
+/// Keeping construction private prevents passing an arbitrary input file
+/// directly to a writer that expects previously validated records.
+#[doc(hidden)]
+pub struct OrderedSpill<'a>(&'a mut dyn io::BufRead);
+impl OrderedSpill<'_> {
+    pub fn read_line(&mut self, into: &mut String) -> io::Result<usize> {
+        self.0.read_line(into)
+    }
+}
+
 impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T, C, F> {
     pub fn newInstance(
         codec: C,
@@ -910,7 +929,26 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             ))
             .into());
         }
-        let order = self.sorted_sources()?;
+        let projected =
+            if self.java17_run_sort || self.run_order.is_some() || self.custom_sort.is_some() {
+                None
+            } else {
+                let rows = self.records.make_contiguous();
+                C::spillOrder(rows).filter(|order| {
+                    // A malformed permutation must never duplicate or omit data.
+                    if order.len() != rows.len() {
+                        return false;
+                    }
+                    let mut seen = vec![false; rows.len()];
+                    order
+                        .iter()
+                        .all(|&i| i < rows.len() && !std::mem::replace(&mut seen[i], true))
+                })
+            };
+        let order = match projected {
+            Some(indices) => Some(indices),
+            None => self.sorted_sources()?,
+        };
         let rows = self.records.make_contiguous();
         // On success, the run is immediately discarded. Encode by source
         // index without physically permuting the records first.
@@ -935,6 +973,62 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         self.files.push(file);
         self.records.clear();
         Ok(())
+    }
+
+    /// Consume runs in creation order only when the encoder has proved
+    /// that concatenation preserves comparator order. Rejecting the first
+    /// run before reading any rows leaves the regular iterator available.
+    #[doc(hidden)]
+    pub fn try_replay_ordered_runs<S>(
+        &mut self,
+        begin: impl FnOnce(&mut C) -> Option<S>,
+        mut visit: impl FnMut(&mut S, &mut C, &mut OrderedSpill<'_>) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        if !self.done
+            || self.started
+            || self.cleaned
+            || !self.destructive
+            || self.files.is_empty()
+            || self.run_reader.is_some()
+            || self
+                .files
+                .iter()
+                .any(|file| !matches!(file.1, SpillFormat::Temporary))
+        {
+            return Ok(false);
+        }
+        let Some(mut state) = begin(&mut self.codec) else {
+            return Ok(false);
+        };
+        let capacity = ((64 * 1024 * 1024 / self.files.len()).min(BUFFER_SIZE as usize)) as i32;
+        // Open every input before writing the first row, as in Merge::open.
+        let mut streams = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let input = File::open(&file.0).map_err(|e| spill_error(&file.0, e))?;
+            let mut stream = TempStreamFactory
+                .tryWrapTempInputStream(input, capacity)
+                .map_err(io::Error::other)?;
+            let mut codec = self.codec.clone();
+            codec.setInputStream(&mut stream)?;
+            streams.push((codec, stream));
+        }
+        for (mut codec, stream) in streams {
+            let mut input = BufReader::with_capacity(8192, stream);
+            if !visit(&mut state, &mut codec, &mut OrderedSpill(&mut input))? {
+                if self.started {
+                    return Err(io::Error::other("A writer declined an active run replay"));
+                }
+                return Ok(false);
+            }
+            if !io::BufRead::fill_buf(&mut input)?.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unconsumed bytes in a sorted run",
+                ));
+            }
+            self.started = true;
+        }
+        Ok(true)
     }
 
     pub fn iterator(&mut self) -> Result<SortingCollectionIterator<'_, T, C, F>, SortingError>

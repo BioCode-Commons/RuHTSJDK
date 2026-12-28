@@ -28,6 +28,7 @@ use crate::htsjdk::{
     },
 };
 use std::{
+    borrow::Cow,
     io::{self, Read, Write},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -122,6 +123,16 @@ impl LinearChrIndex {
     pub fn addBlock(&mut self, block: Block) {
         self.blocks.push(block);
     }
+    // A newly committed contig has no prior blocks. Move its backing
+    // storage directly. A retry after an error may already have a prefix.
+    pub(super) fn appendCommittedBlocks(&mut self, blocks: &mut Vec<Block>) {
+        if self.blocks.is_empty() {
+            std::mem::swap(&mut self.blocks, blocks);
+        } else {
+            self.blocks.append(blocks);
+        }
+    }
+
     pub fn getNBlocks(&self) -> i32 {
         self.blocks.len() as i32
     }
@@ -163,7 +174,20 @@ impl LinearChrIndex {
     }
 
     fn score(&self) -> f64 {
-        let average = self.getAverageFeatureSize();
+        // Dividing by a common positive average preserves the ordering.
+        // Keep the original comparison loop for negative sizes, wrapped
+        // totals and every zero, NaN or sentinel case.
+        let (mut total, mut largest, mut signs) = (0_i64, 0_i64, 0_i64);
+        for block in &self.blocks {
+            let size = block.getSize();
+            total = total.wrapping_add(size);
+            largest = largest.max(size);
+            signs |= size;
+        }
+        let average = total as f64 / f64::from(self.features);
+        if signs >= 0 && self.features > 0 && total > 0 {
+            return largest as f64 / average;
+        }
         let mut best = -1.0;
         for block in &self.blocks {
             let n = block.getSize() as f64 / average;
@@ -202,7 +226,9 @@ impl LinearChrIndex {
 
     /// Apply the Java width guard only to chromosomes with multiple features.
     pub fn optimizeWithLimits(&self, threshold: f64, occupied_limit: i64) -> io::Result<Self> {
-        let mut current = self.clone();
+        // Do not clone the largest block table just to merge it away.
+        // If the initial table wins, return an independent owned copy.
+        let mut current = Cow::Borrowed(self);
         let mut previous = None;
         for _ in 0..=30 {
             if current.score() > threshold
@@ -212,11 +238,11 @@ impl LinearChrIndex {
                     && current.features > 1
                     && i64::from(current.bin_width) > occupied_limit)
             {
-                return Ok(previous.unwrap_or(current));
+                return Ok(previous.unwrap_or(current).into_owned());
             }
             let next = current.merged()?;
             previous = Some(current);
-            current = next;
+            current = Cow::Owned(next);
         }
         Err(io::Error::other("Too many iterations"))
     }

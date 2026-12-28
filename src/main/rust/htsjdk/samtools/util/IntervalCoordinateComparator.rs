@@ -43,10 +43,17 @@ impl<'a> IntervalCoordinateComparator<'a> {
     }
     /// Return the full signed Java comparator result, including i32 overflow.
     pub fn compare(&self, left: &Interval, right: &Interval) -> i32 {
-        let i = self.dictionary.getSequenceIndex(left.getContig());
-        let j = self.dictionary.getSequenceIndex(right.getContig());
+        // Equal spellings always resolve to the same index, including absent names.
+        // Different spellings can be aliases, so keep the dictionary comparison.
+        if left.getContig() != right.getContig() {
+            let i = self.dictionary.getSequenceIndex(left.getContig());
+            let j = self.dictionary.getSequenceIndex(right.getContig());
+            let delta = i.wrapping_sub(j);
+            if delta != 0 {
+                return delta;
+            }
+        }
         for delta in [
-            i.wrapping_sub(j),
             left.getStart().wrapping_sub(right.getStart()),
             left.getEnd().wrapping_sub(right.getEnd()),
             left.isNegativeStrand().cmp(&right.isNegativeStrand()) as i32,

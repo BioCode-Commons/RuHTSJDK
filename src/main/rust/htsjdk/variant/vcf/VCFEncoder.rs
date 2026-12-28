@@ -19,6 +19,86 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+// The shortest round-trip decimal differs from the exact binary64 by at
+// most one ulp. After scaling to at most 10^12, that plus arithmetic rounding
+// contributes less than 0.001. Always use decimal digits at a possible tie.
+fn direct_vcf_decimal(value: f64, output: &mut String) -> Option<()> {
+    // Use the signed comparison in Java's formatVCFDouble. All negative
+    // values above the near-zero cutoff use scientific notation.
+    let scientific = value < 0.01;
+    let decimal = if value < 1.0 { 1000 } else { 100 };
+    let (scaled, mut exponent) = if scientific {
+        const POWERS: [f64; 41] = [
+            1e-20, 1e-19, 1e-18, 1e-17, 1e-16, 1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9,
+            1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+            1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+        ];
+        let magnitude = value.abs();
+        // The ordinary formatter returns exactly this literal below
+        // the cutoff, including both signs of zero.
+        if magnitude < 1e-20 {
+            output.push_str("0.00");
+            return Some(());
+        }
+        if magnitude >= 1e20 {
+            return None;
+        }
+        let i = POWERS.partition_point(|p| *p <= magnitude) - 1;
+        (magnitude / POWERS[i] * 1000.0, i as i32 - 20)
+    } else {
+        (value * decimal as f64, 0)
+    };
+    if !(1.0..=1e12).contains(&scaled) {
+        return None;
+    }
+    let lower = scaled as u64;
+    let fraction = scaled - lower as f64;
+    if (fraction - 0.5).abs() <= 0.001 {
+        return None;
+    }
+    let mut rounded = lower + u64::from(fraction > 0.5);
+    output.reserve(16);
+    let digit = |x: u64| char::from(b'0' + (x % 10) as u8);
+    if scientific {
+        if rounded == 10000 {
+            rounded = 1000;
+            exponent += 1;
+        }
+        if value.is_sign_negative() {
+            output.push('-');
+        }
+        output.push(digit(rounded / 1000));
+        output.push('.');
+    } else {
+        let whole = rounded / decimal;
+        if whole < 100 {
+            // Common INFO values fit in one or two digits. The carry
+            // decision has already been made before reaching this branch.
+            if whole >= 10 {
+                output.push(digit(whole / 10));
+            }
+            output.push(digit(whole));
+        } else {
+            use std::fmt::Write;
+            write!(output, "{whole}").expect("writing a string");
+        }
+        output.push('.');
+    }
+    if decimal == 1000 {
+        output.push(digit(rounded / 100));
+    }
+    output.push(digit(rounded / 10));
+    output.push(digit(rounded));
+    if scientific {
+        output.push('e');
+        output.push(if exponent < 0 { '-' } else { '+' });
+        let exponent = u64::from(exponent.unsigned_abs());
+        output.push(digit(exponent / 10));
+        output.push(digit(exponent));
+    }
+    Some(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VCFEncoderError {
     class: String,
@@ -441,6 +521,18 @@ impl VCFEncoder {
         if !d.is_finite() {
             return Value::Double(d).to_string();
         }
+        let mut out = String::new();
+        Self::appendVCFDouble(&mut out, d);
+        out
+    }
+
+    pub(crate) fn appendVCFDouble(dst: &mut String, d: f64) {
+        if direct_vcf_decimal(d, dst).is_none() {
+            dst.push_str(&Self::fallback_decimal(d));
+        }
+    }
+
+    fn fallback_decimal(d: f64) -> String {
         if d < 0.01 {
             if d.abs() < 1e-20 {
                 return "0.00".into();

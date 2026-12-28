@@ -34,8 +34,10 @@ use crate::htsjdk::{
     },
 };
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 pub struct LinearIndexCreator {
@@ -85,11 +87,15 @@ impl LinearIndexCreator {
         if let Some(chr) = self.chromosomes.last_mut() {
             for i in 0..self.blocks.len() {
                 let next = self.blocks.get(i + 1).map_or(end, Block::getStartPosition);
-                self.blocks[i]
-                    .setEndPosition(next)
-                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-                chr.addBlock(self.blocks[i]);
+                if let Err(message) = self.blocks[i].setEndPosition(next) {
+                    // Preserve the original partial commit on a bad offset.
+                    for &block in &self.blocks[..i] {
+                        chr.addBlock(block);
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+                }
             }
+            chr.appendCommittedBlocks(&mut self.blocks);
         }
         self.blocks.clear();
         Ok(())
@@ -157,12 +163,35 @@ impl IndexCreator for LinearIndexCreator {
             ));
         }
         self.commit(final_file_position)?;
-        let mut index =
-            LinearIndex::withIndices(self.chromosomes.iter().cloned(), &self.input_file)?;
+        let mut index = LinearIndex::new(&self.input_file)?;
+        // Resolve duplicate contigs before optimizing any of them. Match
+        // putChrIndex's first insertion order and last value, but borrow
+        // the potentially large block tables until the winner is known.
+        let mut slots = HashMap::new();
+        let mut retained = Vec::new();
+        for chr in &self.chromosomes {
+            if let Some(&slot) = slots.get(chr.getName()) {
+                retained[slot] = chr;
+            } else {
+                slots.insert(chr.getName(), retained.len());
+                retained.push(chr);
+            }
+        }
         for (key, value) in self.metadata.getProperties() {
             index.addProperty(key, value);
         }
         index.finalizeIndex()?;
-        index.optimizeWithLimits(self.threshold, self.occupied_limit)
+        // File errors must precede any density/width checks. Observe the
+        // global option once, as in LinearIndex::optimizeWithLimits.
+        let adaptive = LinearIndex::enableAdaptiveIndexing.load(Ordering::Relaxed);
+        for chr in retained {
+            let result = if adaptive {
+                chr.optimizeWithLimits(self.threshold, self.occupied_limit)?
+            } else {
+                chr.clone()
+            };
+            index.putChrIndex(result);
+        }
+        Ok(index)
     }
 }

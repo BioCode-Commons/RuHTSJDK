@@ -28,11 +28,12 @@
 
 use super::{
     super::{Genotype, VariantAttribute as Value, VariantContext},
-    Accessor, BCF2Encoder, BCF2FieldEncoder, BCF2FieldEncoderKind, IntGenotypeFieldAccessors,
+    Accessor, BCF2Encoder, BCF2FieldEncoder, BCF2FieldEncoderKind, DPAccessor, GQAccessor,
+    IntGenotypeFieldAccessors,
 };
 use crate::htsjdk::variant::{
     bcf2::{BCF2Error as Error, BCF2Type as Type, BCF2Utils as Utils},
-    vcf::VCFHeader,
+    vcf::{VCFConstants as C, VCFHeader},
 };
 use std::{fmt, sync::Arc};
 
@@ -122,12 +123,26 @@ impl BCF2FieldWriter {
             )
         })
     }
+    // IGF writers only accept validated integer accessors. Keep scalar
+    // values on the stack and borrow AD/PL during each independent pass.
+    fn with_integers<T>(&self, g: &Genotype, visit: impl FnOnce(&[i32]) -> T) -> T {
+        let value = match self.getField() {
+            C::DEPTH_KEY => DPAccessor.getValue(g),
+            C::GENOTYPE_QUALITY_KEY => GQAccessor.getValue(g),
+            _ => {
+                let accessor = self.accessor.expect("validated integer field");
+                let data = accessor.getValues(g);
+                return visit(data.as_deref().unwrap_or_default());
+            }
+        };
+        if value == -1 {
+            visit(&[])
+        } else {
+            visit(&[value])
+        }
+    }
     fn genotype_value(&self, g: &Genotype) -> Value {
-        if let Some(accessor) = self.accessor {
-            accessor
-                .getValues(g)
-                .map_or(Value::Null, |values| Value::Integers(values.into_owned()))
-        } else if self.kind == Kind::FTGenotypesWriter {
+        if self.kind == Kind::FTGenotypesWriter {
             g.getFilters().map_or(Value::Null, Value::from)
         } else {
             g.getExtendedAttribute(self.getField())
@@ -168,7 +183,7 @@ impl BCF2FieldWriter {
             Kind::IGFGenotypesWriter => {
                 let mut ty = Type::INT8;
                 for g in vc.getGenotypes().getGenotypes()? {
-                    let sample_type = self.field.getType(&self.genotype_value(g))?;
+                    let sample_type = self.with_integers(g, Utils::determineIntegerTypeArray)?;
                     ty = Utils::maxIntegerType(ty, sample_type)?;
                     if ty == Type::INT32 {
                         break;
@@ -210,6 +225,11 @@ impl BCF2FieldWriter {
         g: &Genotype,
     ) -> Result<(), Error> {
         let ty = self.encoding_type()?;
+        if self.kind == Kind::IGFGenotypesWriter {
+            return self.with_integers(g, |values| {
+                BCF2FieldEncoder::encode_int_slice(encoder, values, ty, self.width)
+            });
+        }
         if self.kind != Kind::GTWriter {
             return self
                 .field

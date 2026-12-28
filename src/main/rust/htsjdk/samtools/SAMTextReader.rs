@@ -37,10 +37,11 @@ use std::{any::Any, io::Read, path::PathBuf, sync::Arc};
 type Result<T> = std::result::Result<T, Error>;
 type Factory = Arc<dyn SAMRecordFactory + Send + Sync>;
 type Identity = Arc<dyn Any + Send + Sync>;
+type AdvancedRecord = (SAMRecord, String, Option<(usize, bool)>);
 
 pub struct SAMTextReader<'a> {
     input: Option<BufferedLineReader<Box<dyn Read + 'a>>>,
-    factory: Factory,
+    factory: Option<Factory>,
     file: Option<PathBuf>,
     source: Option<Identity>,
     header: Arc<SAMFileHeader>,
@@ -64,7 +65,7 @@ impl<'a> SAMTextReader<'a> {
         let line = input.readLine()?;
         Ok(Self {
             input: Some(input),
-            factory,
+            factory: Some(factory),
             file: None,
             source: None,
             header,
@@ -100,7 +101,11 @@ impl<'a> SAMTextReader<'a> {
     }
     pub fn enableCrcChecking(&mut self, _enabled: bool) {}
     pub fn setSAMRecordFactory(&mut self, factory: Factory) {
-        self.factory = factory;
+        self.factory = Some(factory);
+    }
+    // Only the reader factory knows when it installed the built-in factory.
+    pub(super) fn use_builtin_text_records(&mut self) {
+        self.factory = None;
     }
     pub const fn r#type(&self) -> SamReaderType {
         SamReaderType::SAM_TYPE
@@ -137,6 +142,10 @@ impl<'a> SAMTextReader<'a> {
     pub fn setValidationStringency(&mut self, policy: ValidationStringency) {
         self.policy = policy;
     }
+    pub(super) fn can_render_lines(&self) -> bool {
+        self.factory.is_none() && self.source.is_none()
+    }
+
     pub fn getIterator(&mut self) -> Result<SAMTextRecordIterator<'_, 'a>> {
         if self.input.is_none() {
             return Err(Error::illegal_state("File reader is closed"));
@@ -146,8 +155,9 @@ impl<'a> SAMTextReader<'a> {
         }
         let factory = self.factory.clone();
         let parser = SAMLineParser::withFactory(
-            Some(Arc::new(move |header| {
-                factory.createSAMRecord(Some(header))
+            Some(Arc::new(move |header| match &factory {
+                Some(factory) => factory.createSAMRecord(Some(header)),
+                None => SAMRecord::for_text_line(header),
             })),
             self.policy,
             self.header.clone(),
@@ -210,6 +220,86 @@ impl SAMTextRecordIterator<'_, '_> {
         self.reader.line.is_some()
     }
     pub fn nextRecord(&mut self) -> Result<SAMRecord> {
+        self.advance::<false>().map(|(record, _, _)| record)
+    }
+
+    // This is a terminal conversion. A record holding only the validated
+    // group is never observable to callers, factory hooks or callbacks.
+    pub(super) fn next_rendered(&mut self) -> Result<String> {
+        if self.reader.can_render_lines() {
+            if let (Some(input), Some(line)) =
+                (self.reader.input.as_mut(), self.reader.line.as_deref())
+            {
+                if self.parser.canonical_mapped_pair(line).is_some() {
+                    // Consume before advancing and return only after the
+                    // original read-ahead succeeds, just as in advance().
+                    let line = self.reader.line.take().expect("checked pending line");
+                    self.reader.line = input.readLine()?;
+                    return Ok(line);
+                }
+            }
+        }
+        let (record, line, tail) = self.advance::<true>()?;
+        if matches!(tail, Some((_, true))) {
+            return Ok(line);
+        }
+        let mut rendered = record.getSAMString()?;
+        if let Some((start, false)) = tail {
+            rendered.push_str(&line[start..]);
+        }
+        Ok(rendered)
+    }
+
+    // Only a final, text-only read can reuse the input. The parser has
+    // checked the complete record and proved the optional fields already
+    // have their canonical spelling. Verify the eleven remaining columns
+    // against the same getters used for a regular SAM string.
+    fn matches_text_prefix(r: &SAMRecord, fields: [&str; 11]) -> Result<bool> {
+        fn number(field: &str, expected: i32) -> bool {
+            if field.starts_with('+') || field.starts_with("-0")
+                || (field.starts_with('0') && field.len() > 1)
+            {
+                return false;
+            }
+            field.parse::<i32>() == Ok(expected)
+        }
+        let mate = if r.getReferenceName() != "*" && r.getReferenceName() == r.getMateReferenceName() {
+            "="
+        } else {
+            r.getMateReferenceName()
+        };
+        if fields[0] != r.tryGetReadName()?.unwrap_or("null")
+            || !number(fields[1], r.getFlags())
+            || fields[2] != r.getReferenceName()
+            || !number(fields[3], r.getAlignmentStart())
+            || !number(fields[4], r.getMappingQuality())
+            || fields[5] != r.tryGetCigarString()?.unwrap_or("null")
+            || fields[6] != mate
+            || !number(fields[7], r.getMateAlignmentStart())
+            || !number(fields[8], r.getInferredInsertSize())
+        {
+            return Ok(false);
+        }
+        let sequence = fields[9].as_bytes();
+        let quality = fields[10].as_bytes();
+        if !matches!(r.tryGetBinaryAttributes(), Ok(None)) {
+            return Ok(false);
+        }
+        match r.getReadBases() {
+            Some([]) if sequence == b"*" => {}
+            Some(bases) if bases.is_ascii() && sequence == bases => {}
+            _ => return Ok(false),
+        }
+        Ok(match r.getBaseQualities() {
+            Some([]) => quality == b"*",
+            Some(q) if q.len() == quality.len() => q.iter().zip(quality).fold(true, |same, (v, c)| {
+                same & (*v <= 93) & (v.wrapping_add(33) == *c)
+            }),
+            _ => false,
+        })
+    }
+
+    fn advance<const RENDER: bool>(&mut self) -> Result<AdvancedRecord> {
         // The Java iterator still reports a pending line after close. Its
         // finally block cannot advance the closed reader and leaves that
         // line in place.
@@ -228,11 +318,24 @@ impl SAMTextRecordIterator<'_, '_> {
             .input
             .as_mut()
             .ok_or_else(|| Error::illegal_state("Reader is closed."))?;
-        let result = self.parser.parseLineAt(&line, input.getLineNumber());
+        let result = if RENDER && self.reader.factory.is_none() && self.reader.source.is_none() {
+            self.parser.parse_final_text(&line, input.getLineNumber())
+        } else {
+            self.parser
+                .parseLineAt(&line, input.getLineNumber())
+                .map(|record| (record, None))
+        };
         // The finally block in RecordIterator.next advances even if a strict
         // parse failed. A caller can catch that error and continue reading.
         self.reader.line = input.readLine()?;
-        Ok(result?)
+        let (record, tail) = result?;
+        // Reuse the parsed column boundaries only after advancing the input,
+        // preserving the precedence of read errors over any getter failure.
+        let tail = match tail {
+            Some((start, fields)) => Some((start, Self::matches_text_prefix(&record, fields)?)),
+            None => None,
+        };
+        Ok((record, line, tail))
     }
     pub fn close(&mut self) {
         self.reader.close();

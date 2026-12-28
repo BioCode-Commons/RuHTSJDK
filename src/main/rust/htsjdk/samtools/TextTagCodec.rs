@@ -53,13 +53,17 @@ impl DecodedTag {
     pub fn isUnsignedArray(&self) -> bool {
         self.value.isUnsignedArray
     }
-    pub fn intoParts(mut self) -> (String, TagValueAndUnsignedArrayFlag) {
+    pub fn intoParts(self) -> (String, TagValueAndUnsignedArrayFlag) {
+        (self.key, Self::record_value(self.value))
+    }
+
+    fn record_value(mut flagged: TagValueAndUnsignedArrayFlag) -> TagValueAndUnsignedArrayFlag {
         // A SAMRecord carries its own flag. Unwrap only this array view,
         // leaving other decoded entries sharing the storage untouched.
-        if self.value.isUnsignedArray {
-            self.value.value.set_text_unsigned(false);
+        if flagged.isUnsignedArray {
+            flagged.value.set_text_unsigned(false);
         }
-        (self.key, self.value)
+        flagged
     }
     pub fn setValue(&mut self, _value: Value) -> Result<(), super::util::IteratorError> {
         Err(super::util::IteratorError::UnsupportedOperationException(
@@ -73,6 +77,46 @@ pub struct TextTagCodec;
 impl TextTagCodec {
     pub const fn new() -> Self {
         Self
+    }
+
+    // SAM numeric columns and scalar tags are signed decimal. Emit pairs
+    // directly for the frequent small values and use bounded stack space
+    // for larger fields, including unsigned BAM integers widened to i64.
+    pub(super) fn append_decimal(text: &mut String, value: i64) {
+        const PAIRS: [[u8; 2]; 100] = {
+            let mut pairs = [[0; 2]; 100];
+            let mut i = 0;
+            while i < 100 {
+                pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+                i += 1;
+            }
+            pairs
+        };
+        let mut n = value.unsigned_abs();
+        if value < 0 {
+            text.push('-');
+        }
+        if n < 10 {
+            text.push(char::from(b'0' + n as u8));
+            return;
+        }
+        if n < 100 {
+            let [hi, lo] = PAIRS[n as usize];
+            text.push(char::from(hi));
+            text.push(char::from(lo));
+            return;
+        }
+        let mut bytes = [0u8; 20];
+        let mut pos = bytes.len();
+        while n >= 100 {
+            pos -= 2;
+            bytes[pos..pos + 2].copy_from_slice(&PAIRS[(n % 100) as usize]);
+            n /= 100;
+        }
+        pos -= 2;
+        bytes[pos..pos + 2].copy_from_slice(&PAIRS[n as usize]);
+        pos += usize::from(n < 10);
+        text.push_str(std::str::from_utf8(&bytes[pos..]).expect("decimal ASCII"));
     }
 
     pub fn encode(&self, name: &str, value: &Value) -> Result<String, String> {
@@ -100,7 +144,8 @@ impl TextTagCodec {
         text.push_str(name);
         if let Some(number) = value.asInteger() {
             BinaryTagCodec::getTagValueType(value).map_err(|e| e.to_string())?;
-            let _ = write!(text, ":i:{number}");
+            text.push_str(":i:");
+            Self::append_decimal(text, number);
             return Ok(());
         }
         match value {
@@ -142,6 +187,45 @@ impl TextTagCodec {
     }
 
     pub fn decode(&self, text: &str) -> Result<DecodedTag, SAMFormatException> {
+        let (key, value) = self.decode_parts(text)?;
+        Ok(DecodedTag {
+            key: key.to_owned(),
+            value,
+        })
+    }
+
+    // A canonical key is already two ASCII bytes in SAM binary order.
+    // Use the regular decoder for wide integers, non-ASCII digits, arrays,
+    // and all other cases so their exact diagnostics and flags are kept.
+    pub(super) fn simple_record_tag(&self, text: &str) -> Option<(i16, Value)> {
+        let &[lo, hi, b':', kind, b':', ..] = text.as_bytes() else {
+            return None;
+        };
+        if !lo.is_ascii_alphabetic() || !hi.is_ascii_alphanumeric() {
+            return None;
+        }
+        let value = match kind {
+            b'i' => Value::Integer(text[5..].parse().ok()?),
+            b'Z' => Value::String(text[5..].to_owned()),
+            _ => return None,
+        };
+        Some((i16::from_le_bytes([lo, hi]), value))
+    }
+
+    // The parser immediately packs a key and stores only its numeric code.
+    // Borrow the current field until the original setter finishes.
+    pub(super) fn decode_for_record<'a>(
+        &self,
+        text: &'a str,
+    ) -> Result<(&'a str, TagValueAndUnsignedArrayFlag), SAMFormatException> {
+        let (key, value) = self.decode_parts(text)?;
+        Ok((key, DecodedTag::record_value(value)))
+    }
+
+    fn decode_parts<'a>(
+        &self,
+        text: &'a str,
+    ) -> Result<(&'a str, TagValueAndUnsignedArrayFlag), SAMFormatException> {
         let mut fields = [""; 3];
         let n = StringUtil::splitConcatenateExcessTokens(text, &mut fields, ':')
             .map_err(SAMFormatException::withMessage)?;
@@ -201,10 +285,7 @@ impl TextTagCodec {
             };
             TagValueAndUnsignedArrayFlag::signed(value)
         };
-        Ok(DecodedTag {
-            key: key.to_owned(),
-            value,
-        })
+        Ok((key, value))
     }
 
     /// Parse ISO-8601 first, then common English date/time forms in UTC.

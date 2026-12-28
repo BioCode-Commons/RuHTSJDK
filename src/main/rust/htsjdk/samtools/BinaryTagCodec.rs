@@ -94,6 +94,12 @@ impl From<io::Error> for SAMTagCodecError {
 }
 use SAMTagCodecError as Error;
 
+#[derive(Clone, Copy)]
+enum Scalar<'a> {
+    Text(&'a [u8]),
+    Number(i64),
+}
+
 pub struct BinaryTagCodec<'w, 's> {
     output: &'w mut BinaryCodec<'s>,
 }
@@ -233,11 +239,30 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     }
 
     fn canonical_tags(
-        mut input: &[u8],
+        input: &[u8],
         edits: &[(i16, &str)],
         out: &mut Vec<u8>,
         trim: bool,
     ) -> Option<()> {
+        Self::canonical_group::<false>(input, edits, out, trim).map(|_| ())
+    }
+
+    // In a final pass without a new PG, even removing an absent DT forces
+    // the Java writer to sort keys and normalize integer widths. Preserve
+    // any existing PG and return the RG range in the normalized table.
+    pub(super) fn stage_without_dt(
+        input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        Self::canonical_group::<true>(input, &[], out, false)
+    }
+
+    fn canonical_group<const GROUP: bool>(
+        mut input: &[u8],
+        edits: &[(i16, &str)],
+        out: &mut Vec<u8>,
+        trim: bool,
+    ) -> Option<Option<std::ops::Range<usize>>> {
         // Sorted edits use empty slices as markers. Every original tag
         // includes at least the two key bytes, its type and one value byte.
         let mut tags = [(0i16, &[][..]); 18];
@@ -256,6 +281,11 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             if !a.is_ascii_alphabetic() || !b.is_ascii_alphanumeric() || [a, b] == *b"CG" {
                 return None;
             }
+            if GROUP
+                && ([a, b] == *b"DT" || (([a, b] == *b"RG" || [a, b] == *b"PG") && kind != b'Z'))
+            {
+                return None;
+            }
             if trim && ([a, b] == *b"BI" || [a, b] == *b"BD" ||
                 ([a, b] == *b"RG" && kind != b'Z')) {
                 return None;
@@ -263,7 +293,11 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             let n = match kind {
                 b'c' | b'C' => 4,
                 b'Z' => {
-                    let len = payload.iter().position(|&c| c == 0)?;
+                    let len = if GROUP {
+                        memchr::memchr(0, payload)?
+                    } else {
+                        payload.iter().position(|&c| c == 0)?
+                    };
                     if !payload[..len].is_ascii() {
                         return None;
                     }
@@ -285,6 +319,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             count += 1;
             input = rest;
         }
+        let mut group = None;
         let mut values = edits.iter();
         for &(key, tag) in &tags[..count] {
             if tag.is_empty() {
@@ -299,10 +334,13 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             } else if tag[2] == b'C' && tag[3] < 128 {
                 out.extend_from_slice(&[tag[0], tag[1], b'c', tag[3]]);
             } else {
+                if GROUP && key == i16::from_le_bytes(*b"RG") {
+                    group = Some(out.len() + 3..out.len() + tag.len() - 1);
+                }
                 out.extend_from_slice(tag);
             }
         }
-        Some(())
+        Some(group)
     }
 
     // Mate replacement uses the same canonical integer widths as writeTag.
@@ -326,11 +364,192 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         program: &str,
         out: &mut Vec<u8>,
     ) -> Option<Option<std::ops::Range<usize>>> {
+        // Copy unchanged runs as a unit. If the table needs the general
+        // edit path, restore even the partial scratch result it would return.
+        let start = out.len();
+        if let Some(group) = Self::edit_single_program::<false>(input, "", program, out) {
+            return Some(group);
+        }
+        out.truncate(start);
         let edits = [
             (i16::from_le_bytes(*b"PG"), Some(program)),
             (i16::from_le_bytes(*b"DT"), None),
         ];
         Self::merge_scalars::<true>(input, &edits, out, None)
+    }
+
+    // For a private final writer, order bounded wire spans instead of
+    // allocating a linked list and then converting its values back to BAM.
+    // Only distinct printable keys without CG, PG or DT are eligible.
+    pub(super) fn stage_wide_program(
+        input: &[u8],
+        read_len: usize,
+        program: &str,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        const PG: i16 = i16::from_le_bytes(*b"PG");
+        const RG: i16 = i16::from_le_bytes(*b"RG");
+        if input.len() > 4096 {
+            return None;
+        }
+        let mut spans = [(0i16, 0u16, 0u16); 32];
+        let mut n = 0;
+        Self::scan_ascii_tags::<false>(input, read_len, |key, _, offset| {
+            if key == PG || key == i16::from_le_bytes(*b"DT") {
+                return None;
+            }
+            if n > 0 {
+                spans[n - 1].2 = offset as u16;
+            }
+            *spans.get_mut(n)? = (key, offset as u16, input.len() as u16);
+            n += 1;
+            Some(())
+        })?;
+        let slots = &mut spans[..n];
+        slots.sort_unstable_by_key(|s| s.0);
+        let mut group = None;
+        let mut pending = true;
+        let append = |out: &mut Vec<u8>| {
+            out.extend_from_slice(b"PGZ");
+            out.extend_from_slice(program.as_bytes());
+            out.push(0);
+        };
+        for &(key, a, b) in slots.iter() {
+            let tag = input.get(usize::from(a)..usize::from(b))?;
+            let (head, payload) = tag.split_first_chunk::<3>()?;
+            if pending && key > PG {
+                append(out);
+                pending = false;
+            }
+            if key == RG {
+                group = Some(out.len() + 3..out.len() + tag.len() - 1);
+            }
+            match head[2] {
+                b'Z' | b'A' | b'c' => out.extend_from_slice(tag),
+                b'B' if matches!(payload.first(), Some(b'c' | b'C')) => {
+                    out.extend_from_slice(tag);
+                }
+                // Non-finite floats use the regular codec and its NaN rules.
+                b'f' if f32::from_le_bytes(payload.try_into().ok()?).is_finite() => {
+                    out.extend_from_slice(tag);
+                }
+                kind @ (b'C' | b's' | b'S' | b'i' | b'I') => {
+                    // Reuse the encoder's integer-width policy. The low bytes
+                    // of a little-endian integer survive signed narrowing.
+                    let value = Bytes(payload).scalar(kind).ok()?;
+                    let wire = Self::getTagValueType(&value).ok()?;
+                    let width = match wire {
+                        'c' | 'C' => 1,
+                        's' | 'S' => 2,
+                        'i' | 'I' => 4,
+                        _ => return None,
+                    };
+                    out.extend_from_slice(&[head[0], head[1], wire as u8]);
+                    out.extend_from_slice(payload.get(..width)?);
+                }
+                _ => return None,
+            }
+        }
+        if pending {
+            append(out);
+        }
+        Some(group)
+    }
+
+    // Some BAM writers append PG to an otherwise ordered table. Ignore its
+    // position when validating order, but require exactly one matching Z tag.
+    // Copy canonical spans together, inserting PG at its Java short-key slot.
+    pub(super) fn replace_program(
+        input: &[u8],
+        previous: &str,
+        replacement: &str,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        Self::edit_single_program::<true>(input, previous, replacement, out)
+    }
+
+    fn edit_single_program<const REPLACE: bool>(
+        input: &[u8],
+        previous: &str,
+        replacement: &str,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        const PG: i16 = i16::from_le_bytes(*b"PG");
+        let push_program = |out: &mut Vec<u8>| {
+            out.extend_from_slice(b"PGZ");
+            out.extend_from_slice(replacement.as_bytes());
+            out.push(0);
+        };
+        let mut tags = Bytes(input);
+        let mut last = None;
+        let mut found = false;
+        let mut inserted = false;
+        let mut start = 0;
+        let mut group = None;
+        let mut count = 0;
+        while !tags.0.is_empty() {
+            let pos = input.len() - tags.0.len();
+            let [a, b, kind] = tags.fixed::<3>().ok()?;
+            count += 1;
+            if count > 16
+                || !a.is_ascii_alphabetic()
+                || !b.is_ascii_alphanumeric()
+                || [a, b] == *b"CG"
+                || [a, b] == *b"DT"
+            {
+                return None;
+            }
+            let key = i16::from_le_bytes([a, b]);
+            if key == PG {
+                if !REPLACE || found || kind != b'Z' || tags.program_text()? != previous.as_bytes()
+                {
+                    return None;
+                }
+                found = true;
+                out.extend_from_slice(&input[start..pos]);
+                start = input.len() - tags.0.len();
+                continue;
+            }
+            if last.is_some_and(|v| v >= key) {
+                return None;
+            }
+            last = Some(key);
+            if !inserted && key > PG {
+                out.extend_from_slice(&input[start..pos]);
+                push_program(out);
+                inserted = true;
+                start = pos;
+            }
+            match kind {
+                b'Z' => {
+                    let text = tags.program_text()?;
+                    if !text.is_ascii() {
+                        return None;
+                    }
+                    if [a, b] == *b"RG" {
+                        let offset = out.len() + (pos - start) + 3;
+                        group = Some(offset..offset + text.len());
+                    }
+                }
+                b'c' | b'C' if [a, b] != *b"RG" => {
+                    let value = tags.byte().ok()?;
+                    if kind == b'C' && value < 128 {
+                        out.extend_from_slice(&input[start..pos + 2]);
+                        out.push(b'c');
+                        start = pos + 3;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if REPLACE && !found {
+            return None;
+        }
+        out.extend_from_slice(&input[start..]);
+        if !inserted {
+            push_program(out);
+        }
+        Some(group)
     }
 
     fn merge_scalars<const GROUP: bool>(
@@ -388,7 +607,11 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             }
             match kind {
                 b'Z' => {
-                    let text = tags.stringBytes().ok()?;
+                    let text = if GROUP {
+                        tags.program_text()?
+                    } else {
+                        tags.stringBytes().ok()?
+                    };
                     if !text.is_ascii() {
                         return None;
                     }
@@ -459,7 +682,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         }
         let mut values = [&[][..]; N];
         let mut found = 0u16;
-        Self::scan_ascii_tags::<CHECKED>(input, |key, text, _| {
+        Self::scan_ascii_tags::<CHECKED>(input, 0, |key, text, _| {
             if let Some(text) = text {
                 for (j, &want) in keys.iter().enumerate() {
                     if key == want {
@@ -475,12 +698,25 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
 
     pub(super) fn scan_ascii_tags<'a, const CHECKED: bool>(
         input: &'a [u8],
+        preferred_width: usize,
         mut visit: impl FnMut(i16, Option<&'a [u8]>, usize) -> Option<()>,
     ) -> Option<()> {
-        let mut seen = [0i16; 32];
-        let mut occupied = 0u64;
+        // A SAM key starts with one of 52 letters and ends with one of
+        // 62 alphanumerics. One word per first character makes duplicate
+        // detection exact without rescanning earlier keys after collisions.
+        const CODE: [u8; 256] = {
+            let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let mut map = [u8::MAX; 256];
+            let mut i = 0;
+            while i < letters.len() {
+                map[letters[i] as usize] = i as u8;
+                i += 1;
+            }
+            map
+        };
+        let mut seen = [0u64; 52];
         let mut bytes = Bytes(input);
-        for i in 0..seen.len() {
+        for _ in 0..32 {
             if bytes.0.is_empty() {
                 break;
             }
@@ -490,27 +726,65 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             // A final STRICT iterator already verified these exact bytes.
             // The checked path still bounds every slice and array length.
             if !CHECKED {
-                let slot = 1u64 << ((a ^ b.wrapping_shl(3)) & 63);
-                if !a.is_ascii_alphabetic()
-                    || !b.is_ascii_alphanumeric()
+                let row = seen.get_mut(usize::from(CODE[usize::from(a)]))?;
+                let slot = 1u64.checked_shl(u32::from(CODE[usize::from(b)]))?;
+                if *row & slot != 0
                     || [a, b] == *b"CG"
-                    || (occupied & slot != 0 && seen[..i].contains(&key))
                     || (kind != b'Z' && matches!([a, b], [b'R' | b'P', b'G']))
                 {
                     return None;
                 }
-                occupied |= slot;
-                seen[i] = key;
+                *row |= slot;
             }
             let mut string = None;
             match kind {
                 b'Z' => {
-                    let n = memchr::memchr(0, bytes.0)?;
-                    let text = &bytes.take(n + 1).ok()?[..n];
-                    if !CHECKED && text.iter().map(|&c| c.wrapping_sub(b' ')).max().unwrap_or(0) > b'~' - b' ' {
-                        return None;
-                    }
-                    string = Some(text);
+                    // Lower bytes that are printable never carry or borrow.
+                    // As a result the first non-printable byte in input order
+                    // always sets its high bit, independently of later bytes.
+                    let invalid = |word: &[u8; 8]| {
+                        let x = u64::from_le_bytes(*word);
+                        (x | x.wrapping_sub(0x2020_2020_2020_2020)
+                            | x.wrapping_add(0x0101_0101_0101_0101))
+                            & 0x8080_8080_8080_8080
+                    };
+                    let printable = |s: &[u8]| {
+                        let Some(last) = s.last_chunk::<8>() else {
+                            return s.iter().all(|&c| (b' '..=b'~').contains(&c));
+                        };
+                        let mut bad = invalid(last);
+                        // Overlap the last word to cover a partial block.
+                        for block in s[..s.len() - 1].as_chunks::<8>().0 {
+                            bad |= invalid(block);
+                        }
+                        bad == 0
+                    };
+                    let scan = |s: &[u8]| -> Option<usize> {
+                        let (words, tail) = s.as_chunks::<8>();
+                        for (i, word) in words.iter().enumerate() {
+                            let bad = invalid(word);
+                            if bad != 0 {
+                                let lane = (bad.trailing_zeros() / 8) as usize;
+                                return (word[lane] == 0).then_some(i * 8 + lane);
+                            }
+                        }
+                        let lane = tail.iter().position(|&c| !(b' '..=b'~').contains(&c))?;
+                        (tail[lane] == 0).then_some(words.len() * 8 + lane)
+                    };
+                    // Even for unrelated lengths, find the first terminator
+                    // and verify the text in the same pass. A printable slice
+                    // at the preferred width cannot contain an earlier NUL.
+                    let n = if CHECKED {
+                        memchr::memchr(0, bytes.0)?
+                    } else if (1..=4096).contains(&preferred_width)
+                        && bytes.0.get(preferred_width) == Some(&0)
+                        && printable(&bytes.0[..preferred_width])
+                    {
+                        preferred_width
+                    } else {
+                        scan(bytes.0)?
+                    };
+                    string = Some(&bytes.take(n + 1).ok()?[..n]);
                 }
                 b'B' => {
                     let (kind, _) = bytes.array_bytes().ok()?;
@@ -552,7 +826,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         // Most short records have only scalars. A long table may contain
         // arrays. Prove its full layout before skipping either getter.
         if input.len() > 256 {
-            return Self::scan_ascii_tags::<CHECKED>(input, |key, _, _| (!keys.contains(&key)).then_some(()))
+            return Self::scan_ascii_tags::<CHECKED>(input, 0, |key, _, _| (!keys.contains(&key)).then_some(()))
                 .is_some();
         }
         Self::scan_scalars(input, |tag, kind, value| {
@@ -659,11 +933,134 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         input: &[u8],
         out: &mut AsciiWriter<W>,
     ) -> io::Result<bool> {
-        #[derive(Clone, Copy)]
-        enum Scalar<'a> {
-            Text(&'a [u8]),
-            Number(i64),
+        Self::visit_text_scalars(input, |[a, b], value| {
+            match value {
+                Scalar::Text(text) => {
+                    out.write_field::<0>(&[9, a, b, b':', b'Z', b':'])?;
+                    out.write_field::<0>(text)?;
+                }
+                Scalar::Number(n) => {
+                    out.write_field::<0>(&[9, a, b, b':', b'i', b':'])?;
+                    out.write_decimal(n)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // A scalar C field expands by at most five bytes, a Z by two.
+    // Stage a short ordered suffix before exposing it to the caller.
+    // Unsupported types and ambiguous keys still use the checked table.
+    fn append_ordered_text(input: &[u8], out: &mut String) -> Option<()> {
+        let mut scratch = [0; 337];
+        let n = Self::ordered_ascii_suffix(input, &mut scratch)?;
+        out.push_str(std::str::from_utf8(&scratch[..n]).ok()?);
+        Some(())
+    }
+
+    // The extra byte lets a final record writer add a newline.
+    pub(super) fn ordered_ascii_suffix(input: &[u8], scratch: &mut [u8; 337]) -> Option<usize> {
+        const LIMIT: usize = 256;
+        if input.len() > LIMIT {
+            return None;
         }
+        let mut pos = 0;
+        let mut fields = input;
+        let mut previous = i16::MIN;
+        for _ in 0..16 {
+            if fields.is_empty() {
+                break;
+            }
+            let (&[a, b, kind], payload) = fields.split_first_chunk::<3>()?;
+            let key = i16::from_le_bytes([a, b]);
+            if key <= previous
+                || !a.is_ascii_alphabetic()
+                || !b.is_ascii_alphanumeric()
+                || [a, b] == *b"CG"
+            {
+                return None;
+            }
+            previous = key;
+            match kind {
+                b'C' => {
+                    let (&n, tail) = payload.split_first()?;
+                    fields = tail;
+                    // Each complete C field uses at least four input
+                    // bytes. Its nine output slots always fit, even for
+                    // the last allowed field. Ignore the spare digits.
+                    const DECIMAL: [[u8; 4]; 256] = {
+                        let mut table = [[0; 4]; 256];
+                        let mut i = 0;
+                        while i < 256 {
+                            let n = i as u8;
+                            let units = b'0' + n % 10;
+                            let tens = b'0' + (n / 10) % 10;
+                            table[i] = if n < 10 {
+                                [1, units, 0, 0]
+                            } else if n < 100 {
+                                [2, tens, units, 0]
+                            } else {
+                                [3, b'0' + n / 100, tens, units]
+                            };
+                            i += 1;
+                        }
+                        table
+                    };
+                    let [width, x, y, z] = DECIMAL[usize::from(n)];
+                    scratch[pos..pos + 9].copy_from_slice(&[9, a, b, b':', b'i', b':', x, y, z]);
+                    pos += 6 + usize::from(width);
+                }
+                b'Z' => {
+                    let len = memchr::memchr(0, payload)?;
+                    fields = &payload[len + 1..];
+                    scratch[pos..pos + 6].copy_from_slice(&[9, a, b, b':', b'Z', b':']);
+                    pos += 6;
+                    scratch[pos..pos + len].copy_from_slice(&payload[..len]);
+                    pos += len;
+                }
+                _ => return None,
+            }
+        }
+        let suffix = &scratch[..pos];
+        if !fields.is_empty() || !suffix.is_ascii() {
+            return None;
+        }
+        Some(pos)
+    }
+
+    pub(super) fn append_text_scalars(input: &[u8], out: &mut String) -> bool {
+        use std::fmt::Write;
+        if Self::append_ordered_text(input, out).is_some() {
+            return true;
+        }
+        Self::visit_text_scalars(input, |[a, b], value| {
+            out.push('\t');
+            out.push(char::from(a));
+            out.push(char::from(b));
+            match value {
+                Scalar::Text(text) => {
+                    out.push_str(":Z:");
+                    out.push_str(std::str::from_utf8(text).expect("validated ASCII tag"));
+                }
+                Scalar::Number(n) => {
+                    out.push_str(":i:");
+                    if let Ok(value) = i32::try_from(n) {
+                        super::SAMRecord::append_sam_number(out, value);
+                    } else {
+                        // Positive BAM I values may exceed the signed 32-bit range.
+                        write!(out, "{n}").expect("writing to a String is infallible");
+                    }
+                }
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|err| match err {})
+    }
+
+    fn visit_text_scalars<'a, E>(
+        input: &'a [u8],
+        mut emit: impl FnMut([u8; 2], Scalar<'a>) -> Result<(), E>,
+    ) -> Result<bool, E> {
         let mut bytes = Bytes(input);
         let mut tags = [(0i16, Scalar::Text(&[])); 16];
         let mut len = 0;
@@ -706,17 +1103,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             len += 1;
         }
         for &(key, value) in &tags[..len] {
-            let [a, b] = key.to_le_bytes();
-            match value {
-                Scalar::Text(text) => {
-                    out.write_field::<0>(&[9, a, b, b':', b'Z', b':'])?;
-                    out.write_field::<0>(text)?;
-                }
-                Scalar::Number(n) => {
-                    out.write_field::<0>(&[9, a, b, b':', b'i', b':'])?;
-                    out.write_decimal(n)?;
-                }
-            }
+            emit(key.to_le_bytes(), value)?;
         }
         Ok(true)
     }
@@ -878,6 +1265,14 @@ impl<'a> Bytes<'a> {
     fn string(&mut self) -> Result<String, Error> {
         Ok(StringUtil::bytesToString(self.stringBytes()?))
     }
+    // The two PG staging paths decline an unterminated value. Keep the
+    // original error-producing decoder for ordinary attribute getters.
+    fn program_text(&mut self) -> Option<&'a [u8]> {
+        let n = memchr::memchr(0, self.0)?;
+        let (text, rest) = self.0.split_at(n);
+        self.0 = &rest[1..];
+        Some(text)
+    }
     fn stringBytes(&mut self) -> Result<&'a [u8], Error> {
         let n = self.0.iter().position(|&x| x == 0).ok_or_else(|| {
             Error::Format("Null-terminated string tag value is not null terminated.".to_owned())
@@ -972,4 +1367,93 @@ impl<'a> Bytes<'a> {
 }
 fn as_char(b: u8) -> char {
     char::from_u32(u32::from(b as i8 as u16)).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+#[cfg(test)]
+mod program_span_tests {
+    use super::BinaryTagCodec as Codec;
+
+    #[test]
+    fn single_program_staging_matches_the_general_edit_including_fallback() {
+        let chunks: &[&[u8]] = &[
+            b"MCZabc\0",
+            b"MDZ\0",
+            b"RGZgroup\0",
+            b"RGZ\0",
+            b"NMCA",
+            b"MQc\x82",
+            b"ASC\x80",
+            b"XSc\x7f",
+            b"PGZold\0",
+            b"DTZLB\0",
+            b"PGZ\0",
+            b"CGZx\0",
+            b"ZZZ\xff\0",
+            b"RGc\x01",
+            b"AAi\0\0\0\0",
+            b"!!Zt\0",
+            b"X",
+            b"ABZno",
+        ];
+        let test = |input: &[u8]| {
+            for pg in [
+                "",
+                "Z",
+                "MarkDuplicates.1",
+                "abcdefghijklmnopqrstuvwxyz0123456789",
+            ] {
+                let edits = [
+                    (i16::from_le_bytes(*b"PG"), Some(pg)),
+                    (i16::from_le_bytes(*b"DT"), None),
+                ];
+                let mut before = Vec::from(&b"prefix"[..]);
+                let mut after = before.clone();
+                let x = Codec::merge_scalars::<true>(input, &edits, &mut before, None);
+                let y = Codec::stage_program(input, pg, &mut after);
+                assert_eq!((x, before), (y, after), "{input:?}");
+            }
+        };
+        test(&[]);
+        for a in chunks {
+            test(a);
+            for b in chunks {
+                for c in chunks {
+                    test(&[*a, *b, *c].concat());
+                }
+            }
+        }
+        let mut ordered = Vec::new();
+        for b in b'A'..=b'R' {
+            ordered.extend_from_slice(&[b'A', b, b'C', b - b'A']);
+            test(&ordered);
+        }
+        let mut whole = b"MCZ".to_vec();
+        whole.extend(std::iter::repeat_n(b'a', 3976));
+        whole.extend_from_slice(b"\0MDZ9\0RGZabc\0NMCA MQcAASC\x80XSc\0");
+        whole.retain(|&b| b != b' ');
+        for n in 0..=whole.len() {
+            test(&whole[..n]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wide_program_tests {
+    use super::BinaryTagCodec as Codec;
+
+    #[test]
+    fn sort_mixed_tags_and_retain_the_group_slice() {
+        let mut output = Vec::new();
+        let input = b"ZZBc\x03\0\0\0\xff\0\x01RGZsample\0AAI\xff\0\0\0MDS\x7f\0";
+        let group = Codec::stage_wide_program(input, 3, "next", &mut output).unwrap().unwrap();
+        assert_eq!(output, b"AAC\xffMDc\x7fPGZnext\0RGZsample\0ZZBc\x03\0\0\0\xff\0\x01");
+        assert_eq!(&output[group], b"sample");
+        for invalid in [
+            &b"RGZ1\0RGZ2\0"[..], b"ZZBc\x01\0\0\0", b"RGc1", b"XAZ\xff\0",
+            b"PGZ\0", b"DTZLB\0", b"CGBc\0\0\0\0", b"ZAi\0\0\0", b"ZAf\0\0\xc0\x7f",
+        ] {
+            output.clear();
+            assert!(Codec::stage_wide_program(invalid, 1, "p", &mut output).is_none());
+        }
+    }
 }

@@ -37,7 +37,7 @@ use crate::htsjdk::variant::{
     bcf2::{BCF2Error as Error, BCF2Type as Type, BCF2Utils as Utils},
     vcf::{VCFCompoundHeaderLine, VCFHeaderLineCount as Count, VCFHeaderLineError},
 };
-use std::{collections::HashMap, fmt};
+use std::{borrow::Cow, collections::HashMap, fmt};
 
 impl From<VCFHeaderLineError> for Error {
     fn from(e: VCFHeaderLineError) -> Self {
@@ -203,11 +203,11 @@ impl BCF2FieldEncoder {
             Kind::AtomicInt => Utils::determineIntegerType(Self::integer(value)?),
             _ => {
                 let mut ty = Type::INT8;
-                for item in Utils::toList(value) {
-                    if item == Value::Null {
+                for item in elements(value).iter() {
+                    if *item == Value::Null {
                         return Err(Error::null("Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Iterator.next()\" is null"));
                     }
-                    ty = ty.max(Utils::determineIntegerType(Self::integer(&item)?)?);
+                    ty = ty.max(Utils::determineIntegerType(Self::integer(item)?)?);
                     if ty == Type::INT32 {
                         break;
                     }
@@ -222,6 +222,19 @@ impl BCF2FieldEncoder {
         } else {
             Err(cast(value, "java.lang.Integer"))
         }
+    }
+    pub(super) fn encode_int_slice(
+        encoder: &mut BCF2Encoder,
+        values: &[i32],
+        ty: Type,
+        min_values: i32,
+    ) -> Result<(), Error> {
+        let mut count = 0;
+        for &value in values {
+            encoder.encodeRawInt(value, ty)?;
+            count += 1;
+        }
+        encoder.encodeRawMissingValues(min_values.saturating_sub(count), ty)
     }
     pub fn encodeValue(
         &self,
@@ -239,10 +252,7 @@ impl BCF2FieldEncoder {
             }
             Kind::Flag => return encoder.encodeRawBytes(1, Type::INT8),
             Kind::IntArray => {
-                for &n in array(value)? {
-                    encoder.encodeRawInt(n, ty)?;
-                    count += 1
-                }
+                return Self::encode_int_slice(encoder, array(value)?, ty, minValues);
             }
             Kind::AtomicInt => {
                 if !matches!(value, Value::Null) {
@@ -257,14 +267,14 @@ impl BCF2FieldEncoder {
                 }
             }
             Kind::Float | Kind::GenericInts => {
-                for item in Utils::toList(value) {
+                for item in elements(value).iter() {
                     if matches!(item, Value::Null) {
                         continue;
                     }
                     if self.kind == Kind::Float {
-                        encoder.encodeRawFloat(double(&item)?)?
+                        encoder.encodeRawFloat(double(item)?)?
                     } else {
-                        encoder.encodeRawInt(Self::integer(&item)?, ty)?
+                        encoder.encodeRawInt(Self::integer(item)?, ty)?
                     }
                     count += 1;
                 }
@@ -299,9 +309,22 @@ fn double(value: &Value) -> Result<f64, Error> {
         Err(cast(value, "java.lang.Double"))
     }
 }
-fn string_value(value: &Value) -> Result<String, Error> {
+// Match BCF2Utils.toList without cloning plain values or list elements.
+// Primitive arrays still need the same element conversion as the public API.
+fn elements(value: &Value) -> Cow<'_, [Value]> {
     match value {
-        Value::Null => Ok(String::new()),
+        Value::Null => Cow::Borrowed(&[]),
+        Value::List(values) => Cow::Borrowed(values),
+        Value::Alleles(_) | Value::Integers(_) | Value::Doubles(_) => {
+            Cow::Owned(Utils::toList(value))
+        }
+        _ => Cow::Borrowed(std::slice::from_ref(value)),
+    }
+}
+
+fn string_value(value: &Value) -> Result<Cow<'_, str>, Error> {
+    match value {
+        Value::Null => Ok(Cow::Borrowed("")),
         Value::List(items) => {
             let entries = items
                 .iter()
@@ -310,8 +333,8 @@ fn string_value(value: &Value) -> Result<String, Error> {
                     _ => item.string_cast().map(Some),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Utils::collapseNullableStringList(&entries).ok_or_else(||Error::null("Cannot invoke \"String.length()\" because the return value of \"htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$StringOrCharacter.javaStringToBCF2String(Object)\" is null"))
+            Utils::collapseNullableStringList(&entries).map(Cow::Owned).ok_or_else(||Error::null("Cannot invoke \"String.length()\" because the return value of \"htsjdk.variant.variantcontext.writer.BCF2FieldEncoder$StringOrCharacter.javaStringToBCF2String(Object)\" is null"))
         }
-        _ => Ok(value.string_cast()?.to_owned()),
+        _ => Ok(Cow::Borrowed(value.string_cast()?)),
     }
 }

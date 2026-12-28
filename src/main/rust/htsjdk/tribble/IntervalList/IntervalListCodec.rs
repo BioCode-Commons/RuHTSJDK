@@ -79,11 +79,14 @@ impl IntervalListCodec {
         let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
         // Java split discards trailing empty fields. An absent interval name
         // therefore fails the same field-count check as a truncated record.
-        let fields = line.trim_end_matches('\t').split('\t').collect::<Vec<_>>();
-        let &[sequence, start, end, strand, name] = fields.as_slice() else {
+        let record = line.trim_end_matches('\t');
+        let mut fields = record.split('\t');
+        let [Some(sequence), Some(start), Some(end), Some(strand), Some(name), None] =
+            std::array::from_fn(|_| fields.next())
+        else {
             return Err(io::Error::other(TribbleException::new(format!(
                 "Invalid interval record contains {} fields: {line}",
-                fields.len()
+                record.split('\t').count()
             ))));
         };
         let format = FormatUtil::new();
@@ -101,14 +104,9 @@ impl IntervalListCodec {
         if direction == Strand::NONE {
             return Err(invalid(format!("Invalid strand field: {strand}")));
         }
-        let interval = Interval::withStrandAndName(
-            sequence,
-            start,
-            end,
-            direction == Strand::NEGATIVE,
-            Some(name),
-        );
+        let negative = direction == Strand::NEGATIVE;
         let Some(reference) = dict.getSequence(sequence) else {
+            let interval = Interval::withStrandAndName(sequence, start, end, negative, Some(name));
             warn(&format!(
                 "Ignoring interval for unknown reference: {interval}"
             ));
@@ -120,7 +118,14 @@ impl IntervalListCodec {
                 "interval with end: {end} extends beyond end of sequence with length: {length}"
             )));
         }
-        Ok(Some(interval))
+        Ok(Some(Interval::from_reference(
+            reference,
+            Some(sequence),
+            start,
+            end,
+            negative,
+            Some(name),
+        )))
     }
 }
 

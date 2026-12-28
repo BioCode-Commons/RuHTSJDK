@@ -201,10 +201,18 @@ impl fmt::Display for SamReaderType {
     }
 }
 
+// Dispatch once per scan. Keep the concrete iterator in the hot loop so
+// that yielding each owned frame does not require a dynamic next call.
+type TextResult = std::result::Result<(), Box<dyn std::error::Error>>;
+type PackedText<'a> = dyn FnMut(&mut BAMFileIterator<'_, '_>) -> TextResult + 'a;
+
 // Index validation calls next() without inspecting any record fields. Keep
 // it on the same iterator so opening errors, lookahead failures and closure
 // happen at their usual stages. Other readers retain ordinary next semantics.
 trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
+    fn packed_text(&mut self, _write: &mut PackedText<'_>) -> Option<TextResult> {
+        None
+    }
     fn reserve_output_tags(&mut self, _bytes: usize) {}
     fn advance_quality(
         &mut self,
@@ -214,7 +222,8 @@ trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
     }
     fn advance_end(
         &mut self,
-        _pending: &mut Option<CompactReadEnd>,
+        _pending: &mut Option<(CompactReadEnd, bool)>,
+        _tags: Option<&mut super::bam_file_reader::ReadEndTags>,
     ) -> Option<Result<ReadEndInput>> {
         self.next()
             .map(|r| r.map(|row| ReadEndInput::Full(Box::new(row))))
@@ -271,6 +280,13 @@ impl CloseableIterator for Materialize<'_, '_> {
 }
 
 impl ReadBackend for Materialize<'_, '_> {
+    fn packed_text(&mut self, write: &mut PackedText<'_>) -> Option<TextResult> {
+        if self.0.can_consume_text() {
+            Some(write(&mut self.0))
+        } else {
+            None
+        }
+    }
     fn reserve_output_tags(&mut self, bytes: usize) {
         self.0.reserve_output_tags(bytes);
     }
@@ -305,13 +321,14 @@ impl ReadBackend for Materialize<'_, '_> {
     }
     fn advance_end(
         &mut self,
-        pending: &mut Option<CompactReadEnd>,
+        pending: &mut Option<(CompactReadEnd, bool)>,
+        tags: Option<&mut super::bam_file_reader::ReadEndTags>,
     ) -> Option<Result<ReadEndInput>> {
         if pending.is_none() && !self.hasNext() {
             return None;
         }
         let prev = pending.take();
-        let row = match self.0.advance_read_end(pending) {
+        let row = match self.0.advance_read_end(pending, tags) {
             Err(e) => {
                 // Retain the compact predecessor on read failure, but not
                 // if validation or eager decoding failed on its replacement.
@@ -323,7 +340,7 @@ impl ReadBackend for Materialize<'_, '_> {
             Ok(r) => r,
         };
         if let Some(p) = prev {
-            return Some(Ok(ReadEndInput::Compact(p)));
+            return Some(Ok(ReadEndInput::Compact(p.0)));
         }
         row.map(|r| {
             r.intoReaderRecord()
@@ -397,8 +414,10 @@ impl Iterator for ReadQualityIterator<'_> {
         }
     }
 }
-/// Fields for the single-use sum-of-qualities pass. The compact case is
-/// a primary mapped pair on one reference with a valid RG and no PG.
+/// Fields for single-use duplicate scoring. The ordinary compact
+/// case is a primary mapped pair on one reference with a valid RG and no PG.
+/// FragmentReadEndIterator can also return a compact unpaired row.
+/// ProgramReadEndIterator additionally returns the original program ID.
 pub struct CompactReadEnd {
     pub reference: i32,
     pub coordinate: i32,
@@ -416,14 +435,100 @@ pub enum ReadEndInput {
 /// with a pending compact lookahead.
 pub struct ReadEndIterator<'r> {
     records: SamReadIterator<'r>,
-    pending: Option<CompactReadEnd>,
+    pending: Option<(CompactReadEnd, bool)>,
     project: bool,
+    checked_tags: Option<super::bam_file_reader::ReadEndTags>,
 }
-impl ReadEndIterator<'_> {
+/// Read-end iteration that can additionally project primary unpaired reads.
+/// The marker is true only for compact unpaired records. A Full record
+/// always retains its own flags, regardless of the marker.
+pub struct FragmentReadEndIterator<'r>(ReadEndIterator<'r>);
+/// An opt-in read-end iterator that preserves the program ID of projected
+/// rows, including empty program strings. For a Full row callers still
+/// use the checked record getters, in their original order.
+pub struct ProgramReadEndIterator<'r> {
+    rows: FragmentReadEndIterator<'r>,
+}
+impl ProgramReadEndIterator<'_> {
+    #[inline]
+    pub fn hasNext(&mut self) -> bool {
+        self.rows.hasNext()
+    }
+    #[inline]
+    pub fn close(&mut self) {
+        self.rows.close();
+    }
+}
+impl Iterator for ProgramReadEndIterator<'_> {
+    type Item = Result<(ReadEndInput, bool, Option<Box<str>>)>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let program = self.rows.0.checked_tags.as_mut()?.pending_program.take();
+        let next = self.rows.next()?;
+        match next {
+            Ok((row, fragment)) => Some(Ok((row, fragment, program))),
+            Err(error) => {
+                // When lookahead failed before replacing a compact row, put
+                // its ID back too. A later Full conversion failure may leave
+                // a new compact row and its new ID, which must stay intact.
+                if program.is_some() && self.rows.0.pending.is_some() {
+                    if let Some(tags) = self.rows.0.checked_tags.as_mut() {
+                        tags.pending_program = program;
+                    }
+                }
+                Some(Err(error))
+            }
+        }
+    }
+}
+impl<'r> FragmentReadEndIterator<'r> {
+    /// Return a third field containing the PG value for compact rows.
+    /// This does not relax validation or enable projection on other readers.
+    pub fn with_program_ids(mut self) -> ProgramReadEndIterator<'r> {
+        self.0.checked_tags.get_or_insert_with(Default::default).capture_program = true;
+        ProgramReadEndIterator { rows: self }
+    }
+    #[inline]
+    pub fn hasNext(&mut self) -> bool {
+        self.0.hasNext()
+    }
+    #[inline]
+    pub fn close(&mut self) {
+        self.0.close();
+    }
+}
+impl Iterator for FragmentReadEndIterator<'_> {
+    type Item = Result<(ReadEndInput, bool)>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        // The pending marker travels with the compact lookahead, including
+        // when the underlying reader preserves that row after an error.
+        let fragment = self.0.pending.as_ref().is_some_and(|p| p.1);
+        self.0.next().map(|result| result.map(|row| (row, fragment)))
+    }
+}
+impl<'r> ReadEndIterator<'r> {
+    /// Opt into checked multi-operation CIGARs and primary fragments for
+    /// the coordinate-ordered sum-of-qualities pass. Projection still has
+    /// to be enabled by the caller and supported by this reader.
+    pub fn with_fragments(mut self) -> FragmentReadEndIterator<'r> {
+        self.checked_tags.get_or_insert_with(Default::default).fragments = true;
+        FragmentReadEndIterator(self)
+    }
+
+    /// For an existing read-end projection, also consider common multi-operation
+    /// CIGARs. This has no effect when projection was disabled by the caller
+    /// or the input requires sort checks, full decoding or validation.
+    pub fn with_cigar_projection(mut self) -> Self {
+        self.checked_tags = Some(Default::default());
+        self
+    }
+
     pub fn hasNext(&mut self) -> bool {
         self.pending.is_some() || self.records.hasNext()
     }
     pub fn close(&mut self) {
+        self.checked_tags = None;
         self.pending = None;
         self.records.close();
     }
@@ -432,7 +537,9 @@ impl Iterator for ReadEndIterator<'_> {
     type Item = Result<ReadEndInput>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.project {
-            self.records.inner.advance_end(&mut self.pending)
+            self.records
+                .inner
+                .advance_end(&mut self.pending, self.checked_tags.as_mut())
         } else {
             self.records
                 .next()
@@ -441,6 +548,44 @@ impl Iterator for ReadEndIterator<'_> {
     }
 }
 impl<'r> SamReadIterator<'r> {
+    /// Consume a fresh unfiltered iterator into its final output stream.
+    /// Dropping the record before calling the sink matches write_final_sam_line.
+    #[doc(hidden)]
+    pub fn write_final_sam_lines<W: std::io::Write>(
+        &mut self,
+        writer: &mut super::util::AsciiWriter<W>,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if self.checker.is_none() {
+            if let Some(result) = self.inner.packed_text(&mut |input| {
+                let mut line = String::new();
+                // Stage each field in reusable storage. Only spans fully
+                // overwritten for the current record reach the writer.
+                let mut bases = [0; 256];
+                let mut qualities = [0; 257];
+                let mut suffix = [0; 337];
+                for item in input {
+                    let frame = item.map_err(SamReaderError::from)?;
+                    line = SAMRecord::write_final_bam_line(
+                        frame,
+                        line,
+                        &mut bases,
+                        &mut qualities,
+                        &mut suffix,
+                        writer,
+                    )?;
+                }
+                Ok(())
+            }) {
+                return result;
+            }
+        }
+        let mut line = String::new();
+        for item in self {
+            line = item?.write_final_sam_line(line, writer)??;
+        }
+        Ok(())
+    }
+
     pub fn into_read_qualities(self) -> ReadQualityIterator<'r> {
         ReadQualityIterator {
             records: self,
@@ -452,12 +597,24 @@ impl<'r> SamReadIterator<'r> {
     pub fn reserve_output_tags(&mut self, bytes: usize) {
         self.inner.reserve_output_tags(bytes);
     }
+    /// Opt in to per-end reference length scoring on checked BAM frames.
+    /// A full row must be scored normally by the consumer. Construct the
+    /// projection before reading any rows so lookahead uses the same rule.
+    #[doc(hidden)]
+    pub fn into_mapped_length_ends(self) -> ProgramReadEndIterator<'r> {
+        let mut rows = self.into_read_ends(true);
+        let tags = rows.checked_tags.get_or_insert_with(Default::default);
+        tags.score_reference_span = true;
+        rows.with_fragments().with_program_ids()
+    }
+
     pub fn into_read_ends(self, project: bool) -> ReadEndIterator<'r> {
         let project = project && self.checker.is_none();
         ReadEndIterator {
             records: self,
             pending: None,
             project,
+            checked_tags: None,
         }
     }
     pub fn new(inner: impl CloseableIterator<Item = Result<SAMRecord>> + 'r) -> Self {

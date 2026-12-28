@@ -131,6 +131,26 @@ impl<W: Write> AsciiWriter<W> {
         self.write_field::<0>(&buf[pos..])
     }
 
+    /// All parts have been converted to ASCII and the caller has finished
+    /// validating the record. Preserve every drain and short-write boundary.
+    pub(in crate::htsjdk::samtools) fn write_ascii_row(
+        &mut self,
+        parts: [&[u8]; 4],
+    ) -> io::Result<()> {
+        if self.output.is_some()
+            && parts.iter().map(|p| p.len()).sum::<usize>() < BUFFER_SIZE - self.buffer.len()
+        {
+            for part in parts {
+                self.buffer.extend_from_slice(part);
+            }
+            return Ok(());
+        }
+        for part in parts {
+            self.write_field::<0>(part)?;
+        }
+        Ok(())
+    }
+
     /// Copy a field into the current buffer, draining at the same boundaries
     /// as writeString. The caller validates Phred scores before adding 33.
     pub(in crate::htsjdk::samtools) fn write_field<const OFFSET: u8>(

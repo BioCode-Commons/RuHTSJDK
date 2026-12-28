@@ -117,7 +117,8 @@ fn decode(
         .readBoolean()?
         .then(|| binary.readNullTerminatedString())
         .transpose()?;
-    Ok(Some(Interval::withStrandAndName(
+    Ok(Some(Interval::from_reference(
+        record,
         record.getSequenceName(),
         start,
         end,

@@ -844,10 +844,13 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             }
             Pairs::Disk(map) => map.remove(index, &name)?,
         };
-        let current = PairEndInfo::new(record, number)?;
         if let Some(first) = prior {
+            // The second end is consumed before advancing the reader. Only an
+            // unmatched end can escape this call into the map or its spill file.
+            let current = PairEndInfo::<&str>::new(record, number)?;
             self.validate_pair(&name, &first, &current)?;
         } else {
+            let current = PairEndInfo::<String>::new(record, number)?;
             match pairs {
                 Pairs::Memory(map, order) => {
                     order.update(&name, true)?;
@@ -890,52 +893,62 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         }
         Ok(())
     }
-    fn validate_pair(
+    fn validate_end<L: AsRef<str>, R: AsRef<str>>(
+        &mut self,
+        name: &str,
+        left: &PairEndInfo<L>,
+        right: &PairEndInfo<R>,
+    ) -> Result<()> {
+        let a = &left.mate;
+        let b = &right.read;
+        for (mismatch, kind, message) in [
+            (
+                a.start != b.start,
+                Kind::MISMATCH_MATE_ALIGNMENT_START,
+                "Mate alignment does not match alignment start of mate",
+            ),
+            (
+                a.reverse != b.reverse,
+                Kind::MISMATCH_FLAG_MATE_NEG_STRAND,
+                "Mate negative strand flag does not match read negative strand flag of mate",
+            ),
+            (
+                a.index != b.index,
+                Kind::MISMATCH_MATE_REF_INDEX,
+                "Mate reference index (MRNM) does not match reference index of mate",
+            ),
+            (
+                a.unmapped != b.unmapped,
+                Kind::MISMATCH_FLAG_MATE_UNMAPPED,
+                "Mate unmapped flag does not match read unmapped flag of mate",
+            ),
+            (
+                a.cigar.is_some()
+                    && a.cigar.as_ref().map(AsRef::as_ref) != b.cigar.as_ref().map(AsRef::as_ref),
+                Kind::MISMATCH_MATE_CIGAR_STRING,
+                "Mate CIGAR string does not match CIGAR string of mate",
+            ),
+        ] {
+            if mismatch {
+                self.add(Diagnostic::withRecordNumber(
+                    kind,
+                    Some(message),
+                    Some(name),
+                    left.number,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_pair<S: AsRef<str>>(
         &mut self,
         name: &str,
         first: &PairEndInfo,
-        second: &PairEndInfo,
+        second: &PairEndInfo<S>,
     ) -> Result<()> {
-        for (left, right) in [(first, second), (second, first)] {
-            let a = &left.mate;
-            let b = &right.read;
-            for (mismatch, kind, message) in [
-                (
-                    a.start != b.start,
-                    Kind::MISMATCH_MATE_ALIGNMENT_START,
-                    "Mate alignment does not match alignment start of mate",
-                ),
-                (
-                    a.reverse != b.reverse,
-                    Kind::MISMATCH_FLAG_MATE_NEG_STRAND,
-                    "Mate negative strand flag does not match read negative strand flag of mate",
-                ),
-                (
-                    a.index != b.index,
-                    Kind::MISMATCH_MATE_REF_INDEX,
-                    "Mate reference index (MRNM) does not match reference index of mate",
-                ),
-                (
-                    a.unmapped != b.unmapped,
-                    Kind::MISMATCH_FLAG_MATE_UNMAPPED,
-                    "Mate unmapped flag does not match read unmapped flag of mate",
-                ),
-                (
-                    a.cigar.is_some() && a.cigar != b.cigar,
-                    Kind::MISMATCH_MATE_CIGAR_STRING,
-                    "Mate CIGAR string does not match CIGAR string of mate",
-                ),
-            ] {
-                if mismatch {
-                    self.add(Diagnostic::withRecordNumber(
-                        kind,
-                        Some(message),
-                        Some(name),
-                        left.number,
-                    ))?;
-                }
-            }
-        }
+        self.validate_end(name, first, second)?;
+        self.validate_end(name, second, first)?;
         if first.first == second.first {
             let end = if first.first { "first" } else { "second" };
             self.add(Diagnostic::withRecordNumber(
@@ -975,36 +988,39 @@ enum Pairs<O> {
     Disk(Box<CoordinateSortedPairInfoMap<String, PairEndInfo, Codec, O>>),
 }
 #[derive(Clone)]
-struct PairEndInfo {
-    read: End,
-    mate: End,
+struct PairEndInfo<S = String> {
+    read: End<S>,
+    mate: End<S>,
     first: bool,
     number: i64,
 }
 #[derive(Clone)]
-struct End {
+struct End<S = String> {
     start: i32,
     index: i32,
     reverse: bool,
     unmapped: bool,
-    cigar: Option<String>,
+    cigar: Option<S>,
 }
-impl PairEndInfo {
-    fn new(record: &SAMRecord, number: i64) -> Result<Self> {
+impl<S> PairEndInfo<S> {
+    fn new<'a>(record: &'a SAMRecord, number: i64) -> Result<Self>
+    where
+        S: From<&'a str>,
+    {
         Ok(Self {
             read: End {
                 start: record.getAlignmentStart(),
                 reverse: record.getReadNegativeStrandFlag(),
                 index: record.getReferenceIndex()?,
                 unmapped: record.getReadUnmappedFlag(),
-                cigar: record.tryGetCigarString()?.map(str::to_owned),
+                cigar: record.tryGetCigarString()?.map(S::from),
             },
             mate: End {
                 start: record.getMateAlignmentStart(),
                 reverse: record.getMateNegativeStrandFlag()?,
                 index: record.getMateReferenceIndex()?,
                 unmapped: record.getMateUnmappedFlag()?,
-                cigar: string_tag(record, SAMTag::MC)?.map(str::to_owned),
+                cigar: string_tag(record, SAMTag::MC)?.map(S::from),
             },
             first: record.getFirstOfPairFlag()?,
             number,

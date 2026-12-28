@@ -27,7 +27,7 @@
 //! installed without writing it. Call close to observe pending write errors.
 #![allow(non_snake_case)]
 use super::super::{VariantAttribute, VariantContext};
-use crate::htsjdk::variant::vcf::{VCFHeader, VCFStreamRecord};
+use crate::htsjdk::variant::vcf::{BCFCopyReader, VCFCallBlock, VCFHeader, VCFPlainSite, VCFStreamRecord};
 use std::io;
 
 pub trait VariantContextWriter {
@@ -35,6 +35,14 @@ pub trait VariantContextWriter {
     fn close(&mut self) -> io::Result<()>;
     fn checkError(&self) -> bool;
     fn add(&mut self, vc: VariantContext) -> io::Result<()>;
+    /// Copy with ordinary decoded records unless the writer can prove
+    /// that both site values and lazy sample bytes are reusable.
+    #[doc(hidden)]
+    fn copyBCF(&mut self, input: BCFCopyReader) -> io::Result<()> {
+        input.copy(self, None, |_, _| {
+            unreachable!("no transfer plan installed")
+        })
+    }
     /// Write a biallelic SNP with no ID, quality, filters or genotypes.
     /// A false result leaves the stream untouched. Use add() in that case.
     fn tryWriteUnfilteredSnp(
@@ -44,6 +52,33 @@ pub trait VariantContextWriter {
         _reference: u8,
         _alternate: u8,
         _info: &[(&str, VariantAttribute)],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+    /// Apply the same genotype filter set to each canonical GT-only call.
+    /// Declining leaves the record and writer unchanged.
+    fn tryWriteFilteredCalls(
+        &mut self,
+        _block: &VCFCallBlock,
+        _site: &str,
+        _gt: &str,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+    /// Decline by default so binary and transforming writers receive
+    /// the ordinary materialized variant.
+    fn tryWritePlainSite(&mut self, _site: &VCFPlainSite) -> io::Result<bool> {
+        Ok(false)
+    }
+    /// Accept only a canonical span of previously encoded temporary
+    /// sites, in final order. Transforming, indexed and binary writers
+    /// decline before consuming any records.
+    #[doc(hidden)]
+    fn tryWriteOrderedRun(
+        &mut self,
+        _header: &VCFHeader,
+        _input: &mut crate::htsjdk::samtools::util::OrderedSpill<'_>,
+        _count: usize,
     ) -> io::Result<bool> {
         Ok(false)
     }
@@ -84,6 +119,9 @@ macro_rules! forward_writer {
             fn add(&mut self, vc: VariantContext) -> io::Result<()> {
                 (**self).add(vc)
             }
+            fn copyBCF(&mut self, input: BCFCopyReader) -> io::Result<()> {
+                (**self).copyBCF(input)
+            }
             fn tryWriteUnfilteredSnp(
                 &mut self,
                 contig: &str,
@@ -93,6 +131,25 @@ macro_rules! forward_writer {
                 info: &[(&str, VariantAttribute)],
             ) -> io::Result<bool> {
                 (**self).tryWriteUnfilteredSnp(contig, position, reference, alternate, info)
+            }
+            fn tryWriteFilteredCalls(
+                &mut self,
+                block: &VCFCallBlock,
+                site: &str,
+                gt: &str,
+            ) -> io::Result<bool> {
+                (**self).tryWriteFilteredCalls(block, site, gt)
+            }
+            fn tryWritePlainSite(&mut self, site: &VCFPlainSite) -> io::Result<bool> {
+                (**self).tryWritePlainSite(site)
+            }
+            fn tryWriteOrderedRun(
+                &mut self,
+                header: &VCFHeader,
+                input: &mut crate::htsjdk::samtools::util::OrderedSpill<'_>,
+                count: usize,
+            ) -> io::Result<bool> {
+                (**self).tryWriteOrderedRun(header, input, count)
             }
             fn tryWriteReferenceBlock(
                 &mut self,

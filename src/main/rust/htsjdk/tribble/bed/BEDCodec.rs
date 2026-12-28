@@ -163,8 +163,12 @@ impl BEDCodec {
         };
         let mut feature = FullBEDFeature::new(tokens[0].as_ref(), start, end);
         if let Some(name) = tokens.get(3) {
-            let value = name.as_ref().replace('"', "");
-            feature.setName(value.as_str());
+            let name = name.as_ref();
+            if name.as_bytes().contains(&b'"') {
+                feature.setName(name.replace('"', "").as_str());
+            } else {
+                feature.setName(name);
+            }
         }
         if let Some(score) = tokens.get(4) {
             let token = score.as_ref();

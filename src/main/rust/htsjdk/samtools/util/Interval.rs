@@ -66,6 +66,29 @@ impl Interval {
             name: name.map(Arc::from),
         }
     }
+    // Parsed records frequently use the dictionary's exact spelling. Aliases
+    // must keep their original spelling even when they resolve to this record.
+    pub(crate) fn from_reference(
+        reference: &crate::htsjdk::samtools::SAMSequenceRecord,
+        contig: Option<&str>,
+        start: i32,
+        end: i32,
+        negative: bool,
+        name: Option<&str>,
+    ) -> Self {
+        let contig = if contig == reference.getSequenceName() {
+            reference.sharedSequenceName().cloned()
+        } else {
+            contig.map(Arc::from)
+        };
+        Self {
+            contig,
+            start,
+            end,
+            negative,
+            name: name.map(Arc::from),
+        }
+    }
     pub fn getContig(&self) -> Option<&str> {
         self.contig.as_deref()
     }
@@ -78,6 +101,9 @@ impl Interval {
     }
     pub fn getEnd(&self) -> i32 {
         self.end
+    }
+    pub(super) fn extend_end(&mut self, end: i32) {
+        self.end = self.end.max(end);
     }
     pub fn getName(&self) -> Option<&str> {
         self.name.as_deref()

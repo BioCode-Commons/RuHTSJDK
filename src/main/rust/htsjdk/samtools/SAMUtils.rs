@@ -665,22 +665,36 @@ impl SAMUtils {
         Ok(errors)
     }
     pub fn validateMateCigar(record: &SAMRecord, number: i64) -> Result<Option<Vec<Validation>>> {
-        if record.getValidationStringency() == Policy::SILENT
-            || Self::getMateCigarString(record)?.is_none()
-        {
+        if record.getValidationStringency() == Policy::SILENT {
             return Ok(None);
         }
+        let Some(text) = Self::getMateCigarString(record)? else {
+            return Ok(None);
+        };
         if record.getReadPairedFlag() && !record.getMateUnmappedFlag()? {
-            let Some(cigar) = Self::getMateCigar(record)? else {
-                return Ok(None);
+            // The presence check already located MC. Decode the same string
+            // only after checking the flags, just like getMateCigar.
+            let cigar = decode_cigar(text)?;
+            let start = record.getMateAlignmentStart();
+            // A single alignment operator produces one block at read offset
+            // one. Keep the common case on the stack, with the same validator.
+            let single;
+            let other;
+            let blocks: &[AlignmentBlock] = match cigar.getCigarElements() {
+                [one] if one.getOperator().isAlignment() => {
+                    single = AlignmentBlock::new(1, start, one.getLength());
+                    std::slice::from_ref(&single)
+                }
+                _ => {
+                    other = Self::getAlignmentBlocks(&cigar, start, "mate cigar");
+                    &other
+                }
             };
-            let blocks =
-                Self::getAlignmentBlocks(&cigar, record.getMateAlignmentStart(), "mate cigar");
             return Self::validateCigar(
                 record,
                 &cigar,
                 record.getMateReferenceIndex()?,
-                &blocks,
+                blocks,
                 number,
                 "Mate CIGAR",
             );

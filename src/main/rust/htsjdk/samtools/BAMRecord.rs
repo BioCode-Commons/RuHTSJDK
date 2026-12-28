@@ -610,6 +610,14 @@ impl BAMRecord {
     }
 
     pub(super) fn can_defer_spill_fields(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
+        self.defer_checked::<false>(arrays, opaque_tags)
+    }
+
+    pub(super) fn can_defer_read_end_fields(&mut self) -> Result<bool> {
+        self.defer_checked::<true>(true, false)
+    }
+
+    fn defer_checked<const READ_END: bool>(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
         if self.stale || self.cigar_decoded || self.attributes_decoded || self.read_length < 0 {
             return Ok(false);
         }
@@ -627,6 +635,18 @@ impl BAMRecord {
         let end = i64::from(self.basesOffset()) + (n + 1) / 2 + n;
         if data.len() > i32::MAX as usize || end > data.len() as i64 {
             return Ok(false);
+        }
+        // Only this opt-in, unfiltered iterator needs the group. A successful
+        // full walk already checked every field accepted by complete_tags.
+        // Leave other cases to the ordinary eager reader and its diagnostics.
+        if READ_END && self.tag_proof.is_none() && end == i64::from(self.tagOffset()) {
+            let bytes = &data[end as usize..];
+            if bytes.len() > 256 {
+                if let Some(group) = Self::checked_read_end_group(bytes, self.read_length) {
+                    self.tag_proof = Some(group);
+                    return Ok(true);
+                }
+            }
         }
         // A private BAM writer preserves the original tag block. A query
         // comparison may still need to consult HI and report a decoding error.
@@ -660,6 +680,52 @@ impl BAMRecord {
     pub fn intoSAMRecord(mut self) -> Result<SAMRecord> {
         self.decodeAll()?;
         Ok(self.intoRetainedRecord())
+    }
+
+    // A full predecessor in the opt-in BAM read-end stream may contain
+    // long strings and arrays. Do not decode or replace its attributes.
+    // Record a location only after checking every key, boundary and value.
+    pub(super) fn remember_read_end_group(&mut self) {
+        if self.attributes_decoded || self.tag_proof.is_some() || self.getAttributesBinarySize() <= 256 {
+            return;
+        }
+        let Some(data) = self.getVariableBinaryRepresentation() else {
+            return;
+        };
+        let Ok(start) = usize::try_from(self.tagOffset()) else {
+            return;
+        };
+        let Some(bytes) = data.get(start..) else {
+            return;
+        };
+        self.tag_proof = Self::checked_read_end_group(bytes, self.read_length);
+    }
+
+    fn checked_read_end_group(bytes: &[u8], read_length: i32) -> Option<TagProof> {
+        let width = usize::try_from(read_length).ok()?;
+        let mut group = None;
+        let mut program = false;
+        BinaryTagCodec::scan_ascii_tags::<false>(bytes, width, |key, value, offset| {
+            match key.to_le_bytes() {
+                [b'P', b'G'] => {
+                    value?;
+                    program = true;
+                }
+                [b'R', b'G'] => {
+                    value?;
+                    group = Some(u16::try_from(offset).ok()?.to_le_bytes());
+                }
+                _ => {}
+            }
+            Some(())
+        })?;
+        group.map(|offset| {
+            if program {
+                TagProof::ReadEndPair
+            } else {
+                TagProof::ReadEndGroup(offset)
+            }
+        })
     }
 
     /// Transfer the frame without forcing fields that a coordinate-only
@@ -696,6 +762,71 @@ impl BAMRecord {
             self.record.retainCigarCount(self.cigar_count);
         }
         self.record
+    }
+    // Only after validPackedGroup and only for a final, unfiltered pass.
+    // M ((I | D) M)+ with positive lengths has no clips, adjacent indels
+    // or CG sentinel. The last M ends at the maximum reference position.
+    // Leave all other CIGARs to the original decoder and error handling.
+    fn checkAlternatingMatches(&self) -> Option<()> {
+        if !self.cigar_length_valid
+            || !self.name_length_valid
+            || !self.read_length_valid
+            || self.getValidationStringency() != ValidationStringency::STRICT
+            || self.getReadUnmappedFlag()
+            || self.cigar_count % 2 != 1
+            || !(1..i32::MAX).contains(&self.read_length)
+        {
+            return None;
+        }
+        let data = self.getVariableBinaryRepresentation()?;
+        let n = usize::try_from(self.name_size).ok()?;
+        let name = data.get(..n)?.strip_suffix(&[0])?;
+        if name.is_empty() || !name.is_ascii() || name.contains(&0) {
+            return None;
+        }
+        let end = usize::try_from(self.basesOffset()).ok()?;
+        let (words, _) = data.get(n..end)?.as_chunks::<4>();
+        let start = self.record.getAlignmentStart();
+        let (mut read, mut pos) = (0i32, start);
+        for (i, &bytes) in words.iter().enumerate() {
+            let op = u32::from_le_bytes(bytes);
+            let len = (op >> 4) as i32;
+            if len == 0 {
+                return None;
+            }
+            match (i % 2, op & 15) {
+                (0, 0) => {
+                    read = read.checked_add(len)?;
+                    pos = pos.checked_add(len)?;
+                }
+                (1, 1) => read = read.checked_add(len)?,
+                (1, 2) => pos = pos.checked_add(len)?,
+                _ => return None,
+            }
+        }
+        let sequence = self.getHeader()?.getSequenceByIndex(self.getReferenceIndex().ok()?)?;
+        (read == self.read_length && start > 0 && pos - 1 <= sequence.getSequenceLength())
+            .then_some(())
+    }
+
+    /// Borrow a fresh frame only until its one consumer finishes the line.
+    /// Positive M cannot refer to CG. Decoded tags still use their getters.
+    pub(super) fn pending_text_frame(&self) -> Option<(usize, usize, &[u8])> {
+        if self.cigar_count != 1
+            || !self.cigar_length_valid
+            || !self.name_length_valid
+            || !self.read_length_valid
+            || self.attributes_decoded
+            || self.getReadUnmappedFlag()
+            || !(1..=256).contains(&self.read_length)
+        {
+            return None;
+        }
+        let n = usize::try_from(self.name_size).ok()?;
+        let bytes = self.getVariableBinaryRepresentation()?;
+        let word = bytes.get(n..n + 4)?;
+        (word == ((self.read_length as u32) << 4).to_le_bytes())
+            .then_some((n, self.read_length as usize, bytes))
     }
     pub(super) fn encodingFields(&self) -> &SAMRecord {
         &self.record
@@ -750,7 +881,7 @@ impl super::sam_record::ValidationInput for BAMRecord {
                 let mut run = 0;
                 let mut first = 0;
                 let width = self.read_length as usize;
-                let complete = BinaryTagCodec::scan_ascii_tags::<false>(bytes, |key, text, start| {
+                let complete = BinaryTagCodec::scan_ascii_tags::<false>(bytes, width, |key, text, start| {
                     // Track adjacent same-width text while visiting every
                     // tag for validation. No specific tag name is assumed.
                     if text.is_some_and(|s| s.len() == width) {
@@ -798,7 +929,11 @@ impl super::sam_record::ValidationInput for BAMRecord {
         }
         checked.is_some()
     }
-    fn checkedMatchLengths(&mut self) -> Option<(i32, i32)> {
+    fn checkedMatchLengths(&mut self, final_tags: bool) -> Option<(i32, i32)> {
+        if final_tags && self.cigar_count > 1 {
+            self.checkAlternatingMatches()?;
+            return Some((self.checkedQualityLength()?, self.read_length));
+        }
         // The only alignment block of a single positive M must fit on
         // the reference. This excludes the CG sentinel and every CIGAR
         // validation error. Keep the decoded word for interval matching.
