@@ -344,14 +344,11 @@ impl IOUtil {
     }
     pub fn assertFileIsReadableNullable(path: Option<&Path>) -> Result<()> {
         let p = nonnull(path)?;
-        let reason = if !p.exists() {
-            "Cannot read non-existent file: "
-        } else if p.is_dir() {
-            "Cannot read file because it is a directory: "
-        } else if !access(p, false) {
-            "File exists but is not readable: "
-        } else {
-            return Ok(());
+        let reason = match p.metadata() {
+            Err(_) => "Cannot read non-existent file: ",
+            Ok(meta) if meta.is_dir() => "Cannot read file because it is a directory: ",
+            Ok(_) if !access(p, false) => "File exists but is not readable: ",
+            Ok(_) => return Ok(()),
         };
         Err(IOUtilError::sam(format!("{reason}{}", uri(p))))
     }

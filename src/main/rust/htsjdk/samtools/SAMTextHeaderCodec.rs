@@ -119,6 +119,9 @@ impl SAMTextHeaderCodec {
             .ok_or("null validationStringency not allowed")?;
         Ok(())
     }
+    pub(super) fn validationStringency(&self) -> ValidationStringency {
+        self.stringency
+    }
     pub fn decode(
         &self,
         reader: &mut impl LineReader,

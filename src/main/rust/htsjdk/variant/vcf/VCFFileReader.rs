@@ -150,6 +150,14 @@ impl VCFStreamReader {
             }
         }
     }
+    /// Use the same underlying reader as query, including lazy Tribble
+    /// index discovery and any errors loading that index.
+    pub fn isQueryable(&mut self) -> io::Result<bool> {
+        match &mut self.0 {
+            StreamSource::Text(reader) => reader.isQueryable(),
+            StreamSource::Binary(reader) => reader.isQueryable(),
+        }
+    }
     pub fn iterator(&mut self) -> io::Result<VCFStreamCursor<'_>> {
         match &mut self.0 {
             StreamSource::Text(reader) => reader

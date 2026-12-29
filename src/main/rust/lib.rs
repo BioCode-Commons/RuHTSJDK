@@ -923,6 +923,8 @@ pub mod htsjdk {
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
         };
         #[doc(hidden)]
+        pub use sam_reader_factory::ReadLengthInput;
+        #[doc(hidden)]
         pub use sam_record::BAMProgramEditor;
         pub(crate) use sam_record::RecordBytes;
         pub use sam_record::{

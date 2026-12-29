@@ -7,6 +7,11 @@ use std::sync::Arc;
 /// The fixed fields have already been unpacked, and both positions are
 /// one-based. The factory takes ownership of the variable portion of the record.
 pub trait SAMRecordFactory {
+    /// A read-only length scan can omit construction for fully checked
+    /// single-match records. Custom factories still see every record.
+    fn supports_length_projection(&self) -> bool {
+        false
+    }
     /// Custom factories must see every record, including failed conversions.
     fn supports_read_end_projection(&self) -> bool {
         false

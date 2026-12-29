@@ -206,7 +206,55 @@ pub struct FactorySamReader<'a> {
     input: Reader<'a>,
     identity: Arc<String>,
 }
+
+/// Only for read-only length consumers. GroupedMatch certifies a mapped
+/// alignment wholly on the reference, one positive M covering the full
+/// sequence, an equal number of qualities, and a present string RG tag.
+/// Full retains all normal lazy accessors and their original diagnostics.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
+pub enum ReadLengthInput {
+    Full(super::SAMRecord),
+    GroupedMatch {
+        reference_index: i32,
+        start: i32,
+        length: i32,
+    },
+}
+
 impl<'a> FactorySamReader<'a> {
+    /// Consume a single unbounded read-only pass. Ok(false) leaves the
+    /// original reader untouched. Use a visitor so fallback records need
+    /// no additional allocation and the caller can fail at the same row.
+    #[doc(hidden)]
+    pub fn try_read_lengths<E>(
+        &mut self,
+        mut visit: impl FnMut(ReadLengthInput) -> std::result::Result<(), E>,
+        map_error: impl Fn(SamReaderError) -> E,
+    ) -> std::result::Result<bool, E> {
+        let Reader::Bam(reader) = &mut self.input else {
+            return Ok(false);
+        };
+        if !reader.can_scan_lengths() {
+            return Ok(false);
+        }
+        let read_error = |e: BAMFileReaderError| map_error(e.into());
+        let mut input = reader.getIterator().map_err(&read_error)?;
+        let mut pending = None;
+        while pending.is_some() || input.hasNext().map_err(&read_error)? {
+            if let Some((reference_index, start, length)) = pending.take() {
+                pending = input.advance_after_read_length().map_err(&read_error)?;
+                visit(ReadLengthInput::GroupedMatch { reference_index, start, length })?;
+            } else if let Some(row) = input.advance_read_length(&mut pending).map_err(&read_error)? {
+                let record = row.intoReaderRecord()
+                    .map_err(BAMFileReaderError::from)
+                    .map_err(&read_error)?;
+                visit(ReadLengthInput::Full(record))?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Consume an unfiltered SAM text input in file order. The resulting
     /// strings use the spelling of getSAMString and have no line ending.
     /// A non-text input, custom record factory or source callback returns
@@ -575,6 +623,20 @@ impl SamReaderFactory {
         }
         self.openResource(resource)
     }
+    /// Use the caller's resolved local index and validation setting for one open.
+    /// A cleared setting reaches the format's reader without altering the factory.
+    pub fn openLocalPathWithValidationStringency(
+        &self,
+        path: impl AsRef<Path>,
+        index: Option<&Path>,
+        policy: Option<ValidationStringency>,
+    ) -> Result<FactorySamReader<'static>> {
+        let mut resource = SamInputResource::ofPath(path.as_ref());
+        if let Some(index) = index {
+            resource.indexPath(index);
+        }
+        self.openResourceWithPolicy(resource, policy)
+    }
     pub fn openWithWrappers<'a, C, I>(
         &self,
         path: impl AsRef<Path>,
@@ -599,6 +661,13 @@ impl SamReaderFactory {
         self.openResource(resource)
     }
     pub fn openResource<'a>(&self, resource: SamInputResource<'a>) -> Result<FactorySamReader<'a>> {
+        self.openResourceWithPolicy(resource, Some(self.policy))
+    }
+    fn openResourceWithPolicy<'a>(
+        &self,
+        resource: SamInputResource<'a>,
+        policy: Option<ValidationStringency>,
+    ) -> Result<FactorySamReader<'a>> {
         let identity = Arc::new(resource.to_string());
         let (data, index) = resource.intoParts();
         let input = match data.r#type() {
@@ -616,7 +685,7 @@ impl SamReaderFactory {
             InputResourceType::SEEKABLE_STREAM | InputResourceType::URL => {
                 self.named(data, index)?
             }
-            _ => self.detect(data, index)?,
+            _ => self.detect(data, index, policy)?,
         };
         let mut reader = FactorySamReader { input, identity };
         self.reapplyOptions(&mut reader)?;
@@ -633,7 +702,7 @@ impl SamReaderFactory {
         let bam = SamStreams::sourceLikeBam(source);
         let cram = !bam && SamStreams::sourceLikeCram(source);
         if !bam && !cram {
-            return self.text(data);
+            return self.text(data, Some(self.policy));
         }
         let reference = cram.then(|| self.cram_reference());
         let index_defined = index.is_some();
@@ -717,8 +786,12 @@ impl SamReaderFactory {
         };
         Ok(Reader::Bam(Box::new(reader)))
     }
-    fn text<'a>(&self, input: impl Read + 'a) -> Result<Reader<'a>> {
-        let reader = SAMTextReader::new(input, self.policy, self.records.clone())?;
+    fn text<'a>(
+        &self,
+        input: impl Read + 'a,
+        policy: Option<ValidationStringency>,
+    ) -> Result<Reader<'a>> {
+        let reader = SAMTextReader::new(input, policy, self.records.clone())?;
         Ok(self.text_reader(reader))
     }
 
@@ -732,6 +805,7 @@ impl SamReaderFactory {
         &self,
         mut data: InputResource<'a>,
         index: Option<InputResource<'a>>,
+        policy: Option<ValidationStringency>,
     ) -> Result<Reader<'a>> {
         let file = data.asFile().map(Path::to_owned);
         let index_file = index.as_ref().and_then(InputResource::asFile);
@@ -746,7 +820,7 @@ impl SamReaderFactory {
                     index_file,
                     false,
                     self.asynchronous,
-                    self.policy,
+                    policy,
                     self.records.clone(),
                     self.inflater,
                 )?
@@ -761,7 +835,7 @@ impl SamReaderFactory {
                     index_file,
                     false,
                     true,
-                    self.policy,
+                    policy,
                     self.records.clone(),
                     self.inflater,
                 )?
@@ -770,7 +844,7 @@ impl SamReaderFactory {
                     Cursor::new(prefix).chain(data),
                     index_file,
                     false,
-                    self.policy,
+                    policy,
                     self.records.clone(),
                     self.inflater,
                 )?
@@ -781,21 +855,24 @@ impl SamReaderFactory {
             let reference = self.cram_reference();
             let reader = if let Some(path) = file.filter(|p| p.is_file()) {
                 drop(data);
-                CRAMFileReader::open(&path, index_file, reference, Some(self.policy))?
+                CRAMFileReader::open(&path, index_file, reference, policy)?
             } else {
                 // The stream overload with a non-seekable data source uses
                 // only a file index. Replay all bytes consumed by detection.
                 let index = CRAMFileReader::open_index_stream(index_file)?;
                 let input = InputStreamUtils::fromReader(Cursor::new(prefix).chain(data));
-                CRAMFileReader::create(input, reference, Some(self.policy), index)?
+                CRAMFileReader::create(input, reference, policy, index)?
             };
             return Ok(Reader::Cram(Box::new(reader)));
         }
         let input = Cursor::new(prefix).chain(data);
         match format {
             Format::Bam | Format::Cram => unreachable!(),
-            Format::Bgzf => self.text(BlockCompressedInputStream::new(input).into_text_reader()),
-            Format::Gzip => self.text(SamGzip::new(input)?),
+            Format::Bgzf => self.text(
+                BlockCompressedInputStream::new(input).into_text_reader(),
+                policy,
+            ),
+            Format::Gzip => self.text(SamGzip::new(input)?, policy),
             Format::Text => {
                 if index.is_some() {
                     return Err(SamReaderFactoryError::Runtime(
@@ -806,11 +883,11 @@ impl SamReaderFactory {
                     Ok(self.text_reader(SAMTextReader::withFile(
                         input,
                         path,
-                        self.policy,
+                        policy,
                         self.records.clone(),
                     )?))
                 } else {
-                    self.text(input)
+                    self.text(input, policy)
                 }
             }
         }

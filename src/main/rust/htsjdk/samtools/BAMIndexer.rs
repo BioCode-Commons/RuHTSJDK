@@ -25,7 +25,7 @@
 //! Incremental BAI creation from coordinate-ordered records with BAM spans.
 //! Records without positions contribute only to the final unplaced count.
 #![allow(non_snake_case)]
-use super::{BAMFileSpan, SAMFileSource, SAMFileSpan};
+use super::{bam_record_codec::CheckedSpan, BAMFileSpan, SAMFileSource, SAMFileSpan};
 use super::{
     BAMIndexContent, BAMIndexMetaData, BinaryBAMIndexWriter, BinningIndexBuilder, Chunk,
     FeatureToBeIndexed, SAMException, SAMFileHeader, SAMRecord, SortOrder,
@@ -253,10 +253,11 @@ impl<'a> BAMIndexer<'a> {
             ))
         })?;
         self.stats.record_chunk_flags(false, chunk);
-        self.addAlignment(reference, length, start, end, chunk, None)
+        let span = CheckedSpan::new(start, end).map_err(SAMException::withCause)?;
+        self.addAlignment(reference, length, start, span, chunk, None)
     }
     pub fn processAlignment(&mut self, record: &SAMRecord) -> Result<(), SAMException> {
-        self.process_with_chunk(record, None)
+        self.process_with_chunk(record, None, None)
     }
     // A writer that owns the record already has its exact virtual offsets.
     // Public processAlignment still observes and updates shared spans.
@@ -264,8 +265,9 @@ impl<'a> BAMIndexer<'a> {
         &mut self,
         record: &SAMRecord,
         direct: Option<Chunk>,
+        span: Option<CheckedSpan>,
     ) -> Result<(), SAMException> {
-        self.process(record, direct).map_err(|e| {
+        self.process(record, direct, span).map_err(|e| {
             SAMException::withMessageAndCause(
                 format!(
                     "Exception creating BAM index for record {}",
@@ -275,7 +277,12 @@ impl<'a> BAMIndexer<'a> {
             )
         })
     }
-    fn process(&mut self, record: &SAMRecord, direct: Option<Chunk>) -> Result<(), SAMException> {
+    fn process(
+        &mut self,
+        record: &SAMRecord,
+        direct: Option<Chunk>,
+        span: Option<CheckedSpan>,
+    ) -> Result<(), SAMException> {
         let reference = record
             .getReferenceIndex()
             .map_err(SAMException::withCause)?;
@@ -321,22 +328,31 @@ impl<'a> BAMIndexer<'a> {
                 .map_err(SAMException::withMessage)?;
             (shared, chunk)
         };
-        let end = record.getAlignmentEnd().map_err(SAMException::withCause)?;
-        self.addAlignment(reference, length, start, end, chunk, shared)
+        // Only direct output of an intact frame has already computed its
+        // exact end and bin. Unplaced rows, long references, re-encoded
+        // data and standalone indexing keep the normal validation order.
+        let span = match span {
+            Some(span) => span,
+            None => {
+                let end = record.getAlignmentEnd().map_err(SAMException::withCause)?;
+                CheckedSpan::new(start, end).map_err(SAMException::withCause)?
+            }
+        };
+        self.addAlignment(reference, length, start, span, chunk, shared)
     }
     fn addAlignment(
         &mut self,
         reference: i32,
         length: i32,
         start: i32,
-        end: i32,
+        span: CheckedSpan,
         chunk: Chunk,
         shared: Option<&SharedBAMFileSpan>,
     ) -> Result<(), SAMException> {
         let feature = Alignment {
             start,
-            end,
-            bin: SAMRecord::alignmentBin(start, end).map_err(SAMException::withCause)?,
+            end: span.end,
+            bin: span.bin,
             chunk,
         };
         let builder = self

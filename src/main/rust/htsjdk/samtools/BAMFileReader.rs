@@ -434,7 +434,7 @@ impl<'a> BAMFileReader<'a> {
         index: Option<&Path>,
         eagerDecode: bool,
         useAsynchronousIO: bool,
-        stringency: ValidationStringency,
+        stringency: impl Into<Option<ValidationStringency>>,
         factory: Factory,
         inflater: InflaterFactory,
     ) -> Result<Self> {
@@ -487,7 +487,7 @@ impl<'a> BAMFileReader<'a> {
         stream: impl Read + 'a,
         index: Option<&Path>,
         eagerDecode: bool,
-        stringency: ValidationStringency,
+        stringency: impl Into<Option<ValidationStringency>>,
         factory: Factory,
         inflater: InflaterFactory,
     ) -> Result<Self> {
@@ -544,7 +544,7 @@ impl<'a> BAMFileReader<'a> {
         index: Option<&Path>,
         eagerDecode: bool,
         useAsynchronousIO: bool,
-        stringency: ValidationStringency,
+        stringency: impl Into<Option<ValidationStringency>>,
         factory: Factory,
         inflater: InflaterFactory,
     ) -> Result<Self> {
@@ -626,13 +626,13 @@ impl<'a> BAMFileReader<'a> {
         seekable: bool,
         index_file: Option<PathBuf>,
         eager: bool,
-        stringency: ValidationStringency,
+        stringency: impl Into<Option<ValidationStringency>>,
         factory: Factory,
         name: Option<&str>,
     ) -> Result<Self> {
-        let header = Self::readHeader(
+        let (header, stringency) = Self::readHeaderWithPolicy(
             &mut BinaryCodec::fromInputStream(&mut stream),
-            stringency,
+            stringency.into(),
             name,
         )?;
         let first = if seekable { stream.getFilePointer() } else { 0 };
@@ -687,6 +687,15 @@ impl<'a> BAMFileReader<'a> {
         stringency: ValidationStringency,
         source: Option<&str>,
     ) -> Result<SAMFileHeader> {
+        Self::readHeaderWithPolicy(stream, Some(stringency), source).map(|(header, _)| header)
+    }
+    // Header bytes precede the codec's stringency check. A missing policy
+    // must not mask earlier input or BAM framing errors.
+    fn readHeaderWithPolicy(
+        stream: &mut BinaryCodec<'_>,
+        stringency: Option<ValidationStringency>,
+        source: Option<&str>,
+    ) -> Result<(SAMFileHeader, ValidationStringency)> {
         let mut magic = [0; 4];
         stream.readBytes(&mut magic)?;
         if magic != BAMFileConstants::BAM_MAGIC {
@@ -736,7 +745,7 @@ impl<'a> BAMFileReader<'a> {
                 }
             }
         }
-        Ok(header)
+        Ok((header, codec.validationStringency()))
     }
     fn readSequenceRecord(stream: &mut BinaryCodec<'_>, source: &str) -> Result<SAMSequenceRecord> {
         let length = stream.readInt()?;
@@ -946,6 +955,17 @@ impl<'a> BAMFileReader<'a> {
     }
     pub fn getIterator(&mut self) -> Result<BAMFileIterator<'_, 'a>> {
         self.full_iterator(false)
+    }
+    pub(super) fn can_scan_lengths(&self) -> bool {
+        self.seekable
+            && self.input_file_name.is_some()
+            && self.stringency == ValidationStringency::SILENT
+            && !self.eager
+            && self.source.is_none()
+            && self.decode_workers == 0
+            && self.inflate_workers == 0
+            && matches!(self.stream, BamInput::Sync(_))
+            && self.factory.supports_length_projection()
     }
     pub(super) fn full_iterator(&mut self, final_tags: bool) -> Result<BAMFileIterator<'_, 'a>> {
         self.full_traversal(if final_tags {
@@ -1908,6 +1928,93 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         Ok(previous)
     }
 
+    // None falls back without consuming a record. Some(None) is EOF at
+    // a member boundary and must retire the previous lookahead exactly once.
+    // The visitor requires can_scan_lengths and an unbounded getIterator.
+    fn project_read_length(&mut self) -> Option<Option<(i32, i32, i32)>> {
+        let header = self.reader.header.as_deref()?;
+        let BamInput::Sync(input) = &mut self.reader.stream else {
+            return None;
+        };
+        if !input.prepare_bam_record(|| true) {
+            return Some(None);
+        }
+        let projection = input.takeBuffered(|data| {
+            let (fixed, variable, rest) = BAMRecordCodec::checked_frame(data)?;
+            // Mapped, one CIGAR operator, both reference indices valid.
+            // A different mate index goes through the ordinary factory.
+            if fixed[14] & 4 != 0 || fixed[12..14] != [1, 0] {
+                return None;
+            }
+            let int = |i: usize| {
+                i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]])
+            };
+            let reference = int(0);
+            if reference < 0 || int(20) != reference {
+                return None;
+            }
+            let sequence = header.getSequenceByIndex(reference)?;
+            let contig = sequence.getSequenceName()?;
+            let start = int(4).checked_add(1)?;
+            let length = int(16);
+            if contig.is_empty()
+                || contig == "*"
+                || start <= 0
+                || !(1..=0x0fff_ffff).contains(&length)
+                || start.checked_add(length - 1)? > sequence.getSequenceLength()
+            {
+                return None;
+            }
+            let (name, variable) = variable.split_at_checked(usize::from(fixed[8]))?;
+            if name.len() < 2 || name.last() != Some(&0) {
+                return None;
+            }
+            let (cigar, variable) = variable.split_first_chunk::<4>()?;
+            if u32::from_le_bytes(*cigar) != (length as u32) << 4 {
+                return None;
+            }
+            let len = length as usize;
+            let (qualities, tags) = variable.get(len.div_ceil(2)..)?.split_at_checked(len)?;
+            if qualities.first() == Some(&0xff) {
+                return None;
+            }
+            // Parse the whole tag table even after a valid RG. A duplicate
+            // key, CG sentinel, wrong tag type or truncated suffix falls back.
+            super::BinaryTagCodec::checked_scalar_group(tags)?;
+            Some((data.len() - rest.len(), (reference, start, length)))
+        })?;
+        self.ordinal = self.ordinal.wrapping_add(1);
+        Some(Some(projection))
+    }
+
+    // As with advance_read_quality, the next record must be decoded before
+    // the caller can observe its predecessor. The first row always came
+    // through getIterator's original synchronous lookahead.
+    pub(super) fn advance_read_length(
+        &mut self,
+        pending: &mut Option<(i32, i32, i32)>,
+    ) -> Result<Option<BAMRecord>> {
+        if let Some(projected) = self.project_read_length() {
+            *pending = projected;
+            Ok(self.next.take())
+        } else {
+            self.advance_input()
+        }
+    }
+
+    // The previous projection lives in the visitor, leaving next empty.
+    // Keep consecutive hits on a small return type. A miss must still load
+    // and validate the successor before the visitor sees the previous row.
+    pub(super) fn advance_after_read_length(&mut self) -> Result<Option<(i32, i32, i32)>> {
+        debug_assert!(self.next.is_none());
+        if let Some(projected) = self.project_read_length() {
+            return Ok(projected);
+        }
+        let previous = self.advance_input()?;
+        debug_assert!(previous.is_none());
+        Ok(None)
+    }
+
     // Name queries retain STRICT validation. Metrics opt in only under SILENT.
     // A miss consumes no bytes, so the ordinary reader owns all diagnostics.
     fn project_read_quality(
@@ -2116,7 +2223,23 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             return Ok(row);
         }
         let decoded = match stream {
-            BamInput::Sync(input) => self.codec.decodeFromBGZF(input, filename),
+            BamInput::Sync(input) => {
+                // Keep spans, custom stream sources and reserved output
+                // buffers on their original path. Only a complete frame in
+                // one member can avoid the per-field BinaryCodec adapter.
+                if !input.prepare_bam_record(|| {
+                    filename.is_some()
+                        && start.is_none()
+                        && self.pointers.is_none()
+                        && self.filter.is_none()
+                        && self.codec.output_reserve == 0
+                        && self.reader.stringency == ValidationStringency::SILENT
+                        && !self.reader.eager
+                }) {
+                    return Ok(None);
+                }
+                self.codec.decodeFromBGZF(input, filename)
+            }
             BamInput::Async(input) => self.codec.decodeFromCramInput(input.as_mut(), filename),
         };
         let Some(mut record) = decoded? else {

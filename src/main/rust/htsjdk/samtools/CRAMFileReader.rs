@@ -160,7 +160,7 @@ impl<'a> CRAMFileReader<'a> {
         index: Option<&Path>,
         reference: &'a mut dyn CRAMReferenceSource,
     ) -> Result<Self> {
-        Self::open(path.as_ref(), index, Reference::borrowed(reference), None)
+        Self::open_file(path.as_ref(), index, Reference::borrowed(reference), None, false)
     }
     pub fn withOptions(
         path: impl AsRef<Path>,
@@ -181,14 +181,26 @@ impl<'a> CRAMFileReader<'a> {
         reference: Reference<'a>,
         policy: Option<ValidationStringency>,
     ) -> Result<Self> {
+        // The factory selects the indexed overload even if the supplied
+        // validation policy is null. Only the short direct constructor
+        // defers opening its index.
+        Self::open_file(path, index, reference, policy, true)
+    }
+    fn open_file(
+        path: &Path,
+        index: Option<&Path>,
+        reference: Reference<'a>,
+        policy: Option<ValidationStringency>,
+        open_index: bool,
+    ) -> Result<Self> {
         let index_path = index
             .map(Path::to_owned)
             .or_else(|| SamFiles::findIndex(path));
         if let Some(idx) = index_path.as_ref() {
-            if let (Ok(index_date), Ok(cram_date)) = (
-                idx.metadata().and_then(|m| m.modified()),
-                path.metadata().and_then(|m| m.modified()),
-            ) {
+            if let Ok(cram_date) = path.metadata().and_then(|m| m.modified()) {
+                // java.io.File.lastModified() returns zero for a missing file.
+                let index_date = idx.metadata().and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
                 // File.lastModified() compares millisecond timestamps.
                 let millis = |time: std::time::SystemTime| match time.duration_since(std::time::UNIX_EPOCH) {
                     Ok(t) => t.as_millis() as i128,
@@ -204,7 +216,7 @@ impl<'a> CRAMFileReader<'a> {
                 }
             }
         }
-        let index = if policy.is_some() {
+        let index = if open_index {
             Self::open_index_stream(index_path.as_deref())?
         } else {
             None

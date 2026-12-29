@@ -997,6 +997,14 @@ struct BAMVariableData {
     read_length: i32,
 }
 
+// Borrow the validated fields for one write. No cache survives a record edit.
+pub(super) struct PendingBamMatch<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) name_len: i32,
+    pub(super) read_len: i32,
+    pub(super) end: i32,
+}
+
 impl BAMVariableData {
     // Offsets describe the original BAM layout, even after a setter
     // changes the length of the decoded name, CIGAR or sequence.
@@ -1044,6 +1052,36 @@ struct RecoveredFields {
     qualities: OnceLock<Option<Arc<RecordBytes>>>,
 }
 
+// Fixed-field readers and unmodified BAM writers can leave all three
+// fields pending. Cloning an empty cell gives the clone its own empty cell.
+// Cloning a populated cell copies the field locks and shares decoded arrays.
+#[derive(Clone, Default)]
+struct RecoveryCache(OnceLock<Box<RecoveredFields>>);
+
+impl RecoveryCache {
+    fn fields(&self) -> &RecoveredFields {
+        self.0.get_or_init(Box::default)
+    }
+
+    fn cached(&self) -> Option<&RecoveredFields> {
+        self.0.get().map(Box::as_ref)
+    }
+
+    fn cached_mut(&mut self) -> Option<&mut RecoveredFields> {
+        self.0.get_mut().map(Box::as_mut)
+    }
+}
+
+impl fmt::Debug for RecoveryCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Preserve the original empty-field display without caching anything.
+        match self.cached() {
+            Some(fields) => fmt::Debug::fmt(fields, f),
+            None => fmt::Debug::fmt(&RecoveredFields::default(), f),
+        }
+    }
+}
+
 // One validated replacement in the caller's per-pair staging buffer.
 // The offsets in the name, CIGAR, sequence and qualities are unchanged.
 pub(super) struct MateTags<'a> {
@@ -1056,7 +1094,7 @@ struct RetainedBAM {
     original: Arc<BAMVariableData>,
     name_length_valid: bool,
     stale: bool,
-    recovered: Option<Box<RecoveredFields>>,
+    recovered: Option<RecoveryCache>,
     // eagerDecode takes &self. Keep its state local to this shallow clone.
     eager: OnceLock<()>,
 }
@@ -1370,7 +1408,11 @@ impl SAMRecord {
         if self.name.is_some()
             || !raw.name_length_valid
             || raw.eager.get().is_some()
-            || raw.recovered.as_ref()?.name.get().is_some()
+            || raw
+                .recovered
+                .as_ref()?
+                .cached()
+                .is_some_and(|c| c.name.get().is_some())
         {
             return None;
         }
@@ -1398,6 +1440,7 @@ impl SAMRecord {
             let raw = self.retained_bam.as_ref()?;
             raw.recovered
                 .as_ref()?
+                .fields()
                 .name
                 .get_or_init(|| {
                     if raw.eager.get().is_none() {
@@ -1432,6 +1475,7 @@ impl SAMRecord {
                     .as_ref()?
                     .recovered
                     .as_ref()?
+                    .cached()?
                     .name
                     .get()?
                     .as_deref()
@@ -1474,6 +1518,7 @@ impl SAMRecord {
             let raw = self.retained_bam.as_ref()?;
             raw.recovered
                 .as_ref()?
+                .fields()
                 .bases
                 .get_or_init(|| {
                     if raw.eager.get().is_none() {
@@ -1513,7 +1558,13 @@ impl SAMRecord {
     pub fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.bases.is_none() {
             self.bases = self.base_buffer().cloned();
-            if let Some(cache) = self.retained_bam.as_mut()?.recovered.as_mut() {
+            if let Some(cache) = self
+                .retained_bam
+                .as_mut()?
+                .recovered
+                .as_mut()
+                .and_then(RecoveryCache::cached_mut)
+            {
                 cache.bases.take();
             }
         }
@@ -1583,6 +1634,7 @@ impl SAMRecord {
             let raw = self.retained_bam.as_ref()?;
             raw.recovered
                 .as_ref()?
+                .fields()
                 .qualities
                 .get_or_init(|| {
                     if raw.eager.get().is_none() {
@@ -1625,7 +1677,13 @@ impl SAMRecord {
     pub fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.qualities.is_none() {
             self.qualities = self.quality_buffer().cloned();
-            if let Some(cache) = self.retained_bam.as_mut()?.recovered.as_mut() {
+            if let Some(cache) = self
+                .retained_bam
+                .as_mut()?
+                .recovered
+                .as_mut()
+                .and_then(RecoveryCache::cached_mut)
+            {
                 cache.qualities.take();
             }
         }
@@ -2585,6 +2643,46 @@ impl SAMRecord {
     pub fn getAttributesBinarySize(&self) -> i32 {
         self.reusableBAM().map_or(-1, |data| data.attributes_size)
     }
+    // A writer disposing of a SILENT record need not fill its private CIGAR
+    // cache for one full-length M. Check the actual word and frame bounds,
+    // never the input bin. A single M has no CG expansion or callback.
+    #[inline]
+    pub(super) fn pending_bam_match(&self) -> Option<PendingBamMatch<'_>> {
+        if self.bam_cigar_count != Some(1)
+            || self.cigar.get().is_some()
+            || self.stringency != ValidationStringency::SILENT
+            || self.getReadUnmappedFlag()
+            || self.start <= 0
+        {
+            return None;
+        }
+        let raw = self.reusableBAM()?;
+        let len = self.bam_read_length?;
+        if !(1..=0x0fff_ffff).contains(&len)
+            || len != raw.read_length
+            || !(2..=255).contains(&raw.name_size)
+            || !self.retained_bam.as_ref()?.name_length_valid
+            || raw.bases_offset != i32::from(raw.name_size) + 4
+            || raw.attributes_size < 0
+            || raw.bytes.len() > i32::MAX as usize
+        {
+            return None;
+        }
+        let name = raw.name_size as usize;
+        let tag_start = raw.bases_offset as usize + (len as usize).div_ceil(2) + len as usize;
+        if raw.bytes.len().checked_sub(tag_start)? != raw.attributes_size as usize
+            || raw.bytes[name - 1] != 0
+            || raw.bytes[name..name + 4] != ((len as u32) << 4).to_le_bytes()
+        {
+            return None;
+        }
+        Some(PendingBamMatch {
+            data: &raw.bytes,
+            name_len: name as i32 - 1,
+            read_len: len,
+            end: self.start.checked_add(len - 1)?,
+        })
+    }
     // A tag-only edit invalidates the whole variable block. The sequence
     // and qualities may still be pristine. Never use original bytes after
     // either array was exposed: a shallow clone could have mutated it.
@@ -2593,8 +2691,9 @@ impl SAMRecord {
         let recovered = self.retained_bam.as_ref()?.recovered.as_ref()?;
         if self.bases.is_some()
             || self.qualities.is_some()
-            || recovered.bases.get().is_some()
-            || recovered.qualities.get().is_some()
+            || recovered
+                .cached()
+                .is_some_and(|c| c.bases.get().is_some() || c.qualities.get().is_some())
             || self.bam_read_length != Some(raw.read_length)
         {
             return None;
@@ -2631,10 +2730,9 @@ impl SAMRecord {
         let raw = self.retained_bam.as_mut()?;
         raw.stale = true;
         if missing && raw.eager.get().is_none() {
-            Some(raw.recovered.get_or_insert_with(Box::default).as_mut())
-        } else {
-            raw.recovered.as_deref_mut()
+            raw.recovered.get_or_insert_with(RecoveryCache::default);
         }
+        raw.recovered.as_mut()?.cached_mut()
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn retainBAM(
@@ -2662,7 +2760,7 @@ impl SAMRecord {
             // Each pending field gets its own lazy cache per shallow copy.
             // Already-decoded fields keep sharing their Arc on clone.
             recovered: (self.name.is_none() || self.bases.is_none() || self.qualities.is_none())
-                .then(Box::default),
+                .then(RecoveryCache::default),
             eager: OnceLock::new(),
         });
     }

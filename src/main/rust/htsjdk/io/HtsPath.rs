@@ -353,11 +353,12 @@ fn resolve(key: &UriKey, scheme: &str) -> Result<PathBuf> {
     if authority.is_some() {
         return Err(HtsPathError::argument("URI has an authority component"));
     }
-    if query.is_some() {
-        return Err(HtsPathError::argument("URI has a query component"));
-    }
+    // The JDK file provider rejects a fragment before checking for a query.
     if key.fragment.is_some() {
         return Err(HtsPathError::argument("URI has a fragment component"));
+    }
+    if query.is_some() {
+        return Err(HtsPathError::argument("URI has a query component"));
     }
     if path.is_empty() {
         return Err(HtsPathError::argument("URI path component is empty"));

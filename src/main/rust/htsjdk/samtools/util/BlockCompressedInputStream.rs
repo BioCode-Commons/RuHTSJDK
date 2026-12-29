@@ -707,6 +707,35 @@ impl<'a> BlockCompressedInputStream<'a> {
         self.state.borrow().end_of_block()
     }
 
+    // Only call immediately before reading the next BAM length prefix. At
+    // an exact block boundary, readRange would first load this same member.
+    // Return false for its empty read (-1). A second read in that case could
+    // silently cross an internal empty member. No record bytes are consumed.
+    #[inline]
+    pub(in crate::htsjdk::samtools) fn prepare_bam_record(
+        &mut self,
+        eligible: impl FnOnce() -> bool,
+    ) -> bool {
+        let state = self.state.get_mut();
+        if !state.end_of_block()
+            || state.pending_read_error.is_some()
+            || state.inflate.is_some()
+            || !eligible()
+        {
+            return true;
+        }
+        match state.available() {
+            Ok(available) => available != 0,
+            Err(error) => {
+                // The exhausted buffer cannot yield a frame. Give the next
+                // readRange the original error without retrying the source,
+                // so BinaryCodec applies its own filename and exception rules.
+                state.pending_read_error = Some(error);
+                true
+            }
+        }
+    }
+
     /// Consume a complete prefix of the current decoded block. A miss leaves
     /// the cursor untouched and never loads the next member. Commit before
     /// returning a view so a consumer error cannot rewind the stream.

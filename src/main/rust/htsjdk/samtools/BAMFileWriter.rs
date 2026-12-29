@@ -28,6 +28,7 @@
 #![allow(non_snake_case)]
 
 use super::{
+    bam_record_codec::CheckedSpan,
     util::{
         zip::DeflaterFactory, BinaryCodec, BlockCompressedOutputStream as Bgzf,
         ProgressLoggerInterface,
@@ -319,7 +320,7 @@ impl<'a> BAMFileWriter<'a> {
                 for &end in &ends {
                     let row = &mut rows[first];
                     let pos = sink.advance_index(row, &bytes, &mut consumed, end)?;
-                    if let Err(e) = sink.index_at(row, start, pos, true) {
+                    if let Err(e) = sink.index_at(row, start, pos, true, None) {
                         sink.stream.return_index_tail(bytes, consumed, end);
                         return Err(e);
                     }
@@ -448,7 +449,7 @@ impl BAMOutput<'_> {
         self.stream.getFilePointer()
     }
     fn indexAlignment(&mut self, record: &mut SAMRecord, start: i64, consumed: bool) -> Result<()> {
-        self.index_at(record, start, self.stream.getFilePointer(), consumed)
+        self.index_at(record, start, self.stream.getFilePointer(), consumed, None)
     }
     fn index_at(
         &mut self,
@@ -456,11 +457,12 @@ impl BAMOutput<'_> {
         start: i64,
         end: i64,
         consumed: bool,
+        span: Option<CheckedSpan>,
     ) -> Result<()> {
         if let Some(index) = &mut self.index {
             let chunk = Chunk::new(start, end);
             let result = if consumed {
-                index.process_with_chunk(record, Some(chunk))
+                index.process_with_chunk(record, Some(chunk), span)
             } else {
                 let span = BAMFileSpan::fromChunk(chunk);
                 record.setFileSource(Arc::new(SAMFileSource::new(None, Some(span))));
@@ -509,7 +511,7 @@ impl BAMOutput<'_> {
             let mut consumed = 0;
             for (row, end) in &mut window.rows {
                 let pos = self.advance_index(row, &window.bytes, &mut consumed, *end)?;
-                if let Err(e) = self.index_at(row, start, pos, true) {
+                if let Err(e) = self.index_at(row, start, pos, true, None) {
                     self.stream.return_index_tail(window.bytes, consumed, *end);
                     return Err(e);
                 }
@@ -552,14 +554,20 @@ impl BAMOutput<'_> {
         };
         let encoded = self
             .codec
-            .encode_borrowed(record, &mut self.stream.record_writer());
-        if let Err(error) = encoded {
-            if self.index.take().is_some() {
-                return Err(alignment_error(record, error));
+            .encode_borrowed(record, &mut self.stream.record_writer(), consumed);
+        let span = match encoded {
+            Ok(span) => span,
+            Err(error) => {
+                if self.index.take().is_some() {
+                    return Err(alignment_error(record, error));
+                }
+                return Err(error.into());
             }
-            return Err(error.into());
+        };
+        if self.index.is_none() {
+            return Ok(());
         }
-        self.indexAlignment(record, start, consumed)
+        self.index_at(record, start, self.stream.getFilePointer(), consumed, span)
     }
 }
 impl SAMWriterSink for BAMOutput<'_> {

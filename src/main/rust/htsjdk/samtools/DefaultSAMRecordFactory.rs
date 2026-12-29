@@ -18,6 +18,9 @@ impl DefaultSAMRecordFactory {
 }
 
 impl SAMRecordFactory for DefaultSAMRecordFactory {
+    fn supports_length_projection(&self) -> bool {
+        true
+    }
     fn supports_read_end_projection(&self) -> bool {
         true
     }

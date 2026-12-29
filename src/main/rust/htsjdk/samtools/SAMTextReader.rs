@@ -52,7 +52,7 @@ pub struct SAMTextReader<'a> {
 impl<'a> SAMTextReader<'a> {
     pub fn new(
         input: impl Read + 'a,
-        policy: ValidationStringency,
+        policy: impl Into<Option<ValidationStringency>>,
         factory: Factory,
     ) -> Result<Self> {
         let input: Box<dyn Read + 'a> = Box::new(input);
@@ -61,6 +61,7 @@ impl<'a> SAMTextReader<'a> {
         codec
             .setValidationStringency(policy)
             .map_err(Error::illegal_argument)?;
+        let policy = codec.validationStringency();
         let header = Arc::new(codec.decode(&mut input, None)?);
         let line = input.readLine()?;
         Ok(Self {
@@ -79,7 +80,7 @@ impl<'a> SAMTextReader<'a> {
     pub fn withFile(
         input: impl Read + 'a,
         file: impl Into<PathBuf>,
-        policy: ValidationStringency,
+        policy: impl Into<Option<ValidationStringency>>,
         factory: Factory,
     ) -> Result<Self> {
         let mut reader = Self::new(input, policy, factory)?;

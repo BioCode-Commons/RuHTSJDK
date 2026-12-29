@@ -41,6 +41,19 @@ use std::{
 
 type Result<T> = std::result::Result<T, BAMRecordError>;
 
+// Passed directly from the writer to its indexer for this record only.
+// Never reuse the bin supplied by the input BAM.
+pub(super) struct CheckedSpan {
+    pub(super) end: i32,
+    pub(super) bin: i32,
+}
+
+impl CheckedSpan {
+    pub(super) fn new(start: i32, end: i32) -> std::result::Result<Self, SAMRecordError> {
+        Ok(Self { end, bin: SAMRecord::alignmentBin(start, end)? })
+    }
+}
+
 pub struct BAMRecordCodec<'stream> {
     header: Option<Arc<SAMFileHeader>>,
     factory: Arc<dyn SAMRecordFactory + Send + Sync>,
@@ -286,7 +299,7 @@ impl<'stream> BAMRecordCodec<'stream> {
         ]))
     }
     pub fn encode(&mut self, alignment: &mut SAMRecord) -> Result<()> {
-        Self::writeSAM(&mut self.binary, &mut self.warned, alignment)
+        Self::writeSAM(&mut self.binary, &mut self.warned, alignment).map(drop)
     }
     pub fn encodeBAM(&mut self, alignment: &mut BAMRecord) -> Result<()> {
         Self::writeBAM(&mut self.binary, &mut self.warned, alignment)
@@ -297,17 +310,31 @@ impl<'stream> BAMRecordCodec<'stream> {
             &mut self.warned,
             alignment,
         )
+        .map(drop)
     }
     pub(super) fn encode_borrowed(
         &mut self,
         alignment: &mut SAMRecord,
         output: &mut dyn Write,
-    ) -> Result<()> {
-        Self::writeSAM(
-            &mut BinaryCodec::borrowed_writer(output),
-            &mut self.warned,
-            alignment,
-        )
+        consumed: bool,
+    ) -> Result<Option<CheckedSpan>> {
+        let mut binary = BinaryCodec::borrowed_writer(output);
+        if consumed {
+            if let Some(frame) = alignment.pending_bam_match() {
+                // The match check accounted for every variable byte, including
+                // the name terminator. The fixed fields can still overflow i32.
+                let size = Self::checkedBlockSize(
+                    i64::from(BAMFileConstants::FIXED_BLOCK_SIZE) + frame.data.len() as i64,
+                )?;
+                let span = Self::writeFixed(
+                    &mut binary, &mut self.warned, alignment, size,
+                    frame.name_len, 1, frame.read_len, Some(frame.end),
+                )?;
+                binary.writeBytes(frame.data)?;
+                return Ok(span);
+            }
+        }
+        Self::writeSAM(&mut binary, &mut self.warned, alignment)
     }
     // Return false before writing anything if this CIGAR needs temporary
     // CG mutation. A failed lazy CIGAR or tag access must never be retried.
@@ -473,7 +500,7 @@ impl<'stream> BAMRecordCodec<'stream> {
                 let name_len = alignment.getReadNameLength()?;
                 let block_size =
                     Self::blockSize(name_len, count, alignment.getReadLength(), tag_len)?;
-                Self::writeFixed(
+                let _ = Self::writeFixed(
                     binary,
                     warned,
                     alignment.encodingFields(),
@@ -481,21 +508,22 @@ impl<'stream> BAMRecordCodec<'stream> {
                     name_len,
                     count,
                     alignment.getReadLength(),
+                    None,
                 )?;
                 binary.writeBytes(data)?;
                 return Ok(());
             }
         }
-        Self::writeSAM(binary, warned, alignment.decodedForEncoding()?)
+        Self::writeSAM(binary, warned, alignment.decodedForEncoding()?).map(drop)
     }
     fn writeSAM(
         binary: &mut BinaryCodec<'_>,
         warned: &mut bool,
         alignment: &mut SAMRecord,
-    ) -> Result<()> {
+    ) -> Result<Option<CheckedSpan>> {
         let cigar = alignment.getCigar()?;
         if cigar.numCigarElements() <= BAMRecord::MAX_CIGAR_OPERATORS {
-            return Self::writeDecoded(binary, warned, alignment, cigar);
+            return Self::writeDecodedWithSpan(binary, warned, alignment, cigar);
         }
         // A failed long-CIGAR write leaves the temporary CG attribute
         // installed. The original removes it only after a successful write.
@@ -504,7 +532,7 @@ impl<'stream> BAMRecordCodec<'stream> {
         let sentinel = Self::makeSentinelCigar(alignment.getCigar()?)?;
         Self::writeDecoded(binary, warned, alignment, &sentinel)?;
         alignment.setAttribute(SAMTag::CG, None)?;
-        Ok(())
+        Ok(None)
     }
     fn blockSize(name_len: i32, count: i32, read_len: i32, tag_len: i32) -> Result<i32> {
         let n = i64::from(BAMFileConstants::FIXED_BLOCK_SIZE)
@@ -514,6 +542,10 @@ impl<'stream> BAMRecordCodec<'stream> {
             + (i64::from(read_len) + 1) / 2
             + i64::from(read_len)
             + i64::from(tag_len);
+        Self::checkedBlockSize(n)
+    }
+    #[inline]
+    fn checkedBlockSize(n: i64) -> Result<i32> {
         i32::try_from(n)
             .map_err(|_| SAMRecordError::Format(format!("Invalid record length: {n}")).into())
     }
@@ -525,15 +557,22 @@ impl<'stream> BAMRecordCodec<'stream> {
         name_len: i32,
         count: i32,
         read_len: i32,
-    ) -> Result<()> {
-        let mut bin = 0;
+        match_end: Option<i32>,
+    ) -> Result<Option<CheckedSpan>> {
+        let mut span = None;
         if alignment.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START {
             let too_large = alignment
                 .getHeader()
                 .and_then(|h| h.getSequence(alignment.getReferenceName()))
                 .is_some_and(|s| s.getSequenceLength() > GenomicIndexUtil::BIN_GENOMIC_SPAN);
             if !too_large {
-                bin = alignment.computeIndexingBin()?;
+                span = Some(CheckedSpan::new(
+                    alignment.getAlignmentStart(),
+                    match match_end {
+                        Some(end) => end,
+                        None => alignment.getAlignmentEnd()?,
+                    },
+                )?);
             } else if !*warned
                 && alignment.getValidationStringency() != ValidationStringency::SILENT
             {
@@ -545,6 +584,7 @@ impl<'stream> BAMRecordCodec<'stream> {
                 *warned = true;
             }
         }
+        let bin = span.as_ref().map_or(0, |checked| checked.bin);
         // Batch the fixed BAM fields only for a private BGZF writer or
         // an in-memory record. Keep the original partial-write and checked
         // conversion order for unresolved indices or out-of-range fields.
@@ -584,7 +624,7 @@ impl<'stream> BAMRecordCodec<'stream> {
                 );
                 fixed[32..36].copy_from_slice(&alignment.getInferredInsertSize().to_le_bytes());
                 binary.writeBytes(&fixed)?;
-                return Ok(());
+                return Ok(span);
             }
         }
         binary.writeInt(block_size)?;
@@ -599,7 +639,7 @@ impl<'stream> BAMRecordCodec<'stream> {
         binary.writeInt(alignment.getMateReferenceIndex()?)?;
         binary.writeInt(alignment.getMateAlignmentStart().wrapping_sub(1))?;
         binary.writeInt(alignment.getInferredInsertSize())?;
-        Ok(())
+        Ok(span)
     }
     fn tagSize(attributes: Option<&super::SAMBinaryTagAndValue>) -> Result<i32> {
         let mut tag_len = 0_i32;
@@ -620,6 +660,14 @@ impl<'stream> BAMRecordCodec<'stream> {
         alignment: &SAMRecord,
         cigar: &Cigar,
     ) -> Result<()> {
+        Self::writeDecodedWithSpan(binary, warned, alignment, cigar).map(drop)
+    }
+    fn writeDecodedWithSpan(
+        binary: &mut BinaryCodec<'_>,
+        warned: &mut bool,
+        alignment: &SAMRecord,
+        cigar: &Cigar,
+    ) -> Result<Option<CheckedSpan>> {
         let read_len = alignment.getReadLength();
         let name_len = alignment.getReadNameLength()?;
         let count = cigar.numCigarElements();
@@ -628,12 +676,12 @@ impl<'stream> BAMRecordCodec<'stream> {
             n => n,
         };
         let block_size = Self::blockSize(name_len, count, read_len, tag_len)?;
-        Self::writeFixed(
-            binary, warned, alignment, block_size, name_len, count, read_len,
+        let span = Self::writeFixed(
+            binary, warned, alignment, block_size, name_len, count, read_len, None,
         )?;
         if let Some(data) = alignment.getVariableBinaryRepresentation() {
             binary.writeBytes(data)?;
-            return Ok(());
+            return Ok(span);
         }
         let name = alignment
             .tryGetReadName()?
@@ -697,7 +745,7 @@ impl<'stream> BAMRecordCodec<'stream> {
                 tags.writeTag(tag.tag(), tag.value(), tag.isUnsignedArray())?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

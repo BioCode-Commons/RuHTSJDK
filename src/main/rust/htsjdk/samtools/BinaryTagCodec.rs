@@ -816,6 +816,15 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self::scan_scalars(input, |_, _, _| Some(()))
     }
 
+    // A length visitor needs only the existence of the RG string. Still
+    // scan the entire table and check both RG and PG for ASCII, including
+    // after a matching key. Every ASCII byte sequence is valid UTF-8.
+    #[inline]
+    pub(super) fn checked_scalar_group(input: &[u8]) -> Option<()> {
+        let (group, _) = Self::scan_scalar_bytes::<true>(input, |_, _, _| Some(()))?;
+        group.map(|_| ())
+    }
+
     // An absent MQ is valid. The outer option selects the checked fallback.
     pub(super) fn scalar_mate_quality(input: &[u8]) -> Option<Option<i32>> {
         let mut quality = None;
@@ -897,9 +906,53 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
 
     #[inline]
     fn scan_scalars<'a>(
+        input: &'a [u8],
+        visit: impl FnMut([u8; 2], u8, &'a [u8]) -> Option<()>,
+    ) -> Option<(Option<&'a str>, Option<&'a str>)> {
+        let (group, program) = Self::scan_scalar_bytes::<false>(input, visit)?;
+        Some((
+            group.map(std::str::from_utf8).transpose().ok()?,
+            program.map(std::str::from_utf8).transpose().ok()?,
+        ))
+    }
+
+    // Locate the first NUL and check only the bytes preceding it for ASCII.
+    // Keep looking for the terminator even after a non-ASCII byte so that
+    // the parser still distinguishes an unterminated value from a bad ID.
+    #[inline]
+    fn nul_and_ascii(input: &[u8]) -> Option<(usize, bool)> {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let mut seen = 0u64;
+        let mut tail = input;
+        while let Some((bytes, rest)) = tail.split_first_chunk::<8>() {
+            // Little endian places the earliest byte in the low bits.
+            // A borrow can mark a later 0x01 too, but never a byte before
+            // the first zero. Only the least significant mark is used.
+            let word = u64::from_le_bytes(*bytes);
+            let zeros = word.wrapping_sub(ONES) & !word & HIGH;
+            if zeros != 0 {
+                let index = (zeros.trailing_zeros() / 8) as usize;
+                let prefix = word & ((1u64 << (8 * index)) - 1);
+                return Some((input.len() - tail.len() + index, (seen | prefix) & HIGH == 0));
+            }
+            seen |= word;
+            tail = rest;
+        }
+        for (i, &byte) in tail.iter().enumerate() {
+            if byte == 0 {
+                return Some((input.len() - tail.len() + i, seen & HIGH == 0));
+            }
+            seen |= u64::from(byte);
+        }
+        None
+    }
+
+    #[inline]
+    fn scan_scalar_bytes<'a, const FUSED_ID: bool>(
         mut input: &'a [u8],
         mut visit: impl FnMut([u8; 2], u8, &'a [u8]) -> Option<()>,
-    ) -> Option<(Option<&'a str>, Option<&'a str>)> {
+    ) -> Option<(Option<&'a [u8]>, Option<&'a [u8]>)> {
         let mut seen = [0u16; 16];
         let mut occupied = 0u64;
         let (mut group, mut program) = (None, None);
@@ -918,19 +971,24 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             occupied |= slot;
             seen[i] = key;
             if kind == b'Z' {
-                let end = memchr::memchr(0, payload)?;
+                let identifier = matches!([a, b], [b'R' | b'P', b'G']);
+                let (end, ascii) = if FUSED_ID && identifier {
+                    Self::nul_and_ascii(payload)?
+                } else {
+                    (memchr::memchr(0, payload)?, true)
+                };
                 input = &payload[end + 1..];
                 visit([a, b], kind, &payload[..end])?;
-                if matches!([a, b], [b'R' | b'P', b'G']) {
+                if identifier {
                     let text = &payload[..end];
-                    if !text.is_ascii() {
+                    let valid = if FUSED_ID { ascii } else { text.is_ascii() };
+                    if !valid {
                         return None;
                     }
-                    let value = Some(std::str::from_utf8(text).ok()?);
                     if a == b'R' {
-                        group = value;
+                        group = Some(text);
                     } else {
-                        program = value;
+                        program = Some(text);
                     }
                 }
             } else {
