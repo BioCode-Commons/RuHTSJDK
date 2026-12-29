@@ -70,6 +70,7 @@ webmaster
 
  */
 
+// Modified 2026-12-29 to keep fixed-offset calendar fields in range at signed epoch limits.
 // Modified 2026-12-29 to align cutover arithmetic and fractional seconds.
 // Modified 2026-12-15 for RuHTSJDK. The Java implementation was adapted to
 // Rust with UTC epoch milliseconds and native GregorianCalendar arithmetic.
@@ -175,7 +176,29 @@ fn calendar_millis(year: i64, month: i64, day: i64, clock: i64) -> i64 {
 }
 
 pub(super) fn date_parts(ms: i64) -> [i64; 7] {
-    let jdn = ms.div_euclid(MILLIS_PER_DAY) + EPOCH_DAY;
+    date_parts_in_zone(ms, 0)
+}
+
+// Applying a zone to a valid Java instant can move local time outside the
+// signed millisecond range. Carry the offset into the day in that case.
+pub(super) fn local_day_and_millis(ms: i64, minutes_east: i32) -> (i64, i64) {
+    let delta = i64::from(minutes_east) * 60_000;
+    if let Some(local) = ms.checked_add(delta) {
+        return (
+            local.div_euclid(MILLIS_PER_DAY),
+            local.rem_euclid(MILLIS_PER_DAY),
+        );
+    }
+    let shifted = ms.rem_euclid(MILLIS_PER_DAY) + delta;
+    (
+        ms.div_euclid(MILLIS_PER_DAY) + shifted.div_euclid(MILLIS_PER_DAY),
+        shifted.rem_euclid(MILLIS_PER_DAY),
+    )
+}
+
+pub(super) fn date_parts_in_zone(ms: i64, minutes_east: i32) -> [i64; 7] {
+    let (days, millis) = local_day_and_millis(ms, minutes_east);
+    let jdn = days + EPOCH_DAY;
     let (b, c) = if jdn >= CUTOVER {
         let a = jdn + 32044;
         let b = (4 * a + 3).div_euclid(146097);
@@ -189,7 +212,6 @@ pub(super) fn date_parts(ms: i64) -> [i64; 7] {
     let day = e - (153 * m + 2) / 5 + 1;
     let month = m + 3 - 12 * (m / 10);
     let year = 100 * b + d - 4800 + m / 10;
-    let millis = ms.rem_euclid(MILLIS_PER_DAY);
     [
         if year <= 0 { 1 - year } else { year },
         month,

@@ -109,8 +109,7 @@ pub struct TribbleIndexedFeatureReader<C: FeatureCodec> {
     header: FeatureCodecHeader<C::Header>,
     index: Option<Box<dyn Lookup>>,
     need_check: bool,
-    seekable: Option<File>,
-    stream_closed: bool,
+    seekable: QueryStream,
 }
 
 impl<C: FeatureCodec> TribbleIndexedFeatureReader<C> {
@@ -134,8 +133,7 @@ impl<C: FeatureCodec> TribbleIndexedFeatureReader<C> {
             header: FeatureCodecHeader::EMPTY_HEADER,
             index: None,
             need_check: true,
-            seekable: None,
-            stream_closed: false,
+            seekable: QueryStream::default(),
         };
         if require_index {
             reader.requireIndex()?;
@@ -260,13 +258,7 @@ impl<C: FeatureCodec> FeatureReader for TribbleIndexedFeatureReader<C> {
             return Ok(Box::new(EmptyIterator::<C::Record>::new()));
         }
         let blocks = index.blocks(chr, start.wrapping_sub(1), end)?;
-        if self.stream_closed {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Stream Closed"));
-        }
-        if self.seekable.is_none() {
-            self.seekable = Some(ParsingUtils::openInputStream(&self.path)?);
-        }
-        let file = self.seekable.as_ref().expect("opened above");
+        let file = self.seekable.getSeekableStream(&self.path)?;
         let query = Query {
             file,
             blocks: blocks.into_iter(),
@@ -292,15 +284,36 @@ impl<C: FeatureCodec> FeatureReader for TribbleIndexedFeatureReader<C> {
     }
 
     fn close(&mut self) -> io::Result<()> {
-        if self.seekable.take().is_some() {
-            self.stream_closed = true;
-        }
+        self.seekable.close();
         Ok(())
     }
 }
 
+// The local branch of reuseStreamInQuery retains one handle across queries.
+// Closing an unopened reader still permits the first query to open it.
+#[derive(Default)]
+struct QueryStream {
+    file: Option<File>,
+    closed: bool,
+}
+
+impl QueryStream {
+    fn getSeekableStream(&mut self, path: &str) -> io::Result<Option<&File>> {
+        if self.file.is_none() && !self.closed {
+            self.file = Some(ParsingUtils::openInputStream(path)?);
+        }
+        Ok(self.file.as_ref())
+    }
+
+    fn close(&mut self) {
+        if self.file.take().is_some() {
+            self.closed = true;
+        }
+    }
+}
+
 struct Query<'a> {
-    file: &'a File,
+    file: Option<&'a File>,
     blocks: std::vec::IntoIter<Block>,
     chr: String,
     alias: Option<String>,
@@ -315,7 +328,11 @@ impl<'a> Query<'a> {
             if size <= 0 {
                 continue;
             }
-            let mut file = self.file;
+            // Java first touches the cached stream when seeking a positive
+            // block. A query with no such block still returns an empty cursor.
+            let mut file = self
+                .file
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream Closed"))?;
             let start = u64::try_from(block.getStartPosition())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Negative seek offset"))?;
             file.seek(SeekFrom::Start(start))?;

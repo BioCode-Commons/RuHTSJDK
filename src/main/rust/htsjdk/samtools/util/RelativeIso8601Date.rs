@@ -2,7 +2,11 @@
 //! resolve it. The first time query freezes the underlying millisecond.
 #![allow(non_snake_case)]
 
-use super::{date_parser::date_parts, log::now_millis, InvalidDateException, Iso8601Date};
+use super::{
+    date_parser::{date_parts_in_zone, local_day_and_millis},
+    log::now_millis,
+    InvalidDateException, Iso8601Date,
+};
 use std::{cmp::Ordering, fmt, sync::OnceLock};
 
 #[derive(Debug)]
@@ -61,34 +65,33 @@ impl RelativeIso8601Date {
         self.to_string()
     }
 
-    fn local_millis(&self) -> i64 {
-        self.getTime()
-            .wrapping_add(i64::from(self.zone_minutes) * 60_000)
+    fn local_parts(&self) -> [i64; 7] {
+        date_parts_in_zone(self.getTime(), self.zone_minutes)
     }
     pub fn getDate(&self) -> i32 {
-        date_parts(self.local_millis())[2] as i32
+        self.local_parts()[2] as i32
     }
     pub fn getDay(&self) -> i32 {
-        (self.local_millis().div_euclid(86_400_000) + 4).rem_euclid(7) as i32
+        (local_day_and_millis(self.getTime(), self.zone_minutes).0 + 4).rem_euclid(7) as i32
     }
     pub fn getHours(&self) -> i32 {
-        date_parts(self.local_millis())[3] as i32
+        self.local_parts()[3] as i32
     }
     pub fn getMinutes(&self) -> i32 {
-        date_parts(self.local_millis())[4] as i32
+        self.local_parts()[4] as i32
     }
     pub fn getMonth(&self) -> i32 {
-        date_parts(self.local_millis())[1] as i32 - 1
+        self.local_parts()[1] as i32 - 1
     }
     pub fn getSeconds(&self) -> i32 {
-        date_parts(self.local_millis())[5] as i32
+        self.local_parts()[5] as i32
     }
     pub fn getTimezoneOffset(&self) -> i32 {
         self.getTime();
         self.zone_minutes.wrapping_neg()
     }
     pub fn getYear(&self) -> i32 {
-        date_parts(self.local_millis())[0] as i32 - 1900
+        self.local_parts()[0] as i32 - 1900
     }
 
     // Java's deprecated setters all reject mutation, even on a lazy value.

@@ -943,6 +943,7 @@ pub mod htsjdk {
             SAMRecordSetReader,
         };
         pub use sam_sequence_dictionary::SAMSequenceDictionary;
+        pub(crate) use sam_sequence_dictionary::SequenceView;
         pub use sam_sequence_dictionary_codec::SAMSequenceDictionaryCodec;
         pub use sam_sequence_record::SAMSequenceRecord;
         pub use sam_sort_order_checker::SAMSortOrderChecker;

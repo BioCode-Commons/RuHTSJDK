@@ -26,7 +26,7 @@
 //! The default zone is UTC. Date values are signed Unix epoch milliseconds.
 #![allow(non_snake_case)]
 use super::{
-    date_parser::{date_parts, midnight},
+    date_parser::{date_parts_in_zone, midnight},
     InvalidDateException, Iso8601Date, StringUtil,
 };
 use std::{borrow::Cow, path::PathBuf};
@@ -198,8 +198,7 @@ impl FormatUtil {
         name.to_owned()
     }
     pub fn formatDate(&self, milliseconds: i64) -> String {
-        let [year, month, day, _, _, _, _] =
-            date_parts(milliseconds.wrapping_add(i64::from(self.zone_minutes) * 60_000));
+        let [year, month, day, _, _, _, _] = date_parts_in_zone(milliseconds, self.zone_minutes);
         format!("{year:04}-{month:02}-{day:02}")
     }
     pub fn formatIso8601Date(&self, value: &Iso8601Date) -> String {

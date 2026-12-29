@@ -53,6 +53,31 @@ impl<R: BufRead> Source<R> {
     }
 }
 
+// A reader can fail while the UTF-8 decoder is waiting for more bytes.
+// BufferedReader then discards its partial line, but the decoder retains
+// the incomplete character. A valid prefix occupies at most three bytes.
+fn incomplete_utf8(bytes: &[u8]) -> [u8; 3] {
+    let suffix = &bytes[bytes.len().saturating_sub(3)..];
+    let mut carry = [0; 3];
+    if let Some(start) = suffix.iter().rposition(|&b| b & 0xc0 != 0x80) {
+        let tail = &suffix[start..];
+        // Java defers replacement of a surrogate until its third byte.
+        if matches!(tail, [0xed, 0xa0..=0xbf])
+            || std::str::from_utf8(tail).is_err_and(|err| err.error_len().is_none())
+        {
+            carry[..tail.len()].copy_from_slice(tail);
+        }
+    }
+    carry
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Ready,
+    Failed,
+    Stopped,
+}
+
 pub struct FastqReader<R: BufRead> {
     file: Option<PathBuf>,
     reader: Option<Source<R>>,
@@ -61,7 +86,8 @@ pub struct FastqReader<R: BufRead> {
     line: i32,
     skipBlankLines: bool,
     skipLF: bool,
-    iteratorFailed: bool,
+    state: ReadState,
+    incomplete: [u8; 3],
 }
 
 impl FastqReader<BufReader<File>> {
@@ -136,7 +162,8 @@ impl<R: BufRead> FastqReader<R> {
             line: 1,
             skipBlankLines,
             skipLF: false,
-            iteratorFailed: false,
+            state: ReadState::Ready,
+            incomplete: [0; 3],
         };
         this.nextRecord = this.readNextRecord()?;
         Ok(this)
@@ -156,17 +183,31 @@ impl<R: BufRead> FastqReader<R> {
 
     // BufferedReader.readLine handles CR, LF and CRLF, even across buffer boundaries.
     fn readLine(&mut self) -> io::Result<Option<String>> {
-        let reader = self
-            .reader
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?
-            .reader();
+        let Some(source) = self.reader.as_mut() else {
+            self.state = ReadState::Stopped;
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"));
+        };
+        let reader = source.reader();
         let mut bytes = Vec::new();
+        if self.incomplete[0] != 0 {
+            bytes.extend(self.incomplete.into_iter().take_while(|&b| b != 0));
+            self.incomplete = [0; 3];
+        }
         loop {
             let buf = match reader.fill_buf() {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
+                Err(e) => {
+                    self.incomplete = incomplete_utf8(&bytes);
+                    self.state = if self.state == ReadState::Ready {
+                        ReadState::Failed
+                    } else {
+                        ReadState::Stopped
+                    };
+                    return Err(e);
+                }
+                Ok(buf) => buf,
             };
+            self.state = ReadState::Ready;
             if buf.is_empty() {
                 if bytes.is_empty() {
                     return Ok(None);
@@ -182,7 +223,13 @@ impl<R: BufRead> FastqReader<R> {
             }
             if let Some(end) = memchr::memchr2(b'\n', b'\r', buf) {
                 self.skipLF = buf[end] == b'\r';
-                bytes.extend_from_slice(&buf[..end]);
+                // A complete line usually fits in one buffer. Allocate the
+                // exact size directly and retain the split-line fallback.
+                if bytes.is_empty() {
+                    bytes = buf[..end].to_vec();
+                } else {
+                    bytes.extend_from_slice(&buf[..end]);
+                }
                 reader.consume(end + 1);
                 break;
             }
@@ -274,6 +321,8 @@ impl<R: BufRead> FastqReader<R> {
     }
 
     pub fn iterator(&mut self) -> &mut Self {
+        // An explicit Java-style restart retries the current lookahead.
+        self.state = ReadState::Ready;
         self
     }
 
@@ -315,15 +364,14 @@ impl<R: BufRead> FastqReader<R> {
 impl<R: BufRead> Iterator for FastqReader<R> {
     type Item = io::Result<FastqRecord>;
 
-    /// Yield a read failure once. Explicit Java-style retries remain available
-    /// via `nextRecord`, including when lookahead failed on a closed stream.
+    /// Retry after a malformed line or a transient read error. Once a
+    /// closed reader or repeated I/O failure makes no progress, stop the
+    /// Rust iterator. Explicit nextRecord calls can always retry.
     fn next(&mut self) -> Option<Self::Item> {
-        if self.iteratorFailed || !self.hasNext() {
+        if self.state == ReadState::Stopped || !self.hasNext() {
             return None;
         }
-        let record = self.nextRecord();
-        self.iteratorFailed = record.is_err();
-        Some(record)
+        Some(self.nextRecord())
     }
 }
 

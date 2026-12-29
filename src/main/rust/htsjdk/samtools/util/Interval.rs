@@ -81,6 +81,15 @@ impl Interval {
         } else {
             contig.map(Arc::from)
         };
+        Self::from_shared_contig(contig, start, end, negative, name)
+    }
+    pub(crate) fn from_shared_contig(
+        contig: Option<Arc<str>>,
+        start: i32,
+        end: i32,
+        negative: bool,
+        name: Option<&str>,
+    ) -> Self {
         Self {
             contig,
             start,

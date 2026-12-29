@@ -3,7 +3,7 @@
 //! and a CloseableIterator, which is closed after its records are sampled.
 #![allow(non_snake_case)]
 
-use super::{CloseableIterator, FastqQualityFormat};
+use super::{CloseableIterator, FastqQualityFormat, IteratorError};
 use crate::htsjdk::samtools::{
     fastq::{FastqReader, FastqRecord},
     SAMException,
@@ -73,6 +73,49 @@ pub struct QualityEncodingDetector {
     observed: Option<(i8, i8)>,
 }
 
+// The detector borrows the readers and must leave each one open at its
+// next record. A failed read removes that reader from this queue only.
+struct InterleavedFastqIterator<'a, R: BufRead> {
+    queue: VecDeque<&'a mut FastqReader<R>>,
+}
+
+impl<R: BufRead> CloseableIterator for InterleavedFastqIterator<'_, R> {
+    fn hasNext(&mut self) -> bool {
+        while let Some(reader) = self.queue.front() {
+            if reader.hasNext() {
+                return true;
+            }
+            self.queue.pop_front();
+        }
+        false
+    }
+
+    fn close(&mut self) {}
+
+    fn remove(&mut self) -> Result<(), IteratorError> {
+        Err(IteratorError::UnsupportedOperationException(None))
+    }
+}
+
+impl<R: BufRead> Iterator for InterleavedFastqIterator<'_, R> {
+    type Item = io::Result<FastqRecord>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(reader) = self.queue.pop_front() {
+            if !reader.hasNext() {
+                continue;
+            }
+            let record = reader.nextRecord();
+            if record.is_ok() {
+                self.queue.push_back(reader);
+            }
+            return Some(record);
+        }
+        None
+    }
+}
+
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -87,7 +130,13 @@ impl QualityEncodingDetector {
         Self { observed: None }
     }
 
-    fn observe(&mut self, qualities: impl IntoIterator<Item = u8>) {
+    // The private Java set is queried only for emptiness and membership
+    // within contiguous ranges. No individual observation escapes.
+    fn getObservedAsciiQualities(&self) -> Option<(i8, i8)> {
+        self.observed
+    }
+
+    fn addAsciiQuality(&mut self, qualities: impl IntoIterator<Item = u8>) {
         let (mut low, mut high) = self.observed.unwrap_or((i8::MAX, i8::MIN));
         for byte in qualities {
             let value = byte as i8;
@@ -112,7 +161,7 @@ impl QualityEncodingDetector {
         if high > 93 || scores.is_empty() {
             return false;
         }
-        self.observe([low + 33, high + 33]);
+        self.addAsciiQuality([low + 33, high + 33]);
         true
     }
 
@@ -120,8 +169,16 @@ impl QualityEncodingDetector {
         let qualities = record.getBaseQualityString().ok_or_else(||
             io::Error::new(io::ErrorKind::InvalidData, "Cannot invoke \"String.getBytes()\" because the return value of \"htsjdk.samtools.fastq.FastqRecord.getBaseQualityString()\" is null")
         )?;
-        self.observe(qualities.bytes());
+        self.addAsciiQuality(qualities.bytes());
         Ok(())
+    }
+
+    fn generateInterleavedFastqIterator<'a, R: BufRead>(
+        readers: &'a mut [&mut FastqReader<R>],
+    ) -> InterleavedFastqIterator<'a, R> {
+        InterleavedFastqIterator {
+            queue: readers.iter_mut().map(|reader| reader.iterator()).collect(),
+        }
     }
 
     /// Interleave nonempty readers and leave each one at the next record.
@@ -132,22 +189,18 @@ impl QualityEncodingDetector {
         max_records: i64,
         readers: &mut [&mut FastqReader<R>],
     ) -> io::Result<i64> {
-        let mut queue: VecDeque<_> = (0..readers.len()).collect();
+        let mut iterator = Self::generateInterleavedFastqIterator(readers);
         let mut count = 0_i64;
-        while let Some(i) = queue.pop_front() {
-            let reader = &mut readers[i];
-            if !reader.hasNext() {
-                continue;
-            }
-            let prior = count;
+        while count != max_records {
+            let Some(record) = iterator.next() else {
+                return Ok(count);
+            };
             count = count.wrapping_add(1);
-            if prior == max_records {
-                break;
-            }
-            self.add(&reader.nextRecord()?)?;
-            queue.push_back(i);
+            self.add(&record?)?;
         }
-        Ok(count)
+        // At the limit Java still tests availability and increments the
+        // count once more, without advancing any reader.
+        Ok(count.wrapping_add(i64::from(iterator.hasNext())))
     }
 
     pub fn addSamRecord(&mut self, record: &(impl SamQualityRecord + ?Sized)) -> io::Result<()> {
@@ -159,20 +212,28 @@ impl QualityEncodingDetector {
         record: &(impl SamQualityRecord + ?Sized),
         use_original_qualities: bool,
     ) -> io::Result<()> {
-        if use_original_qualities {
-            if let Some(original) = record.getOriginalBaseQualities() {
-                // Validate before committing any observations from this record.
-                if let Some(&bad) = original.iter().find(|&&q| q > 93) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("Cannot encode phred score: {bad}"),
-                    ));
-                }
-                self.observe(original.iter().map(|&q| q + 33));
-                return Ok(());
+        // The Java overload checks for OQ and then reads it again. A
+        // stateful accessor can change its answer between those calls.
+        if use_original_qualities && record.getOriginalBaseQualities().is_some() {
+            let original = record.getOriginalBaseQualities().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    SAMException::nullPointer(
+                        "Cannot invoke \"String.getBytes()\" because the return value of \"htsjdk.samtools.SAMUtils.phredToFastq(byte[])\" is null",
+                    ),
+                )
+            })?;
+            // Validate before committing any observations from this record.
+            if let Some(&bad) = original.iter().find(|&&q| q > 93) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    SAMException::illegalArgument(format!("Cannot encode phred score: {bad}")),
+                ));
             }
+            self.addAsciiQuality(original.iter().map(|&q| q + 33));
+            return Ok(());
         }
-        self.observe(record.getBaseQualityString().bytes());
+        self.addAsciiQuality(record.getBaseQualityString().bytes());
         Ok(())
     }
 
@@ -224,7 +285,7 @@ impl QualityEncodingDetector {
     ) -> io::Result<BTreeSet<FastqQualityFormat>> {
         use FastqQualityFormat::*;
         let (low, high) = self
-            .observed
+            .getObservedAsciiQualities()
             .ok_or_else(|| error("Cannot determine candidate qualities: no qualities found."))?;
         let mut candidates = BTreeSet::new();
         if high <= 126 {

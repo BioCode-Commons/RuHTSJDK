@@ -23,14 +23,14 @@
  */
 
 //! Decode a SAM-style header followed by five-column interval records.
-//! The codec owns the dictionary supplied by the caller or obtained from
+//! The codec owns a supplied dictionary or observes the dictionary read from
 //! the most recent header. A zero-length interval has start equal to end + 1.
 #![allow(non_snake_case)]
 
 use crate::htsjdk::{
     samtools::{
         util::{FileExtensions, FormatUtil, Interval, LineReader},
-        SAMFileHeader, SAMSequenceDictionary, SAMTextHeaderCodec,
+        SAMFileHeader, SAMSequenceDictionary, SAMTextHeaderCodec, SequenceView,
     },
     tribble::{
         annotation::Strand,
@@ -38,11 +38,35 @@ use crate::htsjdk::{
         AsciiFeatureCodec, FeatureCodec, TribbleException,
     },
 };
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    sync::Arc,
+};
+#[derive(Clone, Debug)]
+enum References {
+    Owned(SAMSequenceDictionary),
+    Header(SequenceView),
+}
+impl References {
+    fn lookup(&self, name: &str) -> Option<(Arc<str>, i32)> {
+        match self {
+            Self::Header(view) => view.lookup(name),
+            Self::Owned(dict) => {
+                let record = dict.getSequence(name)?;
+                let key = record
+                    .sharedSequenceName()
+                    .filter(|k| k.as_ref() == name)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from(name));
+                Some((key, record.getSequenceLength()))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct IntervalListCodec {
-    dictionary: Option<SAMSequenceDictionary>,
+    dictionary: Option<References>,
 }
 
 impl IntervalListCodec {
@@ -51,7 +75,7 @@ impl IntervalListCodec {
     }
     pub fn withDictionary(dictionary: impl Into<Option<SAMSequenceDictionary>>) -> Self {
         Self {
-            dictionary: dictionary.into(),
+            dictionary: dictionary.into().map(References::Owned),
         }
     }
 
@@ -105,22 +129,20 @@ impl IntervalListCodec {
             return Err(invalid(format!("Invalid strand field: {strand}")));
         }
         let negative = direction == Strand::NEGATIVE;
-        let Some(reference) = dict.getSequence(sequence) else {
+        let Some((reference, length)) = dict.lookup(sequence) else {
             let interval = Interval::withStrandAndName(sequence, start, end, negative, Some(name));
             warn(&format!(
                 "Ignoring interval for unknown reference: {interval}"
             ));
             return Ok(None);
         };
-        let length = reference.getSequenceLength();
         if length > 0 && length < end {
             return Err(invalid(format!(
                 "interval with end: {end} extends beyond end of sequence with length: {length}"
             )));
         }
-        Ok(Some(Interval::from_reference(
-            reference,
-            Some(sequence),
+        Ok(Some(Interval::from_shared_contig(
+            Some(reference),
             start,
             end,
             negative,
@@ -153,10 +175,12 @@ impl AsciiFeatureCodec for IntervalListCodec {
         source: &mut dyn LineIterator,
     ) -> io::Result<Option<SAMFileHeader>> {
         let mut input = HeaderLines { source, number: 0 };
-        let header = SAMTextHeaderCodec::new()
+        let mut header = SAMTextHeaderCodec::new()
             .decode(&mut input, Some("IntervalListCodec"))
             .map_err(io::Error::other)?;
-        self.dictionary = Some(header.getSequenceDictionary().clone());
+        self.dictionary = Some(References::Header(
+            header.getSequenceDictionaryMut().interval_view(),
+        ));
         Ok(Some(header))
     }
 }

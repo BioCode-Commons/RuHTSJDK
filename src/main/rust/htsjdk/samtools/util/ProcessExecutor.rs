@@ -33,6 +33,7 @@
 use super::super::SAMException;
 use super::Log;
 use std::{
+    borrow::Cow,
     fmt,
     io::{self, Read, Write},
     process::{Command, ExitStatus, Stdio},
@@ -146,7 +147,12 @@ fn drain(mut stream: impl Read, mode: Mode, error: bool) -> io::Result<String> {
     let mut out = String::new();
     let log = Log::getInstance("ProcessExecutor");
     let mut emit = |bytes: &[u8]| {
-        let line = String::from_utf8_lossy(bytes);
+        // InputStreamReader replaces an encoded UTF-16 surrogate once.
+        // Borrow valid lines and use the shared Java decoder on malformed text.
+        let line = match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => Cow::Owned(super::decode_utf8(bytes.to_vec())),
+        };
         match mode {
             Mode::Log if error => log.error([line]),
             Mode::Log => log.info([line]),

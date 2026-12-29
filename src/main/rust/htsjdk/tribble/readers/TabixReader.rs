@@ -31,7 +31,7 @@ use crate::htsjdk::{
     samtools::{
         cram::io::CramInput,
         seekablestream::{SeekableBufferedStream, SeekableFileStream, SeekableStream},
-        util::{BlockCompressedInputStream, FileExtensions},
+        util::{BlockCompressedInputStream, FileExtensions, FormatUtil},
         GenomicIndexUtil,
     },
     tribble::{
@@ -70,8 +70,15 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn number(s: &str) -> io::Result<i32> {
-    s.parse()
-        .map_err(|_| invalid(format!("For input string: \"{s}\"")))
+    // Java parses decimal digits from the Basic Multilingual Plane.
+    // Keep native parsing on the ordinary ASCII path.
+    s.parse().or_else(|_| {
+        if s.is_ascii() {
+            Err(invalid(format!("For input string: \"{s}\"")))
+        } else {
+            FormatUtil::new().parseInt(s).map_err(invalid)
+        }
+    })
 }
 
 fn open(path: &str) -> io::Result<SeekableFileStream> {
@@ -453,6 +460,25 @@ impl Index {
 }
 
 impl ReferenceIndex {
+    // Visit the same bins in the same order as TabixReader.reg2bins.
+    // The public query rejects negative starts before enumerating bins.
+    #[inline]
+    fn reg2bins(beg: i32, end: i32, mut collect: impl FnMut(i32)) {
+        if beg >= end {
+            return;
+        }
+        collect(0);
+        let last = end.min(GenomicIndexUtil::BIN_GENOMIC_SPAN) - 1;
+        for (level, shift) in GenomicIndexUtil::LEVEL_STARTS[1..]
+            .iter()
+            .zip([26, 23, 20, 17, 14])
+        {
+            for bin in level + (beg >> shift)..=level + (last >> shift) {
+                collect(bin);
+            }
+        }
+    }
+
     fn query(&self, beg: i32, end: i32) -> Vec<TPair64> {
         if beg < 0 || end <= beg {
             return Vec::new();
@@ -464,7 +490,7 @@ impl ReferenceIndex {
             .copied()
             .unwrap_or(0);
         let mut chunks = Vec::new();
-        let mut collect = |bin| {
+        let collect = |bin| {
             if let Some(items) = self.bins.get(&bin) {
                 chunks.extend(
                     items
@@ -474,16 +500,7 @@ impl ReferenceIndex {
                 );
             }
         };
-        collect(0);
-        let last = end.min(GenomicIndexUtil::BIN_GENOMIC_SPAN) - 1;
-        for (level, shift) in GenomicIndexUtil::LEVEL_STARTS[1..]
-            .iter()
-            .zip([26, 23, 20, 17, 14])
-        {
-            for bin in level + (beg >> shift)..=level + (last >> shift) {
-                collect(bin);
-            }
-        }
+        Self::reg2bins(beg, end, collect);
         chunks.sort_by_key(|p| p.u as u64);
         // Remove contained chunks, cut overlaps, then merge neighboring
         // virtual offsets that share a compressed block.

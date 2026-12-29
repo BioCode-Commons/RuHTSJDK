@@ -30,7 +30,14 @@ use super::{
     util::{JavaComparable, Locatable, StringUtil, TupleElement},
     SAMException,
 };
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc,
+    },
+};
 
 const LEGAL_RNAME_PATTERN: &str = "[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*";
 
@@ -64,13 +71,38 @@ fn hexadecimal(text: &str) -> Result<(bool, Vec<u8>), String> {
     Ok((text.starts_with('-') && !digits.is_empty(), digits))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct SAMSequenceRecord {
     name: Option<Arc<str>>,
     length: i32,
     index: i32,
     attributes: Attributes,
+    // Only records in a dictionary returned by an interval decoder publish length changes.
+    published_length: Option<Arc<AtomicI32>>,
 }
+
+// A cloned record owns its values. Only changes to the actual header are visible
+// to its decoder. The optional publication channel is not part of record identity.
+impl Clone for SAMSequenceRecord {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            length: self.length,
+            index: self.index,
+            attributes: self.attributes.clone(),
+            published_length: None,
+        }
+    }
+}
+impl PartialEq for SAMSequenceRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.length == other.length
+            && self.index == other.index
+            && self.attributes == other.attributes
+    }
+}
+impl Eq for SAMSequenceRecord {}
 header_record!(SAMSequenceRecord);
 impl SAMSequenceRecord {
     pub const UNAVAILABLE_SEQUENCE_INDEX: i32 = -1;
@@ -100,6 +132,7 @@ impl SAMSequenceRecord {
             length,
             index: Self::UNAVAILABLE_SEQUENCE_INDEX,
             attributes: Attributes::default(),
+            published_length: None,
         })
     }
     pub fn withUnknownLength(name: &str) -> Result<Self, SAMException> {
@@ -108,7 +141,7 @@ impl SAMSequenceRecord {
     pub fn getSequenceName(&self) -> Option<&str> {
         self.name.as_deref()
     }
-    pub(super) fn sharedSequenceName(&self) -> Option<&Arc<str>> {
+    pub(crate) fn sharedSequenceName(&self) -> Option<&Arc<str>> {
         self.name.as_ref()
     }
     pub fn getSequenceLength(&self) -> i32 {
@@ -116,7 +149,15 @@ impl SAMSequenceRecord {
     }
     pub fn setSequenceLength(&mut self, value: i32) -> &mut Self {
         self.length = value;
+        if let Some(shared) = &self.published_length {
+            shared.store(value, Ordering::Relaxed);
+        }
         self
+    }
+    pub(super) fn publish_length(&mut self) -> Arc<AtomicI32> {
+        self.published_length
+            .get_or_insert_with(|| Arc::new(AtomicI32::new(self.length)))
+            .clone()
     }
     pub fn getSequenceIndex(&self) -> i32 {
         self.index

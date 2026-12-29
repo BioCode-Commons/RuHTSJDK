@@ -33,13 +33,43 @@
 use super::{util::ListMap, SAMSequenceRecord};
 use crate::htsjdk::beta::plugin::HtsHeader;
 use md5::{Digest, Md5};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, RwLock, Weak,
+    },
+};
 
-#[derive(Clone, Debug, Default)]
+// A codec needs only the lookup keys and lengths. Do not keep the full header
+// alive or lock it while user callbacks run.
+type Names = HashMap<Arc<str>, Arc<AtomicI32>>;
+#[derive(Clone, Debug)]
+pub(crate) struct SequenceView(Arc<RwLock<Names>>);
+impl SequenceView {
+    pub(crate) fn lookup(&self, name: &str) -> Option<(Arc<str>, i32)> {
+        let names = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let (key, length) = names.get_key_value(name)?;
+        Some((key.clone(), length.load(Ordering::Relaxed)))
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct SAMSequenceDictionary {
     sequences: Vec<SAMSequenceRecord>,
     names: HashMap<String, usize>,
     unnamed: Option<usize>,
+    view: Weak<RwLock<Names>>,
+}
+impl Clone for SAMSequenceDictionary {
+    fn clone(&self) -> Self {
+        Self {
+            sequences: self.sequences.clone(),
+            names: self.names.clone(),
+            unnamed: self.unnamed,
+            view: Weak::new(),
+        }
+    }
 }
 
 impl HtsHeader for SAMSequenceDictionary {}
@@ -65,6 +95,24 @@ impl SAMSequenceDictionary {
         let mut dictionary = Self::new();
         dictionary.setSequences(records)?;
         Ok(dictionary)
+    }
+    pub(crate) fn interval_view(&mut self) -> SequenceView {
+        if let Some(view) = self.view.upgrade() {
+            return SequenceView(view);
+        }
+        let mut map = Names::with_capacity(self.names.len());
+        for (name, &i) in &self.names {
+            let record = &mut self.sequences[i];
+            let key = record
+                .sharedSequenceName()
+                .filter(|k| k.as_ref() == name)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(name.as_str()));
+            map.insert(key, record.publish_length());
+        }
+        let view = SequenceView(Arc::new(RwLock::new(map)));
+        self.view = Arc::downgrade(&view.0);
+        view
     }
     pub fn getSequences(&self) -> &[SAMSequenceRecord] {
         &self.sequences
@@ -123,6 +171,9 @@ impl SAMSequenceDictionary {
         self.sequences.clear();
         self.names.clear();
         self.unnamed = None;
+        if let Some(view) = self.view.upgrade() {
+            view.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         for record in records {
             self.addSequence(record)?;
         }
@@ -144,6 +195,13 @@ impl SAMSequenceDictionary {
                 self.names.insert(name.to_owned(), i);
             }
             None => self.unnamed = Some(i),
+        }
+        if let Some(view) = self.view.upgrade() {
+            if let Some(name) = record.sharedSequenceName().cloned() {
+                view.write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name, record.publish_length());
+            }
         }
         self.sequences.push(record);
         if self.sequences[i].hasAlternativeSequenceNames() {
@@ -184,6 +242,11 @@ impl SAMSequenceDictionary {
                 }
             } else {
                 self.names.insert(alias.to_owned(), i);
+                if let Some(view) = self.view.upgrade() {
+                    view.write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(Arc::from(alias), self.sequences[i].publish_length());
+                }
             }
         }
         Ok(&mut self.sequences[i])

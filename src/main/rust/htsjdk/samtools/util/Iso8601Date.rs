@@ -24,7 +24,7 @@
 
 //! Date with second-resolution construction and fixed-offset ISO formatting.
 #![allow(non_snake_case)]
-use super::{date_parser::date_parts, DateParser, InvalidDateException};
+use super::{date_parser::date_parts_in_zone, DateParser, InvalidDateException};
 use std::{cmp::Ordering, fmt};
 
 /// Dates compare by instant. Formatting defaults to UTC and can be set to a
@@ -92,10 +92,8 @@ impl PartialOrd for Iso8601Date {
 }
 impl fmt::Display for Iso8601Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let time = self
-            .millis
-            .wrapping_add(i64::from(self.zone_minutes) * 60_000);
-        let [year, month, day, hour, minute, second, _] = date_parts(time);
+        let [year, month, day, hour, minute, second, _] =
+            date_parts_in_zone(self.millis, self.zone_minutes);
         let sign = if self.zone_minutes < 0 { '-' } else { '+' };
         let offset = self.zone_minutes.unsigned_abs();
         write!(
