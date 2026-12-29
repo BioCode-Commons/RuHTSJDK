@@ -151,13 +151,14 @@ impl DuplicateScoringStrategy {
                 } else {
                     record.pending_sequence_bytes().map(|(_, q)| q)
                 };
-                let qualities = pending
-                    .or_else(|| record.getBaseQualities())
-                    .ok_or_else(|| {
+                let qualities = match pending {
+                    Some(qualities) => qualities,
+                    None => record.tryGetBaseQualities()?.ok_or_else(|| {
                         SAMRecordError::NullPointer(
                             "Cannot read the array length because \"<local2>\" is null".into(),
                         )
-                    })?;
+                    })?,
+                };
                 Self::sum_quality_score(qualities)
             }
             ScoringStrategy::TOTAL_MAPPED_REFERENCE_LENGTH => {
@@ -176,7 +177,7 @@ impl DuplicateScoringStrategy {
                 length
             }
             ScoringStrategy::RANDOM => {
-                let name=record.getReadName().ok_or_else(||SAMRecordError::NullPointer(
+                let name=record.tryGetReadName()?.ok_or_else(||SAMRecordError::NullPointer(
                     "Cannot invoke \"java.lang.CharSequence.length()\" because \"input\" is null".into()))?;
                 let hash = Murmur3::new(1).hashUnencodedChars(name);
                 ((hash & 0x3fff) as i16).wrapping_sub(i16::MIN / 4)
@@ -228,8 +229,8 @@ fn canonical_name(record: &SAMRecord) -> ScoreResult<Option<Cow<'_, str>>> {
     Ok(match record.getStringAttribute(SAMTag::RG)? {
         Some(group) => Some(Cow::Owned(format!(
             "{group}:{}",
-            record.getReadName().unwrap_or("null")
+            record.tryGetReadName()?.unwrap_or("null")
         ))),
-        None => record.getReadName().map(Cow::Borrowed),
+        None => record.tryGetReadName()?.map(Cow::Borrowed),
     })
 }

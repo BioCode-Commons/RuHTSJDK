@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 use super::super::CRAMEncoding;
 use super::SubexponentialIntegerCodec;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     io::{BitInputStream, BitOutputStream, ITF8},
     structure::EncodingID,
@@ -34,7 +35,7 @@ pub struct SubexponentialIntegerEncoding {
 impl SubexponentialIntegerEncoding {
     pub fn new(offset: i32, k: i32) -> io::Result<Self> {
         if k < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 io::ErrorKind::InvalidInput,
                 "k parameter must not be negative",
             ));

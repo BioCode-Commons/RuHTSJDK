@@ -23,3 +23,51 @@
  */
 //! Native error payload for HTSJDK stream failures, with optional message and cause.
 super::super::sam_exception::native_exception!(RuntimeIOException);
+
+/// Marks an IOException of HTSJDK itself or of a stream class of Java, as
+/// opposed to one of the operating system or of another decoder.
+#[derive(Debug)]
+pub(crate) struct CheckedMessage {
+    class: &'static str,
+    message: Option<String>,
+}
+#[allow(non_snake_case)]
+impl CheckedMessage {
+    pub(crate) fn getClassName(&self) -> &'static str {
+        self.class
+    }
+    pub(crate) fn getMessage(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+impl std::fmt::Display for CheckedMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message.as_deref().unwrap_or(self.class))
+    }
+}
+impl std::error::Error for CheckedMessage {}
+
+impl RuntimeIOException {
+    pub(crate) fn checked(kind: std::io::ErrorKind, message: String) -> std::io::Error {
+        Self::checked_of(kind, "java.io.IOException", Some(message))
+    }
+    /// The same for a subclass of IOException.
+    pub(crate) fn checked_of(
+        kind: std::io::ErrorKind,
+        class: &'static str,
+        message: Option<String>,
+    ) -> std::io::Error {
+        std::io::Error::new(kind, CheckedMessage { class, message })
+    }
+    /// An IOException, which `InputStream.available()` callers may ignore.
+    pub(crate) fn is_checked(e: &std::io::Error) -> bool {
+        e.raw_os_error().is_some() || e.get_ref().is_some_and(|c| c.is::<CheckedMessage>())
+    }
+    /// The effect of `catch (IOException e) { throw new RuntimeIOException(e) }`.
+    pub(crate) fn rethrow(e: std::io::Error) -> std::io::Error {
+        if e.get_ref().is_some_and(|c| c.is::<CheckedMessage>()) {
+            return std::io::Error::new(e.kind(), Self::withCause(e));
+        }
+        e
+    }
+}

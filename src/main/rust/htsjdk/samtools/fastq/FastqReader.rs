@@ -29,17 +29,40 @@
 #![allow(non_snake_case)]
 
 use super::{FastqConstants, FastqRecord};
-use crate::htsjdk::samtools::util::{decode_utf8, BgzfText, BlockCompressedInputStream};
-use flate2::bufread::MultiGzDecoder;
+use crate::htsjdk::samtools::util::{
+    decode_utf8, BlockCompressedInputStream, CharacterReads, GzipReader, IOUtil, Whole,
+};
+use crate::htsjdk::samtools::SAMException;
+use crate::throwable::{is_io_exception, throwable};
+use java_behavior::stream_buffering::{read_line, Available, BUFFER_SIZE};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+
+/// The BGZF stream inside `R`, read as text. Its own buffer stays empty.
+struct Blocks<R> {
+    input: R,
+    read: fn(&mut R, &mut [u8]) -> io::Result<i32>,
+    available: fn(&mut R) -> io::Result<usize>,
+}
+
+impl<R> Read for Blocks<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        Ok((self.read)(&mut self.input, bytes)?.max(0) as usize)
+    }
+}
+
+impl<R> Available for Blocks<R> {
+    fn available(&mut self) -> io::Result<usize> {
+        (self.available)(&mut self.input)
+    }
+}
 
 enum Source<R: BufRead> {
     Plain(R),
-    Bgzf(Box<BufReader<BgzfText<R>>>),
-    Gzip(Box<BufReader<MultiGzDecoder<R>>>),
+    Bgzf(Box<CharacterReads<Blocks<R>>>),
+    Gzip(Box<CharacterReads<GzipReader<Whole<File>>>>),
 }
 
 impl<R: BufRead> Source<R> {
@@ -59,7 +82,7 @@ pub struct FastqReader<R: BufRead> {
     nextRecord: Option<FastqRecord>,
     line: i32,
     skipBlankLines: bool,
-    skipLF: bool,
+    after_cr: bool,
     iteratorFailed: bool,
 }
 
@@ -70,33 +93,40 @@ impl FastqReader<BufReader<File>> {
 
     pub fn openWithOptions(path: impl AsRef<Path>, skipBlankLines: bool) -> io::Result<Self> {
         let path = path.as_ref();
-        let opening =
-            |kind| io::Error::new(kind, format!("Error opening file: {}", path.display()));
-        let file = File::open(path).map_err(|e| opening(e.kind()))?;
-        let reader = BufReader::with_capacity(128 * 1024, file);
+        let opening = |e: io::Error| {
+            let message = format!("Error opening file: {}", path.display());
+            io::Error::new(e.kind(), SAMException::withMessageAndCause(message, e))
+        };
+        let file = File::open(path)
+            .map_err(IOUtil::unopened(path))
+            .map_err(opening)?;
         let source = if FastqConstants::hasGzipFileExtension(path) {
             // GZIPInputStream validates the first header in its constructor.
-            // MultiGzDecoder also reads concatenated members, including BGZF.
-            let decoder = MultiGzDecoder::new(reader);
-            if decoder.header().is_none() {
-                return Err(opening(io::ErrorKind::InvalidData));
-            }
-            Source::Gzip(Box::new(BufReader::with_capacity(128 * 1024, decoder)))
+            // It also reads concatenated members, including BGZF.
+            let input = GzipReader::from_read(file, Some(path)).map_err(opening)?;
+            Source::Gzip(Box::new(input.text(128 * 1024)))
         } else {
-            Source::Plain(reader)
+            Source::Plain(BufReader::with_capacity(128 * 1024, file))
         };
         Self::withSource(Some(path), source, skipBlankLines)
     }
 }
 
 impl<'a> FastqReader<BufReader<BlockCompressedInputStream<'a>>> {
-    /// Wrap a BGZF stream after the caller has selected or positioned it.
+    /// Wrap a BGZF stream after the caller has selected or positioned it. It is read like
+    /// `new BufferedReader(new InputStreamReader(input))`, which decides how many records come
+    /// before a damaged or empty member.
     pub fn fromBlockCompressed(
         file: Option<&Path>,
         input: BlockCompressedInputStream<'a>,
         skipBlankLines: bool,
     ) -> io::Result<Self> {
-        let source = Source::Bgzf(Box::new(BufReader::new(BgzfText::fastq(input))));
+        let blocks = Blocks {
+            input: BufReader::new(input),
+            read: |buffer, bytes| buffer.get_mut().readBuffer(bytes),
+            available: |buffer| buffer.get_mut().available_to_text(),
+        };
+        let source = Source::Bgzf(Box::new(CharacterReads::new(blocks, BUFFER_SIZE)));
         let mut reader = Self::withSource(file, source, skipBlankLines)?;
         reader.close_action = Some(|buffer| buffer.get_mut().close());
         Ok(reader)
@@ -134,7 +164,7 @@ impl<R: BufRead> FastqReader<R> {
             nextRecord: None,
             line: 1,
             skipBlankLines,
-            skipLF: false,
+            after_cr: false,
             iteratorFailed: false,
         };
         this.nextRecord = this.readNextRecord()?;
@@ -155,58 +185,36 @@ impl<R: BufRead> FastqReader<R> {
                 }
             })
             .unwrap_or_default();
-        io::Error::new(
-            kind,
-            format!("{msg} at line {} in fastq {}", self.line, path.display()),
-        )
+        let message = format!("{msg} at line {} in fastq {}", self.line, path.display());
+        io::Error::new(kind, SAMException::withMessage(message))
     }
 
-    // BufferedReader.readLine handles CR, LF and CRLF, even across buffer boundaries.
     fn readLine(&mut self) -> io::Result<Option<String>> {
-        let reader = self
+        let mut reader = self
             .reader
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?
             .reader();
-        let mut bytes = Vec::new();
-        loop {
-            let buf = match reader.fill_buf() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if buf.is_empty() {
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                break;
-            }
-            if self.skipLF {
-                self.skipLF = false;
-                if buf[0] == b'\n' {
-                    reader.consume(1);
-                    continue;
-                }
-            }
-            if let Some(end) = memchr::memchr2(b'\n', b'\r', buf) {
-                self.skipLF = buf[end] == b'\r';
-                bytes.extend_from_slice(&buf[..end]);
-                reader.consume(end + 1);
-                break;
-            }
-            let n = buf.len();
-            bytes.extend_from_slice(buf);
-            reader.consume(n);
-        }
+        let mut line = Vec::new();
+        let found = read_line(&mut reader, &mut self.after_cr, &mut line)?;
         // InputStreamReader replaces malformed input in the default UTF-8 profile.
         // The common case retains the original allocation.
-        Ok(Some(decode_utf8(bytes)))
+        Ok(found.then(|| decode_utf8(line)))
     }
 
     fn readLineConditionallySkippingBlanks(&mut self) -> io::Result<Option<String>> {
         loop {
             match self.readLine() {
                 Ok(Some(line)) if self.skipBlankLines && isBlank(&line) => continue,
-                Err(e) => return Err(self.error(e.kind(), e)),
+                // Other exceptions pass, for example those of a damaged BGZF member.
+                Err(e) if is_io_exception(&e) => {
+                    let thrown = throwable(&e).map(|t| t.getMessage());
+                    let text = thrown.unwrap_or_else(|| Some(e.to_string()));
+                    let text = text.unwrap_or_else(|| "null".into());
+                    let (kind, text) = (e.kind(), self.error(e.kind(), text).to_string());
+                    let exception = SAMException::withMessageAndCause(text, e);
+                    return Err(io::Error::new(kind, exception));
+                }
                 result => return result,
             }
         }
@@ -307,9 +315,10 @@ impl<R: BufRead> FastqReader<R> {
 
     /// Check for errors from an explicit BGZF input's close operation.
     pub fn tryClose(&mut self) -> io::Result<()> {
-        if let (Some(close), Some(Source::Bgzf(reader))) = (self.close_action, self.reader.take()) {
-            let mut inner = reader.into_inner().into_inner();
-            close(&mut inner).map_err(|e| self.error(e.kind(), e))?;
+        if let (Some(close), Some(Source::Bgzf(mut reader))) =
+            (self.close_action, self.reader.take())
+        {
+            close(&mut reader.input().input).map_err(|e| self.error(e.kind(), e))?;
         }
         Ok(())
     }

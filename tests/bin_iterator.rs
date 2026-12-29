@@ -10,6 +10,9 @@ fn exhausted(error: BinIteratorError) {
         Some("This BinIterator is currently empty")
     );
     assert_eq!(error.to_string(), "This BinIterator is currently empty");
+    let exception = ruhtsjdk::throwable::throwable(&error).unwrap();
+    assert_eq!(exception.className(), error.className());
+    assert_eq!(exception.getMessage().as_deref(), error.getMessage());
 }
 
 fn rejected(result: Result<(), IteratorError>) {

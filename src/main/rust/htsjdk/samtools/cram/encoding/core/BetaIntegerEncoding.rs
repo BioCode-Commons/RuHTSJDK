@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 use super::super::CRAMEncoding;
 use super::BetaIntegerCodec;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     io::{BitInputStream, BitOutputStream, ITF8},
     structure::EncodingID,
@@ -34,13 +35,13 @@ pub struct BetaIntegerEncoding {
 impl BetaIntegerEncoding {
     pub fn new(offset: i32, bits: i32) -> io::Result<Self> {
         if bits < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 io::ErrorKind::InvalidInput,
                 "Number of bits per value must not be negative",
             ));
         }
         if bits > 32 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 io::ErrorKind::InvalidInput,
                 "Number of bits per value must be 32 or lower",
             ));

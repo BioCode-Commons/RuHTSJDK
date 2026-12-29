@@ -39,6 +39,12 @@ pub trait SeekableStream {
     fn eof(&self) -> io::Result<bool>;
     fn getSource(&self) -> Option<&str>;
 
+    /// What the system says about the open file, if the stream is one.
+    #[doc(hidden)]
+    fn file_metadata(&self) -> Option<std::fs::Metadata> {
+        None
+    }
+
     /// Storage for the optional position saved by mark.
     #[doc(hidden)]
     fn mark_slot(&mut self) -> &mut Option<i64>;

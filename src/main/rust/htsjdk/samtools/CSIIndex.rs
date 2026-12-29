@@ -7,7 +7,9 @@
 #![allow(non_snake_case)]
 
 use super::{
+    abstract_bam_file_index::damaged_count,
     seekablestream::{SeekablePathStream, SeekableStream},
+    util::{heap_limit, input_warnings},
     AbstractBAMFileIndex, BAMFileConstants as Constants, BAMFileSpan, BAMIndex, BAMIndexContent,
     BAMIndexError as Error, BAMIndexMetaData, Bin, BinList, BinWithOffset,
     BinningIndexContentBinList, BrowseableBAMIndex, CandidateBins, Chunk,
@@ -89,7 +91,9 @@ impl CSIIndexContent {
     /// Adapt to APIs accepting plain BAM bins. The result drops CSI lower
     /// offsets and allocates one slot for each possible bin of this contig.
     pub fn toBAMIndexContent(&self) -> Result<BAMIndexContent> {
-        let length = (self.bins.maxBinNumber + 1) as usize;
+        let length = self.bins.maxBinNumber.saturating_add(1);
+        heap_limit::check_list(length)?;
+        let length = length as usize;
         let mut bins = Vec::new();
         bins.try_reserve_exact(length)
             .map_err(|_| Error::IllegalArgument(format!("Cannot allocate {length} bin slots")))?;
@@ -151,6 +155,7 @@ pub struct CSIIndex<'a> {
     depth: i32,
     shift: i32,
     aux: Vec<u8>,
+    source: String,
     references: i32,
     metadata_start: i64,
     offsets: BTreeMap<i32, i64>,
@@ -205,6 +210,7 @@ impl<'a> CSIIndex<'a> {
             depth: 0,
             shift: 0,
             aux: Vec::new(),
+            source: source.unwrap_or("The index").to_owned(),
             references: 0,
             metadata_start: 0,
             offsets: BTreeMap::new(),
@@ -242,12 +248,12 @@ impl<'a> CSIIndex<'a> {
         }
         let shift = self.readInteger()?;
         let stored_depth = self.readInteger()?;
-        // The root is included in the public depth. Bin identifiers and
-        // metadata must fit a signed int, and coordinate widths a signed long.
-        if !(0..=9).contains(&stored_depth) || shift < 0 || shift > 62 - 3 * stored_depth {
-            return Err(invalid(format!(
-                "Invalid CSI min_shift ({shift}) or depth ({stored_depth})"
-            )));
+        // HTSJDK takes any numbers here, and calculates with what is left of them in an int.
+        if !(0..=9).contains(&stored_depth) || !(0..=62 - 3 * stored_depth).contains(&shift) {
+            input_warnings::warn(
+                &self.source,
+                "states an impossible size of its bins. It is probably damaged, and records can be missing.",
+            );
         }
         let offset = i64::from(Constants::CSI_AUXDATA_OFFSET);
         if self.position()? != offset {
@@ -257,13 +263,9 @@ impl<'a> CSIIndex<'a> {
         if size < 0 {
             return Err(Error::NegativeArraySize(size));
         }
-        let mut aux = Vec::new();
-        while aux.len() < size as usize {
-            let start = aux.len();
-            let stop = (start + 8192).min(size as usize);
-            aux.resize(stop, 0);
-            self.readBytes(&mut aux[start..])?;
-        }
+        heap_limit::check(size as usize)?;
+        let mut aux = vec![0; size as usize];
+        self.readBytes(&mut aux)?;
         let refs = self.readInteger()?;
         if refs == i32::MAX {
             return Err(Error::NegativeArraySize(i32::MIN));
@@ -275,7 +277,7 @@ impl<'a> CSIIndex<'a> {
         }
         let metadata_start = self.position()?;
         self.shift = shift;
-        self.depth = stored_depth + 1;
+        self.depth = stored_depth.wrapping_add(1);
         self.aux = aux;
         self.references = refs;
         self.metadata_start = metadata_start;
@@ -290,15 +292,23 @@ impl<'a> CSIIndex<'a> {
         self.shift
     }
     pub const fn getMaxBins(&self) -> i32 {
-        ((1 << (3 * self.depth)) - 1) / 7
+        1i32.wrapping_shl(self.depth.wrapping_mul(3) as u32)
+            .wrapping_sub(1)
+            / 7
     }
     /// Preserve Java's int shift, including its masking and sign bit.
     pub const fn getMaxSpan(&self) -> i32 {
-        1i32.wrapping_shl((self.shift + 3 * (self.depth - 1)) as u32)
+        1i32.wrapping_shl(
+            self.shift
+                .wrapping_add(self.depth.wrapping_sub(1).wrapping_mul(3)) as u32,
+        )
     }
     /// Full coordinate span before narrowing to the Java int representation.
     pub const fn getMaxSpan64(&self) -> i64 {
-        1i64 << (self.shift + 3 * (self.depth - 1))
+        1i64.wrapping_shl(
+            self.shift
+                .wrapping_add(self.depth.wrapping_sub(1).wrapping_mul(3)) as u32,
+        )
     }
     pub fn getAuxData(&self) -> &[u8] {
         &self.aux
@@ -371,9 +381,10 @@ impl<'a> CSIIndex<'a> {
         let number =
             self.validate_bin(bin, if first { "first locus" } else { "last locus" }, false)?;
         let level = self.getLevelForOptionalBin(bin)?;
-        let index = number - self.getFirstBinInLevelForCSI(level)?;
+        let index = number.wrapping_sub(self.getFirstBinInLevelForCSI(level)?);
         let width = self.getMaxSpan() / self.getLevelSize(level)?;
-        Ok((index + i32::from(!first))
+        Ok(index
+            .wrapping_add(i32::from(!first))
             .wrapping_mul(width)
             .wrapping_add(i32::from(first)))
     }
@@ -435,8 +446,11 @@ impl<'a> CSIIndex<'a> {
             .as_ref()
             .and_then(|d| d.getSequenceByIndex(reference))
         {
-            let first = self.getFirstBinInLevelForCSI(self.depth - 1)?;
-            return Ok(first.wrapping_add(seq.getSequenceLength().wrapping_shr(self.shift as u32)));
+            // An impossible depth leaves the maximum, as for a contig that the header lacks.
+            if let Ok(first) = self.getFirstBinInLevelForCSI(self.depth.wrapping_sub(1)) {
+                let bins = seq.getSequenceLength().wrapping_shr(self.shift as u32);
+                return Ok(first.wrapping_add(bins));
+            }
         }
         Ok(self.getMaxBins())
     }
@@ -459,9 +473,6 @@ impl<'a> CSIIndex<'a> {
         Ok(self.buffer.position()?)
     }
     pub fn readChunks(&mut self, count: i32, chunks: &mut Vec<Chunk>) -> Result<()> {
-        if count < 0 {
-            return Err(invalid(format!("Illegal Capacity: {count}")));
-        }
         for _ in 0..count {
             let start = self.readLong()?;
             let end = self.readLong()?;
@@ -469,31 +480,30 @@ impl<'a> CSIIndex<'a> {
         }
         Ok(())
     }
+    /// HTSJDK multiplies in an int. The streams skip nothing for a negative number.
     fn skip_chunks(&mut self, count: i32) -> Result<()> {
-        if count < 0 {
-            return Err(invalid(format!("Invalid CSI chunk count: {count}")));
+        let size = count.checked_mul(Constants::CSI_CHUNK_SIZE);
+        if size.is_none_or(|n| n < 0) {
+            damaged_count(&self.source);
         }
-        // Count bytes in a long. The buffer interface takes at most an int
-        // per call, and virtual addresses must never be advanced by addition.
-        let mut remaining = i64::from(count) * i64::from(Constants::CSI_CHUNK_SIZE);
-        while remaining > 0 {
-            let step = remaining.min(i64::from(i32::MAX)) as i32;
-            self.skipBytes(step)?;
-            remaining -= i64::from(step);
-        }
-        Ok(())
+        self.skipBytes(count.wrapping_mul(Constants::CSI_CHUNK_SIZE))
     }
     fn bin_count(&mut self) -> Result<i32> {
         let count = self.readInteger()?;
         if count < 0 {
-            return Err(invalid(format!("Invalid CSI bin count: {count}")));
+            damaged_count(&self.source);
         }
         Ok(count)
     }
     fn skip_reference(&mut self, last: &mut i64) -> Result<()> {
         for _ in 0..self.bin_count()? {
-            self.readInteger()?;
-            *last = self.readLong()?;
+            let number = self.readInteger()?;
+            let offset = self.readLong()?;
+            // samtools writes no offset for the metadata bin. With this zero HTSJDK looks for the
+            // unmapped reads in the header of the BAM file, and fails.
+            if offset != 0 || number != self.getMaxBins().wrapping_add(1) {
+                *last = offset;
+            }
             let chunks = self.readInteger()?;
             self.skip_chunks(chunks)?;
         }
@@ -535,8 +545,8 @@ impl<'a> CSIIndex<'a> {
         }
         Ok(())
     }
-    /// The Java method returns the last l_offset read, including the offset
-    /// in a trailing metadata bin when present.
+    /// The Java method returns the last l_offset read, also the zero of a
+    /// trailing metadata bin, which this one leaves out.
     pub fn getStartOfLastLinearBin(&mut self) -> Result<i64> {
         self.rewind_metadata()?;
         let mut last = -1;
@@ -563,11 +573,11 @@ impl<'a> CSIIndex<'a> {
         }
         self.skipToSequence(reference)?;
         let mut chunks = Vec::new();
-        for _ in 0..self.bin_count()? {
+        for _ in 0..self.readInteger()? {
             let number = self.readInteger()?;
             self.readLong()?;
             let count = self.readInteger()?;
-            if number == self.getMaxBins() + 1 {
+            if number == self.getMaxBins().wrapping_add(1) {
                 self.readChunks(count, &mut chunks)?;
             } else {
                 self.skip_chunks(count)?;
@@ -602,7 +612,7 @@ impl<'a> CSIIndex<'a> {
             return Ok(None);
         };
         self.skipToSequence(reference)?;
-        let count = self.bin_count()?;
+        let count = self.readInteger()?;
         let max = self.max_for_reference(reference)?;
         let capacity = max.wrapping_add(1);
         if capacity < 0 {
@@ -617,8 +627,12 @@ impl<'a> CSIIndex<'a> {
             let n = self.readInteger()?;
             let mut chunks = Vec::new();
             if region.get(number).map_err(Error::BitIndex)? {
+                if n < 0 {
+                    return Err(invalid(format!("Illegal Capacity: {n}")));
+                }
+                heap_limit::check_list(n)?;
                 self.readChunks(n, &mut chunks)?;
-            } else if number == self.getMaxBins() + 1 {
+            } else if number == self.getMaxBins().wrapping_add(1) {
                 self.readChunks(n, &mut meta)?;
                 meta_seen = true;
                 continue;
@@ -652,8 +666,10 @@ impl<'a> CSIIndex<'a> {
         let Some(content) = self.query(reference, start, end)? else {
             return Ok(None);
         };
-        let first = self.getFirstBinInLevelForCSI(self.depth - 1)?;
-        let mut target = first.wrapping_add(start.wrapping_sub(1).wrapping_shr(self.shift as u32));
+        let first = self.getFirstBinInLevelForCSI(self.depth.wrapping_sub(1))?;
+        // A query for a whole contig starts at 0. HTSJDK then takes the offset of the bin before the
+        // first one, the last of the level above, and leaves out the records before that offset.
+        let mut target = first.wrapping_add((start.max(1) - 1).wrapping_shr(self.shift as u32));
         let minimum = loop {
             if let Some(bin) = content.bins.getBin(target)? {
                 break bin.getlOffset();
@@ -669,10 +685,10 @@ impl<'a> CSIIndex<'a> {
                 parent
             };
         };
-        Ok(Some(Self::span(content.getAllChunks(), minimum)))
+        Self::span(content.getAllChunks(), minimum).map(Some)
     }
-    fn span(mut chunks: Vec<Chunk>, minimum: i64) -> BAMFileSpan {
-        BAMFileSpan::fromChunks(Chunk::optimizeChunkList(&mut chunks, minimum))
+    fn span(mut chunks: Vec<Chunk>, minimum: i64) -> Result<BAMFileSpan> {
+        Chunk::optimizeChunkList(&mut chunks, minimum).map(BAMFileSpan::fromChunks)
     }
     /// A plain candidate bin carries no offset. Use
     /// getSpanOverlappingBinWithOffset for a populated CSI bin.
@@ -713,7 +729,7 @@ impl<'a> CSIIndex<'a> {
                 .ok_or_else(|| invalid("/ by zero"))?;
             add(relative.wrapping_add(first))?;
         }
-        Ok(Some(Self::span(chunks, minimum.unwrap_or_default())))
+        Self::span(chunks, minimum.unwrap_or_default()).map(Some)
     }
 }
 impl BAMIndex for CSIIndex<'_> {

@@ -130,6 +130,10 @@ impl<'a> SAMTextReader<'a> {
             input.close();
         }
     }
+    /// Not even one line, unlike a file with a header only.
+    pub(super) fn found_nothing(&self) -> bool {
+        self.line.is_none() && self.input.as_ref().is_some_and(|i| i.getLineNumber() == 0)
+    }
     pub(crate) fn sharedFileHeader(&self) -> Arc<SAMFileHeader> {
         self.header.clone()
     }
@@ -223,6 +227,7 @@ impl SAMTextRecordIterator<'_, '_> {
         self.advance::<false>().map(|(record, _, _)| record)
     }
 
+    // Equivalence: EQH-TEXT-LINES
     // This is a terminal conversion. A record holding only the validated
     // group is never observable to callers, factory hooks or callbacks.
     pub(super) fn next_rendered(&mut self) -> Result<String> {
@@ -250,24 +255,27 @@ impl SAMTextRecordIterator<'_, '_> {
         Ok(rendered)
     }
 
+    // Equivalence: EQH-TEXT-LINES
     // Only a final, text-only read can reuse the input. The parser has
     // checked the complete record and proved the optional fields already
     // have their canonical spelling. Verify the eleven remaining columns
     // against the same getters used for a regular SAM string.
     fn matches_text_prefix(r: &SAMRecord, fields: [&str; 11]) -> Result<bool> {
         fn number(field: &str, expected: i32) -> bool {
-            if field.starts_with('+') || field.starts_with("-0")
+            if field.starts_with('+')
+                || field.starts_with("-0")
                 || (field.starts_with('0') && field.len() > 1)
             {
                 return false;
             }
             field.parse::<i32>() == Ok(expected)
         }
-        let mate = if r.getReferenceName() != "*" && r.getReferenceName() == r.getMateReferenceName() {
-            "="
-        } else {
-            r.getMateReferenceName()
-        };
+        let mate =
+            if r.getReferenceName() != "*" && r.getReferenceName() == r.getMateReferenceName() {
+                "="
+            } else {
+                r.getMateReferenceName()
+            };
         if fields[0] != r.tryGetReadName()?.unwrap_or("null")
             || !number(fields[1], r.getFlags())
             || fields[2] != r.getReferenceName()
@@ -285,16 +293,18 @@ impl SAMTextRecordIterator<'_, '_> {
         if !matches!(r.tryGetBinaryAttributes(), Ok(None)) {
             return Ok(false);
         }
-        match r.getReadBases() {
+        match r.tryGetReadBases()? {
             Some([]) if sequence == b"*" => {}
             Some(bases) if bases.is_ascii() && sequence == bases => {}
             _ => return Ok(false),
         }
-        Ok(match r.getBaseQualities() {
+        Ok(match r.tryGetBaseQualities()? {
             Some([]) => quality == b"*",
-            Some(q) if q.len() == quality.len() => q.iter().zip(quality).fold(true, |same, (v, c)| {
-                same & (*v <= 93) & (v.wrapping_add(33) == *c)
-            }),
+            Some(q) if q.len() == quality.len() => {
+                q.iter().zip(quality).fold(true, |same, (v, c)| {
+                    same & (*v <= 93) & (v.wrapping_add(33) == *c)
+                })
+            }
             _ => false,
         })
     }

@@ -38,10 +38,10 @@ use crate::htsjdk::{
         cram::io::InputStreamUtils,
         seekablestream::SeekableFileStream,
         util::{
-            file_uri, BlockCompressedInputStream, FileExtensions, Locatable, LocationAware,
-            RuntimeIOException,
+            file_uri, BlockCompressedInputStream, FileExtensions, GzipReader, Locatable,
+            LocationAware, RuntimeIOException,
         },
-        SAMSequenceDictionary,
+        Defaults, SAMException, SAMSequenceDictionary,
     },
     tribble::{
         readers::{AsciiLineReaderIterator, PositionalBufferedStream},
@@ -50,7 +50,6 @@ use crate::htsjdk::{
         TribbleException,
     },
 };
-use flate2::read::MultiGzDecoder;
 use std::{
     collections::HashMap,
     fmt,
@@ -205,9 +204,12 @@ fn detection_error(e: io::Error) -> io::Error {
     ))
 }
 fn checked_error(e: io::Error, convert: impl FnOnce(io::Error) -> TribbleException) -> io::Error {
-    if e.get_ref()
-        .is_some_and(|p| p.is::<TribbleException>() || p.is::<RuntimeIOException>())
-    {
+    if e.get_ref().is_some_and(|p| {
+        p.is::<TribbleException>()
+            || p.is::<RuntimeIOException>()
+            || p.downcast_ref::<SAMException>()
+                .is_some_and(|e| e.getClassName() == "java.lang.IllegalArgumentException")
+    }) {
         e
     } else {
         io::Error::other(convert(e))
@@ -301,7 +303,7 @@ impl<C: AsciiFeatureCodec> FromBgzf<C> for AsciiLineReaderIterator<Bgzf> {
 }
 impl<C: BinaryFeatureCodec> FromBgzf<C> for PositionalBufferedStream<Bgzf> {
     fn open(_: &C, stream: Bgzf) -> io::Result<Self> {
-        Ok(PositionalBufferedStream::new(stream))
+        Ok(PositionalBufferedStream::new(stream.failingWhole()))
     }
 }
 impl<C: FeatureCodec> FactoryCodec for C
@@ -340,16 +342,9 @@ impl IndexFactory {
         };
         let input = ParsingUtils::openInputStream(file).map_err(unable)?;
         let bytes: Box<dyn Read> = if file.ends_with(".gz") {
-            let decoder = MultiGzDecoder::new(input);
-            if decoder.header().is_none() {
-                return Err(unable(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Not in GZIP format",
-                )));
-            }
-            Box::new(decoder)
+            Box::new(GzipReader::from_read(input, Some(Path::new(file))).map_err(unable)?)
         } else if file.ends_with(FileExtensions::TABIX_INDEX) {
-            Box::new(BlockCompressedInputStream::new(input))
+            Box::new(BlockCompressedInputStream::new(input).failingWhole())
         } else {
             Box::new(input)
         };
@@ -359,7 +354,7 @@ impl IndexFactory {
     /// The raw stream overload consumes an index payload supplied by the
     /// caller. Replay the signature so non-seekable inputs work as well.
     pub fn loadIndexFromStream(_source: &str, input: impl Read) -> io::Result<LoadedIndex> {
-        let mut input = BufReader::new(input);
+        let mut input = BufReader::with_capacity(Defaults::NON_ZERO_BUFFER_SIZE as usize, input);
         let mut prefix = [0; 8];
         input.read_exact(&mut prefix).map_err(detection_error)?;
         let kind = IndexType::from_prefix(prefix)?;
@@ -552,7 +547,7 @@ fn next_feature<C: FeatureCodec, S: CodecSource<C> + LocationAware>(
 ) -> io::Result<Option<(i64, C::Record)>> {
     // Cache before skipping any null records. This is the start of the
     // whole group consumed by a single call to readNextFeature.
-    let position = source.getPosition();
+    let position = source.tryPosition()?;
     let failed = |e| {
         checked_error(e, |e| {
             TribbleException::malformedFeatureFileWithCause(
@@ -615,7 +610,7 @@ fn build<C: FeatureCodec, S: CodecSource<C> + LocationAware, I: IndexCreator>(
         creator.addFeature(&current, position)?;
         last = Some(current);
     }
-    let end = source.getPosition();
+    let end = source.tryPosition()?;
     codec.close(&mut source);
     creator.finalizeIndex(end)
 }

@@ -1,7 +1,7 @@
 //! Update the checksum before each Java-style write, even when the
 //! underlying output subsequently fails.
 #![allow(non_snake_case)]
-use super::input_stream_utils::invalid;
+use crate::htsjdk::samtools::cram::thrown;
 use crc32fast::Hasher;
 use std::io::{self, Write};
 
@@ -39,7 +39,7 @@ impl<W: Write> CRC32OutputStream<W> {
         let bytes = data
             .get(offset as usize..)
             .and_then(|s| s.get(..length as usize))
-            .ok_or_else(|| invalid("ArrayIndexOutOfBoundsException"))?;
+            .ok_or_else(|| thrown::array_range(std::io::ErrorKind::InvalidInput))?;
         self.writeBuffer(bytes)
     }
     pub fn getLongCrc32(&self) -> i64 {

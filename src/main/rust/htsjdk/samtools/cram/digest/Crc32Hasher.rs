@@ -2,6 +2,7 @@
 //! contains the combined value in little-endian order.
 #![allow(non_snake_case)]
 use super::{AbstractSerialDigest, Combine, IntegerSumCombine};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 pub struct Crc32Hasher<C = IntegerSumCombine> {
@@ -33,7 +34,7 @@ impl<C: Combine<i32>> Crc32Hasher<C> {
     }
     pub fn asByteArray(&self) -> io::Result<Vec<u8>> {
         self.value.map(|n| n.to_le_bytes().to_vec()).ok_or_else(|| {
-            io::Error::new(
+            thrown::null_pointer(
                 ErrorKind::InvalidInput,
                 "Cannot invoke \"java.lang.Integer.intValue()\" because \"this.value\" is null",
             )

@@ -24,19 +24,20 @@
  */
 
 //! Queue and chromosome transition rules of the legacy sorting writer.
-//! Java's PriorityBlockingQueue breaks start-position ties according to
-//! its binary heap layout. The same sift operations preserve that order.
+//! The queue hands out variants of equal start in the order of Java's
+//! PriorityBlockingQueue.
 #![allow(non_snake_case)]
 use super::{
     super::{VariantContext, VariantContextError},
     VariantContextWriter,
 };
 use crate::htsjdk::variant::vcf::VCFHeader;
-use std::{collections::HashSet, fmt, io};
+use java_behavior::priority_queue::{JavaComparator, JavaPriorityBlockingQueue};
+use std::{collections::HashSet, convert::Infallible, fmt, io};
 
 pub struct SortingVariantContextWriterBase<W> {
     inner: W,
-    queue: Vec<VariantContext>,
+    queue: JavaPriorityBlockingQueue<VariantContext, VariantContextComparator>,
     finished: HashSet<String>,
     take_ownership: bool,
     most_upstream: Option<i32>,
@@ -48,8 +49,12 @@ fn argument(message: String) -> io::Error {
         VariantContextError::argument(message),
     )
 }
-fn before(left: &VariantContext, right: &VariantContext) -> bool {
-    left.getStart().wrapping_sub(right.getStart()) < 0
+struct VariantContextComparator;
+impl JavaComparator<VariantContext> for VariantContextComparator {
+    type Error = Infallible;
+    fn compare(&mut self, a: &VariantContext, b: &VariantContext) -> Result<i32, Infallible> {
+        Ok(a.getStart().wrapping_sub(b.getStart()))
+    }
 }
 impl<W: VariantContextWriter> SortingVariantContextWriterBase<W> {
     pub const BEFORE_MOST_UPSTREAM_LOC: i32 = 0;
@@ -59,7 +64,7 @@ impl<W: VariantContextWriter> SortingVariantContextWriterBase<W> {
     pub fn withOwnership(inner: W, takeOwnershipOfInner: bool) -> Self {
         Self {
             inner,
-            queue: Vec::new(),
+            queue: JavaPriorityBlockingQueue::new(VariantContextComparator),
             finished: HashSet::new(),
             take_ownership: takeOwnershipOfInner,
             most_upstream: Some(Self::BEFORE_MOST_UPSTREAM_LOC),
@@ -90,48 +95,8 @@ impl<W: VariantContextWriter> SortingVariantContextWriterBase<W> {
         }
         Ok(())
     }
-    fn offer(&mut self, vc: VariantContext) {
-        let mut i = self.queue.len();
-        self.queue.push(vc);
-        while i > 0 {
-            let parent = (i - 1) / 2;
-            if !before(&self.queue[i], &self.queue[parent]) {
-                break;
-            }
-            self.queue.swap(i, parent);
-            i = parent;
-        }
-    }
-    fn poll(&mut self) -> VariantContext {
-        let first = self.queue.swap_remove(0);
-        let mut i = 0;
-        while i < self.queue.len() / 2 {
-            let left = 2 * i + 1;
-            let right = left + 1;
-            let child = if right < self.queue.len()
-                && self.queue[left]
-                    .getStart()
-                    .wrapping_sub(self.queue[right].getStart())
-                    > 0
-            {
-                right
-            } else {
-                left
-            };
-            if self.queue[i]
-                .getStart()
-                .wrapping_sub(self.queue[child].getStart())
-                <= 0
-            {
-                break;
-            }
-            self.queue.swap(i, child);
-            i = child;
-        }
-        first
-    }
     fn emit_records(&mut self, force: bool) -> io::Result<()> {
-        while let Some(first) = self.queue.first() {
+        while let Some(first) = self.queue.peek() {
             if !force
                 && self
                     .most_upstream
@@ -139,8 +104,10 @@ impl<W: VariantContextWriter> SortingVariantContextWriterBase<W> {
             {
                 break;
             }
-            let next = self.poll();
-            self.inner.add(next)?;
+            let Ok(next) = self.queue.poll();
+            if let Some(next) = next {
+                self.inner.add(next)?;
+            }
         }
         Ok(())
     }
@@ -167,8 +134,12 @@ impl<W: VariantContextWriter> VariantContextWriter for SortingVariantContextWrit
     fn checkError(&self) -> bool {
         false
     }
+    /// The records that still wait for their turn stay in memory.
+    fn settle(&mut self) -> io::Result<()> {
+        self.inner.settle()
+    }
     fn add(&mut self, vc: VariantContext) -> io::Result<()> {
-        if let Some(first) = self.queue.first() {
+        if let Some(first) = self.queue.peek() {
             if first.getContig() != vc.getContig() {
                 if self.finished.contains(vc.getContig()) {
                     return Err(argument(format!(
@@ -183,7 +154,7 @@ impl<W: VariantContextWriter> VariantContextWriter for SortingVariantContextWrit
             }
         }
         self.noteCurrentRecord(&vc)?;
-        self.offer(vc);
+        let Ok(()) = self.queue.offer(vc);
         self.emitSafeRecords()
     }
     fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {

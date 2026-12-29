@@ -25,7 +25,7 @@
 //! Lookup and serialization shared by Tribble feature indexes.
 #![allow(non_snake_case)]
 use super::Block;
-use crate::htsjdk::tribble::util::LittleEndianOutputStream;
+use crate::htsjdk::{samtools::util::IOUtil, tribble::util::LittleEndianOutputStream};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -43,7 +43,9 @@ pub trait Index {
         self.writePath(file)
     }
     fn writePath(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let mut output = LittleEndianOutputStream::new(BufWriter::new(File::create(path)?));
+        let path = path.as_ref();
+        let file = File::create(path).map_err(IOUtil::unopened(path))?;
+        let mut output = LittleEndianOutputStream::new(BufWriter::new(file));
         self.write(&mut output)?;
         output.close()
     }

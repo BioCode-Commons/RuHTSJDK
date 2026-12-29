@@ -21,6 +21,8 @@
 use super::super::CRAMCodec;
 use super::CoreCodec;
 use crate::htsjdk::samtools::cram::io::{BitInputStream, BitOutputStream};
+use crate::htsjdk::samtools::cram::thrown;
+use java_behavior::math;
 use std::io::{self, ErrorKind};
 
 pub struct GammaIntegerCodec<'a> {
@@ -52,7 +54,7 @@ impl CRAMCodec<i32> for GammaIntegerCodec<'_> {
     fn write(&mut self, value: i32) -> io::Result<()> {
         let n = value.wrapping_add(self.offset);
         if n < 1 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!(
                     "Gamma codec handles only positive values.  Value {value} + Offset {} <= 0",
@@ -60,7 +62,7 @@ impl CRAMCodec<i32> for GammaIntegerCodec<'_> {
                 ),
             ));
         }
-        let length = 1 + (f64::from(n).ln() / std::f64::consts::LN_2) as i32;
+        let length = 1 + (math::log(f64::from(n)) / std::f64::consts::LN_2) as i32;
         let out = self.core.output("write(long, int)")?;
         if length > 1 {
             out.writeLongBits(0, length - 1)?;

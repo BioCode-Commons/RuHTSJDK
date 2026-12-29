@@ -27,7 +27,6 @@
 
 use crate::htsjdk::tribble::index::{IndexFactory, LoadedIndex};
 use std::{
-    env,
     fs::File,
     io::{self, Write},
 };
@@ -59,8 +58,8 @@ impl IndicesAreEqual {
     }
 
     pub fn printUsage() -> i32 {
-        eprintln!("Usage: java -jar IndicesAreEqual.jar index1 index2");
-        eprintln!("    Prints out true / false if index1 and index2 are equal");
+        crate::err_println!("Usage: java -jar IndicesAreEqual.jar index1 index2");
+        crate::err_println!("    Prints out true / false if index1 and index2 are equal");
         1
     }
 
@@ -69,7 +68,7 @@ impl IndicesAreEqual {
             Self::printUsage();
             return Ok(None);
         }
-        let path = env::current_dir()?.join(filename);
+        let path = crate::htsjdk::samtools::util::IOUtil::absolutePath(filename)?;
         IndexFactory::loadIndex(&path.to_string_lossy()).map(Some)
     }
 }

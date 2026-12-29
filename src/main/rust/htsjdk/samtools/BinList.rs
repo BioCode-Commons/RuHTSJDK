@@ -41,6 +41,15 @@ impl BinIteratorError {
     pub const fn getMessage(self) -> Option<&'static str> {
         Some("This BinIterator is currently empty")
     }
+
+    // Throwable borrows its receiver, while the public accessors take a copy.
+    pub(crate) fn class_ref(&self) -> &'static str {
+        self.className()
+    }
+
+    pub(crate) fn message_ref(&self) -> Option<&'static str> {
+        self.getMessage()
+    }
 }
 
 impl std::fmt::Display for BinIteratorError {

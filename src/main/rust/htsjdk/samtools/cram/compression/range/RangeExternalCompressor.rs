@@ -42,6 +42,9 @@ impl ExternalCompressor for RangeExternalCompressor {
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::ADAPTIVE_ARITHMETIC)
     }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((Method::ADAPTIVE_ARITHMETIC, self.flags))
+    }
 }
 impl fmt::Display for RangeExternalCompressor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

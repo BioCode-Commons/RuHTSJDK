@@ -1,6 +1,8 @@
 //! A replayable, owned prefix for probing file signatures.
 //! The declared probe length and the actual buffer length are independent.
 #![allow(non_snake_case)]
+use crate::htsjdk::samtools::util::{zip::ZlibInflate, IOUtil};
+use java_behavior::stream_buffering::{GzipInput, INFLATER_BUFFER_SIZE};
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 
 #[derive(Clone, Debug)]
@@ -74,6 +76,20 @@ impl SignatureStream {
         out.write_all(&self.data.get_ref()[start..])?;
         self.data.set_position((start + n) as u64);
         Ok(n as u64)
+    }
+    /// One read of `IOUtil.isGZIPInputStream(this) ? new GZIPInputStream(this) : this`. The compressed
+    /// bytes that the inflater holds back are missing in this stream afterwards.
+    pub(crate) fn read_decompressed(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.mark(IOUtil::GZIP_HEADER_READ_LENGTH);
+        let probe = self.gzip().and_then(|mut gzip| gzip.read(&mut [0]));
+        self.reset();
+        match probe {
+            Ok(_) => self.gzip()?.read(bytes),
+            Err(_) => self.read(bytes),
+        }
+    }
+    fn gzip(&mut self) -> io::Result<GzipInput<&mut Self, ZlibInflate>> {
+        GzipInput::new(self, INFLATER_BUFFER_SIZE, ZlibInflate::new())
     }
     /// Closing a byte-array stream leaves the cursor usable.
     pub fn close(&mut self) {}

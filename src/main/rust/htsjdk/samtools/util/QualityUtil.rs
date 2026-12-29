@@ -24,6 +24,7 @@
 
 //! HTSJDK PHRED transformations and left-to-right error accumulation.
 #![allow(non_snake_case)]
+use java_behavior::math;
 use std::sync::LazyLock;
 
 /// The two arrays used by sumOfErrorProbabilities on a SAM record.
@@ -40,7 +41,7 @@ impl QualityUtil {
     }
     pub fn getErrorProbabilityFromPhredScore(score: i32) -> Result<f64, String> {
         static PROBABILITIES: LazyLock<[f64; 101]> =
-            LazyLock::new(|| std::array::from_fn(|i| 1.0 / 10_f64.powf(i as f64 / 10.0)));
+            LazyLock::new(|| std::array::from_fn(|i| 1.0 / math::pow(10.0, i as f64 / 10.0)));
         PROBABILITIES
             .get(score as usize)
             .copied()
@@ -49,7 +50,7 @@ impl QualityUtil {
     pub fn getPhredScoreFromErrorProbability(probability: f64) -> i32 {
         // Math.round(double) rounds ties toward positive infinity and returns a
         // long. The subsequent narrowing conversion keeps only the low 32 bits.
-        let x = -10.0 * probability.log10();
+        let x = -10.0 * math::log10(probability);
         let floor = x.floor();
         let rounded = if x - floor >= 0.5 { floor + 1.0 } else { floor };
         rounded as i64 as i32

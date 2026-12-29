@@ -48,6 +48,16 @@ impl<L: LineReader> LineIteratorImpl<L> {
         std::mem::replace(&mut self.next_line, following).ok_or_else(exhausted)
     }
 
+    /// Append the next bytes, beginning with the line that `nextLine` returns.
+    pub(in crate::htsjdk) fn readMore(&mut self, bytes: &mut Vec<u8>) -> io::Result<bool> {
+        if let Some(line) = self.next_line.take() {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+            return Ok(true);
+        }
+        self.reader.readMore(bytes)
+    }
+
     pub fn remove(&mut self) -> io::Result<()> {
         LineIterator::remove(self)
     }

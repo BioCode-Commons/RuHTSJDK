@@ -3,14 +3,17 @@
 //! when an allele, end coordinate, or ID differs.
 #![allow(non_snake_case)]
 use crate::htsjdk::{
-    samtools::{util::Locatable, SAMSequenceDictionary},
+    samtools::{
+        util::{fast_hash::FastHashMap, Locatable},
+        SAMSequenceDictionary,
+    },
     variant::vcf::{VCFContigHeaderLine, VCFHeaderLineError as Error},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub struct VariantContextComparator {
-    indices: HashMap<String, i32>,
+    indices: FastHashMap<String, i32>,
     unnamed: Option<i32>,
 }
 impl VariantContextComparator {
@@ -29,7 +32,7 @@ impl VariantContextComparator {
         )
     }
     pub fn fromOptional(contigs: impl IntoIterator<Item = Option<String>>) -> Result<Self, Error> {
-        let mut indices = HashMap::new();
+        let mut indices = FastHashMap::default();
         let mut unnamed = None;
         for (i, name) in contigs.into_iter().enumerate() {
             let prev = match name {
@@ -59,7 +62,7 @@ impl VariantContextComparator {
     pub fn fromHeaderLines<'a>(
         headerLines: impl IntoIterator<Item = &'a VCFContigHeaderLine>,
     ) -> Result<Self, Error> {
-        let mut indices = HashMap::new();
+        let mut indices = FastHashMap::default();
         for line in headerLines {
             if indices
                 .insert(line.getID().to_owned(), line.getContigIndex())
@@ -98,6 +101,19 @@ impl VariantContextComparator {
             diff
         } else {
             first.getStart().wrapping_sub(second.getStart())
+        })
+    }
+    /// [`Self::compare`] for a sort that cannot stop at an error. `failed` receives it, and contigs
+    /// without an index come last: with an answer that contradicts the others `sort_by` may panic.
+    pub fn compareOr(
+        &self,
+        first: &dyn Locatable,
+        second: &dyn Locatable,
+        failed: impl FnOnce(Error),
+    ) -> i32 {
+        self.compare(first, second).unwrap_or_else(|error| {
+            failed(error);
+            i32::from(self.index(first).is_err()) - i32::from(self.index(second).is_err())
         })
     }
     pub fn isCompatible<'a>(

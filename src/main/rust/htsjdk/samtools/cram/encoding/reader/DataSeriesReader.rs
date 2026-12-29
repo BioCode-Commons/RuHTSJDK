@@ -42,6 +42,11 @@ impl<'a> DataSeriesReader<'a> {
     pub fn readData(&mut self) -> io::Result<FactoryValue> {
         self.codec.read()
     }
+    // Equivalence: EQH-CRAM-SERIES
+    /// `readData`. A byte array can use the storage of `spare`.
+    pub(super) fn readDataReusing(&mut self, spare: Vec<u8>) -> io::Result<FactoryValue> {
+        self.codec.read_reusing(None, spare)
+    }
 
     /// Pass the requested length to the codec, including zero or invalid
     /// lengths. Some codecs reject this overload without consuming data.

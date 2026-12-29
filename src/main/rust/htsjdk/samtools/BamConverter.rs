@@ -211,7 +211,11 @@ impl BamConverter {
     pub const USAGE: &'static str = "Usage: BamConverter <input> [output]\n\nRead and optionally convert a BAM file.\n\nArguments:\n  input              Input BAM file\n  output             Optional output BAM file (omit to read-only)";
 
     pub fn main(args: &[&str]) -> i32 {
-        Self::run(args, &mut io::stdout().lock(), &mut io::stderr().lock())
+        Self::run(
+            args,
+            &mut io::stdout().lock(),
+            &mut crate::system_err::SystemErr,
+        )
     }
     pub fn run(args: &[&str], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         if args.contains(&"--help") || args.contains(&"-h") {

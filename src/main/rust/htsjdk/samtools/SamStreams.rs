@@ -8,7 +8,6 @@ use super::{
     util::{BlockCompressedInputStream, BlockCompressedStreamConstants, FileExtensions},
     BAMFileConstants,
 };
-use flate2::bufread::GzDecoder;
 use std::io::{self, BufReader, Read};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -34,11 +33,9 @@ impl SamStreams {
         read_prefix(stream, &mut compressed)?;
         let mut bgzf = BlockCompressedInputStream::new(compressed.as_slice());
         let mut prefix = [0; BAMFileConstants::BAM_MAGIC.len()];
-        // A short positive read at an empty member is not EOF. Use the
-        // same loop for the decoded magic and the compressed window.
         let n = read_bytes(&mut bgzf, &mut prefix)?;
         bgzf.close()?;
-        Ok(n == prefix.len() as i32 && prefix == BAMFileConstants::BAM_MAGIC)
+        Ok(n == prefix.len() && prefix == BAMFileConstants::BAM_MAGIC)
     }
 
     /// Deprecated in HTSJDK in favor of IOUtil.isGZIPInputStream. A valid
@@ -53,7 +50,7 @@ impl SamStreams {
         stream.mark_input(8000)?;
         let valid = {
             let input = BufReader::with_capacity(512, StreamReader(&mut *stream));
-            GzDecoder::new(input).read(&mut [0]).is_ok()
+            crate::htsjdk::samtools::util::is_gzip(input)
         };
         stream
             .reset_input()
@@ -80,7 +77,9 @@ fn read_prefix(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io:
     stream.reset_input()
 }
 
-fn read_bytes(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io::Result<i32> {
+/// Ask again after a short read. An empty BGZF member ends a request, but not
+/// the input.
+fn read_bytes(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io::Result<usize> {
     let length = buffer.len() as i32;
     let mut offset = 0;
     while offset < length {
@@ -90,7 +89,7 @@ fn read_bytes(stream: &mut (impl CramInput + ?Sized), buffer: &mut [u8]) -> io::
         }
         offset += count;
     }
-    Ok(offset)
+    Ok(offset as usize)
 }
 
 struct StreamReader<'a, S: ?Sized>(&'a mut S);

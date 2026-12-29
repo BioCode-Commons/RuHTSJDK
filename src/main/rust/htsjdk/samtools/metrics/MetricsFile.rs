@@ -32,16 +32,22 @@
 
 use super::{Header, MetricBase, MetricField, StringHeader, VersionHeader};
 use crate::htsjdk::samtools::util::{
-    BufferedLineReader, FormatType, FormatUtil, FormatValue, Histogram, HistogramKey, StringUtil,
+    java_trim, BufferedLineReader, FormatType, FormatUtil, FormatValue, GzipReader, Histogram,
+    HistogramKey, IOUtilError, StringUtil,
 };
-use crate::htsjdk::samtools::SAMException;
-use flate2::read::MultiGzDecoder;
+use crate::htsjdk::samtools::{Defaults, SAMException};
+use crate::throwable::is_io_exception;
+use java_behavior::stream_buffering::TextOutput;
 use std::{
+    borrow::{Borrow, Cow},
+    cmp::Ordering,
     collections::HashSet,
     fs::File,
     io::{self, Read, Write},
     path::Path,
 };
+
+const ISO_DATE: &str = "htsjdk.samtools.util.Iso8601Date";
 
 /// The two concrete header classes supplied by HTSJDK.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,9 +91,8 @@ impl MetricHeader {
             _ => None,
         })
         .ok_or_else(|| {
-            invalid(format!(
-                "Error load and/or instantiating an instance of {class}"
-            ))
+            let message = format!("Error load and/or instantiating an instance of {class}");
+            invalid_data(SAMException::withMessageAndCause(message, no_class(class)))
         })
     }
 }
@@ -184,23 +189,42 @@ impl MetricSchema {
             .collect();
         let mut values = line.split('\t');
         for (i, &index) in indices.iter().enumerate() {
-            let raw = values
-                .next()
-                .ok_or_else(|| invalid(format!("Index {i} out of bounds for length {i}")))?;
+            let raw = values.next().ok_or_else(|| {
+                thrown(
+                    ARRAY_INDEX,
+                    format!("Index {i} out of bounds for length {i}"),
+                )
+            })?;
             let column = &self.columns[index];
             let value = if raw.is_empty() {
                 FormatValue::Null
             } else {
-                formatter.parseObject(raw, column.kind).map_err(invalid)?
+                formatter
+                    .parseObject(raw, column.kind)
+                    .map_err(|message| unparseable(raw, column.kind, message))?
             };
             // FormatUtil.parseObject returns an Integer for Byte. Reflective
             // assignment cannot narrow that value to a byte field.
             if (raw.is_empty() && !column.nullable)
                 || (!raw.is_empty() && matches!(column.kind, FormatType::Byte))
             {
-                return Err(invalid(format!(
-                    "Error setting field {} on class of type {}",
-                    column.name, self.class
+                let (name, class) = (&column.name, &self.class);
+                let (kind, value) = match column.kind {
+                    FormatType::Byte if !raw.is_empty() => ("byte", "java.lang.Integer"),
+                    FormatType::Byte => ("byte", "null value"),
+                    FormatType::Short => ("short", "null value"),
+                    FormatType::Int => ("int", "null value"),
+                    FormatType::Long => ("long", "null value"),
+                    FormatType::Float => ("float", "null value"),
+                    FormatType::Double => ("double", "null value"),
+                    FormatType::Boolean => ("boolean", "null value"),
+                    _ => ("char", "null value"),
+                };
+                let cause = format!("Can not set {kind} field {class}.{name} to {value}");
+                let cause = IOUtilError::new("java.lang.IllegalArgumentException", cause);
+                let message = format!("Error setting field {name} on class of type {class}");
+                return Err(invalid_data(SAMException::withMessageAndCause(
+                    message, cause,
                 )));
             }
             fields[index].value = value;
@@ -214,10 +238,149 @@ impl MetricSchema {
 pub trait MetricHistogramKey: HistogramKey {
     fn className() -> &'static str;
     fn parseKey(formatter: &FormatUtil, value: &str) -> Result<Self, String>;
+    /// How FormatUtil parses a key, which decides the class of its error.
+    fn kind() -> FormatType<'static> {
+        FormatType::String
+    }
+    /// How FormatUtil parses the keys of the class that a file names, or `None` if this type
+    /// does not hold them. `known` tells it for the classes that are known.
+    fn kindOf<'a>(
+        class: &'a str,
+        _known: impl Fn(&'a str) -> Option<FormatType<'a>>,
+    ) -> Option<FormatType<'a>> {
+        // FormatUtil.parseObject returns an Integer for a Byte.
+        let byte = class == "java.lang.Byte" && matches!(Self::kind(), FormatType::Int);
+        (byte || class == Self::className()).then(Self::kind)
+    }
+    /// A key of the class for which `kindOf` gave this type.
+    fn parseObject(
+        formatter: &FormatUtil,
+        value: &str,
+        _kind: FormatType<'_>,
+    ) -> Result<Self, String> {
+        Self::parseKey(formatter, value)
+    }
+    /// `getClass().getName()` of the key.
+    fn keyClass(&self) -> &str {
+        Self::className()
+    }
+}
+
+/// A key of whatever class the file names, for a reader that takes any metrics file.
+///
+/// Keys of different classes are never equal. Enum constants have the order of their names, and
+/// the text of a `java.util.Date` is that of `FormatUtil`.
+#[derive(Debug, Clone)]
+pub struct ObjectKey {
+    class: Cow<'static, str>,
+    value: FormatValue,
+}
+impl ObjectKey {
+    pub fn value(&self) -> &FormatValue {
+        &self.value
+    }
+}
+impl HistogramKey for ObjectKey {
+    fn histogramCompare(&self, other: &Self) -> i32 {
+        use FormatValue as V;
+        match (&self.value, &other.value) {
+            (V::Short(a), V::Short(b)) => a.histogramCompare(b),
+            (V::Int(a), V::Int(b)) => a.histogramCompare(b),
+            (V::Long(a), V::Long(b)) | (V::Date(a), V::Date(b)) => a.histogramCompare(b),
+            (V::Float(a), V::Float(b)) => a.histogramCompare(b),
+            (V::Double(a), V::Double(b)) => a.histogramCompare(b),
+            (V::Boolean(a), V::Boolean(b)) => a.histogramCompare(b),
+            (V::Char(a), V::Char(b)) => a.histogramCompare(b),
+            (V::Iso8601Date(a), V::Iso8601Date(b)) => a.getTime().histogramCompare(&b.getTime()),
+            _ => match self.class.cmp(&other.class) {
+                Ordering::Equal => self
+                    .histogramText()
+                    .histogramCompare(&other.histogramText()),
+                order => order as i32,
+            },
+        }
+    }
+    fn histogramHashCode(&self) -> i32 {
+        use FormatValue as V;
+        match &self.value {
+            V::Short(v) => v.histogramHashCode(),
+            V::Int(v) => v.histogramHashCode(),
+            V::Long(v) | V::Date(v) => v.histogramHashCode(),
+            V::Float(v) => v.histogramHashCode(),
+            V::Double(v) => v.histogramHashCode(),
+            V::Boolean(v) => v.histogramHashCode(),
+            V::Char(v) => v.histogramHashCode(),
+            V::Iso8601Date(v) => v.getTime().histogramHashCode(),
+            _ => self.histogramText().histogramHashCode(),
+        }
+    }
+    fn histogramText(&self) -> String {
+        use FormatValue as V;
+        match &self.value {
+            V::Float(v) => v.histogramText(),
+            V::Double(v) => v.histogramText(),
+            V::Boolean(v) => v.histogramText(),
+            value => FormatUtil::new().format(value),
+        }
+    }
+    fn histogramNumber(&self) -> Option<f64> {
+        use FormatValue as V;
+        match &self.value {
+            V::Short(v) => v.histogramNumber(),
+            V::Int(v) => v.histogramNumber(),
+            V::Long(v) => v.histogramNumber(),
+            V::Float(v) => v.histogramNumber(),
+            V::Double(v) => v.histogramNumber(),
+            _ => None,
+        }
+    }
+}
+impl MetricHistogramKey for ObjectKey {
+    fn className() -> &'static str {
+        "java.lang.Object"
+    }
+    fn parseKey(formatter: &FormatUtil, value: &str) -> Result<Self, String> {
+        Self::parseObject(formatter, value, FormatType::Other(Self::className()))
+    }
+    fn kindOf<'a>(
+        class: &'a str,
+        known: impl Fn(&'a str) -> Option<FormatType<'a>>,
+    ) -> Option<FormatType<'a>> {
+        known(class)
+    }
+    fn parseObject(
+        formatter: &FormatUtil,
+        value: &str,
+        kind: FormatType<'_>,
+    ) -> Result<Self, String> {
+        let value = formatter.parseObject(value, kind)?;
+        let class = match (&value, kind) {
+            (FormatValue::Short(_), _) => i16::className(),
+            (FormatValue::Int(_), _) => i32::className(),
+            (FormatValue::Long(_), _) => i64::className(),
+            (FormatValue::Float(_), _) => f32::className(),
+            (FormatValue::Double(_), _) => f64::className(),
+            (FormatValue::Boolean(_), _) => bool::className(),
+            (FormatValue::Char(_), _) => char::className(),
+            (FormatValue::Date(_), _) => "java.util.Date",
+            (FormatValue::Iso8601Date(_), _) => ISO_DATE,
+            (FormatValue::File(_), _) => "java.io.File",
+            (_, FormatType::Enum { name, .. }) => {
+                let class = Cow::Owned(name.to_owned());
+                return Ok(Self { class, value });
+            }
+            _ => String::className(),
+        };
+        let class = Cow::Borrowed(class);
+        Ok(Self { class, value })
+    }
+    fn keyClass(&self) -> &str {
+        &self.class
+    }
 }
 
 macro_rules! numeric_key {
-    ($key:ty,$name:literal,$method:ident) => {
+    ($key:ty,$name:literal,$method:ident,$kind:ident) => {
         impl MetricHistogramKey for $key {
             fn className() -> &'static str {
                 concat!("java.lang.", $name)
@@ -225,14 +388,17 @@ macro_rules! numeric_key {
             fn parseKey(formatter: &FormatUtil, value: &str) -> Result<Self, String> {
                 formatter.$method(value)
             }
+            fn kind() -> FormatType<'static> {
+                FormatType::$kind
+            }
         }
     };
 }
-numeric_key!(i16, "Short", parseShort);
-numeric_key!(i32, "Integer", parseInt);
-numeric_key!(i64, "Long", parseLong);
-numeric_key!(f32, "Float", parseFloat);
-numeric_key!(f64, "Double", parseDouble);
+numeric_key!(i16, "Short", parseShort, Short);
+numeric_key!(i32, "Integer", parseInt, Int);
+numeric_key!(i64, "Long", parseLong, Long);
+numeric_key!(f32, "Float", parseFloat, Float);
+numeric_key!(f64, "Double", parseDouble, Double);
 
 impl MetricHistogramKey for String {
     fn className() -> &'static str {
@@ -267,6 +433,9 @@ impl MetricHistogramKey for char {
     }
     fn parseKey(formatter: &FormatUtil, value: &str) -> Result<Self, String> {
         formatter.parseChar(Some(value))
+    }
+    fn kind() -> FormatType<'static> {
+        FormatType::Char
     }
 }
 
@@ -373,40 +542,69 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     /// An incompatible row returns InvalidInput with a SAMException carrying
     /// the Java IllegalArgumentException class. See [MetricBase::withInheritedFields].
     pub fn writeFile(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let path = path.as_ref();
+        self.write_file(path.as_ref(), self.metrics.iter())
+    }
+
+    /// The file that [`Self::writeFile`] gives after adding `rows`, without
+    /// keeping them. In Java, a file holds references to rows that the caller
+    /// has anyway. Here, it would hold a second and larger copy of them.
+    pub fn writeFileWithRows(
+        &self,
+        path: impl AsRef<Path>,
+        rows: impl IntoIterator<Item = MetricBase>,
+    ) -> io::Result<()> {
+        use std::borrow::Cow;
+        let stored = self.metrics.iter().map(Cow::Borrowed);
+        self.write_file(
+            path.as_ref(),
+            stored.chain(rows.into_iter().map(Cow::Owned)),
+        )
+    }
+
+    fn write_file(
+        &self,
+        path: &Path,
+        rows: impl Iterator<Item = impl Borrow<MetricBase>>,
+    ) -> io::Result<()> {
         let file = File::create(path).map_err(|e| {
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            let absolute = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)
+                .unwrap_or_else(|_| path.to_owned());
             io::Error::new(
                 e.kind(),
                 format!("Could not write metrics to file: {}", absolute.display()),
             )
         })?;
-        self.write(file)
+        self.write_rows(file, rows)
     }
 
     pub fn write(&self, output: impl Write) -> io::Result<()> {
-        let mut writer = MetricWriter::new(output);
-        self.write_sections(&mut writer).map_err(|e| {
-            // The last full Java buffer may have ended on a high surrogate.
-            // If serialization stops here, its UTF-8 encoding ends with '?'.
-            if writer.split_pair {
-                let _ = writer.dest.write_all(b"?");
-            }
-            if e.kind() == io::ErrorKind::InvalidData
-                || e.get_ref()
-                    .and_then(|cause| cause.downcast_ref::<SAMException>())
-                    .is_some_and(|cause| {
-                        cause.getClassName() == "java.lang.IllegalArgumentException"
-                    })
-            {
-                e
+        self.write_rows(output, self.metrics.iter())
+    }
+
+    fn write_rows(
+        &self,
+        output: impl Write,
+        rows: impl Iterator<Item = impl Borrow<MetricBase>>,
+    ) -> io::Result<()> {
+        let mut writer = MetricWriter(TextOutput::new(output));
+        self.write_sections(&mut writer, rows).map_err(|e| {
+            // Java closes only the FileWriter.
+            let _ = writer.0.close_encoder();
+            if is_io_exception(&e) {
+                let kind = e.kind();
+                let message = "Could not write metrics file.";
+                io::Error::new(kind, SAMException::withMessageAndCause(message, e))
             } else {
-                io::Error::new(e.kind(), "Could not write metrics file.")
+                e
             }
         })
     }
 
-    fn write_sections(&self, out: &mut impl Write) -> io::Result<()> {
+    fn write_sections<R: Borrow<MetricBase>>(
+        &self,
+        out: &mut impl Write,
+        mut rows: impl Iterator<Item = R>,
+    ) -> io::Result<()> {
         let formatter = FormatUtil::new();
         for h in &self.headers {
             writeln!(out, "{}{}", Self::MAJOR_HEADER_PREFIX, h.getClassName())?;
@@ -418,13 +616,16 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
             )?;
         }
         writeln!(out)?;
-        if let Some(first) = self.metrics.first() {
+        if let Some(first_row) = rows.next() {
+            let first: &MetricBase = first_row.borrow();
             writeln!(out, "{}{}", Self::METRIC_HEADER, first.getClassName())?;
             let fields = first.fields();
             for (n, f) in fields.iter().enumerate() {
                 write_cell(out, &f.name, n + 1 == fields.len())?;
             }
-            for row in &self.metrics {
+            let mut next = None;
+            loop {
+                let row = next.as_ref().map_or(first, R::borrow);
                 let mut remaining = fields.len();
                 // Field.get checks its declaring class at access time. A row
                 // may inherit that field or hide it with another of the same name.
@@ -442,11 +643,11 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                             .filter(|f| f.name == field.name)
                             .or_else(|| values.iter().find(|f| f.name == field.name))
                             .ok_or_else(|| {
-                                invalid(format!(
+                                io::Error::other(SAMException::withMessage(format!(
                                     "Could not read property {} from class of type class {}",
                                     field.name,
                                     row.getClassName()
-                                ))
+                                )))
                             })?;
                         let value = formatter.format(&source.value);
                         remaining -= 1;
@@ -454,6 +655,10 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                             .map_err(argument)?;
                         write_cell(out, text, remaining == 0)?;
                     }
+                }
+                next = rows.next();
+                if next.is_none() {
+                    break;
                 }
             }
             out.flush()?;
@@ -516,7 +721,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     fn print_histograms(&self, out: &mut impl Write, formatter: &FormatUtil) -> io::Result<()> {
         let mut nonempty = Vec::new();
         for slot in &self.histograms {
-            let hist=slot.as_ref().ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.util.Histogram.isEmpty()\" because \"histo\" is null"))?;
+            let hist=slot.as_ref().ok_or_else(|| io::Error::other(SAMException::nullPointer("Cannot invoke \"htsjdk.samtools.util.Histogram.isEmpty()\" because \"histo\" is null")))?;
             if !hist.isEmpty() {
                 nonempty.push(hist);
             }
@@ -533,7 +738,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
         let mut keys: Vec<&K> = nonempty.iter().flat_map(|h| h.keySet()).collect();
         keys.sort_by(|a, b| compare(a, b).cmp(&0));
         keys.dedup_by(|a, b| compare(a, b) == 0);
-        writeln!(out, "{}{}", Self::HISTO_HEADER, K::className())?;
+        writeln!(out, "{}{}", Self::HISTO_HEADER, keys[0].keyClass())?;
         write!(out, "{}", checked(first.getBinLabel())?)?;
         for h in &nonempty {
             write!(out, "\t{}", checked(h.getValueLabel())?)?;
@@ -553,33 +758,38 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     /// Append sections to this instance. As in HTSJDK, already parsed
     /// headers, rows and columns remain visible if a later line fails.
     pub fn read(&mut self, input: impl Read) -> io::Result<()> {
-        let mut reader = BufferedLineReader::new(input);
+        let mut reader = BufferedLineReader::ofJava(input);
         let mut read_line = || {
-            reader
-                .readLine()
-                .map_err(|e| io::Error::new(e.kind(), "Could not read metrics from reader."))
+            reader.readLine().map_err(|e| {
+                let message = "Could not read metrics from reader.";
+                io::Error::new(e.kind(), SAMException::withMessageAndCause(message, e))
+            })
         };
         let formatter = FormatUtil::new();
         let mut pending: Option<MetricHeader> = None;
         let mut line = read_line()?;
         while let Some(raw) = line.as_deref() {
-            let text = trim(raw);
+            let text = java_trim(raw);
             if text.starts_with(Self::METRIC_HEADER) || text.starts_with(Self::HISTO_HEADER) {
                 break;
             }
             if let Some(class) = text.strip_prefix(Self::MAJOR_HEADER_PREFIX) {
                 if pending.is_some() {
-                    return Err(invalid("Consecutive header class lines encountered."));
+                    let message = "Consecutive header class lines encountered.";
+                    return Err(thrown(ILLEGAL_STATE, message));
                 }
-                pending = Some(MetricHeader::instantiate(trim(class))?);
+                pending = Some(MetricHeader::instantiate(java_trim(class))?);
             } else if let Some(value) = text.strip_prefix(Self::MINOR_HEADER_PREFIX) {
                 let mut header = pending.take().ok_or_else(|| {
-                    invalid(format!("Header class must precede header value:{text}"))
+                    let message = format!("Header class must precede header value:{text}");
+                    thrown(ILLEGAL_STATE, message)
                 })?;
-                header.parse(value).map_err(invalid)?;
+                header
+                    .parse(value)
+                    .map_err(|message| thrown(ARRAY_INDEX, message))?;
                 self.headers.push(header);
             } else if !text.is_empty() {
-                return Err(invalid(format!(
+                return Err(sam_exception(format!(
                     "Illegal state. Found following string in metrics file header: {text}"
                 )));
             }
@@ -588,14 +798,22 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
 
         if let Some(record) = line
             .as_deref()
-            .map(trim)
+            .map(java_trim)
             .and_then(|s| s.strip_prefix(Self::METRIC_HEADER))
         {
             let class = record.split('\t').next().unwrap_or_default();
             let schema = resolve(class, |name| {
                 self.schemas.iter().find(|schema| schema.class == name)
             })
-            .ok_or_else(|| invalid(format!("Could not locate class with name {class}")))?;
+            .ok_or_else(|| {
+                let message = format!("Could not locate class with name {class}");
+                let cause = no_class(class);
+                if class.contains('.') {
+                    invalid_data(SAMException::withMessageAndCause(message, cause))
+                } else {
+                    invalid_data(cause)
+                }
+            })?;
             let names = read_line()?.ok_or_else(missing_labels)?;
             let names = split(&names);
             self.column_labels
@@ -608,7 +826,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                         .iter()
                         .position(|c| c.name == name)
                         .ok_or_else(|| {
-                            invalid(format!(
+                            sam_exception(format!(
                                 "Could not get field with name {name} from class {}",
                                 schema.class
                             ))
@@ -617,7 +835,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
             }
             line = read_line()?;
             while let Some(raw) = line.as_deref() {
-                if trim(raw).is_empty() {
+                if java_trim(raw).is_empty() {
                     break;
                 }
                 self.metrics
@@ -627,19 +845,29 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
         }
         while line
             .as_deref()
-            .is_some_and(|s| !trim(s).starts_with(Self::MAJOR_HEADER_PREFIX))
+            .is_some_and(|s| !java_trim(s).starts_with(Self::MAJOR_HEADER_PREFIX))
         {
             line = read_line()?;
         }
         if let Some(record) = line
             .as_deref()
-            .map(trim)
+            .map(java_trim)
             .and_then(|s| s.strip_prefix(Self::HISTO_HEADER))
         {
-            let class = trim(record.split('\t').next().unwrap_or_default());
-            if resolve(class, |name| (name == K::className()).then_some(())).is_none() {
-                return Err(invalid(format!("Could not load class with name {class}")));
-            }
+            let class = java_trim(record.split('\t').next().unwrap_or_default());
+            let schemas = &self.schemas;
+            let holds = |name: &str| {
+                let kind = K::kindOf(name, |name| known(name, schemas));
+                kind.map(|_| name.to_owned())
+            };
+            let class = resolve(class, holds).ok_or_else(|| {
+                if class.contains('.') {
+                    sam_exception(format!("Could not load class with name {class}"))
+                } else {
+                    invalid_data(no_class(class))
+                }
+            })?;
+            let kind = K::kindOf(&class, |name| known(name, schemas)).unwrap_or(K::kind());
             let labels = read_line()?.ok_or_else(missing_labels)?;
             let labels = split(&labels);
             for &value_label in labels.iter().skip(1) {
@@ -652,17 +880,24 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                 if raw.is_empty() {
                     break;
                 }
-                let mut fields = trim(&raw).split('\t');
-                let key =
-                    K::parseKey(&formatter, fields.next().unwrap_or_default()).map_err(invalid)?;
+                let mut fields = java_trim(&raw).split('\t');
+                let key = fields.next().unwrap_or_default();
+                // The first key shows whether FormatUtil knows the class.
+                let key = K::parseObject(&formatter, key, kind)
+                    .map_err(|message| unparseable(key, kind, message))?;
                 for (i, value) in fields.enumerate() {
-                    let count = formatter.parseDouble(value).map_err(invalid)?;
+                    let count = formatter
+                        .parseDouble(value)
+                        .map_err(|message| unparseable(value, FormatType::Double, message))?;
                     let len = self.histograms.len();
                     let hist = self.histograms.get_mut(i).ok_or_else(|| {
-                        invalid(format!("Index {i} out of bounds for length {len}"))
+                        let class = "java.lang.IndexOutOfBoundsException";
+                        thrown(class, format!("Index {i} out of bounds for length {len}"))
                     })?;
-                    let hist=hist.as_mut().ok_or_else(||invalid(
-                        "Cannot invoke \"htsjdk.samtools.util.Histogram.increment(java.lang.Comparable, double)\" because the return value of \"java.util.List.get(int)\" is null"))?;
+                    let hist = hist.as_mut().ok_or_else(|| {
+                        let message = "Cannot invoke \"htsjdk.samtools.util.Histogram.increment(java.lang.Comparable, double)\" because the return value of \"java.util.List.get(int)\" is null";
+                        thrown("java.lang.NullPointerException", message)
+                    })?;
                     hist.incrementBy(key.clone(), count);
                 }
             }
@@ -716,7 +951,8 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                     .any(|e| name.to_string_lossy().ends_with(*e))
             })
         {
-            result.read(MultiGzDecoder::new(file))?;
+            let input = GzipReader::from_read(file, Some(path))?;
+            result.read(input.text(Defaults::NON_ZERO_BUFFER_SIZE as usize))?;
         } else {
             result.read(file)?;
         }
@@ -774,85 +1010,63 @@ fn argument(message: impl Into<String>) -> io::Error {
     )
 }
 
-// Java's BufferedWriter transfers full 8192-character blocks, even when
-// a cell crosses a boundary. Only those blocks and explicitly flushed
-// sections are visible after an exception. Never flush on drop.
-struct MetricWriter<W> {
-    dest: W,
-    buffer: Vec<u8>,
-    units: usize,
-    split_pair: bool,
-}
-
-impl<W: Write> MetricWriter<W> {
-    const CAPACITY: usize = 8192;
-
-    fn new(dest: W) -> Self {
-        Self {
-            dest,
-            buffer: Vec::with_capacity(Self::CAPACITY),
-            split_pair: false,
-            units: 0,
-        }
-    }
-
-    fn drain(&mut self) -> io::Result<()> {
-        self.split_pair = false;
-        self.dest.write_all(&self.buffer)?;
-        self.buffer.clear();
-        self.units = 0;
-        Ok(())
-    }
-}
+/// The `BufferedWriter` for `write!`. After a failure only full buffers and flushed sections are visible.
+struct MetricWriter<W: Write>(TextOutput<W>);
 
 impl<W: Write> Write for MetricWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.is_ascii() {
-            let mut rest = bytes;
-            while !rest.is_empty() {
-                let n = rest.len().min(Self::CAPACITY - self.units);
-                self.buffer.extend_from_slice(&rest[..n]);
-                self.units += n;
-                if self.units == Self::CAPACITY {
-                    self.drain()?;
-                }
-                rest = &rest[n..];
-            }
-            return Ok(bytes.len());
-        }
-        // All fragments come from strings and the ASCII column separators.
+        // All pieces come from strings and the ASCII column separators.
         let text = std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?;
-        for ch in text.chars() {
-            if self.units + ch.len_utf16() > Self::CAPACITY {
-                // Defer a supplementary character split across two UTF-16 buffers.
-                self.drain()?;
-                self.split_pair = true;
-                self.units = 1;
-            } else {
-                self.units += ch.len_utf16();
-            }
-            self.buffer
-                .extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-            if self.units == Self::CAPACITY {
-                self.drain()?;
-            }
-        }
+        self.0.write_str(text)?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.drain()?;
-        self.dest.flush()
+        self.0.flush()
     }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
-fn missing_labels() -> io::Error {
-    invalid("Cannot invoke \"String.split(String)\" because the return value of \"java.io.BufferedReader.readLine()\" is null")
+fn sam_exception(message: String) -> io::Error {
+    invalid_data(SAMException::withMessage(message))
 }
-fn trim(text: &str) -> &str {
-    text.trim_matches(|c| c <= ' ')
+/// An error that HTSJDK does not turn into a SAMException.
+fn thrown(class: &'static str, message: impl Into<String>) -> io::Error {
+    invalid_data(IOUtilError::new(class, message))
+}
+fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+const ILLEGAL_STATE: &str = "java.lang.IllegalStateException";
+const ARRAY_INDEX: &str = "java.lang.ArrayIndexOutOfBoundsException";
+/// What `loadClass` throws. A name without a package fails when it looks for the last point.
+fn no_class(name: &str) -> IOUtilError {
+    if name.contains('.') {
+        return IOUtilError::new("java.lang.ClassNotFoundException", name);
+    }
+    let length = name.encode_utf16().count();
+    let message = format!("begin -1, end {length}, length {length}");
+    IOUtilError::new("java.lang.StringIndexOutOfBoundsException", message)
+}
+/// What `FormatUtil.parseObject` throws for this value.
+fn unparseable(value: &str, kind: FormatType<'_>, message: String) -> io::Error {
+    let class = match kind {
+        FormatType::Char => return sam_exception(message),
+        FormatType::Date => {
+            let cause = format!("Unparseable date: \"{value}\"");
+            let cause = IOUtilError::new("java.text.ParseException", cause);
+            return invalid_data(SAMException::withMessageAndCause(message, cause));
+        }
+        FormatType::Iso8601Date => "htsjdk.samtools.util.DateParser$InvalidDateException",
+        FormatType::Enum { .. } => "java.lang.IllegalArgumentException",
+        FormatType::Other(_) => "java.security.InvalidParameterException",
+        _ => "java.lang.NumberFormatException",
+    };
+    thrown(class, message)
+}
+fn missing_labels() -> io::Error {
+    thrown("java.lang.NullPointerException", "Cannot invoke \"String.split(String)\" because the return value of \"java.io.BufferedReader.readLine()\" is null")
 }
 fn split(text: &str) -> Vec<&str> {
     let trimmed = text.trim_end_matches('\t');
@@ -872,6 +1086,73 @@ fn write_cell(out: &mut impl Write, text: &str, last: bool) -> io::Result<()> {
 
 /// Try a fully-qualified name first, then HTSJDK's historical package
 /// aliases and its fallback from a nested class to a top-level bean.
+/// The type of a class for FormatUtil, if there is such a class. HTSJDK asks the class loader; here
+/// these are the classes of FormatUtil, the metrics classes with the enums of their columns, and the
+/// other classes listed below.
+fn known<'a>(name: &'a str, schemas: &'a [MetricSchema]) -> Option<FormatType<'a>> {
+    const OTHER: &[&str] = &[
+        "htsjdk.samtools.SAMFileHeader",
+        "htsjdk.samtools.SAMReadGroupRecord",
+        "htsjdk.samtools.SAMRecord",
+        "htsjdk.samtools.metrics.Header",
+        "htsjdk.samtools.metrics.StringHeader",
+        "htsjdk.samtools.metrics.VersionHeader",
+        "htsjdk.samtools.util.ComparableTuple",
+        "htsjdk.samtools.util.Histogram",
+        "htsjdk.samtools.util.Interval",
+        "htsjdk.samtools.util.Locatable",
+        "htsjdk.samtools.util.Tuple",
+        "java.io.Serializable",
+        "java.lang.CharSequence",
+        "java.lang.Class",
+        "java.lang.Comparable",
+        "java.lang.Exception",
+        "java.lang.Number",
+        "java.lang.Object",
+        "java.lang.Runnable",
+        "java.lang.StringBuilder",
+        "java.lang.Thread",
+        "java.lang.Void",
+        "java.math.BigDecimal",
+        "java.math.BigInteger",
+        "java.util.ArrayList",
+        "java.util.Collection",
+        "java.util.HashMap",
+        "java.util.HashSet",
+        "java.util.LinkedHashMap",
+        "java.util.List",
+        "java.util.Map",
+        "java.util.Set",
+        "java.util.TreeMap",
+        "java.util.UUID",
+    ];
+    Some(match name {
+        "java.lang.Short" => FormatType::Short,
+        "java.lang.Integer" => FormatType::Int,
+        "java.lang.Long" => FormatType::Long,
+        "java.lang.Float" => FormatType::Float,
+        "java.lang.Double" => FormatType::Double,
+        "java.lang.Boolean" => FormatType::Boolean,
+        "java.lang.Byte" => FormatType::Byte,
+        "java.lang.Character" => FormatType::Char,
+        "java.lang.String" => FormatType::String,
+        "java.util.Date" => FormatType::Date,
+        "java.io.File" => FormatType::File,
+        ISO_DATE => FormatType::Iso8601Date,
+        "java.lang.Enum" => FormatType::Enum {
+            name,
+            constants: &[],
+        },
+        _ if OTHER.contains(&name) || schemas.iter().any(|schema| schema.class == name) => {
+            FormatType::Other(name)
+        }
+        _ => {
+            let mut kinds = schemas.iter().flat_map(|s| &s.columns).map(|c| c.kind);
+            return kinds
+                .find(|kind| matches!(kind, FormatType::Enum { name: n, .. } if *n == name));
+        }
+    })
+}
 fn resolve<T>(name: &str, lookup: impl Fn(&str) -> Option<T>) -> Option<T> {
     const PACKAGES: &[&str] = &[
         "edu.mit.broad.picard.genotype.concordance",

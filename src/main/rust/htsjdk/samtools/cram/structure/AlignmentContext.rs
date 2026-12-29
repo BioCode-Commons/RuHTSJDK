@@ -30,6 +30,7 @@ use super::super::{
     r#ref::{ReferenceContext, ReferenceContextType},
     CRAMException,
 };
+use crate::htsjdk::samtools::util::Log;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,7 +79,7 @@ impl AlignmentContext {
         span: i32,
     ) -> Result<(), CRAMException> {
         Self::validateWithWarning(strict, reference, start, span, |message| {
-            eprintln!("WARNING\tAlignmentContext\t{message}")
+            Log::getInstance("AlignmentContext").warn([message])
         })
     }
 

@@ -26,6 +26,9 @@
 //! six-bit probability difference.
 #![allow(non_snake_case, non_camel_case_types)]
 
+use super::util::java17_decimal::doubleToString;
+use java_behavior::math;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum SQBase {
     SQ_A,
@@ -72,12 +75,12 @@ impl SQTagUtil {
         if second >= 1.0 || third <= 0.0 || third > second {
             return Err(format!(
                 "Likelihoods out of range.  second best: {}; third best: {}",
-                decimal(second),
-                decimal(third)
+                doubleToString(second),
+                doubleToString(third)
             ));
         }
         Ok(
-            ((-10.0 * (third / second).log10()).round() as i64).min(i64::from(Self::MAX_QUALITY))
+            ((-10.0 * math::log10(third / second)).round() as i64).min(i64::from(Self::MAX_QUALITY))
                 as i8,
         )
     }
@@ -99,23 +102,4 @@ impl SQTagUtil {
             *value ^= 0xc0;
         }
     }
-}
-
-fn decimal(value: f64) -> String {
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        }
-        .to_owned();
-    }
-    if value.is_nan() || value == 0.0 || (1e-3..1e7).contains(&value.abs()) {
-        return format!("{value:?}");
-    }
-    let text = format!("{value:e}");
-    if let Some((sig, exp)) = text.split_once('e') {
-        return format!("{sig}{}E{exp}", if sig.contains('.') { "" } else { ".0" });
-    }
-    text
 }

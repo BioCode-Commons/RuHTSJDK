@@ -32,5 +32,20 @@ pub trait IndexCreator {
     type Output: Index;
     fn addFeature(&mut self, feature: &dyn Feature, file_position: i64) -> io::Result<()>;
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<Self::Output>;
+    /// Add a feature of a block-compressed file whose last blocks have no address yet. The
+    /// position is a mark: it orders positions, and `locate` gives the file pointer, for which
+    /// it can have to wait. By default this happens for every feature.
+    #[doc(hidden)]
+    fn addFeatureAt(
+        &mut self,
+        feature: &dyn Feature,
+        mark: i64,
+        locate: &dyn Fn(i64) -> i64,
+    ) -> io::Result<()> {
+        self.addFeature(feature, locate(mark))
+    }
+    /// Replace all marks by file pointers. This precedes `finalizeIndex`.
+    #[doc(hidden)]
+    fn relocate(&mut self, _locate: &dyn Fn(i64) -> i64) {}
     fn setIndexSequenceDictionary(&mut self, _dictionary: &SAMSequenceDictionary) {}
 }

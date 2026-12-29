@@ -19,6 +19,7 @@
 //! 64-bit legacy Golomb codec with a unary quotient and a truncated binary remainder.
 #![allow(non_snake_case)]
 use super::ExperimentalCodec;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     encoding::CRAMCodec,
     io::{BitInputStream, BitOutputStream},
@@ -50,7 +51,7 @@ impl CRAMCodec<i64> for GolombLongCodec<'_> {
         Ok(value.wrapping_sub(self.offset))
     }
     fn readLength(&mut self, _length: i32) -> io::Result<i64> {
-        Err(io::Error::new(
+        Err(thrown::runtime(
             io::ErrorKind::Unsupported,
             "Multi-value read method not defined.",
         ))

@@ -1,5 +1,13 @@
 //! Native Rust components corresponding to the HTSJDK 5.0.0 package tree.
 #![forbid(unsafe_code)]
+// See `system_err`.
+#![deny(clippy::print_stderr)]
+
+pub mod system_err;
+pub mod throwable;
+
+#[cfg(test)]
+mod testing;
 
 pub mod htsjdk {
     pub mod annotations {
@@ -613,6 +621,8 @@ pub mod htsjdk {
         mod constant_memory_downsampling_iterator;
         #[path = "CoordinateSortedPairInfoMap.rs"]
         mod coordinate_sorted_pair_info_map;
+        #[path = "CRAMAhead.rs"]
+        mod cram_ahead;
         #[path = "CRAMContainerStreamWriter.rs"]
         mod cram_container_stream_writer;
         #[path = "CRAMFileReader.rs"]
@@ -779,12 +789,16 @@ pub mod htsjdk {
         mod secondary_alignment_skipping_iterator;
         #[path = "SecondaryOrSupplementarySkippingIterator.rs"]
         mod secondary_or_supplementary_skipping_iterator;
+        #[path = "SparseBamQuery.rs"]
+        mod sparse_bam_query;
         #[path = "SQTagUtil.rs"]
         mod sq_tag_util;
         #[path = "StreamInflatingIndexingOutputStream.rs"]
         mod stream_inflating_indexing_output_stream;
         #[path = "TagValueAndUnsignedArrayFlag.rs"]
         mod tag_value_and_unsigned_array_flag;
+        #[cfg(test)]
+        mod tests;
         #[path = "TextCigarCodec.rs"]
         mod text_cigar_codec;
         #[path = "TextTagCodec.rs"]
@@ -803,7 +817,7 @@ pub mod htsjdk {
         pub use bam_file_io_utils::BamFileIoUtils;
         pub use bam_file_reader::{
             BAMFileIterator, BAMFileReader, BAMFileReaderError, BAMIndexType, BAMReaderIndex,
-            BAMReaderType,
+            BAMReaderType, RecordBatch,
         };
         pub use bam_file_span::BAMFileSpan;
         pub use bam_file_writer::{BAMFileWriter, BAMOutput};
@@ -819,7 +833,7 @@ pub mod htsjdk {
         };
         pub use bam_query_multiple_intervals_iterator_filter::BAMQueryMultipleIntervalsIteratorFilter;
         pub use bam_record::{BAMRecord, BAMRecordError};
-        pub use bam_record_codec::BAMRecordCodec;
+        pub use bam_record_codec::{BAMRecordCodec, SpillWarning};
         pub use bam_starting_at_iterator_filter::BAMStartingAtIteratorFilter;
         pub use bam_stream_writer::{BAMStreamWriter, BAMStreamWriterError};
         pub use bamsbi_indexer::BAMSBIIndexer;
@@ -911,23 +925,24 @@ pub mod htsjdk {
         pub use sam_pair_util::{PairOrientation, SamPairError, SamPairUtil, SetMateInfoIterator};
         pub use sam_program_record::SAMProgramRecord;
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
-        #[doc(hidden)]
-        pub use sam_reader::{MetricAlignment, MetricQualityView};
         pub use sam_reader::{
-            CompactReadEnd, PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReadEndInput,
-            FragmentReadEndIterator, ProgramReadEndIterator, ReadEndIterator, ReadQualityInput,
-            ReadQualityIterator, ReaderImplementation,
+            CompactReadEnd, FragmentReadEndIterator, PrimitiveSamReader,
+            PrimitiveSamReaderToSamReaderAdapter, ProgramReadEndIterator, ReadEndInput,
+            ReadEndIterator, ReadQualityInput, ReadQualityIterator, ReaderImplementation,
             SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
         };
+        #[doc(hidden)]
+        pub use sam_reader::{MetricAlignment, MetricQualityView};
         pub use sam_reader_factory::{
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
         };
         #[doc(hidden)]
         pub use sam_record::BAMProgramEditor;
-        pub(crate) use sam_record::RecordBytes;
+        pub(crate) use sam_record::{PackedCigar, RecordBytes};
         pub use sam_record::{
-            SAMAttributeError, SAMAttributeKey, SAMRecord, SAMRecordAttributes, SAMRecordBuffer,
-            SAMRecordBufferMut, SAMRecordError, SAMTagAndValue,
+            PackedRecords, RecordUnpacker, SAMAttributeError, SAMAttributeKey, SAMRecord,
+            SAMRecordAttributes, SAMRecordBuffer, SAMRecordBufferMut, SAMRecordError,
+            SAMTagAndValue,
         };
         pub use sam_record_comparator::SAMRecordComparator;
         pub use sam_record_coordinate_comparator::SAMRecordCoordinateComparator;
@@ -998,6 +1013,7 @@ pub mod htsjdk {
             mod cram_exception;
             #[path = "CramStats.rs"]
             mod cram_stats;
+            pub(crate) mod thrown;
 
             pub use bai_entry::BAIEntry;
             pub use crai_entry::CRAIEntry;
@@ -1015,6 +1031,10 @@ pub mod htsjdk {
                 mod compression_header_factory;
                 #[path = "ContainerFactory.rs"]
                 mod container_factory;
+                #[path = "ContainerJob.rs"]
+                mod container_job;
+                #[path = "ContainerPool.rs"]
+                mod container_pool;
                 #[path = "CramContainerHeaderIterator.rs"]
                 mod cram_container_header_iterator;
                 #[path = "CramContainerIterator.rs"]
@@ -1032,6 +1052,9 @@ pub mod htsjdk {
 
                 pub use compression_header_factory::{ByteSizeRange, CompressionHeaderFactory};
                 pub use container_factory::ContainerFactory;
+                #[cfg(test)]
+                pub(crate) use container_pool::{old_sequences, Habits};
+                pub(crate) use container_pool::{Added, ContainerPool, Incoming};
                 pub use cram_container_header_iterator::CramContainerHeaderIterator;
                 pub use cram_container_iterator::CramContainerIterator;
                 pub use cram_io::CramIO;
@@ -1077,6 +1100,7 @@ pub mod htsjdk {
 
                 pub use bzip2_external_compressor::BZIP2ExternalCompressor;
                 pub use compression_utils::CompressionUtils;
+                pub(crate) use external_compressor::CompressionPlan;
                 pub use external_compressor::ExternalCompressor;
                 pub use gzip_external_compressor::GZIPExternalCompressor;
                 pub use lzma_external_compressor::LZMAExternalCompressor;
@@ -1507,17 +1531,23 @@ pub mod htsjdk {
                 mod ena_ref_service;
                 #[path = "GaveUpException.rs"]
                 mod gave_up_exception;
+                #[path = "ReferenceBases.rs"]
+                mod reference_bases;
                 #[path = "ReferenceContext.rs"]
                 mod reference_context;
                 #[path = "ReferenceContextType.rs"]
                 mod reference_context_type;
                 #[path = "ReferenceSource.rs"]
                 mod reference_source;
+                #[path = "SharedContigs.rs"]
+                pub(crate) mod shared_contigs;
 
                 pub use cram_lazy_reference_source::CRAMLazyReferenceSource;
                 pub use cram_reference_source::CRAMReferenceSource;
                 pub use ena_ref_service::{EnaRefService, EnaResponse};
                 pub use gave_up_exception::GaveUpException;
+                #[doc(hidden)]
+                pub use reference_bases::ReferenceBases;
                 pub use reference_context::ReferenceContext;
                 pub use reference_context_type::ReferenceContextType;
                 pub use reference_source::ReferenceSource;
@@ -1580,6 +1610,7 @@ pub mod htsjdk {
                 pub use alignment_context::AlignmentContext;
                 pub use alignment_span::AlignmentSpan;
                 pub use compression_header::CompressionHeader;
+                pub(crate) use compression_header::WriterHeader;
                 pub use compression_header_encoding_map::CompressionHeaderEncodingMap;
                 pub use compressor_cache::CompressorCache;
                 pub use compressor_descriptor::CompressorDescriptor;
@@ -1587,7 +1618,7 @@ pub mod htsjdk {
                 pub use container_header::ContainerHeader;
                 pub use cram_codec_model_context::{CRAMCodecModelContext, CodecRecord};
                 pub use cram_compression_profile::CRAMCompressionProfile;
-                pub use cram_compression_record::CRAMCompressionRecord;
+                pub use cram_compression_record::{CRAMCompressionRecord, CRAMConversionError};
                 pub use cram_encoding_strategy::{
                     CRAMEncodingStrategy, CompressorMap, TrialCandidatesMap,
                 };
@@ -1600,9 +1631,11 @@ pub mod htsjdk {
                 pub use encoding_descriptor::EncodingDescriptor;
                 pub use encoding_id::EncodingID;
                 pub use read_tag::{ReadTag, ReadTagError};
+                pub(crate) use slice::SliceOutline;
                 pub use slice::{MultiRefAlignmentSpans, Slice};
                 pub use slice_blocks::SliceBlocks;
                 pub use slice_blocks_read_streams::SliceBlocksReadStreams;
+                pub(crate) use slice_blocks_write_streams::RawStreams;
                 pub use slice_blocks_write_streams::SliceBlocksWriteStreams;
                 pub use substitution_base::SubstitutionBase;
                 pub use substitution_matrix::SubstitutionMatrix;
@@ -1696,6 +1729,7 @@ pub mod htsjdk {
             mod read_name_filter;
             #[path = "SamRecordFilter.rs"]
             mod sam_record_filter;
+            pub(crate) mod script;
             #[path = "SecondaryAlignmentFilter.rs"]
             mod secondary_alignment_filter;
             #[path = "SecondaryOrSupplementaryFilter.rs"]
@@ -1708,6 +1742,7 @@ pub mod htsjdk {
             mod whole_read_clipped_filter;
 
             pub use abstract_javascript_filter::AbstractJavascriptFilter;
+            pub(crate) use abstract_javascript_filter::ScriptException;
             pub use aggregate_filter::AggregateFilter;
             pub use aligned_filter::AlignedFilter;
             pub use duplicate_read_filter::DuplicateReadFilter;
@@ -1759,6 +1794,7 @@ pub mod htsjdk {
             pub use metric_base::{MetricBase, MetricField};
             pub use metrics_file::{
                 MetricColumn, MetricHeader, MetricHistogramKey, MetricSchema, MetricsFile,
+                ObjectKey,
             };
             pub use string_header::StringHeader;
             pub use version_header::VersionHeader;
@@ -1771,6 +1807,8 @@ pub mod htsjdk {
             mod abstract_indexed_fasta_sequence_file;
             #[path = "BlockCompressedIndexedFastaSequenceFile.rs"]
             mod block_compressed_indexed_fasta_sequence_file;
+            #[path = "ContigIdentity.rs"]
+            mod contig_identity;
             #[path = "FastaReferenceWriter.rs"]
             mod fasta_reference_writer;
             #[path = "FastaReferenceWriterBuilder.rs"]
@@ -1799,6 +1837,9 @@ pub mod htsjdk {
             pub use abstract_fasta_sequence_file::AbstractFastaSequenceFile;
             pub use abstract_indexed_fasta_sequence_file::AbstractIndexedFastaSequenceFile;
             pub use block_compressed_indexed_fasta_sequence_file::BlockCompressedIndexedFastaSequenceFile;
+            #[doc(hidden)]
+            pub use contig_identity::ContigIdentity;
+            pub(crate) use contig_identity::{ContigPlace, FileIdentity, SMALL_CONTIG};
             pub use fasta_reference_writer::{FastaReferenceWriter, FastaReferenceWriterError};
             pub use fasta_reference_writer_builder::FastaReferenceWriterBuilder;
             pub use fasta_sequence_file::FastaSequenceFile;
@@ -1890,7 +1931,9 @@ pub mod htsjdk {
             #[path = "BlockGunzipper.rs"]
             mod block_gunzipper;
             #[path = "BufferedLineReader.rs"]
-            mod buffered_line_reader;
+            pub(crate) mod buffered_line_reader;
+            #[path = "CharacterReads.rs"]
+            mod character_reads;
             #[path = "CigarUtil.rs"]
             mod cigar_util;
             #[path = "CloseableIterator.rs"]
@@ -1907,8 +1950,13 @@ pub mod htsjdk {
             mod coord_math;
             #[path = "CoordSpanInputSteam.rs"]
             mod coord_span_input_steam;
+            #[path = "CountingLocusIterator.rs"]
+            mod counting_locus_iterator;
             #[path = "CustomGzipOutputStream.rs"]
             mod custom_gzip_output_stream;
+            #[path = "GzipPieces.rs"]
+            mod gzip_pieces;
+            pub use gzip_pieces::{GzipPieces, GzipQueue};
             #[path = "DateParser.rs"]
             mod date_parser;
             #[path = "DelegatingIterator.rs"]
@@ -1919,6 +1967,8 @@ pub mod htsjdk {
             mod edge_read_iterator;
             #[path = "EdgingRecordAndOffset.rs"]
             mod edging_record_and_offset;
+            #[path = "FastHash.rs"]
+            pub mod fast_hash;
             #[path = "FastLineReader.rs"]
             mod fast_line_reader;
             #[path = "FastqQualityFormat.rs"]
@@ -1933,10 +1983,18 @@ pub mod htsjdk {
             mod gzi_index;
             #[path = "GzipCodec.rs"]
             mod gzip_codec;
+            #[path = "GzipReader.rs"]
+            mod gzip_reader;
+            #[path = "HeapLimit.rs"]
+            pub mod heap_limit;
+            #[path = "HeldMessages.rs"]
+            pub mod held_messages;
             #[path = "Histogram.rs"]
             mod histogram;
             #[path = "HttpUtils.rs"]
             mod http_utils;
+            #[path = "InputWarnings.rs"]
+            pub(crate) mod input_warnings;
             #[path = "Interval.rs"]
             mod interval;
             #[path = "IntervalCodec.rs"]
@@ -1965,6 +2023,8 @@ pub mod htsjdk {
             mod iterable_once_iterator;
             #[path = "Iterables.rs"]
             mod iterables;
+            #[path = "Java17Decimal.rs"]
+            pub(crate) mod java17_decimal;
             #[path = "Lazy.rs"]
             mod lazy;
             #[path = "LineReader.rs"]
@@ -1981,6 +2041,8 @@ pub mod htsjdk {
             mod locus_comparator;
             #[path = "LocusImpl.rs"]
             mod locus_impl;
+            #[path = "LocusSlots.rs"]
+            mod locus_slots;
             #[path = "Log.rs"]
             mod log;
             #[path = "Md5CalculatingInputStream.rs"]
@@ -1993,6 +2055,8 @@ pub mod htsjdk {
             mod murmur3;
             #[path = "OverlapDetector.rs"]
             mod overlap_detector;
+            #[path = "Parallelism.rs"]
+            pub mod parallelism;
             #[path = "PeekIterator.rs"]
             mod peek_iterator;
             #[path = "PeekableIterator.rs"]
@@ -2075,22 +2139,27 @@ pub mod htsjdk {
             pub use ascii_writer::AsciiWriter;
             pub use async_block_compressed_input_stream::AsyncBlockCompressedInputStream;
             pub use async_buffered_iterator::AsyncBufferedIterator;
+            pub(crate) use binary_codec::closed;
             pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;
-            pub(super) use block_compressed_input_stream::BgzfText;
+            pub(in crate::htsjdk::samtools) use block_compressed_input_stream::TextReads;
             pub use block_compressed_input_stream::{
                 BlockCompressedInputStream, DecompressedBlock, FileTermination,
             };
+            pub(crate) use block_compressed_output_stream::is_pipe;
             pub use block_compressed_output_stream::{BgzfOutput, BlockCompressedOutputStream};
             pub use block_compressed_stream_constants::BlockCompressedStreamConstants;
             pub use block_gunzipper::BlockGunzipper;
+            pub(crate) use block_gunzipper::DataFormatException;
             #[allow(unused_imports)]
             pub(crate) use buffered_line_reader::decode_utf8;
             pub use buffered_line_reader::BufferedLineReader;
+            pub(crate) use character_reads::CharacterReads;
             pub use cigar_util::CigarUtil;
             pub use closeable_iterator::{CloseableIterator, IteratorError, IteratorStream};
             pub use closer_util::{Closeable, CloserUtil};
             pub use code_util::CodeUtil;
+            pub(crate) use collection_util::hash_step;
             pub use collection_util::{
                 CollectionSet, CollectionUtil, DefaultingMap, DefaultingMapFactory, MultiMap,
                 ObjectToStringComparator, Partitioner,
@@ -2098,6 +2167,7 @@ pub mod htsjdk {
             pub use comparable_tuple::{ComparableTuple, JavaComparable};
             pub use coord_math::CoordMath;
             pub use coord_span_input_steam::CoordSpanInputSteam;
+            pub use counting_locus_iterator::{CountedLocus, CountingLocusIterator, LocusCounter};
             pub use custom_gzip_output_stream::CustomGzipOutputStream;
             pub use date_parser::{DateParser, InvalidDateException};
             pub use delegating_iterator::DelegatingIterator;
@@ -2110,9 +2180,10 @@ pub mod htsjdk {
             pub use file_extensions::FileExtensions;
             pub use format_util::{FormatType, FormatUtil, FormatValue};
             #[allow(unused_imports)]
-            pub(crate) use gzi_index::{absolute_path, file_uri};
+            pub(crate) use gzi_index::file_uri;
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use gzip_codec::{GzipCodec, GzipFormat};
+            pub(crate) use gzip_reader::{gzip_header_length, is_gzip, GzipReader, Whole};
             pub use histogram::{Histogram, HistogramBin, HistogramKey};
             pub use http_utils::{
                 HttpError, HttpMethod, HttpProxy, HttpRequest, HttpResponse, HttpTransport,
@@ -2131,6 +2202,7 @@ pub mod htsjdk {
                 IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
             };
             pub use interval_util::{IntervalCombiner, IntervalUtil};
+            pub(crate) use io_util::BufferedFile;
             pub use io_util::{IOUtil, IOUtilError, IOUtilLines, IOUtilOutput};
             pub use iso8601_date::Iso8601Date;
             pub use iterable_adapter::IterableAdapter;
@@ -2165,6 +2237,7 @@ pub mod htsjdk {
             pub use resource_limited_map::ResourceLimitedMap;
             pub use resource_limited_map_functor::ResourceLimitedMapFunctor;
             pub use runtime_eof_exception::RuntimeEOFException;
+            pub(crate) use runtime_io_exception::CheckedMessage;
             pub use runtime_io_exception::RuntimeIOException;
             pub use runtime_script_exception::RuntimeScriptException;
             pub use sam_constants::SamConstants;
@@ -2188,14 +2261,17 @@ pub mod htsjdk {
             pub use solexa_quality_converter::SolexaQualityConverter;
             #[doc(hidden)]
             pub use sorting_collection::OrderedSpill;
-            pub(crate) use sorting_collection::{sort_projected, sort_projected_with_leaf};
+            pub(crate) use sorting_collection::{java_order, stable_sort};
             pub use sorting_collection::{
-                SortingCollection, SortingCollectionCodec, SortingCollectionIterator, SortingError,
+                FallibleComparator, SortingCollection, SortingCollectionCodec,
+                SortingCollectionIterator, SortingError,
             };
             pub use sorting_long_collection::SortingLongCollection;
             pub use stop_watch::StopWatch;
             pub use string_line_reader::StringLineReader;
+            pub(crate) use string_util::java_trim;
             pub use string_util::StringUtil;
+            pub(crate) use temp_stream_factory::TempFile;
             pub use temp_stream_factory::{TempInputStream, TempOutputStream, TempStreamFactory};
             pub use terminatorless_block_compressed_output_stream::TerminatorlessBlockCompressedOutputStream;
             pub use test_util::{TestSerialization, TestUtil, TestUtilError};
@@ -2265,16 +2341,20 @@ pub mod htsjdk {
                 mod deflater_factory;
                 #[path = "InflaterFactory.rs"]
                 mod inflater_factory;
+                #[path = "IntelInflater.rs"]
+                pub(crate) mod intel_inflater;
                 #[path = "LibdeflateDeflater.rs"]
                 mod libdeflate_deflater;
                 #[path = "LibdeflateInflater.rs"]
                 mod libdeflate_inflater;
+                #[path = "ZlibInflate.rs"]
+                mod zlib_inflate;
 
                 pub use deflater_factory::DeflaterFactory;
-                pub(super) use inflater_factory::InflaterMode;
                 pub use inflater_factory::{InflaterFactory, RejectedBlock};
                 pub use libdeflate_deflater::{LibdeflateDeflater, LibdeflateInput};
                 pub use libdeflate_inflater::LibdeflateInflater;
+                pub use zlib_inflate::ZlibInflate;
             }
         }
     }
@@ -2298,6 +2378,8 @@ pub mod htsjdk {
         mod feature_codec_header;
         #[path = "FeatureReader.rs"]
         mod feature_reader;
+        #[path = "LinesAhead.rs"]
+        pub mod lines_ahead;
         #[path = "MutableFeature.rs"]
         mod mutable_feature;
         #[path = "NameAwareCodec.rs"]
@@ -2321,7 +2403,7 @@ pub mod htsjdk {
         pub use binary_feature_codec::BinaryFeatureCodec;
         pub use closeable_tribble_iterator::CloseableTribbleIterator;
         pub use feature::Feature;
-        pub use feature_codec::{CodecSource, FeatureCodec};
+        pub use feature_codec::{BufferedScan, CodecSource, FeatureCodec};
         pub use feature_codec_header::FeatureCodecHeader;
         pub use feature_reader::FeatureReader;
         pub use mutable_feature::MutableFeature;
@@ -2491,6 +2573,7 @@ pub mod htsjdk {
                 };
                 pub use tabix_format::TabixFormat;
                 pub use tabix_index::TabixIndex;
+                pub(crate) use tabix_index_creator::invalid;
                 pub use tabix_index_creator::TabixIndexCreator;
                 pub use tabix_index_merger::TabixIndexMerger;
             }
@@ -2541,6 +2624,7 @@ pub mod htsjdk {
             pub use positional_buffered_stream::PositionalBufferedStream;
             pub use synchronous_line_reader::SynchronousLineReader;
             pub use tabix_iterator_line_reader::TabixIteratorLineReader;
+            pub(crate) use tabix_reader::TabixFields;
             pub use tabix_reader::{TabixIterator, TabixReader};
         }
 
@@ -2600,6 +2684,9 @@ pub mod htsjdk {
     }
 
     pub mod variant {
+        #[cfg(test)]
+        mod tests;
+
         pub mod bcf2 {
             #[path = "BCF2Codec.rs"]
             mod bcf2_codec;
@@ -2618,6 +2705,7 @@ pub mod htsjdk {
 
             pub(crate) use bcf2_codec::transfer;
             pub use bcf2_codec::{BCF2Codec, BCF2LazyData};
+            pub(crate) use bcf2_codec::{CheckedInfo, InfoValue};
             pub use bcf2_decoder::BCF2Decoder;
             pub use bcf2_genotype_field_decoders::{BCF2FieldDecoder, BCF2GenotypeFieldDecoders};
             pub use bcf2_lazy_genotypes_decoder::BCF2LazyGenotypesDecoder;
@@ -2675,6 +2763,8 @@ pub mod htsjdk {
             mod genotype_type;
             #[path = "GenotypesContext.rs"]
             mod genotypes_context;
+            #[path = "InfoOrder.rs"]
+            mod info_order;
             #[path = "JEXLMap.rs"]
             mod jexl_map;
             #[path = "JexlMissingValueTreatment.rs"]
@@ -2685,6 +2775,8 @@ pub mod htsjdk {
             mod simple_allele;
             #[path = "StructuralVariantType.rs"]
             mod structural_variant_type;
+            #[path = "VariantAttributes.rs"]
+            mod variant_attributes;
             #[path = "VariantContext.rs"]
             mod variant_context;
             #[path = "VariantContextBuilder.rs"]
@@ -2699,9 +2791,7 @@ pub mod htsjdk {
             pub use allele::{Allele, AlleleError};
             pub use common_info::{CommonInfo, CommonInfoError};
             pub use fast_genotype::{ExtendedAttributesView, FastGenotype};
-            pub use genotype::{
-                Genotype, GenotypeError, VariantAttribute, VariantAttributes, VariantLikelihoods,
-            };
+            pub use genotype::{Genotype, GenotypeError, VariantAttribute, VariantLikelihoods};
             pub use genotype_builder::GenotypeBuilder;
             pub use genotype_jexl_context::GenotypeJEXLContext;
             pub use genotype_likelihoods::{
@@ -2712,9 +2802,12 @@ pub mod htsjdk {
             pub use genotypes_context::{GenotypesContext, GenotypesContextError, InOrderIterator};
             pub use jexl_map::JEXLMap;
             pub use jexl_missing_value_treatment::JexlMissingValueTreatment;
+            pub(crate) use lazy_genotypes_context::SharedLookup;
             pub use lazy_genotypes_context::{LazyData, LazyGenotypesContext, LazyParser};
             pub use simple_allele::{AlleleBuffer, AlleleBufferMut, SimpleAllele};
             pub use structural_variant_type::StructuralVariantType;
+            pub use variant_attributes::VariantAttributes;
+            pub(crate) use variant_attributes::{InfoTypes, Stored};
             pub use variant_context::{
                 VariantAttributeView, VariantBoxedArray, VariantContext, VariantContextError,
                 VariantContextWithBoxedArrays, VariantType, VariantValidation,
@@ -2742,6 +2835,7 @@ pub mod htsjdk {
                 mod javascript_variant_filter;
                 #[path = "PassingVariantFilter.rs"]
                 mod passing_variant_filter;
+                mod script;
                 #[path = "SnpFilter.rs"]
                 mod snp_filter;
                 #[path = "VariantContextFilter.rs"]
@@ -2866,6 +2960,8 @@ pub mod htsjdk {
             mod vcf_sample_header_line;
             #[path = "VCFSimpleHeaderLine.rs"]
             mod vcf_simple_header_line;
+            #[path = "VCFSiteReader.rs"]
+            mod vcf_site_reader;
             #[path = "VCFStandardHeaderLines.rs"]
             mod vcf_standard_header_lines;
             #[path = "VCFTextTransformer.rs"]
@@ -2879,7 +2975,7 @@ pub mod htsjdk {
             pub use vcf3_codec::VCF3Codec;
             pub use vcf_alt_header_line::VCFAltHeaderLine;
             pub use vcf_codec::VCFCodec;
-            pub(crate) use vcf_codec::VCFSiteInfo;
+            pub(crate) use vcf_codec::{decode_text, describe_record, VCFSiteInfo};
             pub use vcf_codec::{
                 VCFCallBlock, VCFCallRecord, VCFPlainSite, VCFProjectedInfo, VCFReferenceBlock,
                 VCFSelectedSamples, VCFSiteRecord, VCFStreamRecord,
@@ -2893,7 +2989,7 @@ pub mod htsjdk {
             #[doc(hidden)]
             pub use vcf_file_reader::BCFCopyReader;
             pub use vcf_file_reader::{
-                VCFCallsReader, VCFFileReader, VCFSiteReader, VCFStreamCursor, VCFStreamReader,
+                VCFCallsReader, VCFFileReader, VCFStreamCursor, VCFStreamReader,
             };
             pub use vcf_filter_header_line::VCFFilterHeaderLine;
             pub use vcf_format_header_line::VCFFormatHeaderLine;
@@ -2907,6 +3003,7 @@ pub mod htsjdk {
             pub use vcf_header_version::{VCFHeaderVersion, VCFHeaderVersionError};
             pub use vcf_info_header_line::VCFInfoHeaderLine;
             pub use vcf_iterator::VCFIterator;
+            pub(crate) use vcf_iterator_builder::Stream;
             pub use vcf_iterator_builder::VCFIteratorBuilder;
             pub use vcf_meta_header_line::VCFMetaHeaderLine;
             pub use vcf_pass_thru_text_transformer::VCFPassThruTextTransformer;
@@ -2916,6 +3013,7 @@ pub mod htsjdk {
             pub use vcf_record_codec::{VCFRecordCodec, VCFRecordOutput};
             pub use vcf_sample_header_line::VCFSampleHeaderLine;
             pub use vcf_simple_header_line::VCFSimpleHeaderLine;
+            pub use vcf_site_reader::{VCFSiteReader, VariantSite};
             pub use vcf_standard_header_lines::{VCFStandardHeaderLines, VCFStandardRegistry};
             pub use vcf_text_transformer::VCFTextTransformer;
             pub use vcf_utils::{TemporaryIndexedVcf, VCFUtils, VCFUtilsError};

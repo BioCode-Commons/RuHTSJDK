@@ -24,19 +24,18 @@
 
 //! Native DEFLATE decoders. A gzip-compatible stream has no zlib wrapper.
 #![allow(non_snake_case)]
-use super::LibdeflateInflater;
+use super::{DeflaterFactory, LibdeflateInflater};
 use flate2::Decompress;
 #[derive(Clone, Copy, Debug)]
 pub struct InflaterFactory {
-    create: Option<fn(bool) -> Decompress>,
-    pub(in crate::htsjdk::samtools::util) mode: InflaterMode,
+    backend: Backend,
+    rejected: Option<RejectedBlock>,
 }
 #[derive(Clone, Copy, Debug)]
-pub(in crate::htsjdk::samtools::util) enum InflaterMode {
+enum Backend {
     Libdeflate,
-    Stream,
     Intel,
-    Reporting(RejectedBlock),
+    Custom(fn(bool) -> Decompress),
 }
 /// Receives a complete BGZF member that the decoder could not decode.
 /// The returned text replaces the detail of the DataFormatException.
@@ -47,45 +46,59 @@ impl Default for InflaterFactory {
     }
 }
 impl InflaterFactory {
+    /// HTSJDK's own factory, which uses libdeflate.
     pub const fn new() -> Self {
         Self {
-            create: None,
-            mode: if cfg!(feature = "libdeflate") {
-                InflaterMode::Libdeflate
-            } else {
-                InflaterMode::Stream
-            },
+            backend: Backend::Libdeflate,
+            rejected: None,
         }
+    }
+    /// BGZF members give the result of the IntelInflaterFactory of the Intel
+    /// GKL. Undamaged members are still decoded with libdeflate. For damaged
+    /// ones BlockGunzipper reports the exceptions of the IntelInflater.
+    pub const fn intel() -> Self {
+        Self {
+            backend: Backend::Intel,
+            rejected: None,
+        }
+    }
+    /// Another name of [`Self::intel`].
+    pub const fn forIntelCompatibility() -> Self {
+        Self::intel()
     }
     pub const fn withFactory(create: fn(bool) -> Decompress) -> Self {
         Self {
-            create: Some(create),
-            mode: InflaterMode::Stream,
+            backend: Backend::Custom(create),
+            rejected: None,
         }
     }
-    /// Match Picard's Intel inflater using the existing native and streaming
-    /// decoders. A complete member reports its actual length. A partial
-    /// member can fill the requested prefix without reaching end-of-stream.
-    pub const fn forIntelCompatibility() -> Self {
-        Self {
-            create: None,
-            mode: InflaterMode::Intel,
-        }
-    }
-    /// Report the actual number of decoded bytes, as the Inflater of the
-    /// Intel GKL does, instead of the requested length: BlockGunzipper then
-    /// rejects an overstated ISIZE, and an understated one yields a prefix.
+    /// Report the actual number of decoded bytes instead of the requested
+    /// length: BlockGunzipper then rejects an overstated ISIZE, and an
+    /// understated one yields a prefix. Rejected members go to the callback.
     pub const fn reportingActualLength(mut self, rejected: RejectedBlock) -> Self {
-        self.mode = InflaterMode::Reporting(rejected);
+        self.rejected = Some(rejected);
         self
     }
     pub(crate) fn supports_parallel_inflate(&self) -> bool {
-        cfg!(feature = "libdeflate") && self.create.is_none()
+        cfg!(feature = "libdeflate") && !matches!(self.backend, Backend::Custom(_))
+    }
+    pub(crate) fn is_intel(&self) -> bool {
+        matches!(self.backend, Backend::Intel) && self.rejected.is_none()
+    }
+    /// HTSJDK's own decoder, or what stands for it in a build without libdeflate.
+    pub(crate) fn is_default(&self) -> bool {
+        matches!(self.backend, Backend::Libdeflate) && self.rejected.is_none()
+    }
+    pub(crate) fn rejectedBlock(&self) -> Option<RejectedBlock> {
+        self.rejected
     }
     pub fn makeInflater(&self, gzipCompatible: bool) -> LibdeflateInflater {
-        match self.create {
-            None => LibdeflateInflater::new(gzipCompatible),
-            Some(f) => LibdeflateInflater::custom(gzipCompatible, f(gzipCompatible)),
+        if matches!(self.backend, Backend::Libdeflate) {
+            DeflaterFactory::isLibdeflateAvailable();
+        }
+        match self.backend {
+            Backend::Libdeflate | Backend::Intel => LibdeflateInflater::new(gzipCompatible),
+            Backend::Custom(f) => LibdeflateInflater::custom(gzipCompatible, f(gzipCompatible)),
         }
     }
 }

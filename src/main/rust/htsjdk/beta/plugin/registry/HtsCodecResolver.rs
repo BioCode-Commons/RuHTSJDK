@@ -8,6 +8,7 @@ use crate::htsjdk::{
     beta::io::bundle::{Bundle, BundleResource, BundleResourceError as Error, SignatureStream},
     samtools::util::Log,
 };
+use java_behavior::hash_map::JavaHashMap;
 use std::{
     marker::PhantomData,
     sync::{Arc, RwLock},
@@ -15,30 +16,16 @@ use std::{
 
 type Result<T> = std::result::Result<T, Error>;
 
-struct Format<C: ?Sized> {
-    name: String,
-    versions: Vec<(HtsVersion, Arc<C>)>,
-}
+/// The codecs of each format by version, in the order of the maps that HTSJDK uses.
+type Formats<C> = JavaHashMap<String, JavaHashMap<HtsVersion, Arc<C>>>;
 
 /// C is the shared codec interface, D and E are its decoder and encoder options.
 pub struct HtsCodecResolver<C: ?Sized, D, E> {
     required: String,
-    codecs: RwLock<Vec<Format<C>>>,
+    codecs: RwLock<Formats<C>>,
     options: PhantomData<fn(D, E)>,
 }
 
-// Preserve HashMap traversal order for ordinary non-tree bins, including
-// formats or versions with equal bucket numbers. No hash order is guaranteed
-// by the Java API for custom registries with many collisions.
-fn bucket(hash: i32, entries: usize) -> usize {
-    let capacity = 16usize.max((entries + entries.div_ceil(3)).next_power_of_two());
-    let hash = hash as u32;
-    ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
-}
-fn string_hash(text: &str) -> i32 {
-    text.encode_utf16()
-        .fold(0i32, |h, ch| h.wrapping_mul(31).wrapping_add(i32::from(ch)))
-}
 fn argument(message: impl Into<String>) -> Error {
     Error::new("java.lang.IllegalArgumentException", message)
 }
@@ -57,7 +44,7 @@ impl<C: HtsCodec<D, E> + ?Sized, D: HtsDecoderOptions, E: HtsEncoderOptions>
     pub fn new(requiredContentType: impl Into<String>) -> Self {
         Self {
             required: requiredContentType.into(),
-            codecs: RwLock::new(Vec::new()),
+            codecs: RwLock::new(JavaHashMap::new()),
             options: PhantomData,
         }
     }
@@ -66,31 +53,21 @@ impl<C: HtsCodec<D, E> + ?Sized, D: HtsDecoderOptions, E: HtsEncoderOptions>
         let format = codec.getFileFormat();
         let version = codec.getVersion();
         let mut formats = self.codecs.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = formats.iter_mut().find(|entry| entry.name == format) {
-            if let Some((_, value)) = entry.versions.iter_mut().find(|(v, _)| *v == version) {
-                let previous = std::mem::replace(value, codec.clone());
-                drop(formats);
-                Log::getInstance("HtsCodecResolver").warn([format!(
-                    "A previously registered HTS codec ({}) was replaced with the ({}) codec ",
-                    previous.getDisplayName(),
-                    codec.getDisplayName()
-                )]);
-                return Some(previous);
-            }
-            entry.versions.push((version, codec));
-            let count = entry.versions.len();
-            entry
-                .versions
-                .sort_by_key(|(v, _)| bucket(v.hashCode(), count));
-        } else {
-            formats.push(Format {
-                name: format.into(),
-                versions: vec![(version, codec)],
-            });
-            let count = formats.len();
-            formats.sort_by_key(|entry| bucket(string_hash(&entry.name), count));
-        }
-        None
+        let key = String::from(format);
+        let Some(versions) = formats.get_mut(&key) else {
+            let mut versions = JavaHashMap::new();
+            versions.put(version, codec);
+            formats.put(key, versions);
+            return None;
+        };
+        let previous = versions.put(version, codec.clone())?;
+        drop(formats);
+        Log::getInstance("HtsCodecResolver").warn([format!(
+            "A previously registered HTS codec ({}) was replaced with the ({}) codec ",
+            previous.getDisplayName(),
+            codec.getDisplayName()
+        )]);
+        Some(previous)
     }
 
     pub fn getCodecs(&self) -> Vec<Arc<C>> {
@@ -98,7 +75,7 @@ impl<C: HtsCodec<D, E> + ?Sized, D: HtsDecoderOptions, E: HtsEncoderOptions>
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .flat_map(|entry| entry.versions.iter().map(|(_, codec)| codec.clone()))
+            .flat_map(|(_, versions)| versions.iter().map(|(_, codec)| codec.clone()))
             .collect()
     }
 
@@ -106,16 +83,10 @@ impl<C: HtsCodec<D, E> + ?Sized, D: HtsDecoderOptions, E: HtsEncoderOptions>
         self.codecs
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|entry| entry.name == format)
-            .map(|entry| {
-                entry
-                    .versions
-                    .iter()
-                    .map(|(_, codec)| codec.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .get(&format.to_owned())
+            .into_iter()
+            .flat_map(|versions| versions.iter().map(|(_, codec)| codec.clone()))
+            .collect()
     }
 
     pub fn resolveFormatAndVersion(&self, format: &str, version: &HtsVersion) -> Result<Arc<C>> {

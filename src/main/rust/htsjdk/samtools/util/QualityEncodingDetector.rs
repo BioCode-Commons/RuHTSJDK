@@ -3,7 +3,7 @@
 //! and a CloseableIterator, which is closed after its records are sampled.
 #![allow(non_snake_case)]
 
-use super::{CloseableIterator, FastqQualityFormat};
+use super::{CloseableIterator, FastqQualityFormat, Log};
 use crate::htsjdk::samtools::{
     fastq::{FastqReader, FastqRecord},
     SAMException,
@@ -73,6 +73,9 @@ pub struct QualityEncodingDetector {
     observed: Option<(i8, i8)>,
 }
 
+fn log() -> Log {
+    Log::getInstance("QualityEncodingDetector")
+}
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -124,6 +127,13 @@ impl QualityEncodingDetector {
         Ok(())
     }
 
+    fn log_read<R: BufRead>(count: i64, readers: &[&mut FastqReader<R>]) {
+        log().debugLazy(|| {
+            let readers: Vec<_> = readers.iter().map(|reader| reader.toString()).collect();
+            format!("Read {count} records from [{}].", readers.join(", "))
+        });
+    }
+
     /// Interleave nonempty readers and leave each one at the next record.
     /// Java post-increments the count after hasNext, including the iteration
     /// at the limit when another record is still available.
@@ -147,6 +157,7 @@ impl QualityEncodingDetector {
             self.add(&reader.nextRecord()?)?;
             queue.push_back(i);
         }
+        Self::log_read(count, readers);
         Ok(count)
     }
 
@@ -252,7 +263,8 @@ impl QualityEncodingDetector {
         readers: &mut [&mut FastqReader<R>],
     ) -> io::Result<FastqQualityFormat> {
         let mut detector = Self::new();
-        detector.addFastqReaders(max_records, readers)?;
+        let count = detector.addFastqReaders(max_records, readers)?;
+        Self::log_read(count, readers);
         detector.generateBestGuess(FileContext::FASTQ, None)
     }
 
@@ -285,7 +297,8 @@ impl QualityEncodingDetector {
         I::Item: SamQualityRecord,
     {
         let mut detector = Self::new();
-        detector.addSamWithOriginal(max_records, records, use_original_qualities)?;
+        let count = detector.addSamWithOriginal(max_records, records, use_original_qualities)?;
+        log().debugLazy(|| format!("Read {count} records."));
         detector.generateBestGuess(FileContext::SAM, None)
     }
 

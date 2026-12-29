@@ -23,9 +23,10 @@ use super::{
     compression_header_encoding_map::{
         invalid, read_descriptor, read_map, take, write_descriptor, write_map,
     },
-    CRAMEncodingStrategy, CompressionHeaderEncodingMap, EncodingDescriptor, SubstitutionMatrix,
-    TagKeyCache,
+    CRAMEncodingStrategy, CompressionHeaderEncodingMap, DataSeries, EncodingDescriptor,
+    SubstitutionMatrix, TagKeyCache,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
         common::CRAMVersion,
@@ -52,6 +53,28 @@ pub struct CompressionHeader {
     matrix: Option<SubstitutionMatrix>,
     dictionary: Option<Dictionary>,
     cache: Option<TagKeyCache>,
+}
+
+/// The parts of a header that a record writer needs and that are the same for all containers. A
+/// job can own them.
+pub(crate) struct WriterHeader {
+    series: BTreeMap<DataSeries, EncodingDescriptor>,
+    ids: Vec<i32>,
+    ap_delta: bool,
+}
+impl WriterHeader {
+    pub(crate) fn of(map: &CompressionHeaderEncodingMap, ap_delta: bool) -> Self {
+        Self {
+            series: map.series(),
+            ids: map.getExternalIDs(),
+            ap_delta,
+        }
+    }
+    /// A header whose external blocks have no compression.
+    pub(crate) fn toHeader(&self) -> CompressionHeader {
+        let map = CompressionHeaderEncodingMap::of_streams(self.series.clone(), &self.ids);
+        CompressionHeader::withFlags(map, self.ap_delta, true, true)
+    }
 }
 
 impl CompressionHeader {
@@ -84,7 +107,7 @@ impl CompressionHeader {
         version: &CRAMVersion,
         input: &mut (impl CramInput + ?Sized),
     ) -> io::Result<Self> {
-        Self::fromInputStreamWithWarning(version, input, |s| eprintln!("{s}"))
+        Self::fromInputStreamWithWarning(version, input, CompressionHeaderEncodingMap::log)
     }
     pub fn fromInputStreamWithWarning(
         version: &CRAMVersion,
@@ -124,10 +147,13 @@ impl CompressionHeader {
                     matrix = Some(SubstitutionMatrix::new(raw).map_err(invalid)?);
                 }
                 unknown => {
-                    return Err(invalid(format!(
-                        "Unknown preservation map key: {}",
-                        decode_utf8(unknown.to_vec())
-                    )))
+                    return Err(thrown::runtime(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "Unknown preservation map key: {}",
+                            decode_utf8(unknown.to_vec())
+                        ),
+                    ))
                 }
             }
         }
@@ -151,11 +177,13 @@ impl CompressionHeader {
         Ok(header)
     }
     pub fn write(&self, version: &CRAMVersion, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
-        let matrix=self.matrix.as_ref().ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.getEncodedMatrix()\" because \"this.substitutionMatrix\" is null"))?;
-        let dictionary = self
-            .dictionary
-            .as_deref()
-            .ok_or_else(|| invalid("Cannot read the array length because \"<local2>\" is null"))?;
+        let matrix=self.matrix.as_ref().ok_or_else(||thrown::null_pointer(ErrorKind::InvalidInput, "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.getEncodedMatrix()\" because \"this.substitutionMatrix\" is null"))?;
+        let dictionary = self.dictionary.as_deref().ok_or_else(|| {
+            thrown::null_pointer(
+                ErrorKind::InvalidInput,
+                "Cannot read the array length because \"<local2>\" is null",
+            )
+        })?;
         let mut inner = Vec::new();
         let mut map = Vec::with_capacity(16 * 1024);
         ITF8::writeUnsignedITF8(5, &mut map)?;
@@ -175,7 +203,10 @@ impl CompressionHeader {
                     .fold(total, |n, id| n.wrapping_add(id.len() as i32))
             });
         if size < 0 {
-            return Err(invalid(size.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                size.to_string(),
+            ));
         }
         ITF8::writeUnsignedITF8(size, &mut map)?;
         for row in dictionary {
@@ -238,10 +269,12 @@ impl CompressionHeader {
         dictionary: impl Into<Option<Dictionary>>,
     ) -> io::Result<()> {
         self.dictionary = dictionary.into();
-        let rows = self
-            .dictionary
-            .as_ref()
-            .ok_or_else(|| invalid("Cannot read the array length because \"<local3>\" is null"))?;
+        let rows = self.dictionary.as_ref().ok_or_else(|| {
+            thrown::null_pointer(
+                ErrorKind::InvalidInput,
+                "Cannot read the array length because \"<local3>\" is null",
+            )
+        })?;
         self.cache = Some(TagKeyCache::new::<Vec<u8>>(rows).map_err(invalid)?);
         Ok(())
     }
@@ -267,10 +300,10 @@ fn parse_dictionary(bytes: &[u8]) -> io::Result<Dictionary> {
         let mut row = Vec::new();
         loop {
             let Some(&first) = bytes.get(i) else {
-                return Err(invalid(format!(
-                    "Index {i} out of bounds for length {}",
-                    bytes.len()
-                )));
+                return Err(thrown::array_index(
+                    ErrorKind::InvalidInput,
+                    format!("Index {i} out of bounds for length {}", bytes.len()),
+                ));
             };
             if first == 0 {
                 i += 1;

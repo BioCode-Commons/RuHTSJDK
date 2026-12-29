@@ -2,6 +2,7 @@
 //! A slice represents a ByteBuffer's active region. Indexed packing starts
 //! at index zero, while relative reads and writes consume their slices.
 #![allow(non_snake_case)]
+use crate::htsjdk::samtools::{cram::thrown, util::heap_limit};
 use std::borrow::Cow;
 use std::io::{self, ErrorKind, Write};
 
@@ -9,7 +10,7 @@ use std::io::{self, ErrorKind, Write};
 pub struct CompressionUtils;
 
 fn bounds(index: i32, len: usize) -> io::Error {
-    io::Error::new(
+    thrown::array_index(
         ErrorKind::InvalidInput,
         format!("Index {index} out of bounds for length {len}"),
     )
@@ -17,7 +18,7 @@ fn bounds(index: i32, len: usize) -> io::Error {
 
 fn overflow(e: io::Error) -> io::Error {
     if e.kind() == ErrorKind::WriteZero {
-        io::Error::new(ErrorKind::WriteZero, "BufferOverflowException")
+        thrown::overflow(ErrorKind::WriteZero)
     } else {
         e
     }
@@ -59,9 +60,9 @@ impl CompressionUtils {
     pub fn readUint7(input: &mut &[u8]) -> io::Result<i32> {
         let mut value = 0i32;
         loop {
-            let (&byte, rest) = input.split_first().ok_or_else(|| {
-                io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException")
-            })?;
+            let (&byte, rest) = input
+                .split_first()
+                .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
             *input = rest;
             value = (value << 7) | i32::from(byte & 127);
             if byte < 128 {
@@ -153,7 +154,7 @@ impl CompressionUtils {
                 let pos = i * bits / 8;
                 let packed = *input
                     .get(pos)
-                    .ok_or_else(|| bounds(pos as i32, input.len()))?;
+                    .ok_or_else(|| thrown::index(ErrorKind::InvalidInput))?;
                 (usize::from(packed) >> (i * bits % 8)) & mask
             };
             *byte = *mapping
@@ -169,11 +170,12 @@ impl CompressionUtils {
     /// Byte arrays use explicit little-endian conversions at multi-byte accesses.
     pub fn allocateByteBuffer(size: i32) -> io::Result<Vec<u8>> {
         if size < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("capacity < 0: ({size} < 0)"),
             ));
         }
+        heap_limit::check(size as usize)?;
         let mut data = Vec::new();
         data.try_reserve_exact(size as usize)
             .map_err(|e| io::Error::new(ErrorKind::OutOfMemory, e))?;
@@ -201,7 +203,7 @@ impl CompressionUtils {
                 let index = i * sizes.len() + lane;
                 *b = *input
                     .get(index)
-                    .ok_or_else(|| bounds(index as i32, input.len()))?;
+                    .ok_or_else(|| thrown::index(ErrorKind::InvalidInput))?;
             }
             chunks.push(chunk);
         }
@@ -236,13 +238,13 @@ impl CompressionUtils {
         }
         let len = limit - offset;
         if len < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, len.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                len.to_string(),
+            ));
         }
         if len > limit - *position {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "BufferUnderflowException",
-            ));
+            return Err(thrown::underflow(ErrorKind::UnexpectedEof));
         }
         let start = offset as usize + *position as usize;
         *position += len;

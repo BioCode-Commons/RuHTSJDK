@@ -20,6 +20,7 @@
 //! a partial byte is pending. Call flush or close to emit that last byte.
 #![allow(non_snake_case)]
 use super::{input_stream_utils::invalid, BitOutputStream};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, Write};
 
 pub struct DefaultBitOutputStream<W> {
@@ -30,6 +31,9 @@ pub struct DefaultBitOutputStream<W> {
 }
 
 impl<W: Write> DefaultBitOutputStream<W> {
+    pub(crate) fn getMut(&mut self) -> &mut W {
+        &mut self.out
+    }
     pub(crate) fn getRef(&self) -> &W {
         &self.out
     }
@@ -66,7 +70,7 @@ impl<W: Write> DefaultBitOutputStream<W> {
         let bytes = data
             .get(offset as usize..)
             .and_then(|s| s.get(..length as usize))
-            .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
+            .ok_or_else(|| thrown::index(std::io::ErrorKind::InvalidInput))?;
         self.writeBuffer(bytes)
     }
 
@@ -133,7 +137,10 @@ impl<W: Write> DefaultBitOutputStream<W> {
         if n == 0 {
             // Only the byte overload indexes bitMasks[8] on a zero-width
             // write into a partially filled buffer.
-            return Err(invalid("Index 8 out of bounds for length 8"));
+            return Err(thrown::array_index(
+                std::io::ErrorKind::InvalidInput,
+                "Index 8 out of bounds for length 8",
+            ));
         }
         let bits = value as u8 & ((1u8 << n) - 1);
         let total = self.buffered + n;

@@ -28,8 +28,10 @@ use crate::htsjdk::samtools::{
     ValidationStringency,
 };
 use std::{
+    borrow::Cow,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::OnceLock,
 };
 
 /// The class and nullable message of a rejected tag operation.
@@ -88,9 +90,10 @@ use ReadTagError as Error;
 
 #[derive(Clone, Debug)]
 pub struct ReadTag {
-    key: String,
-    key_and_type: Option<String>,
-    pub keyType3Bytes: String,
+    key: Cow<'static, str>,
+    // Only derived tags have a colon-separated spelling. The writer uses
+    // the packed identifier and never asks for that extra string.
+    key_and_type: Option<OnceLock<String>>,
     pub keyType3BytesAsInt: i32,
     kind: char,
     value: Value,
@@ -106,9 +109,8 @@ impl ReadTag {
         let value = Self::readSingleValue(t, &mut data, stringency)?;
         Ok(Self {
             code: binary_tag(&key)?,
-            keyType3Bytes: format!("{key}{kind}"),
             keyType3BytesAsInt: id,
-            key,
+            key: Cow::Owned(key),
             kind,
             value,
             key_and_type: None,
@@ -124,9 +126,13 @@ impl ReadTag {
     ) -> Result<Self, Error> {
         let value = Self::readSingleValue(cached.r#type as u8, &mut data, stringency)?;
         Ok(Self {
-            key: cached.key.clone(),
+            // TagKeyInfo is public, so do not assume a caller supplied
+            // matching text and code when borrowing the interned name.
+            key: match SAMTag::makeStringTag(cached.code) {
+                Ok(name) if name == cached.key => Cow::Borrowed(name),
+                _ => Cow::Owned(cached.key.clone()),
+            },
             key_and_type: None,
-            keyType3Bytes: cached.keyType3Bytes.clone(),
             keyType3BytesAsInt: cached.keyType3BytesAsInt,
             kind: cached.r#type,
             value,
@@ -198,7 +204,7 @@ impl ReadTag {
         // Java uses charAt(3) without checking that charAt(2) is a colon.
         let key = String::from_utf16_lossy(&[a, b]);
         let kind = char::from_u32(u32::from(t)).unwrap_or(char::REPLACEMENT_CHARACTER);
-        Self::derived(key, kind, value.into())
+        Self::derived(Cow::Owned(key), kind, value.into())
     }
     pub fn deriveTypeFromValue(key: &str, value: impl Into<Value>) -> Result<Self, Error> {
         if key.encode_utf16().count() != 2 {
@@ -207,7 +213,15 @@ impl ReadTag {
                 format!("Tag key must be 2 char long: {key}"),
             ));
         }
-        let value = value.into();
+        Self::from_value(Cow::Owned(key.to_owned()), value.into())
+    }
+    // Equivalence: EQH-CRAM-TAGS
+    pub(crate) fn from_attribute(key: &'static str, value: Value) -> Result<Self, Error> {
+        // SAMTag::makeStringTag always returns exactly two code units.
+        Self::from_value(Cow::Borrowed(key), value)
+    }
+    // Equivalence: EQH-CRAM-TAGS
+    fn from_value(key: Cow<'static, str>, value: Value) -> Result<Self, Error> {
         if let Value::Long(n) = &value {
             if *n > i64::from(u32::MAX) {
                 return Err(Error::new(
@@ -220,24 +234,14 @@ impl ReadTag {
             class: e.className(),
             message: e.getMessage(),
         })?;
-        Self::derived(key.to_owned(), kind, value)
+        Self::derived(key, kind, value)
     }
-    fn derived(key: String, kind: char, value: Value) -> Result<Self, Error> {
-        let code = binary_tag(&key)?;
-        let id = Self::nameType3BytesToInt(&key, kind)?;
-        let bytes = key.len() + kind.len_utf8();
-        let mut compact = String::with_capacity(bytes);
-        compact.push_str(&key);
-        compact.push(kind);
-        let mut separated = String::with_capacity(bytes + 1);
-        separated.push_str(&key);
-        separated.push(':');
-        separated.push(kind);
+    // Equivalence: EQH-CRAM-TAGS
+    fn derived(key: Cow<'static, str>, kind: char, value: Value) -> Result<Self, Error> {
         Ok(Self {
-            code,
-            keyType3BytesAsInt: id,
-            keyType3Bytes: compact,
-            key_and_type: Some(separated),
+            code: binary_tag(&key)?,
+            keyType3BytesAsInt: Self::nameType3BytesToInt(&key, kind)?,
+            key_and_type: Some(OnceLock::new()),
             key,
             kind,
             value,
@@ -247,6 +251,14 @@ impl ReadTag {
 
     pub fn getKey(&self) -> &str {
         &self.key
+    }
+    // Equivalence: EQH-CRAM-TAGS
+    /// The key and the type without a separator.
+    pub fn keyType3Bytes(&self) -> String {
+        format!("{}{}", self.key, self.kind)
+    }
+    pub(crate) fn into_key_and_value(self) -> (Cow<'static, str>, Value) {
+        (self.key, self.value)
     }
     pub fn compareTo(&self, other: &Self) -> i32 {
         self.key
@@ -262,10 +274,29 @@ impl ReadTag {
         self.kind
     }
     pub fn getKeyAndType(&self) -> Option<&str> {
-        self.key_and_type.as_deref()
+        self.key_and_type.as_ref().map(|s| {
+            s.get_or_init(|| format!("{}:{}", self.key, self.kind))
+                .as_str()
+        })
     }
     pub fn getValueAsByteArray(&self) -> Result<Vec<u8>, Error> {
         Self::writeSingleValue(self.kind as u8, &self.value, false)
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// Whether `getValueAsByteArray` succeeds. It can be false for a very long value that is fine.
+    pub(crate) fn encodable(&self) -> bool {
+        const LIMIT: usize = 1 << 20;
+        match (&self.value, self.kind) {
+            (Value::String(s), 'Z') => s.len() < LIMIT,
+            (Value::Character(_), 'A') | (Value::Integer(_), 'C') => true,
+            (Value::Long(_), 'I') | (Value::Float(_), 'f') => true,
+            (value, 'c' | 's' | 'S' | 'i') => value.asInteger().is_some(),
+            (Value::ByteArray(a), 'B') => a.len() < LIMIT,
+            (Value::ShortArray(a), 'B') => a.len() < LIMIT,
+            (Value::IntArray(a), 'B') => a.len() < LIMIT,
+            (Value::FloatArray(a), 'B') => a.len() < LIMIT,
+            _ => false,
+        }
     }
     pub fn setIndex(&mut self, index: i8) {
         self.index = index;
@@ -413,8 +444,8 @@ impl ReadTag {
         };
         [
             self.key.javaHashCode(),
-            self.key_and_type.javaHashCode(),
-            self.keyType3Bytes.javaHashCode(),
+            self.getKeyAndType().javaHashCode(),
+            self.keyType3Bytes().javaHashCode(),
             self.keyType3BytesAsInt,
             self.kind as i32,
             hash,
@@ -433,8 +464,7 @@ impl PartialEq for ReadTag {
             && self.code == other.code
             && self.index == other.index
             && self.key == other.key
-            && self.key_and_type == other.key_and_type
-            && self.keyType3Bytes == other.keyType3Bytes
+            && self.key_and_type.is_some() == other.key_and_type.is_some()
             && match (&self.value, &other.value) {
                 (Value::ByteArray(a), Value::ByteArray(b)) => a.sharesStorage(b),
                 (Value::ShortArray(a), Value::ShortArray(b)) => a.sharesStorage(b),

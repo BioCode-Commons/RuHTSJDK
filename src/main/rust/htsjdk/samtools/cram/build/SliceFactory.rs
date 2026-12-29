@@ -30,17 +30,19 @@
 
 use super::super::{
     common::CramVersions,
-    r#ref::{CRAMReferenceSource, ReferenceContext as Context},
+    r#ref::{CRAMReferenceSource, ReferenceBases, ReferenceContext as Context},
     structure::{
-        CRAMCompressionRecord as Record, CRAMEncodingStrategy as Strategy, CompressionHeader, Slice,
+        AlignmentContext, CRAMCompressionRecord as Record, CRAMConversionError,
+        CRAMEncodingStrategy as Strategy, CompressionHeader, Slice,
     },
     CRAMException,
 };
-use super::{CRAMReferenceCache, CRAMReferenceRegion};
+use super::{cram_reference_region::Answer, CRAMReferenceCache, CRAMReferenceRegion};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{SAMFileHeader, SAMRecord, SortOrder};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
     ops::Deref,
     rc::Rc,
@@ -120,20 +122,34 @@ impl<'a, M> SliceFactory<'a, M> {
         count: i32,
         bases: i64,
     ) -> io::Result<i32> {
-        self.staged.update(current, next, count, bases)
+        let first = self.staged.count() == 0;
+        self.staged.update(current, next, count, bases, first)
     }
+}
+
+/// The requests that a pool has made for the records of a container.
+pub(super) struct Asked {
+    /// The state of the region before them.
+    before: CRAMReferenceCache,
+    /// In the order of the requests, which is that of the factory.
+    answers: Vec<Answer>,
 }
 
 /// The container factory already holds its strategy in CompressionHeaderFactory.
 /// Both entry points use the same staging logic without duplicating that strategy.
 pub(super) struct SliceStaging<'a> {
     region: StagedRegion<'a>,
-    groups: HashMap<String, i32>,
+    groups: Arc<HashMap<String, i32>>,
     coordinate_sorted: bool,
     max_records: i32,
     max_bases: i64,
     minimum: i32,
     counter: i64,
+    /// What a pool has asked before. These requests do not go to the source again, since it can
+    /// answer in another way, and give a warning each time.
+    known: VecDeque<Answer>,
+    /// Whether the container has a record for which the source has given a piece of a sequence.
+    pub(super) pieces: bool,
     records: Vec<Record>,
     // Starts stay valid when the single-entry list is resized. The last
     // entry always extends to the current end of the record vector.
@@ -172,8 +188,28 @@ impl StagedRegion<'_> {
     }
 }
 
-fn invalid(message: impl ToString) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message.to_string())
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, error)
+}
+
+pub(super) fn convert<M>(
+    strategy: &Strategy<M>,
+    groups: &HashMap<String, i32>,
+    record: &SAMRecord,
+    bases: Option<&[u8]>,
+    index: i64,
+) -> io::Result<Record> {
+    let version = &CramVersions::DEFAULT_CRAM_VERSION;
+    let record = Record::fromSAMRecord(version, strategy, record, bases, index, groups);
+    converted_record(record)
+}
+
+fn converted_record(record: Result<Record, CRAMConversionError>) -> io::Result<Record> {
+    record.map_err(|error| match error {
+        CRAMConversionError::Record(e) => io::Error::new(ErrorKind::InvalidData, e),
+        CRAMConversionError::Thrown(e) => io::Error::new(ErrorKind::InvalidData, e),
+        CRAMConversionError::Message(text) => invalid(text),
+    })
 }
 
 fn cram(error: CRAMException) -> io::Error {
@@ -220,12 +256,14 @@ impl<'a> SliceStaging<'a> {
             .collect();
         Self {
             region,
-            groups,
+            groups: Arc::new(groups),
             coordinate_sorted: header.getSortOrder() == SortOrder::coordinate,
             max_records: strategy.getReadsPerSlice(),
             max_bases: strategy.getBasesPerSlice(),
             minimum: strategy.getMinimumSingleReferenceSliceSize(),
             counter,
+            known: VecDeque::new(),
+            pieces: false,
             records: Vec::new(),
             starts: Vec::new(),
         }
@@ -235,52 +273,76 @@ impl<'a> SliceStaging<'a> {
         self.starts.len() as i32
     }
 
+    // Equivalence: EQH-CRAM-PIECES, EQH-CRAM-STAGING
     pub(super) fn add_entry<M, R: Deref<Target = SAMRecord>>(
         &mut self,
         current: i32,
         strategy: &Strategy<M>,
         records: impl IntoIterator<Item = io::Result<R>>,
     ) -> io::Result<i64> {
-        let mut converted = Vec::new();
+        // Append directly to the storage kept by the factory. Only the
+        // prefix belongs to successfully staged entries until commit.
+        let begin = self.records.len();
+        let records = records.into_iter();
+        self.records.reserve(records.size_hint().0);
         // HTSJDK starts every entry at the original counter. The return value
         // includes this entry's length, but the stored counter never advances.
         let mut index = self.counter;
-        self.region.with(|region| -> io::Result<()> {
+        // An error ends the container, and then nobody needs the other answers.
+        let mut known = std::mem::take(&mut self.known);
+        self.pieces &= !self.starts.is_empty();
+        let result = self.region.with(|region| -> io::Result<()> {
             for item in records {
                 let sam = item?;
                 let reference = sam.getReferenceIndex().map_err(invalid)?;
-                let bases = if reference == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
-                    None
-                } else {
-                    region.fetchReferenceBases(reference).map_err(invalid)?;
-                    region.getCurrentReferenceBases()
+                let placed = reference != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX;
+                let window = match placed && known.is_empty() {
+                    true => region.record_bases(reference, &sam),
+                    false => None,
                 };
-                converted.push(
-                    Record::fromSAMRecord(
+                let record = if !placed {
+                    convert(strategy, &self.groups, &sam, None, index)?
+                } else if let Some(window) = window {
+                    self.pieces = true;
+                    converted_record(Record::from_window(
                         &CramVersions::DEFAULT_CRAM_VERSION,
                         strategy,
                         &sam,
-                        bases,
+                        Some(&window),
                         index,
                         &self.groups,
-                    )
-                    .map_err(invalid)?,
-                );
+                        1,
+                    ))?
+                } else {
+                    region.repeat(reference, &mut known)?;
+                    convert(
+                        strategy,
+                        &self.groups,
+                        &sam,
+                        region.getCurrentReferenceBases(),
+                        index,
+                    )?
+                };
+                self.records.push(record);
                 index = index.wrapping_add(1);
             }
+            // Validate the context after the last conversion, as before.
+            Context::new(current).map_err(cram)?;
             Ok(())
-        })?;
-        // ReferenceContext construction follows conversion. A failed entry
-        // leaves earlier entries intact, including any updates to the cache.
-        Context::new(current).map_err(cram)?;
-        self.starts.push(self.records.len());
-        self.records.append(&mut converted);
+        });
+        if let Err(error) = result {
+            // Keep the reference cache updates but discard this entry.
+            self.records.truncate(begin);
+            return Err(error);
+        }
+        self.known = known;
+        self.starts.push(begin);
         Ok(index)
     }
 
     pub(super) fn all_records(&mut self) -> io::Result<&mut [Record]> {
         if self.starts.is_empty() {
-            return Err(io::Error::new(
+            return Err(thrown::array_index(
                 ErrorKind::InvalidInput,
                 "Index 0 out of bounds for length 0",
             ));
@@ -290,6 +352,7 @@ impl<'a> SliceStaging<'a> {
 
     pub(super) fn slices(&mut self, header: Header, offset: i64) -> io::Result<Vec<Slice>> {
         let mut result = Vec::with_capacity(self.starts.len());
+        let mut known = std::mem::take(&mut self.known);
         for (i, &begin) in self.starts.iter().enumerate() {
             let end = self
                 .starts
@@ -305,25 +368,68 @@ impl<'a> SliceStaging<'a> {
             let alignment = slice.getAlignmentContext();
             if alignment.getReferenceContext().isMappedSingleRef() {
                 self.region.with(|region| {
-                    region
-                        .fetchReferenceBasesByAlignmentContext(&alignment)
-                        .map_err(invalid)?;
+                    region.repeat_piece(&alignment, &mut known)?;
                     slice.setReferenceMD5(region)
                 })?;
             }
             result.push(slice);
         }
+        debug_assert!(known.is_empty(), "the pool has made another request");
         self.records.clear();
         self.starts.clear();
         Ok(result)
     }
 
+    // Equivalence: EQH-CRAM-POOL
+    /// Before the first request of a pool for the records of a container.
+    pub(super) fn begin_requests(&mut self) -> Asked {
+        Asked {
+            before: self.region.with(|region| region.cache()),
+            answers: Vec::new(),
+        }
+    }
+    /// The request of `add_entry` for a record. None if the factory has to make the container.
+    pub(super) fn sequence(&mut self, reference: i32, asked: &mut Asked) -> Option<ReferenceBases> {
+        let answers = &mut asked.answers;
+        self.region.with(|region| region.ask(reference, answers))
+    }
+    /// The request of `slices` for a slice. None if the factory has to make the container.
+    pub(super) fn piece(
+        &mut self,
+        alignment: &AlignmentContext,
+        asked: &mut Asked,
+    ) -> Option<ReferenceBases> {
+        let answers = &mut asked.answers;
+        self.region
+            .with(|region| region.ask_piece(alignment, answers))
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// Go back to the state before these requests. The factory makes them again and gets the same
+    /// answers. The result is the state for `go_on`.
+    pub(super) fn repeat(&mut self, asked: Asked) -> CRAMReferenceCache {
+        self.known = asked.answers.into();
+        self.region.with(|region| {
+            let ahead = region.cache();
+            region.set_cache(asked.before);
+            ahead
+        })
+    }
+    pub(super) fn go_on(&mut self, ahead: CRAMReferenceCache) {
+        self.region.with(|region| region.set_cache(ahead));
+    }
+
+    pub(super) fn groups(&self) -> Arc<HashMap<String, i32>> {
+        self.groups.clone()
+    }
+
+    /// `first` tells whether the container has no slice yet.
     pub(super) fn update(
         &self,
         current: i32,
         next: i32,
         count: i32,
         bases: i64,
+        first: bool,
     ) -> io::Result<i32> {
         let full = count >= self.max_records || bases >= self.max_bases;
         let flush = Context::UNINITIALIZED_REFERENCE_ID;
@@ -372,7 +478,7 @@ impl<'a> SliceStaging<'a> {
                     next
                 }
             }
-            _ if count < self.minimum && self.starts.is_empty() => multi,
+            _ if count < self.minimum && first => multi,
             _ => flush,
         };
         Ok(context)

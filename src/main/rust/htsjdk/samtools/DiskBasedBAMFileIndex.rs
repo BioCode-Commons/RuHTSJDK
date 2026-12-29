@@ -71,13 +71,17 @@ impl<'a> DiskBasedBAMFileIndex<'a> {
             index: AbstractBAMFileIndex::fromSeekable(stream, dictionary)?,
         })
     }
+    // Equivalence: EQH-INDEX-WINDOW
     pub fn getSpanOverlapping(
         &mut self,
         referenceIndex: i32,
         startPos: i32,
         endPos: i32,
     ) -> Result<Option<BAMFileSpan>> {
-        let Some(content) = self.index.query(referenceIndex, startPos, endPos)? else {
+        let Some(content) = self
+            .index
+            .read_content(referenceIndex, startPos, endPos, false)?
+        else {
             return Ok(None);
         };
         let mut chunks = content.getAllChunks();
@@ -90,7 +94,7 @@ impl<'a> DiskBasedBAMFileIndex<'a> {
         Ok(Some(BAMFileSpan::fromChunks(Chunk::optimizeChunkList(
             &mut chunks,
             minimum,
-        ))))
+        )?)))
     }
     pub fn getQueryResults(&self, _reference: i32) -> Result<Option<&BAMIndexContent>> {
         Err(BAMIndexError::Unsupported)

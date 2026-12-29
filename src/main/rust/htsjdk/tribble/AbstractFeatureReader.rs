@@ -22,15 +22,19 @@
 #![allow(non_snake_case)]
 
 use super::{
-    index::Index, util::ParsingUtils, AsciiFeatureCodec, BinaryFeatureCodec, Feature, FeatureCodec,
-    FeatureReader, TabixFeatureReader, TribbleException, TribbleIndexedFeatureReader,
+    index::Index, tribble_indexed_feature_reader::open_compressed, util::ParsingUtils,
+    AsciiFeatureCodec, BinaryFeatureCodec, Feature, FeatureCodec, FeatureReader,
+    TabixFeatureReader, TribbleException, TribbleIndexedFeatureReader,
 };
-use crate::htsjdk::samtools::util::{
-    CloseableIterator, FileExtensions, IteratorError, Locatable, RuntimeIOException,
+use crate::{
+    htsjdk::samtools::util::{
+        CloseableIterator, FileExtensions, IOUtil, IteratorError, Locatable, RuntimeIOException,
+    },
+    throwable::{is_error, is_io_exception, throwable},
 };
 use std::{
     fs::File,
-    io,
+    io::{self, Read},
     marker::PhantomData,
     path::Path,
     sync::{Arc, RwLock},
@@ -88,6 +92,12 @@ impl AbstractFeatureReader {
             value
         };
         Self::hasBlockCompressedExtension(path)
+    }
+
+    /// The decompressed text of a feature file for a reader that makes one pass over it. Damaged data
+    /// fails in the same request of the consumer as in HTSJDK's pass over the header.
+    pub fn openCompressedForReading(path: &str) -> io::Result<Box<dyn Read>> {
+        open_compressed(path)
     }
 
     pub fn isTabix(resource_path: &str, index_path: Option<&str>) -> io::Result<bool> {
@@ -213,12 +223,19 @@ impl AbstractFeatureReader {
         })
     }
 
+    /// OutOfMemoryError and its like, which no `catch (Exception e)` gets.
+    fn is_java_error(error: &io::Error) -> bool {
+        throwable(error).is_some_and(|e| is_error(e.className()))
+    }
+
     fn factoryError(mut error: io::Error, resource: &str) -> io::Error {
         if let Some(e) = error
             .get_mut()
             .and_then(|p| p.downcast_mut::<TribbleException>())
         {
             e.setSource(Some(resource));
+            error
+        } else if !is_io_exception(&error) {
             error
         } else {
             io::Error::other(TribbleException::malformedFeatureFileWithCause(
@@ -229,15 +246,30 @@ impl AbstractFeatureReader {
         }
     }
 
-    pub(super) fn headerError(path: &str, error: io::Error) -> io::Error {
+    /// What a reader throws if the lines before the first feature cannot be read.
+    pub fn headerError(path: &str, error: io::Error) -> io::Error {
+        if Self::is_java_error(&error) {
+            return error;
+        }
+        // The line reader of a file wraps the exceptions of the system.
+        let error = match error.raw_os_error() {
+            Some(_) => IOUtil::unreadable(&error),
+            None => error,
+        };
+        let text = match throwable(&error) {
+            Some(e) => e.getMessage().unwrap_or_else(|| "null".into()),
+            None => error.to_string(),
+        };
         io::Error::other(TribbleException::malformedFeatureFileWithCause(
-            format!("Unable to parse header with error: {error}"),
+            format!("Unable to parse header with error: {text}"),
             path,
             error,
         ))
     }
 
-    pub(super) fn decodeError(
+    /// What an iterator over features throws for a failure of its codec. `number_message` is the
+    /// text for a number that the codec could not read and did not report itself.
+    pub fn decodeError(
         path: &str,
         mut error: io::Error,
         number_message: impl FnOnce() -> String,
@@ -247,9 +279,11 @@ impl AbstractFeatureReader {
             .and_then(|p| p.downcast_mut::<TribbleException>())
         {
             e.setSource(Some(path));
-        } else if error.get_ref().is_some_and(|e| {
-            e.is::<std::num::ParseIntError>() || e.is::<std::num::ParseFloatError>()
-        }) || error.to_string().starts_with("For input string:")
+        } else if throwable(&error)
+            .is_some_and(|e| e.className() == "java.lang.NumberFormatException")
+            || error.get_ref().is_some_and(|e| {
+                e.is::<std::num::ParseIntError>() || e.is::<std::num::ParseFloatError>()
+            })
         {
             return io::Error::other(TribbleException::malformedFeatureFileWithCause(
                 number_message(),
@@ -260,11 +294,9 @@ impl AbstractFeatureReader {
         error
     }
 
+    /// HTSJDK wraps only an IOException. Other exceptions pass.
     pub(super) fn nextError(last: &dyn Locatable, error: io::Error) -> io::Error {
-        if error
-            .get_ref()
-            .is_some_and(|p| p.is::<TribbleException>() || p.is::<RuntimeIOException>())
-        {
+        if !is_io_exception(&error) {
             return error;
         }
         let message = format!(

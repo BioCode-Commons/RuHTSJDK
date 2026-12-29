@@ -26,88 +26,60 @@
 #![allow(non_snake_case)]
 use super::seekable_stream::{impl_seekable_io, invalid, range};
 use super::SeekableStream;
-use std::io;
+use java_behavior::stream_buffering::{Available, BufferedInput};
+use std::io::{self, Read};
 
 pub struct SeekableBufferedStream<S> {
-    inner: S,
+    /// `ExtBufferedInputStream` over the wrapped stream.
+    buffered: BufferedInput<Wrapped<S>>,
     position: i64,
     mark: Option<i64>,
-    buffer: Vec<u8>,
-    pos: usize,
-    count: usize,
+}
+
+/// The wrapped stream as an `InputStream`.
+struct Wrapped<S>(S);
+
+impl<S: SeekableStream> Read for Wrapped<S> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        Ok(self.0.readBuffer(out)?.max(0) as usize)
+    }
+}
+impl<S: SeekableStream> Available for Wrapped<S> {
+    fn available(&mut self) -> io::Result<usize> {
+        Ok(self.0.available()?.max(0) as usize)
+    }
 }
 
 impl<S: SeekableStream> SeekableBufferedStream<S> {
     pub const DEFAULT_BUFFER_SIZE: i32 = 512000;
 
     pub fn new(stream: S) -> Self {
-        Self::buffered(stream, Self::DEFAULT_BUFFER_SIZE as usize)
+        Self::withBufferSize(stream, Self::DEFAULT_BUFFER_SIZE).expect("the size is positive")
     }
     pub fn withBufferSize(stream: S, size: i32) -> io::Result<Self> {
         if size <= 0 {
             return Err(invalid("Buffer size <= 0"));
         }
-        Ok(Self::buffered(stream, size as usize))
-    }
-    fn buffered(inner: S, size: usize) -> Self {
-        Self {
-            inner,
+        Ok(Self {
+            buffered: BufferedInput::new(Wrapped(stream), size as usize)?,
             position: 0,
             mark: None,
-            buffer: vec![0; size],
-            pos: 0,
-            count: 0,
-        }
+        })
+    }
+    fn wrapped(&self) -> &S {
+        &self.buffered.get_ref().0
     }
     fn seek_internal(&mut self, position: i64) -> io::Result<()> {
-        self.inner.seek(position)?;
-        self.pos = 0;
-        self.count = 0;
+        self.buffered.get_mut().0.seek(position)?;
+        self.buffered.discard();
         self.position = position;
         Ok(())
-    }
-    fn fill(&mut self) -> io::Result<()> {
-        self.pos = 0;
-        self.count = 0;
-        let len = self.buffer.len() as i32;
-        self.count = self.inner.readRange(&mut self.buffer, 0, len)?.max(0) as usize;
-        Ok(())
-    }
-    // BufferedInputStream bypasses its buffer for large reads, then checks
-    // available() before attempting another read to satisfy a short result.
-    fn buffered_read(&mut self, dst: &mut [u8]) -> io::Result<i32> {
-        let mut n = 0;
-        while n < dst.len() {
-            if self.pos == self.count && dst.len() - n >= self.buffer.len() {
-                let remaining = (dst.len() - n) as i32;
-                let count = self.inner.readRange(dst, n as i32, remaining)?;
-                if count <= 0 {
-                    return Ok(if n == 0 { count } else { n as i32 });
-                }
-                n += count as usize;
-            } else {
-                if self.pos == self.count {
-                    self.fill()?;
-                }
-                if self.pos == self.count {
-                    return Ok(if n == 0 { -1 } else { n as i32 });
-                }
-                let count = (dst.len() - n).min(self.count - self.pos);
-                dst[n..n + count].copy_from_slice(&self.buffer[self.pos..self.pos + count]);
-                self.pos += count;
-                n += count;
-            }
-            if n < dst.len() && self.inner.available()? <= 0 {
-                break;
-            }
-        }
-        Ok(n as i32)
     }
 }
 
 impl<S: SeekableStream> SeekableStream for SeekableBufferedStream<S> {
     fn length(&self) -> io::Result<i64> {
-        self.inner.length()
+        self.wrapped().length()
     }
     fn position(&self) -> io::Result<i64> {
         Ok(self.position)
@@ -116,17 +88,16 @@ impl<S: SeekableStream> SeekableStream for SeekableBufferedStream<S> {
         &mut self.mark
     }
     fn getSource(&self) -> Option<&str> {
-        self.inner.getSource()
+        self.wrapped().getSource()
     }
     fn eof(&self) -> io::Result<bool> {
         Ok(self.position >= self.length()?)
     }
     fn skip(&mut self, count: i64) -> io::Result<i64> {
-        if count < (self.count - self.pos) as i64 {
-            let n = count.max(0);
-            self.pos += n as usize;
-            self.position = self.position.wrapping_add(n);
-            Ok(n)
+        if count < self.buffered.buffered().len() as i64 {
+            let skipped = self.buffered.skip(count.max(0) as u64)? as i64;
+            self.position = self.position.wrapping_add(skipped);
+            Ok(skipped)
         } else {
             self.seek_internal(self.position.wrapping_add(count))?;
             Ok(count)
@@ -136,9 +107,8 @@ impl<S: SeekableStream> SeekableStream for SeekableBufferedStream<S> {
         if position == self.position {
             return Ok(());
         }
-        let target = (self.pos as i64).wrapping_add(position.wrapping_sub(self.position));
-        if target >= 0 && target < self.count as i64 {
-            self.pos = target as usize;
+        let delta = position.wrapping_sub(self.position);
+        if self.buffered.change_position(delta) {
             self.position = position;
             Ok(())
         } else {
@@ -146,17 +116,10 @@ impl<S: SeekableStream> SeekableStream for SeekableBufferedStream<S> {
         }
     }
     fn read(&mut self) -> io::Result<i32> {
-        if self.pos == self.count {
-            self.fill()?;
-        }
+        let byte = self.buffered.read_byte()?;
         // The single-byte overload advances the cursor even when returning -1.
         self.position = self.position.wrapping_add(1);
-        if self.pos == self.count {
-            return Ok(-1);
-        }
-        let byte = self.buffer[self.pos];
-        self.pos += 1;
-        Ok(i32::from(byte))
+        Ok(byte.map_or(-1, i32::from))
     }
     fn readNullable(
         &mut self,
@@ -165,18 +128,18 @@ impl<S: SeekableStream> SeekableStream for SeekableBufferedStream<S> {
         length: i32,
     ) -> io::Result<i32> {
         let dst = range(buffer, offset, length)?;
-        let mut n = self.buffered_read(dst)?;
-        if n > 0 {
-            if n < length {
-                let extra = self.buffered_read(&mut dst[n as usize..])?;
-                n += extra.max(0);
-            }
-            self.position = self.position.wrapping_add(i64::from(n));
+        let mut n = self.buffered.read(dst)?;
+        if n == 0 {
+            return Ok(if dst.is_empty() { 0 } else { -1 });
         }
-        Ok(n)
+        if n < dst.len() {
+            n += self.buffered.read(&mut dst[n..])?;
+        }
+        self.position = self.position.wrapping_add(n as i64);
+        Ok(n as i32)
     }
     fn close(&mut self) -> io::Result<()> {
-        self.inner.close()
+        self.buffered.get_mut().0.close()
     }
 }
 impl_seekable_io!(SeekableBufferedStream<S>, <S: SeekableStream>);

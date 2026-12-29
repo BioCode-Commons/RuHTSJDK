@@ -67,7 +67,7 @@ impl PrintReadsExample {
                 let mut progress = ProgressLogger::withFrequency(log.clone(), 1_000_000)?;
                 for record in reader.iterator()? {
                     let record = record?;
-                    progress.record(&record);
+                    progress.record(&record)?;
                     if let Some(out) = &mut writer {
                         out.addAlignment(record)?;
                     }

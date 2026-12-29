@@ -1,5 +1,6 @@
 //! FQZComp's two-level run-length lookup table decoding.
 #![allow(non_snake_case)]
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -12,12 +13,12 @@ impl FQZUtils {
     pub(super) fn byte(input: &mut &[u8]) -> io::Result<i32> {
         let (&b, tail) = input
             .split_first()
-            .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException"))?;
+            .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
         *input = tail;
         Ok(i32::from(b))
     }
     pub(super) fn bounds(index: i32, length: usize) -> io::Error {
-        io::Error::new(
+        thrown::array_index(
             ErrorKind::InvalidInput,
             format!("Index {index} out of bounds for length {length}"),
         )

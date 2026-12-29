@@ -56,7 +56,14 @@ pub struct BCF2Writer<W, I = DynamicIndexCreator> {
     no_genotypes: bool,
     encoder: BCF2Encoder,
     fields: BCF2FieldWriterManager,
-    last_input_header: Option<(Arc<VCFHeader>, bool)>,
+    /// Whether undecoded genotypes that were read under a header can be written as they are.
+    /// HTSJDK remembers only the last header. Records of a merge come from several files in
+    /// turn, and the answer depends on nothing but the two headers: one entry for each file.
+    input_headers: Vec<(Arc<VCFHeader>, bool)>,
+    /// Set if the header to be written is, in HTSJDK, the very object of the reader: whether its
+    /// raw genotypes can be written as they are. They name their fields by the place of a header
+    /// line, and the lines are sorted here, which those of the reader need not be.
+    pub(super) shared_header: Option<bool>,
     written: bool,
     closed: bool,
 }
@@ -114,7 +121,8 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
             no_genotypes: doNotWriteGenotypes,
             encoder: BCF2Encoder::new(),
             fields: BCF2FieldWriterManager::new(),
-            last_input_header: None,
+            input_headers: Vec::new(),
+            shared_header: None,
             written: false,
             closed: false,
         }
@@ -146,6 +154,9 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
             VCFHeader::fromMetaDataAndSamples(sorted, header.getGenotypeSamples().to_vec())?
         });
         self.header = Some(active.clone());
+        if let Some(safe) = &mut self.shared_header {
+            *safe = Utils::headerLinesAreOrderedConsistently(&active, header);
+        }
         let contigs = active.getContigLines();
         if contigs.is_empty() {
             return Err(state("Cannot write BCF2 file with missing contig lines"));
@@ -161,8 +172,16 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
     }
     fn write_header_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         BCFVersion::new(Self::MAJOR_VERSION, Self::MINOR_VERSION).write(&mut self.base)?;
-        self.base.write_all(&(bytes.len() as i32).to_le_bytes())?;
+        self.write_length(bytes)?;
         self.base.write_all(bytes)
+    }
+    /// Byte by byte, as `BCF2Type.INT32.write` does. The buffer is flushed in front of the byte or
+    /// block that does not fit, so this decides what a failed command leaves in the file.
+    fn write_length(&mut self, block: &[u8]) -> io::Result<()> {
+        for byte in (block.len() as i32).to_le_bytes() {
+            self.base.write_all(&[byte])?;
+        }
+        Ok(())
     }
     fn lazy_data(
         &mut self,
@@ -172,14 +191,16 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
         let genotypes = vc.getGenotypes();
         if genotypes.isLazyWithData() {
             if let Some(raw) = genotypes.getUnparsedGenotypeData::<BCF2LazyData>() {
-                let safe = match &self.last_input_header {
-                    Some((old, safe)) if Arc::ptr_eq(old, &raw.header) => *safe,
-                    _ => {
-                        let safe = Utils::headerLinesAreOrderedConsistently(header, &raw.header);
-                        self.last_input_header = Some((raw.header.clone(), safe));
-                        safe
-                    }
-                };
+                let mut known = self.input_headers.iter();
+                let known = self.shared_header.or_else(|| {
+                    let known = known.find(|(old, _)| Arc::ptr_eq(old, &raw.header));
+                    known.map(|(_, safe)| *safe)
+                });
+                let safe = known.unwrap_or_else(|| {
+                    let safe = Utils::headerLinesAreOrderedConsistently(header, &raw.header);
+                    self.input_headers.push((raw.header.clone(), safe));
+                    safe
+                });
                 if safe {
                     return Ok(Some(raw));
                 }
@@ -202,11 +223,7 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
         let values: Vec<_> = offsets.into_iter().map(Value::Integer).collect();
         self.encoder.encodeTypedList(&values, ty)
     }
-    fn sites(
-        &mut self,
-        vc: &VariantContext,
-        header: &VCFHeader,
-    ) -> Result<(usize, Option<Vec<String>>), Error> {
+    fn sites(&mut self, vc: &VariantContext, header: &VCFHeader) -> Result<Vec<u8>, Error> {
         let &contig = self.contigs.get(vc.getContig()).ok_or_else(|| Error::null(
             "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Map.get(Object)\" is null"
         ))?;
@@ -226,12 +243,9 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
         } else {
             self.encoder.encodeRawMissingValue(Type::FLOAT)?;
         }
-        let (fields, keys) = match self.lazy_data(vc, header)? {
-            Some(data) => (data.nGenotypeFields, None),
-            None => {
-                let keys = vc.calcVCFGenotypeKeys(header)?;
-                (keys.len() as i32, Some(keys))
-            }
+        let fields = match self.lazy_data(vc, header)? {
+            Some(data) => data.nGenotypeFields,
+            None => vc.calcVCFGenotypeKeys(header)?.len() as i32,
         };
         let info = vc.getAttributes().len() as i32;
         self.encoder
@@ -252,7 +266,7 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
         } else {
             self.encoder.encodeTypedMissing(Type::INT8)?;
         }
-        for key in vc.info_order.iter() {
+        for key in vc.info_order() {
             let writer = self
                 .fields
                 .getSiteFieldWriter(key)
@@ -261,64 +275,42 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
             writer.site(&mut self.encoder, vc)?;
             writer.done(&mut self.encoder, vc)?;
         }
-        Ok((self.encoder.pending_record().len(), keys))
+        Ok(self.encoder.getRecordBytes())
     }
-    fn samples(
-        &mut self,
-        vc: &VariantContext,
-        header: &VCFHeader,
-        private_keys: Option<Vec<String>>,
-    ) -> Result<(), Error> {
-        // Fully decoding a text record builds a private genotype context.
-        // Its calls have no preinstalled name map. When their order agrees
-        // with the unique header names, visit them directly for every field.
-        let names = header.getGenotypeSamples();
-        let calls = vc.getGenotypes();
-        let in_order = private_keys.is_some()
-            && calls.size() as usize == names.len()
-            && calls
-                .iterator()?
-                .zip(names)
-                .all(|(g, name)| g.getSampleName() == Some(name.as_str()));
-        let keys = match private_keys {
-            Some(keys) => keys,
-            None => vc.calcVCFGenotypeKeys(header)?,
-        };
-        for key in keys {
+    fn samples(&mut self, vc: &VariantContext, header: &VCFHeader) -> Result<Vec<u8>, Error> {
+        let samples = header.getGenotypeSamples();
+        let in_order = vc.genotypes_in_order_of(samples)?;
+        for key in vc.genotype_keys(header)? {
             let writer = self
                 .fields
                 .getGenotypeFieldWriter(&key)
                 .ok_or_else(|| unknown_field(vc, &key, "FORMAT"))?;
             writer.start(&mut self.encoder, vc)?;
-            if in_order {
-                for g in calls.iterator()? {
-                    writer.addGenotype(&mut self.encoder, vc, g)?;
-                }
-            } else {
-                for sample in names {
-                    let missing;
-                    let g = match vc.getGenotype(sample.as_str())? {
-                        Some(g) => g.as_ref(),
-                        None => {
-                            missing = GenotypeBuilder::createMissing(
-                                sample,
-                                writer.getValuesPerGenotype(),
-                            )?;
-                            &missing
-                        }
-                    };
-                    writer.addGenotype(&mut self.encoder, vc, g)?;
-                }
+            for (index, sample) in samples.iter().enumerate() {
+                let found = match in_order {
+                    Some(genotypes) => Some(&genotypes[index]),
+                    None => vc.getGenotype(sample.as_str())?,
+                };
+                let missing;
+                let g = match found {
+                    Some(g) => g.as_ref(),
+                    None => {
+                        missing =
+                            GenotypeBuilder::createMissing(sample, writer.getValuesPerGenotype())?;
+                        &missing
+                    }
+                };
+                writer.addGenotype(&mut self.encoder, vc, g)?;
             }
             writer.done(&mut self.encoder, vc)?;
         }
-        Ok(())
+        Ok(self.encoder.getRecordBytes())
     }
-    fn write_block(base: &mut Base<W, I>, site: &[u8], samples: &[u8]) -> io::Result<()> {
-        base.write_all(&(site.len() as i32).to_le_bytes())?;
-        base.write_all(&(samples.len() as i32).to_le_bytes())?;
-        base.write_all(site)?;
-        base.write_all(samples)
+    fn write_block(&mut self, site: &[u8], samples: &[u8]) -> io::Result<()> {
+        self.write_length(site)?;
+        self.write_length(samples)?;
+        self.base.write_all(site)?;
+        self.base.write_all(samples)
     }
 }
 
@@ -346,26 +338,24 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for BCF2Writer<W, I> {
     fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
         self.prepare_header(header).map_err(io::Error::other)
     }
+    // Equivalence: EQH-VCF-COPY
     fn copyBCF(&mut self, input: BCFCopyReader) -> io::Result<()> {
-        let output = self.header.clone();
+        // What a failed record has left in the encoder precedes the next one.
         let enabled = self.written
             && !self.closed
             && !self.no_genotypes
             && self.encoder.pending_record().is_empty();
-        input.copy(
-            self,
-            output.as_deref().filter(|_| enabled),
-            |writer, record| {
-                writer.base.addFeature(&record)?;
-                let result = Self::write_block(&mut writer.base, &record.site, &record.calls);
-                result.map_err(|e| {
-                    io::Error::other(RuntimeIOException::withMessageAndCause(
-                        format!("Error writing record to BCF2 file: {}", record.describe()),
-                        e,
-                    ))
-                })
-            },
-        )
+        let output = self.header.clone().filter(|_| enabled);
+        input.copy(self, output.as_deref(), |writer, record| {
+            writer.base.addFeature(&record)?;
+            let result = writer.write_block(&record.site, &record.calls);
+            result.map_err(|e| {
+                io::Error::other(RuntimeIOException::withMessageAndCause(
+                    format!("Error writing record to BCF2 file: {}", record.describe()),
+                    e,
+                ))
+            })
+        })
     }
     fn add(&mut self, vc: VariantContext) -> io::Result<()> {
         let vc = if self.no_genotypes {
@@ -379,39 +369,19 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for BCF2Writer<W, I> {
         let header = self.header.clone().ok_or_else(|| io::Error::other(Error::null(
             "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Map.get(Object)\" is null"
         )))?;
-        // fullyDecode would clone every attribute of an already decoded
-        // record. The writer can consume its owned record directly.
-        let private_calls = !vc.isFullyDecoded();
-        let vc = if private_calls {
-            vc.fullyDecode(&header, false).map_err(io::Error::other)?
-        } else {
-            vc
-        };
+        let vc = vc.fullyDecode(&header, false).map_err(io::Error::other)?;
         self.base.add(&vc)?;
-        let (split, keys) = self.sites(&vc, &header).map_err(io::Error::other)?;
-        // Already-decoded inputs may have mutable maps shared with a caller
-        // or a custom sample lookup. Keep both original lookups for them.
-        let private_keys = if private_calls { keys } else { None };
-        let raw = self
-            .lazy_data(&vc, &header)
-            .and_then(|raw| {
-                if raw.is_none() {
-                    self.samples(&vc, &header, private_keys)?;
-                }
-                Ok(raw)
-            })
-            .map_err(|e| {
-                // Previously the site snapshot reset the encoder before
-                // samples were written. Retain only partial sample bytes.
-                self.encoder.pending_record().drain(..split);
-                io::Error::other(e)
-            })?;
-        let pending = self.encoder.pending_record();
-        let (site, encoded) = pending.split_at(split);
-        let samples = raw.as_ref().map_or(encoded, |data| data.bytes.as_slice());
-        let result = Self::write_block(&mut self.base, site, samples);
-        pending.clear();
-        result.map_err(|e| {
+        let site = self.sites(&vc, &header).map_err(io::Error::other)?;
+        let raw = self.lazy_data(&vc, &header).map_err(io::Error::other)?;
+        let encoded;
+        let samples = match &raw {
+            Some(data) => data.bytes.as_slice(),
+            None => {
+                encoded = self.samples(&vc, &header).map_err(io::Error::other)?;
+                encoded.as_slice()
+            }
+        };
+        self.write_block(&site, samples).map_err(|e| {
             io::Error::other(RuntimeIOException::withMessageAndCause(
                 format!(
                     "Error writing record to BCF2 file: {}",
@@ -421,7 +391,6 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for BCF2Writer<W, I> {
             ))
         })?;
         self.written = true;
-        vc.recycleInfoKeys();
         Ok(())
     }
     fn checkError(&self) -> bool {

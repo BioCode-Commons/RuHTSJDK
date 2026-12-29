@@ -67,3 +67,58 @@ fn single_base_factories_use_independent_reference_and_alternate_arrays() {
     buf.edit()[0] = b'A';
     assert_eq!(observed, ("C".to_owned(), "A".to_owned()));
 }
+
+#[test]
+fn a_symbolic_constant_shares_its_display_array_only_with_its_aliases() {
+    let copy = Allele::createAlternate("<DUP>").unwrap();
+    let mut handle = Allele::SV_SIMPLE_DUP.getDisplayBasesBuffer();
+    handle.edit()[1] = b'X';
+    let observed = (
+        Allele::SV_SIMPLE_DUP.toString(),
+        copy.toString(),
+        Allele::SV_SIMPLE_DUP.length(),
+        Allele::SV_SIMPLE_DUP.getBasesBuffer().as_slice().len(),
+    );
+    handle.edit()[1] = b'D';
+    assert_eq!(observed, ("<XUP>".into(), "<DUP>".into(), 0, 0));
+}
+
+#[test]
+fn overlapping_edits_merge_and_repeated_reads_reuse_snapshots() {
+    let a = Allele::create("ACGT", true).unwrap();
+    let copy = Allele::createFromAllele(&a, true).unwrap();
+    let mut first = a.getBasesBuffer();
+    let mut second = copy.getDisplayBasesBuffer();
+    let mut x = first.edit();
+    let mut y = second.edit();
+    x[0] = b'X';
+    y[1] = b'Y';
+    drop(x);
+    drop(y);
+    let snapshot = a.getBases();
+    assert_eq!(snapshot, b"XYGT");
+    for _ in 0..100 {
+        first.edit()[0] = b'A';
+        assert_eq!(a.getBases(), b"AYGT");
+        second.edit()[0] = b'X';
+        assert!(std::ptr::eq(snapshot, copy.getBases()));
+    }
+}
+
+#[test]
+fn threads_can_edit_different_bytes_at_the_same_time() {
+    let a = Allele::create("AA", false).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for i in 0..2 {
+            let mut handle = a.getBasesBuffer();
+            let ready = &barrier;
+            scope.spawn(move || {
+                let mut edit = handle.edit();
+                edit[i] = b'G';
+                ready.wait();
+            });
+        }
+    });
+    assert_eq!(a.getBases(), b"GG");
+}

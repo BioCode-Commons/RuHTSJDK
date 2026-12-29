@@ -57,7 +57,9 @@ impl<T: Send + 'static> AbstractAsyncWriter<T> {
             for item in receiver {
                 if let Err(error) = sink.synchronouslyWrite(item) {
                     // Publish before dropping the receiver wakes a blocked producer.
-                    let _ = worker_failure.set(error);
+                    worker_failure
+                        .set(error)
+                        .expect("only the first failure stops the worker");
                     break;
                 }
             }
@@ -148,6 +150,32 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Err(io::Error::other("close"))
         }
+    }
+
+    #[test]
+    fn close_reports_a_short_stream_write_once() {
+        use std::io::Write;
+        struct ShortStream(io::Cursor<[u8; 2]>);
+        impl AsyncWriterSink<Vec<u8>> for ShortStream {
+            fn getThreadNamePrefix(&self) -> &str {
+                "ShortStream"
+            }
+            fn synchronouslyWrite(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+                self.0.write_all(&bytes)
+            }
+            fn synchronouslyClose(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let mut writer = AbstractAsyncWriter::new(ShortStream(io::Cursor::new([0; 2])), 1).unwrap();
+        // Queue directly so that only close can observe the failure.
+        writer.sender.as_ref().unwrap().send(vec![1, 2, 3]).unwrap();
+        assert_eq!(writer.close().unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(
+            writer.write(vec![]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        writer.close().unwrap();
     }
 
     #[test]

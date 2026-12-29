@@ -28,8 +28,9 @@
 
 use super::{FastqConstants, FastqEncoder, FastqRecord, FastqWriter};
 use crate::htsjdk::samtools::util::{
-    file_uri, BlockCompressedOutputStream, FileExtensions, Md5CalculatingOutputStream,
+    file_uri, BlockCompressedOutputStream, FileExtensions, IOUtil, Md5CalculatingOutputStream,
 };
+use crate::htsjdk::samtools::SAMException;
 use flate2::{write::GzEncoder, Compression};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -66,9 +67,11 @@ impl BasicFastqWriter<BufWriter<File>> {
             if path.is_dir() && !uri.ends_with('/') {
                 uri.push('/');
             }
+            let message = format!("Error opening file for writing: {uri}");
+            let error = IOUtil::unopened(path)(error);
             io::Error::new(
                 error.kind(),
-                format!("Error opening file for writing: {uri}"),
+                SAMException::withMessageAndCause(message, error),
             )
         })?;
         let gzip = FastqConstants::hasGzipFileExtension(path);

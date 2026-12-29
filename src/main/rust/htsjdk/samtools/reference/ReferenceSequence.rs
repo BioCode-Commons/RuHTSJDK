@@ -57,6 +57,10 @@ impl ReferenceSequence {
         &self.bases
     }
 
+    pub(crate) fn into_bases(self) -> Vec<u8> {
+        self.bases
+    }
+
     /// Mutable access to the same fixed-length array returned by Java getBases().
     pub fn getBasesMut(&mut self) -> &mut [u8] {
         &mut self.bases

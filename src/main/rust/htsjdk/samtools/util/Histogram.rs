@@ -27,6 +27,7 @@
 #![allow(non_snake_case)]
 
 use super::{JavaComparable, TupleElement};
+use java_behavior::math;
 use std::{cell::Cell, cmp::Ordering, collections::BTreeMap, fmt, rc::Rc};
 
 /// Natural key order, object hash and optional numeric conversion. Implement
@@ -73,7 +74,7 @@ fn hash_double(value: f64) -> i32 {
     (v ^ (v >> 32)) as i32
 }
 
-use super::log::number_text;
+use super::java17_decimal::{doubleToString, floatToString, writeDouble};
 
 impl HistogramKey for f64 {
     fn histogramCompare(&self, other: &Self) -> i32 {
@@ -83,7 +84,7 @@ impl HistogramKey for f64 {
         hash_double(*self)
     }
     fn histogramText(&self) -> String {
-        number_text(*self)
+        doubleToString(*self)
     }
     fn histogramNumber(&self) -> Option<f64> {
         Some(*self)
@@ -102,7 +103,7 @@ impl HistogramKey for f32 {
         }
     }
     fn histogramText(&self) -> String {
-        number_text(*self)
+        floatToString(*self)
     }
     fn histogramNumber(&self) -> Option<f64> {
         Some(f64::from(*self))
@@ -157,7 +158,7 @@ impl<K: HistogramKey> PartialEq for HistogramBin<K> {
 impl<K: HistogramKey> Eq for HistogramBin<K> {}
 impl<K> fmt::Display for HistogramBin<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&number_text(self.value.get()))
+        writeDouble(f, self.value.get())
     }
 }
 
@@ -400,7 +401,7 @@ impl<K: HistogramKey> Histogram<K> {
         }
         Err(format!(
             "UNPOSSIBLE! Could not find percentile: {}",
-            number_text(percentile)
+            doubleToString(percentile)
         ))
     }
 
@@ -482,10 +483,10 @@ impl<K: HistogramKey> Histogram<K> {
     pub fn getGeometricMean(&self) -> Result<f64, String> {
         let (mut total, mut count) = (0.0, 0.0);
         for bin in self.values() {
-            total += bin.getValue() * bin.getIdValue()?.ln();
+            total += bin.getValue() * math::log(bin.getIdValue()?);
             count += bin.getValue();
         }
-        Ok((total / count).exp())
+        Ok(math::exp(total / count))
     }
 
     pub fn trimByTailLimit(&mut self, limit: i32) -> Result<(), String> {

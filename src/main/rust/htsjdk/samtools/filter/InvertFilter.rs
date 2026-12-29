@@ -42,6 +42,9 @@ impl<F: SamRecordFilter> SamRecordFilter for InvertFilter<F> {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
         Ok(!self.filter.filterOut(record)?)
     }
+    fn filterOutMut(&mut self, record: &mut SAMRecord) -> Result<bool, SAMRecordError> {
+        Ok(!self.filter.filterOutMut(record)?)
+    }
 
     fn filterOutPair(
         &mut self,

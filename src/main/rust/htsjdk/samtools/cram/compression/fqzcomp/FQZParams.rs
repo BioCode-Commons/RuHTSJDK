@@ -1,6 +1,7 @@
 //! FQZComp global flags, selector mapping and ordered parameter blocks.
 #![allow(non_snake_case)]
 use super::{FQZGlobalFlags, FQZParam, FQZUtils};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Debug)]
@@ -34,7 +35,7 @@ impl FQZParams {
             }
         }
         if n < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Illegal Capacity: {n}"),
             ));

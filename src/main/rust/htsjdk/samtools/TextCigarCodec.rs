@@ -25,21 +25,24 @@
 //! SAM text conversion with structural validation left to `Cigar::isValid`.
 #![allow(non_snake_case)]
 
-use super::{Cigar, CigarElement, CigarOperator};
-use std::fmt::Write;
+use super::{util::StringUtil, Cigar, CigarElement, CigarOperator};
 
 pub struct TextCigarCodec;
 
 impl TextCigarCodec {
     pub fn encode(cigar: &Cigar) -> String {
+        let mut text = Vec::new();
+        Self::append(&mut text, cigar);
+        String::from_utf8(text).expect("digits and operators")
+    }
+    pub(super) fn append(text: &mut Vec<u8>, cigar: &Cigar) {
         if cigar.isEmpty() {
-            return "*".into();
+            text.push(b'*');
         }
-        let mut text = String::new();
         for element in cigar {
-            write!(&mut text, "{element}").expect("writing to a String cannot fail");
+            StringUtil::append_number(text, element.getLength().into());
+            text.push(element.getOperator().enumToCharacter());
         }
-        text
     }
 
     pub fn decode(text: &str) -> Result<Cigar, String> {

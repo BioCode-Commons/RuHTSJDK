@@ -28,14 +28,18 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{ProgressLoggerInterface, SortingCollection, SortingCollectionCodec},
+    util::{
+        java_order, stable_sort, ProgressLoggerInterface, SortingCollection, SortingCollectionCodec,
+    },
     BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord,
-    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMWriterError,
+    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMTag, SAMWriterError,
     SortOrder,
 };
 use std::{
+    cell::RefCell,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, OnceLock,
@@ -54,16 +58,16 @@ pub trait SAMWriterSink {
     fn write_consumed(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         self.writeAlignment(alignment)
     }
+    /// Report a failure to write an earlier record that a sink with blocks in preparation has
+    /// not noticed yet. The writer asks for it before it reports an error of its own.
     #[doc(hidden)]
-    fn write_sorted_record(&mut self, mut record: SAMRecord) -> Result<()> {
-        self.write_consumed(&mut record)
+    fn settle(&mut self) -> Result<()> {
+        Ok(())
     }
+    /// A sink that keeps records takes this handle instead of a copy.
     #[doc(hidden)]
-    fn drain_records(&mut self, write: impl FnOnce(&mut Self) -> Result<()>) -> Result<()>
-    where
-        Self: Sized,
-    {
-        write(self)
+    fn write_shared(&mut self, alignment: &Rc<RefCell<SAMRecord>>) -> Result<()> {
+        self.writeAlignment(&mut alignment.borrow_mut())
     }
     fn writeHeader(&mut self, text: &str) -> Result<()>;
     fn writeHeaderRecord(&mut self, header: &SAMFileHeader) -> Result<()> {
@@ -79,8 +83,9 @@ pub trait SAMWriterSink {
 struct SpillCodec {
     header: Arc<SAMFileHeader>,
     defer_payload: bool,
-    opaque_tags: bool,
     mate_spill: bool,
+    /// The codec has warned about a reference that is too long.
+    warned: bool,
 }
 impl SortingCollectionCodec<SAMRecord> for SpillCodec {
     fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
@@ -90,12 +95,12 @@ impl SortingCollectionCodec<SAMRecord> for SpillCodec {
         if self.mate_spill
             || (self.defer_payload && value.getVariableBinaryRepresentation().is_some())
         {
-            return BAMRecordCodec::encode_mate_spill(value, stream, &self.header);
+            return BAMRecordCodec::encode_mate_spill(value, stream, &mut self.warned);
         }
-        BAMRecordCodec::encode_spill(value, stream, &self.header)
+        BAMRecordCodec::encode_spill(value, stream, &mut self.warned)
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
-        BAMRecordCodec::decode_spill(stream, &self.header, self.defer_payload, self.opaque_tags)
+        BAMRecordCodec::decode_spill(stream, &self.header)
     }
 }
 
@@ -107,17 +112,20 @@ struct Sorter {
 impl<C, F> SortingCollection<SAMRecord, C, F>
 where
     C: SortingCollectionCodec<SAMRecord>,
-    F: Fn(&SAMRecord, &SAMRecord) -> i32,
+    F: Fn(&SAMRecord, &SAMRecord) -> i32 + Sync,
 {
     /// For callers whose checked comparator is SAMRecordQueryNameComparator.
-    /// Retain the original comparator for unusual keys and for merging runs.
+    /// Retain the original comparator for unusual keys and for merging runs. It contradicts
+    /// itself for paired records of one name that are both first and second of the pair, or
+    /// neither.
     pub fn use_query_name_run_order(&mut self) {
+        self.use_checked_order();
         self.set_run_order(Sorter::mate_query_keys);
     }
 
-    /// Opt in to the self-comparison made by a Java TreeSet on each
-    /// insertion into an empty merge tree. For SAMRecordQueryNameComparator
-    /// this can expose a malformed HI on an otherwise unique name.
+    /// `iterator`, which compares a record with itself when it comes into an empty merge tree, as
+    /// the TreeSet of HTSJDK does. With SAMRecordQueryNameComparator this can report a malformed
+    /// HI of a name that occurs once.
     #[doc(hidden)]
     pub fn query_name_iterator(
         &mut self,
@@ -125,21 +133,13 @@ where
         super::util::SortingCollectionIterator<'_, SAMRecord, C, F>,
         super::util::SortingError,
     > {
-        self.iterator_with_singleton_check(true)
+        self.iterator()
     }
 
-    /// Only for private BAM runs decoded with decode_query_spill and
-    /// this exact shared header. The same decoder is used synchronously
-    /// for small runs and when parallel reading is unavailable.
-    pub fn prepare_mate_spill_reader(&mut self, header: Arc<SAMFileHeader>) {
-        self.prefetch_runs(
-            move |stream| BAMRecordCodec::decode_query_spill(stream, &header),
-            |row| {
-                row.getVariableBinaryRepresentation()
-                    .map_or(128 * 1024, <[u8]>::len)
-            },
-        );
-    }
+    /// For private BAM runs that `decode_query_spill` reads with this header. There is nothing to
+    /// prepare: each collection reads and decompresses its runs ahead, and a record is decoded
+    /// where it is used.
+    pub fn prepare_mate_spill_reader(&mut self, _header: Arc<SAMFileHeader>) {}
 }
 
 impl Sorter {
@@ -173,7 +173,7 @@ impl Sorter {
             SpillCodec {
                 header,
                 mate_spill: false,
-                opaque_tags: false,
+                warned: false,
                 defer_payload: bam_output
                     && matches!(order, SortOrder::coordinate | SortOrder::queryname),
             },
@@ -181,17 +181,17 @@ impl Sorter {
             limit,
             [directory],
         )?;
+        // Records without such keys can have an order that contradicts itself.
+        records.use_checked_order();
         if order == SortOrder::coordinate {
             records.set_run_order(Self::sort_keys);
         } else if order == SortOrder::queryname {
-            if bam_output {
-                records.set_run_order(Self::query_keys);
-            } else {
-                records.set_run_order(Self::text_query_keys);
-            }
+            records.set_run_order(Self::query_keys);
         }
+        records.encode_in_pool(BAMRecordCodec::encode_ahead);
         Ok(Self { records, failure })
     }
+    // Equivalence: EQH-SORT-KEYS
     // Sort compact keys instead of repeatedly moving entire SAM records.
     // Header binding has resolved both reference indices. The checked
     // comparator remains authoritative for exceptional or non-ASCII keys.
@@ -217,6 +217,7 @@ impl Sorter {
             | u64::from(r.getReadNegativeStrandFlag());
         Some((pos, name))
     }
+    // Equivalence: EQH-SORT-KEYS
     fn coordinate_tie(l: &SAMRecord, r: &SAMRecord) -> std::cmp::Ordering {
         l.getFlags()
             .cmp(&r.getFlags())
@@ -230,6 +231,7 @@ impl Sorter {
             .then_with(|| l.getInferredInsertSize().cmp(&r.getInferredInsertSize()))
     }
 
+    // Equivalence: EQH-SORT-KEYS
     fn sort_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
         if rows.len() < 128 {
             return None;
@@ -239,32 +241,28 @@ impl Sorter {
             let (pos, name) = Self::coordinate_key(r)?;
             keys.push((pos, name, i));
         }
-        super::util::sort_projected_with_leaf(
-            &mut keys,
-            |a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(b.1))
-                    .then_with(|| Self::coordinate_tie(&rows[a.2], &rows[b.2]))
-            },
-            |part, cmp| {
-                // The low bit is the strand. A coordinate-sorted file may
-                // still have arbitrary order within each position. Limit
-                // this shortcut to a stable leaf so JDK partition boundaries
-                // and the merge order of fully equal keys remain unchanged.
-                if part.windows(2).all(|pair| pair[0].0 >> 1 <= pair[1].0 >> 1) {
-                    for group in part.chunk_by_mut(|a, b| a.0 >> 1 == b.0 >> 1) {
-                        if group.len() > 1 {
-                            group.sort_by(cmp);
-                        }
-                    }
-                } else {
-                    part.sort_by(cmp);
-                }
-            },
-        );
-        Some(keys.into_iter().map(|(_, _, from)| from).collect())
+        type Key<'a> = (u64, &'a [u8], usize);
+        let compare = |a: &Key, b: &Key| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| Self::coordinate_tie(&rows[a.2], &rows[b.2]))
+        };
+        // The low bit is the strand. A coordinate-sorted file may still have
+        // arbitrary order within each position.
+        let ties = if keys.is_sorted_by_key(|key| key.0 >> 1) {
+            let mut ties = false;
+            for group in keys.chunk_by_mut(|a, b| a.0 >> 1 == b.0 >> 1) {
+                ties |= group.len() > 1 && stable_sort(group, compare);
+            }
+            ties
+        } else {
+            stable_sort(&mut keys, compare)
+        };
+        let equal = |a: &Key, b: &Key| compare(a, b).is_eq();
+        Some(java_order(&keys, ties, |key| key.2, equal))
     }
 
+    // Equivalence: EQH-SORT-KEYS
     // Most position comparisons do not reach the name. Keep only position
     // and row index in the merge scratch, then use the exact same tie key.
     fn mate_coordinate_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
@@ -276,33 +274,32 @@ impl Sorter {
             let (pos, _) = Self::coordinate_key(r)?;
             keys.push((pos, i));
         }
-        super::util::sort_projected(&mut keys, |a, b| {
+        let compare = |a: &(u64, usize), b: &(u64, usize)| {
             a.0.cmp(&b.0).then_with(|| {
                 let (l, r) = (&rows[a.1], &rows[b.1]);
                 l.getReadName()
                     .cmp(&r.getReadName())
                     .then_with(|| Self::coordinate_tie(l, r))
             })
-        });
-        Some(keys.into_iter().map(|(_, from)| from).collect())
+        };
+        let ties = stable_sort(&mut keys, compare);
+        let equal = |a: &(u64, usize), b: &(u64, usize)| compare(a, b).is_eq();
+        Some(java_order(&keys, ties, |key| key.1, equal))
     }
 
     // Use the same flag precedence as SAMRecordQueryNameComparator. Unknown
     // pair designations do not define a total order and need its checked path.
     fn query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
-        Self::query_order(rows, false, false)
-    }
-    fn text_query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
-        Self::query_order(rows, false, true)
+        Self::query_order(rows, false)
     }
     fn mate_query_keys(rows: &[SAMRecord]) -> Option<Vec<usize>> {
         Self::query_order(
             rows,
             rows.len() >= 8192 && u32::try_from(rows.len()).is_ok(),
-            false,
         )
     }
-    fn query_order(rows: &[SAMRecord], compact: bool, check_order: bool) -> Option<Vec<usize>> {
+    // Equivalence: EQH-SORT-KEYS
+    fn query_order(rows: &[SAMRecord], compact: bool) -> Option<Vec<usize>> {
         if rows.len() < 128 {
             return None;
         }
@@ -324,20 +321,19 @@ impl Sorter {
                 | u8::from(row.getSupplementaryAlignmentFlag());
             keys.push((name, flag, index));
         }
-        // A SAM tag edit need not disturb the original queryname order.
-        // Require strict increase, since any equal pair could consult HI
-        // and the original comparator must handle that lookup and its errors.
-        if check_order && keys.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)) {
-            return Some((0..rows.len()).collect());
-        }
-        // Only touch HI on a tie. If a checked getter fails, discard the
-        // permutation and replay the original comparator on untouched rows.
+        // Only touch HI on a tie. If it cannot be read, discard the permutation and
+        // replay the original comparator. A record reports tags that cannot be decoded
+        // only once, and that report belongs to the comparator.
         let failed = AtomicBool::new(false);
         let hi = |i: usize| {
-            rows[i].projected_hit_index().unwrap_or_else(|| {
-                failed.store(true, Ordering::Relaxed);
-                None
-            })
+            let row = &rows[i];
+            if !row.hasPendingTagError() {
+                if let Ok(value) = row.getIntegerAttribute(SAMTag::HI) {
+                    return value;
+                }
+            }
+            failed.store(true, Ordering::Relaxed);
+            None
         };
         let compare = |a: &(&[u8], u8, usize), b: &(&[u8], u8, usize)| {
             a.0.cmp(b.0)
@@ -369,21 +365,22 @@ impl Sorter {
                 prefix[..len].copy_from_slice(&suffix[..len]);
                 prefixes.push((prefix, index as u32));
             }
-            super::util::sort_projected(&mut prefixes, |a, b| {
+            let compare = |a: &([u8; 12], u32), b: &([u8; 12], u32)| {
                 a.0.cmp(&b.0)
                     .then_with(|| compare(&keys[a.1 as usize], &keys[b.1 as usize]))
-            });
-            if failed.into_inner() {
-                return None;
-            }
-            drop(keys);
-            return Some(prefixes.into_iter().map(|(_, i)| i as usize).collect());
+            };
+            let ties = stable_sort(&mut prefixes, compare);
+            let order = java_order(
+                &prefixes,
+                ties,
+                |prefix| prefix.1 as usize,
+                |a, b| compare(a, b).is_eq(),
+            );
+            return (!failed.into_inner()).then_some(order);
         }
-        super::util::sort_projected(&mut keys, compare);
-        if failed.into_inner() {
-            return None;
-        }
-        Some(keys.into_iter().map(|(_, _, from)| from).collect())
+        let ties = stable_sort(&mut keys, compare);
+        let order = java_order(&keys, ties, |key| key.2, |a, b| compare(a, b).is_eq());
+        (!failed.into_inner()).then_some(order)
     }
     fn check(failure: &OnceLock<SAMRecordError>) -> Result<()> {
         if let Some(error) = failure.get() {
@@ -404,23 +401,16 @@ impl Sorter {
         Self::check(&self.failure)?;
         self.records
             .doneAddingChecked(|| Self::check(&self.failure))?;
-        // The normal BAM sink can pass through unchanged bytes. Progress
-        // observers and the separate mate prefetch decoder retain their
-        // existing eager validation and error timing.
-        let codec = self.records.spill_codec_mut();
-        codec.opaque_tags = codec.defer_payload && !codec.mate_spill && progress.is_none();
-        let check_singletons =
-            codec.opaque_tags && codec.header.getSortOrder() == SortOrder::queryname;
-        let iter = self.records.iterator_with_singleton_check(check_singletons);
+        let iter = self.records.iterator();
         Self::check(&self.failure)?;
         for item in iter? {
             Self::check(&self.failure)?;
             let mut record = item?;
             if let Some(logger) = progress.as_mut() {
                 sink.writeAlignment(&mut record)?;
-                logger.record(&record);
+                logger.record(&record)?;
             } else {
-                sink.write_sorted_record(record)?;
+                sink.write_consumed(&mut record)?;
             }
         }
         Ok(())
@@ -595,24 +585,25 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             return;
         }
         if let Some(sorter) = &mut self.sorter {
-            let codec = sorter.records.spill_codec_mut();
-            codec.mate_spill = true;
-            let header = codec.header.clone();
-            sorter.records.prepare_mate_spill_reader(header);
+            sorter.records.spill_codec_mut().mate_spill = true;
             sorter.records.set_run_order(Sorter::mate_coordinate_keys);
         }
     }
 
-    pub(super) fn presorted_coordinate(&self) -> bool {
-        self.presorted && self.order == Some(SortOrder::coordinate)
+    fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
+        let direct = self.bind_alignment(alignment);
+        if direct.is_err() {
+            self.sink.settle()?;
+        }
+        direct
     }
-    pub(super) fn prepare_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
-        // Consecutive records or a pair often refer to the same sequence.
+    // Equivalence: EQH-WRITER-ORDER
+    /// Attach the header and check the order. Return whether to write the record directly.
+    fn bind_alignment(&mut self, alignment: &mut SAMRecord) -> Result<bool> {
+        // Consecutive presorted records usually refer to the same sequence.
         // Cache only successful lookups in this writer's current dictionary.
         // install clears the cache, even when writing the new header fails.
-        let cache = self.order == Some(SortOrder::coordinate)
-            || (!self.bam_output && self.order == Some(SortOrder::queryname));
-        if let (true, Some(header)) = (cache, self.header.as_ref()) {
+        if let (Some(SortOrder::coordinate), Some(header)) = (self.order, self.header.as_ref()) {
             alignment.bind_writer_header(header, &mut self.last_reference)?;
             if !self.presorted {
                 return Ok(false);
@@ -669,9 +660,8 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             self.enqueue(alignment)
         }
     }
-    /// Write a record from a disposable batch without moving it to the
-    /// output thread's allocator. Its file source is not updated. The batch
-    /// owner clears the records after the writer returns.
+    /// Write a record of a batch whose owner clears it after the writer has returned. Its file
+    /// source is not updated.
     pub fn add_for_recycling(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         if self.prepare_alignment(alignment)? {
             self.sink.write_consumed(alignment)
@@ -686,6 +676,15 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
             self.sink.writeAlignment(alignment)
         } else {
             self.enqueue(alignment.clone())
+        }
+    }
+    pub(super) fn add_shared(&mut self, alignment: &Rc<RefCell<SAMRecord>>) -> Result<()> {
+        let direct = self.prepare_alignment(&mut alignment.borrow_mut())?;
+        if direct {
+            self.sink.write_shared(alignment)
+        } else {
+            let copy = alignment.borrow().clone();
+            self.enqueue(copy)
         }
     }
     pub fn addBAMAlignment(&mut self, alignment: BAMRecord) -> Result<()> {
@@ -710,13 +709,11 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
         }
         self.closed = true;
         if let Some(sorter) = self.sorter.as_mut() {
-            let result = if self.progress.is_none() {
-                self.sink
-                    .drain_records(|sink| sorter.drain(sink, &mut self.progress))
-            } else {
-                sorter.drain(&mut self.sink, &mut self.progress)
-            };
+            let result = sorter.drain(&mut self.sink, &mut self.progress);
             sorter.records.cleanup();
+            if result.is_err() {
+                self.sink.settle()?;
+            }
             result?;
         }
         self.finish()
@@ -736,9 +733,66 @@ impl<S: SAMWriterSink> SAMFileWriter for SAMFileWriterImpl<S> {
     fn setSortOrderChecking(&mut self, check: bool) -> Result<()> {
         Self::setSortOrderChecking(self, check)
     }
+    fn settle(&mut self) -> Result<()> {
+        self.sink.settle()
+    }
     fn close(&mut self) -> Result<()> {
         Self::close(self)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_cached_lookup_and_position_agree_with_the_checker() {
+    let mut header = SAMFileHeader::new();
+    for name in ["a", "b", "c"] {
+        let sequence = super::SAMSequenceRecord::new(name, 1000).unwrap();
+        header.addSequence(sequence).unwrap();
+    }
+    let header = Arc::new(header);
+    let mut state = 9u32;
+    let mut random = |n: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) % n
+    };
+    let (mut last, mut previous) = (None, None);
+    let mut checker = SAMSortOrderChecker::new(Some(SortOrder::coordinate));
+    let (mut sorted, mut failed) = (0, 0);
+    for _ in 0..5000 {
+        // A name that is not in the dictionary fails in both forms.
+        let names = ["a", "a", "a", "b", "b", "c", "*", "x"];
+        let mut fast = SAMRecord::new(None);
+        fast.setReadName("q");
+        let name = names[random(8) as usize];
+        fast.setReferenceName(name).unwrap();
+        let mate = [name, names[random(8) as usize]][random(2) as usize];
+        fast.setMateReferenceName(mate).unwrap();
+        fast.setAlignmentStart([random(5) as i32, i32::MAX, -7][random(20).min(2) as usize]);
+        let mut plain = fast.clone();
+        let results = [
+            fast.bind_writer_header(&header, &mut last),
+            plain.setHeaderStrict(Arc::clone(&header)),
+        ]
+        .map(|result| result.map_err(|e| e.to_string()));
+        assert_eq!(results[0], results[1]);
+        if results[0].is_err() {
+            failed += 1;
+            assert!(fast.getHeader().is_none() && plain.getHeader().is_none());
+            continue;
+        }
+        let place = |r: &SAMRecord| {
+            let mate = r.getMateReferenceIndex().unwrap();
+            (r.getReferenceIndex().unwrap(), mate)
+        };
+        assert_eq!(place(&fast), place(&plain));
+        let position = (place(&fast).0, fast.getAlignmentStart());
+        let order = previous
+            .replace(position)
+            .is_none_or(|p| SAMRecordCoordinateComparator::compare_positions(p, position) <= 0);
+        sorted += usize::from(order);
+        assert_eq!(order, checker.isSorted(plain).unwrap());
+    }
+    assert!(sorted > 100 && failed > 100);
 }
 
 #[cfg(test)]

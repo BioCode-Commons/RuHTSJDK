@@ -1,5 +1,6 @@
 //! HTSJDK 5.0.0 ordered item writer and typed asynchronous failures.
 #![allow(non_snake_case)]
+use crate::{htsjdk::samtools::util::IOUtil, throwable::throwable};
 use std::{fmt, io, sync::Arc};
 
 /// A typed failure preserves the distinction between an absent message and
@@ -59,8 +60,16 @@ impl std::error::Error for WriterError {
     }
 }
 impl From<io::Error> for WriterError {
+    /// An exception keeps its class. Any other error is an IOException.
     fn from(e: io::Error) -> Self {
-        Self::new("java.io.IOException", e.to_string())
+        match throwable(&e) {
+            Some(known) => Self {
+                class: known.className(),
+                message: known.getMessage(),
+                cause: None,
+            },
+            None => Self::new("java.io.IOException", IOUtil::osReason(&e)),
+        }
     }
 }
 
@@ -85,5 +94,22 @@ impl<A, W: Writer<A> + ?Sized> Writer<A> for Box<W> {
     }
     fn close(&mut self) -> Result<(), WriterError> {
         (**self).close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::SAMException;
+
+    #[test]
+    fn an_exception_in_an_io_error_keeps_its_class() {
+        let class = "java.nio.file.AccessDeniedException";
+        let denied = SAMException::withClassName(class, "a.fq");
+        let error = WriterError::from(io::Error::new(io::ErrorKind::PermissionDenied, denied));
+        assert_eq!(error, WriterError::new(class, "a.fq"));
+        let error = WriterError::from(io::Error::from_raw_os_error(28));
+        let expected = "java.io.IOException: No space left on device";
+        assert_eq!(error.qualifiedMessage(), expected);
     }
 }

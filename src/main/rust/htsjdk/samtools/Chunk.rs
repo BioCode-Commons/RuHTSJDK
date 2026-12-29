@@ -1,8 +1,9 @@
 //! HTSJDK 5.0.0 virtual file pointer interval with an exclusive end.
 #![allow(non_snake_case)]
 
-use super::util::BlockCompressedFilePointerUtil as Pointer;
-use std::fmt;
+use super::{util::BlockCompressedFilePointerUtil as Pointer, BAMIndexError};
+use java_behavior::object_sort::{sort_order, SortFailure};
+use std::{borrow::Borrow, convert::Infallible, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Chunk {
@@ -76,9 +77,31 @@ impl Chunk {
     /// Sort the supplied slice in place, skip chunks ending at or before the
     /// minimum, and update the end of the first chunk of every merged run.
     /// The returned vector owns a snapshot of the surviving ranges.
-    pub fn optimizeChunkList(chunks: &mut [Self], minimum_offset: i64) -> Vec<Self> {
-        chunks.sort_by(|a, b| a.compareTo(b).cmp(&0));
-        Self::coalesce(chunks.iter_mut(), minimum_offset)
+    pub fn optimizeChunkList(
+        chunks: &mut [Self],
+        minimum_offset: i64,
+    ) -> Result<Vec<Self>, BAMIndexError> {
+        let order = Self::sorted_order(chunks)?;
+        let sorted = Vec::from_iter(order.into_iter().map(|index| chunks[index]));
+        chunks.copy_from_slice(&sorted);
+        Ok(Self::coalesce(chunks.iter_mut(), minimum_offset))
+    }
+
+    /// The order in which Java sorts the chunks. The offsets of a damaged index can lie so far
+    /// apart that their differences overflow. Then the comparisons contradict each other, and
+    /// the sort of Java leaves an order of its own or fails.
+    pub(crate) fn sorted_order(chunks: &[impl Borrow<Self>]) -> Result<Vec<usize>, BAMIndexError> {
+        let compare = |a: usize, b: usize| {
+            Ok::<_, Infallible>(chunks[a].borrow().compareTo(chunks[b].borrow()))
+        };
+        let (order, result) = sort_order(chunks.len(), compare);
+        match result {
+            Ok(()) => Ok(order),
+            Err(SortFailure::IllegalArgument(message)) => {
+                Err(BAMIndexError::IllegalArgument(message.into()))
+            }
+            Err(SortFailure::Comparison(never)) => match never {},
+        }
     }
 
     /// Accept sorted mutable references so a span merge can also extend the

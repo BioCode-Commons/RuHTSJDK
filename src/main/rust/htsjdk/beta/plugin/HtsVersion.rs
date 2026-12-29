@@ -2,7 +2,8 @@
 #![allow(non_snake_case)]
 
 use crate::htsjdk::samtools::util::StringUtil;
-use std::{fmt, str::FromStr};
+use java_behavior::hash_map::JavaKey;
+use std::{cmp::Ordering, fmt, str::FromStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HtsVersion {
@@ -105,6 +106,18 @@ impl HtsVersion {
 
     pub fn compareToNullable(&self, other: Option<&Self>) -> Result<i32, String> {
         Ok(self.compareTo(other.ok_or("object cannot be null.")?))
+    }
+}
+
+impl JavaKey for HtsVersion {
+    fn hash_code(&self) -> i32 {
+        self.hashCode()
+    }
+    fn equals(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn compare_to(&self, other: &Self) -> Option<Ordering> {
+        Some(self.compareTo(other).cmp(&0))
     }
 }
 

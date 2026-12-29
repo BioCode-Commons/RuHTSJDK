@@ -30,13 +30,14 @@ use crate::htsjdk::{
         reference::ReferenceSequenceFileFactory,
         util::{
             file_uri, BufferedLineReader, FileExtensions as Ext, IOUtil, IntervalList,
-            RuntimeIOException, TupleElement,
+            RuntimeIOException,
         },
         SAMException, SAMSequenceDictionary, SAMTextHeaderCodec, SamReaderFactory,
     },
     tribble::util::ParsingUtils,
     variant::vcf::VCFFileReader,
 };
+use java_behavior::hash_map::JavaHashSet;
 use std::{
     fmt,
     fs::File,
@@ -89,7 +90,7 @@ impl DictionaryType {
         }
     }
     pub fn forFile(path: impl AsRef<Path>) -> io::Result<Self> {
-        let uri = file_uri(path.as_ref())?;
+        let uri = IOUtil::displayUri(path.as_ref());
         for ty in Self::values() {
             if ty.applicableExtensions().iter().any(|s| uri.ends_with(s)) {
                 return Ok(ty);
@@ -114,12 +115,15 @@ impl DictionaryType {
             Self::FASTA => {
                 let reference = ReferenceSequenceFileFactory::getReferenceSequenceFile(path)
                     .map_err(io::Error::other)?;
-                if let Some(dictionary) = reference.getSequenceDictionary() {
+                if let Some(dictionary) = reference
+                    .getSequenceDictionary()
+                    .map_err(io::Error::other)?
+                {
                     return Ok(Some(dictionary.clone()));
                 }
                 return Err(io::Error::other(SAMException::withMessage(format!(
                     "Could not find dictionary next to reference file {}",
-                    file_uri(path)?
+                    IOUtil::displayUri(path)
                 ))));
             }
             Self::DICTIONARY => {
@@ -157,12 +161,9 @@ impl DictionaryType {
 }
 impl fmt::Display for DictionaryType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Each source HashSet fits in the initial 16 buckets.
-        let mut extensions = self.applicableExtensions().to_vec();
-        extensions.sort_by_key(|s| {
-            let h = s.javaHashCode() as u32;
-            (h ^ (h >> 16)) & 15
-        });
+        let mut extensions = JavaHashSet::<&str>::new();
+        extensions.add_all(self.applicableExtensions().iter().copied());
+        let extensions: Vec<_> = extensions.into_iter().collect();
         write!(f, "{}: [{}]", self.name(), extensions.join(", "))
     }
 }

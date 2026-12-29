@@ -2,7 +2,13 @@
 #![allow(non_snake_case)]
 use super::super::rans::RANSNx16Decode;
 use super::TokenStreams as T;
-use crate::htsjdk::{beta::plugin::HtsVersion, samtools::cram::CRAMException};
+use crate::htsjdk::{
+    beta::plugin::HtsVersion,
+    samtools::{
+        cram::{thrown, CRAMException},
+        util::heap_limit,
+    },
+};
 use std::{
     io::{self, Cursor, ErrorKind},
     rc::Rc,
@@ -13,7 +19,7 @@ type Stream = Cursor<Rc<[u8]>>;
 
 #[derive(Default)]
 pub struct NameTokenisationDecode {
-    rans: RANSNx16Decode,
+    pub(crate) rans: RANSNx16Decode,
 }
 impl NameTokenisationDecode {
     pub const NAME_SEPARATOR: u8 = 0;
@@ -32,15 +38,22 @@ impl NameTokenisationDecode {
         let [arith] = take(input)?;
         let mut streams = T::withSharedRansDecoder(input, i32::from(arith), count, &mut self.rans)?;
         if count < 0 {
-            return Err(invalid(format!("Illegal Capacity: {count}")));
+            return Err(thrown::argument(
+                ErrorKind::InvalidData,
+                format!("Illegal Capacity: {count}"),
+            ));
         }
         if length < 0 {
-            return Err(invalid(format!("capacity < 0: ({length} < 0)")));
+            return Err(thrown::argument(
+                ErrorKind::InvalidData,
+                format!("capacity < 0: ({length} < 0)"),
+            ));
         }
+        heap_limit::check(length as usize)?;
         let mut names = Vec::new();
         let mut out = Vec::with_capacity((length as usize).min(65536));
         for _ in 0..count {
-            let tokens = decode(&mut streams, &names)?;
+            let tokens = decode(&mut streams, &names, self.rans.tables.speculative())?;
             for token in tokens.iter() {
                 if token.len() > length as usize - out.len() {
                     return Err(overflow());
@@ -60,7 +73,8 @@ impl NameTokenisationDecode {
     }
 }
 
-fn decode(streams: &mut T, previous: &[Tokens]) -> io::Result<Tokens> {
+// Equivalence: EQH-CRAM-AHEAD
+fn decode(streams: &mut T, previous: &[Tokens], limited: bool) -> io::Result<Tokens> {
     let reference_type = byte(streams, 0, T::TOKEN_TYPE)?;
     let distance = integer(streams, 0, reference_type)?;
     let reference = (previous.len() as i32).wrapping_sub(distance);
@@ -86,7 +100,10 @@ fn decode(streams: &mut T, previous: &[Tokens]) -> io::Result<Tokens> {
                     .unwrap_or(char::REPLACEMENT_CHARACTER)
                     .to_string()
             }
-            T::TOKEN_STRING => string(stream(streams, pos, ty)?)?,
+            T::TOKEN_STRING => {
+                let place = ("position", "\"inputBuffer\"");
+                string(stream(streams, pos, ty, place)?)?
+            }
             T::TOKEN_DIGITS | T::TOKEN_DIGITS0 => {
                 let value = integer(streams, pos, ty)? as u32;
                 if ty == T::TOKEN_DIGITS0 {
@@ -127,23 +144,42 @@ fn decode(streams: &mut T, previous: &[Tokens]) -> io::Result<Tokens> {
                 )))
             }
         };
+        // See EQH-CRAM-AHEAD
+        // Bound copies from earlier names, including a token that the
+        // length check of the assembled name would reject later.
+        if limited && value.len() > 1024 {
+            return Err(ErrorKind::Unsupported.into());
+        }
         tokens.push(value);
         if ty == T::TOKEN_END {
             return Ok(Rc::new(tokens));
         }
     }
 }
-fn stream(streams: &mut T, position: i32, kind: u8) -> io::Result<&mut Stream> {
+/// The stream that Java looks for. `call` is the first method called on it, `name` what holds it.
+fn stream<'a>(
+    streams: &'a mut T,
+    position: i32,
+    kind: u8,
+    (call, name): (&str, &str),
+) -> io::Result<&'a mut Stream> {
     streams
         .getStreamMut(position, i32::from(kind as i8))?
-        .ok_or_else(|| invalid("NullPointerException"))
+        .ok_or_else(|| {
+            let message =
+                format!("Cannot invoke \"java.nio.ByteBuffer.{call}()\" because {name} is null");
+            thrown::null_pointer(ErrorKind::InvalidData, message)
+        })
 }
 fn byte(streams: &mut T, position: i32, kind: u8) -> io::Result<u8> {
-    let [value] = read(stream(streams, position, kind)?)?;
+    let name = "the return value of \"htsjdk.samtools.cram.compression.nametokenisation.TokenStreams.getStream(int, int)\"";
+    let [value] = read(stream(streams, position, kind, ("get", name))?)?;
     Ok(value)
 }
 fn integer(streams: &mut T, position: i32, kind: u8) -> io::Result<i32> {
-    Ok(i32::from_le_bytes(read(stream(streams, position, kind)?)?))
+    let place = ("getInt", "\"digitsByteBuffer\"");
+    let bytes = read(stream(streams, position, kind, place)?)?;
+    Ok(i32::from_le_bytes(bytes))
 }
 fn string(stream: &mut Stream) -> io::Result<String> {
     let position = stream.position() as usize;
@@ -151,7 +187,7 @@ fn string(stream: &mut Stream) -> io::Result<String> {
     let count = remaining
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
+        .ok_or_else(|| thrown::index(ErrorKind::InvalidData))?;
     let value = String::from_utf8_lossy(&remaining[..count]).into_owned();
     stream.set_position((position + count + 1) as u64);
     Ok(value)
@@ -165,24 +201,21 @@ fn read<const N: usize>(stream: &mut Stream) -> io::Result<[u8; N]> {
 fn take<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
     let (bytes, rest) = input
         .split_first_chunk::<N>()
-        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException"))?;
+        .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
     *input = rest;
     Ok(*bytes)
 }
 fn at<T>(items: &[T], index: i32) -> io::Result<&T> {
     items.get(index as usize).ok_or_else(|| {
-        invalid(format!(
-            "Index {index} out of bounds for length {}",
-            items.len()
-        ))
+        thrown::list_index(
+            ErrorKind::InvalidData,
+            format!("Index {index} out of bounds for length {}", items.len()),
+        )
     })
-}
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message.into())
 }
 fn cram(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, CRAMException::withMessage(message))
 }
 fn overflow() -> io::Error {
-    io::Error::new(ErrorKind::WriteZero, "BufferOverflowException")
+    thrown::overflow(ErrorKind::WriteZero)
 }

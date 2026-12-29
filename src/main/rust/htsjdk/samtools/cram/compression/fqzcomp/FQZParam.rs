@@ -1,6 +1,7 @@
 //! One FQZComp parameter block, including optional context tables.
 #![allow(non_snake_case)]
 use super::FQZUtils;
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Debug)]
@@ -26,7 +27,7 @@ impl FQZParam {
         let location = FQZUtils::byte(input)?;
         let positions = FQZUtils::byte(input)?;
         if number_of_symbols < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::negative_size(
                 ErrorKind::InvalidInput,
                 number_of_symbols.to_string(),
             ));

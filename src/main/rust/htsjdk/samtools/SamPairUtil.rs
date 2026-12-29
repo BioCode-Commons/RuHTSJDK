@@ -105,6 +105,12 @@ impl SamPairError {
             Self::Record(e) => e.getMessage(),
         }
     }
+    pub fn getMessageOrNull(&self) -> Option<&str> {
+        match self {
+            Self::Sam(e) => e.getMessage(),
+            Self::Record(e) => e.getMessageOrNull(),
+        }
+    }
 }
 impl From<SAMRecordError> for SamPairError {
     fn from(e: SAMRecordError) -> Self {
@@ -136,14 +142,17 @@ impl SamPairUtil {
     /// the mate CIGAR over the insert size when both are available.
     pub fn getPairOrientation(record: &SAMRecord) -> PairResult<PairOrientation> {
         let reverse = record.getReadNegativeStrandFlag();
-        let name = record.getReadName().unwrap_or("null");
+        // Only the text of an error needs the name, which can be impossible to decode.
+        let name = || Ok::<_, SamPairError>(record.tryGetReadName()?.unwrap_or("null"));
         if record.getReadUnmappedFlag()
             || !record.getReadPairedFlag()
             || record.getMateUnmappedFlag()?
         {
+            let name = name()?;
             return Err(SamPairError::invalid(format!("Invalid SAMRecord: {name}. This method only works for SAMRecords that are paired reads with both reads aligned.")));
         }
         if record.getReferenceIndex()? != record.getMateReferenceIndex()? {
+            let name = name()?;
             return Err(SamPairError::invalid(format!(
                 "Invalid SAMRecord: {name}. This method only works for SAMRecords that are paired reads with both reads aligned to the same reference. Found difference references:{} and {}.",
                 record.getReferenceName(),record.getMateReferenceName())));
@@ -227,11 +236,13 @@ impl SamPairUtil {
                 second.toString()?
             )));
         }
-        let name = first.getReadName().ok_or_else(SamPairError::null_name)?;
-        if Some(name) != second.getReadName() {
+        let name = first
+            .tryGetReadName()?
+            .ok_or_else(SamPairError::null_name)?;
+        if Some(name) != second.tryGetReadName()? {
             return Err(SamPairError::sam(format!(
                 "First [{name}] and Second [{}] readnames do not match!",
-                second.getReadName().unwrap_or("null")
+                second.tryGetReadName()?.unwrap_or("null")
             )));
         }
         Ok(())
@@ -241,12 +252,12 @@ impl SamPairUtil {
         I: Iterator,
         I::Item: Borrow<SAMRecord>,
     {
-        let mate = records.next().ok_or_else(|| {
-            SamPairError::sam(format!(
+        let Some(mate) = records.next() else {
+            return Err(SamPairError::sam(format!(
                 "Second record does not exist: {}",
-                first.getReadName().unwrap_or("null")
-            ))
-        })?;
+                first.tryGetReadName()?.unwrap_or("null")
+            )));
+        };
         Self::assertMate(first, Borrow::<SAMRecord>::borrow(&mate))?;
         Ok(mate)
     }
@@ -331,6 +342,7 @@ impl SamPairUtil {
         Self::setMateInfoForBamOutputWithBuffer(first, second, set_cigar, &mut Vec::new())
     }
 
+    // Equivalence: EQH-MATE-TAGS
     /// Reuse the tag staging space across consecutive private pairs. Both
     /// replacements must succeed before either record's tags are changed.
     pub fn setMateInfoForBamOutputWithBuffer(
@@ -525,7 +537,7 @@ where
         let mut supplemental = false;
         while let Some(candidate) = self.source.peek() {
             let name = Borrow::<SAMRecord>::borrow(candidate)
-                .getReadName()
+                .tryGetReadName()?
                 .ok_or_else(SamPairError::null_name)?;
             if self
                 .records
@@ -548,7 +560,7 @@ where
                     };
                     if let Some(which) = duplicate {
                         return Err(SamPairError::sam(format!("Found two records that are paired, not supplementary, and {which} of the pair: {}",
-                            record.getReadName().unwrap_or("null"))));
+                            record.tryGetReadName()?.unwrap_or("null"))));
                     }
                 }
                 supplemental |= record.getSupplementaryAlignmentFlag();
@@ -593,7 +605,7 @@ where
             (Some(i), None) | (None, Some(i)) if !self.ignore_missing_mates => {
                 let which = if first.is_some() { "second" } else { "first" };
                 let name = Borrow::<SAMRecord>::borrow(&group[i])
-                    .getReadName()
+                    .tryGetReadName()?
                     .unwrap_or("null");
                 return Err(SamPairError::sam(format!(
                     "Missing {which} read of pair: {name}"

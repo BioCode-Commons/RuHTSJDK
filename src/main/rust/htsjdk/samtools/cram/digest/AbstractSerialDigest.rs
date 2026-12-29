@@ -1,6 +1,7 @@
 //! Shared accumulation order for CRAM serial digests.
 #![allow(non_snake_case)]
 use super::Combine;
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 pub trait AbstractSerialDigest<T: Clone> {
@@ -20,13 +21,10 @@ pub trait AbstractSerialDigest<T: Clone> {
             None => *value = Some(update),
             Some(current) => {
                 let combine = operation.ok_or_else(|| {
-                    io::Error::new(
-                        ErrorKind::InvalidInput,
-                        concat!(
+                    thrown::null_pointer(ErrorKind::InvalidInput, concat!(
                             "Cannot invoke \"htsjdk.samtools.cram.digest.Combine.combine(Object, Object)\"",
                             " because \"this.combine\" is null"
-                        ),
-                    )
+                        ))
                 })?;
                 combine.update(current, update)?;
             }

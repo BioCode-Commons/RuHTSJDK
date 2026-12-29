@@ -5,8 +5,8 @@
 use super::{
     cram::io::CramInput,
     seekablestream::SeekableStream,
-    util::{BinaryCodec, BlockCompressedInputStream, RuntimeIOException},
-    IndexFileBuffer,
+    util::{BinaryCodec, BlockCompressedInputStream, LocationAware, RuntimeIOException},
+    FileTruncatedException, IndexFileBuffer,
 };
 use std::{io, path::Path};
 
@@ -40,7 +40,12 @@ impl<'a> CompressedIndexFileBuffer<'a> {
     }
 }
 
+/// HTSJDK wraps checked exceptions only. A cut index ends in an unchecked one.
 fn failure(operation: &str, error: io::Error) -> io::Error {
+    let cause = error.get_ref();
+    if cause.is_some_and(|e| e.is::<FileTruncatedException>()) {
+        return error;
+    }
     let message =
         format!("{operation} error in CSI compressed stream: java.io.IOException: {error}");
     io::Error::new(error.kind(), RuntimeIOException::withMessage(message))
@@ -66,7 +71,7 @@ impl IndexFileBuffer for CompressedIndexFileBuffer<'_> {
     }
 
     fn position(&self) -> io::Result<i64> {
-        Ok(self.stream.getPosition())
+        LocationAware::tryPosition(&self.stream)
     }
 
     fn close(&mut self) -> io::Result<()> {

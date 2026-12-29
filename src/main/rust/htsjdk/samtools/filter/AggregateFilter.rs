@@ -55,6 +55,14 @@ impl SamRecordFilter for AggregateFilter<'_> {
         }
         Ok(false)
     }
+    fn filterOutMut(&mut self, record: &mut SAMRecord) -> Result<bool, SAMRecordError> {
+        for filter in &mut self.filters {
+            if filter.filterOutMut(record)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 
     fn filterOutPair(
         &mut self,

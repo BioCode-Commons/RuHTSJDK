@@ -51,8 +51,22 @@ pub struct LazyData {
     pub genotypes: Vec<Arc<Genotype>>,
     pub sampleNameToOffset: HashMap<String, i32>,
     pub sampleNamesInOrder: Vec<String>,
+    // Takes the place of both lookups if they are the same for many records.
+    pub(super) shared: Option<SharedLookup>,
+    pub(super) aligned: bool,
 }
+pub(crate) type SharedLookup = (Arc<HashMap<String, i32>>, Arc<Vec<Option<String>>>);
 impl LazyData {
+    /// The names of the genotypes are different and mapped to their positions.
+    pub(crate) fn withSharedLookup(genotypes: Vec<Arc<Genotype>>, lookup: SharedLookup) -> Self {
+        Self {
+            genotypes,
+            sampleNameToOffset: HashMap::new(),
+            sampleNamesInOrder: Vec::new(),
+            shared: Some(lookup),
+            aligned: true,
+        }
+    }
     pub fn new(
         genotypes: Vec<Arc<Genotype>>,
         sampleNamesInOrder: Vec<String>,
@@ -62,6 +76,8 @@ impl LazyData {
             genotypes,
             sampleNameToOffset,
             sampleNamesInOrder,
+            shared: None,
+            aligned: false,
         }
     }
 }

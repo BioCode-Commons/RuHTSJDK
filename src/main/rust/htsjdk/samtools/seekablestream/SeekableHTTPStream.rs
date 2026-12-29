@@ -63,7 +63,7 @@ impl SeekableHTTPStream {
             HttpUtils::getHeaderFieldWithTransport(&url, "Content-Length", transport.as_ref());
         let length = field.map_or(-1, |value| {
             FormatUtil::new().parseLong(&value).unwrap_or_else(|_| {
-                eprintln!("WARNING: Invalid content length ({value}  for: {url}");
+                crate::err_println!("WARNING: Invalid content length ({value}  for: {url}");
                 -1
             })
         });

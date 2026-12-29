@@ -24,6 +24,7 @@ use super::super::{
     io::CramInput,
     structure::{AlignmentContext, ContainerHeader, CramHeader},
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{util::FileExtensions, SAMFileHeader, SAMTextHeaderCodec};
 use std::io::{self, ErrorKind, Write};
 
@@ -55,7 +56,7 @@ impl CramIO {
         } else if version.compatibleWith(&CramVersions::CRAM_v2_1) {
             &Self::ZERO_B_EOF_MARKER
         } else {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Unrecognized CRAM version {version}"),
             ));
@@ -83,7 +84,7 @@ impl CramIO {
     pub fn readCramHeader(input: &mut (impl CramInput + ?Sized)) -> io::Result<CramHeader> {
         for byte in CramHeader::MAGIC {
             if input.read_byte()? != i32::from(byte) {
-                return Err(io::Error::new(
+                return Err(thrown::runtime(
                     ErrorKind::InvalidData,
                     "Input does not have a valid CRAM header.",
                 ));
@@ -91,7 +92,7 @@ impl CramIO {
         }
         let version = CRAMVersion::new(input.read_byte()?, input.read_byte()?);
         if !CramVersions::isSupportedVersion(&version) {
-            return Err(io::Error::new(
+            return Err(thrown::runtime(
                 ErrorKind::InvalidData,
                 format!("CRAM version {version} is not supported"),
             ));

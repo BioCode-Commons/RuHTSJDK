@@ -31,7 +31,16 @@ pub struct AsyncSAMFileWriter {
     worker: Option<JoinHandle<Result<()>>>,
     header: Option<SAMFileHeader>,
     cancel_on_drop: Option<Arc<AtomicBool>>,
+    added: usize,
+    /// The number of records up to the one that failed, or 0.
+    failed_at: Arc<AtomicUsize>,
 }
+
+/// In HTSJDK the caller sees an error of the worker at some later record, or
+/// in close(), which completes the file with the records before the error. This
+/// depends on the speed of two threads. In runs with short records the caller
+/// had added up to about 1000 records by then, so that number decides here.
+const RECORDS_BEFORE_ERROR_IS_SEEN: usize = 1000;
 fn closed() -> SAMWriterError {
     SAMWriterError::Sorting(SortingError::RuntimeIOException(io::Error::new(
         io::ErrorKind::BrokenPipe,
@@ -75,6 +84,8 @@ impl AsyncSAMFileWriter {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let cancel_on_drop = abandon.then(|| Arc::new(AtomicBool::new(false)));
         let flag = cancel_on_drop.clone();
+        let failed_at = Arc::new(AtomicUsize::new(0));
+        let shared = failed_at.clone();
         // BAM factories run on the worker. Forward only the function pointer;
         // each thread remains responsible for its own encoder state.
         #[cfg(feature = "scoped-bgzf")]
@@ -101,17 +112,37 @@ impl AsyncSAMFileWriter {
                 if ready.send(header).is_err() {
                     return if abandon { Ok(()) } else { out.close() };
                 }
+                let mut failed = None;
+                let mut count = 0;
+                // After an error only empty the queue, so that the caller
+                // is not blocked.
                 for command in receiver {
                     if cancelled() {
-                        return Ok(());
+                        return failed.map_or(Ok(()), Err);
                     }
                     match command {
-                        Command::Add(record) => out.addAlignment(*record)?,
+                        Command::Add(record) => {
+                            count += 1;
+                            if failed.is_some() {
+                                continue;
+                            }
+                            if let Err(e) = out.addAlignment(*record) {
+                                failed = Some(e);
+                                shared.store(count, Ordering::Release);
+                            }
+                        }
                         Command::Check(value, reply) => {
                             let _ = reply.send(out.setSortOrderChecking(value));
                         }
                         Command::Progress(progress) => out.setProgressLogger(progress),
                     }
+                }
+                if let Some(error) = failed {
+                    let later = count - shared.load(Ordering::Acquire);
+                    if later <= RECORDS_BEFORE_ERROR_IS_SEEN && !cancelled() {
+                        out.close()?;
+                    }
+                    return Err(error);
                 }
                 if cancelled() {
                     Ok(())
@@ -131,6 +162,8 @@ impl AsyncSAMFileWriter {
             worker: Some(worker),
             cancel_on_drop,
             header,
+            added: 0,
+            failed_at,
         })
     }
     fn join(worker: JoinHandle<Result<()>>) -> Result<()> {
@@ -150,18 +183,15 @@ impl AsyncSAMFileWriter {
         self.header.as_ref()
     }
     pub fn addAlignment(&mut self, record: SAMRecord) -> Result<()> {
-        let sent = self
-            .sender
-            .as_ref()
-            .ok_or_else(closed)?
-            .send(Command::Add(Box::new(record)));
-        if sent.is_err() || self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.close()?;
-            if sent.is_err() {
-                return Err(closed());
-            }
+        let sender = self.sender.as_ref().ok_or_else(closed)?;
+        let sent = sender.send(Command::Add(Box::new(record))).is_ok();
+        self.added += 1;
+        let failed_at = self.failed_at.load(Ordering::Acquire);
+        if sent && (failed_at == 0 || self.added - failed_at <= RECORDS_BEFORE_ERROR_IS_SEEN) {
+            return Ok(());
         }
-        Ok(())
+        self.close()?;
+        Err(closed())
     }
     pub fn write(&mut self, record: SAMRecord) -> Result<()> {
         self.addAlignment(record)

@@ -62,7 +62,7 @@ impl DuplicateSet {
         comparator: impl Into<Arc<SAMRecordDuplicateComparator>>,
     ) -> Self {
         Self {
-            records: Vec::with_capacity(10),
+            records: Vec::with_capacity(1),
             comparator: comparator.into(),
             representative: None,
             needs_sorting: false,
@@ -92,6 +92,7 @@ impl DuplicateSet {
         Ok((0, None))
     }
 
+    // Equivalence: EQH-DUPLICATE-SORT
     /// Stable sorting of indices keeps the original representative identifiable
     /// across moves. A comparison error leaves the input order untouched.
     fn sort(&mut self) -> SetResult<()> {
@@ -117,16 +118,17 @@ impl DuplicateSet {
             self.representative = Some(representative);
         }
         if self.set_duplicate_flag {
-            let name = self.records[representative]
-                .getReadName()
-                .map(str::to_owned);
+            // Still read and check the name at the same points. Only a
+            // different member can require a copy across a flag update.
+            let name = self.records[representative].tryGetReadName()?;
+            let name = name.filter(|_| n > 1).map(str::to_owned);
             for r in &mut self.records {
                 if r.getReadUnmappedFlag() || r.isSecondaryOrSupplementary() {
                     continue;
                 }
-                let read=r.getReadName().ok_or_else(||SAMRecordError::NullPointer(
+                let read=r.tryGetReadName()?.ok_or_else(||SAMRecordError::NullPointer(
                     "Cannot invoke \"String.equals(Object)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadName()\" is null".into()))?;
-                if Some(read) != name.as_deref() {
+                if n > 1 && Some(read) != name.as_deref() {
                     r.setDuplicateReadFlag(true);
                 }
             }

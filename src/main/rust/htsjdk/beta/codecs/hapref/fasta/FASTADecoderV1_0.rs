@@ -53,6 +53,9 @@ impl FASTADecoderV1_0 {
             })?;
             Factory::fromStream(resource.getDisplayName(), stream, None).map_err(sam)?
         };
+        // getHeader has no way to report a damaged dictionary. Unlike in HTSJDK,
+        // a caller that reads only sequences therefore fails here as well.
+        reference.getSequenceDictionary().map_err(sam)?;
         Ok(Self {
             display_name,
             bundle: bundle.clone(),
@@ -83,7 +86,7 @@ impl HtsDecoder<SAMSequenceDictionary, ReferenceSequence> for FASTADecoderV1_0 {
         &self.display_name
     }
     fn getHeader(&self) -> Option<&SAMSequenceDictionary> {
-        self.reference.getSequenceDictionary()
+        self.reference.getSequenceDictionary().ok().flatten()
     }
 
     /// The native iterator has an infallible close hook. Report any error

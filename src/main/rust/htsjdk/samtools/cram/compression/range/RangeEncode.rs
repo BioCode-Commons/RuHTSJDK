@@ -4,6 +4,7 @@
 use super::super::{CompressionUtils as U, ExternalCompressor};
 use super::{ByteModel, Constants, RangeCoder, RangeOrder, RangeParams as Params};
 use crate::htsjdk::samtools::cram::structure::block::BlockCompressionMethod as Method;
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,7 +29,7 @@ impl RangeEncode {
         params: Params,
     ) -> io::Result<Vec<u8>> {
         let active = input.get(*position..).ok_or_else(|| {
-            io::Error::new(
+            thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("newPosition > limit: ({} > {})", *position, input.len()),
             )
@@ -104,10 +105,7 @@ impl RangeEncode {
 
 fn append(out: &mut Vec<u8>, data: &[u8], capacity: usize) -> io::Result<()> {
     if data.len() > capacity.saturating_sub(out.len()) {
-        return Err(io::Error::new(
-            ErrorKind::WriteZero,
-            "BufferOverflowException",
-        ));
+        return Err(thrown::overflow(ErrorKind::WriteZero));
     }
     out.extend_from_slice(data);
     Ok(())

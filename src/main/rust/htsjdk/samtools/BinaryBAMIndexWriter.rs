@@ -96,19 +96,17 @@ impl<'a> BinaryBAMIndexWriter<'a> {
             )));
         }
         let chunks = bin.getChunkList();
-        self.codec
-            .writeInt(number)
-            .map_err(SAMException::withCause)?;
+        self.codec.writeInt(number).map_err(SAMException::passing)?;
         self.codec
             .writeInt(chunks.len() as i32)
-            .map_err(SAMException::withCause)?;
+            .map_err(SAMException::passing)?;
         for chunk in chunks {
             self.codec
                 .writeLong(chunk.getChunkStart())
-                .map_err(SAMException::withCause)?;
+                .map_err(SAMException::passing)?;
             self.codec
                 .writeLong(chunk.getChunkEnd())
-                .map_err(SAMException::withCause)?;
+                .map_err(SAMException::passing)?;
         }
         Ok(())
     }
@@ -127,7 +125,7 @@ impl<'a> BinaryBAMIndexWriter<'a> {
         content: Option<&BAMIndexContent>,
     ) -> Result<(), SAMException> {
         let Some(index) = content else {
-            self.codec.writeLong(0).map_err(SAMException::withCause)?;
+            self.codec.writeLong(0).map_err(SAMException::passing)?;
             self.count = self.count.wrapping_add(1);
             return Ok(());
         };
@@ -141,12 +139,12 @@ impl<'a> BinaryBAMIndexWriter<'a> {
         self.count = self.count.wrapping_add(1);
         let n = index.getNumberOfNonNullBins();
         if n == 0 {
-            return self.codec.writeLong(0).map_err(SAMException::withCause);
+            return self.codec.writeLong(0).map_err(SAMException::passing);
         }
         let meta = index.getMetaData();
         self.codec
             .writeInt(n.wrapping_add(i32::from(meta.is_some())))
-            .map_err(SAMException::withCause)?;
+            .map_err(SAMException::passing)?;
         for bin in index.getBins().iterator() {
             if bin.getBinNumber() != GenomicIndexUtil::MAX_BINS {
                 self.writeBin(bin)?;
@@ -154,23 +152,23 @@ impl<'a> BinaryBAMIndexWriter<'a> {
         }
         if let Some(meta) = meta {
             self.writeChunkMetaData(meta)
-                .map_err(SAMException::withCause)?;
+                .map_err(SAMException::passing)?;
         }
         let Some(linear) = index.getLinearIndexOrNull() else {
-            return self.codec.writeInt(0).map_err(SAMException::withCause);
+            return self.codec.writeInt(0).map_err(SAMException::passing);
         };
         let start = linear.getIndexStart();
         let entries = linear.getIndexEntries();
         self.codec
             .writeInt(start.wrapping_add(entries.len() as i32))
-            .map_err(SAMException::withCause)?;
+            .map_err(SAMException::passing)?;
         for _ in 0..start {
-            self.codec.writeLong(0).map_err(SAMException::withCause)?;
+            self.codec.writeLong(0).map_err(SAMException::passing)?;
         }
         for &offset in entries {
             self.codec
                 .writeLong(offset)
-                .map_err(SAMException::withCause)?;
+                .map_err(SAMException::passing)?;
         }
         if let Some(stream) = self.codec.getOutputStream() {
             stream.flush().map_err(|e| {
@@ -188,10 +186,10 @@ impl<'a> BinaryBAMIndexWriter<'a> {
     ) -> Result<(), SAMException> {
         self.codec
             .writeLong(count.into().unwrap_or(0))
-            .map_err(SAMException::withCause)
+            .map_err(SAMException::passing)
     }
     pub fn close(&mut self) -> Result<(), SAMException> {
-        self.codec.close().map_err(SAMException::withCause)
+        self.codec.close().map_err(SAMException::passing)
     }
 }
 impl BAMIndexWriter for BinaryBAMIndexWriter<'_> {

@@ -30,7 +30,7 @@ use super::super::compression::{
     rans::{RANS4x8Decode, RANS4x8Encode, RANSNx16Decode, RANSNx16Encode},
     ExternalCompressor, RANS4x8ExternalCompressor, RANSNx16ExternalCompressor,
 };
-use super::block::BlockCompressionMethod as Method;
+use super::block::{Block, BlockCompressionMethod as Method};
 use std::{cell::RefCell, collections::HashMap, io, rc::Rc};
 
 #[derive(Default)]
@@ -41,7 +41,61 @@ pub struct CompressorCache {
     encode_n: Option<Rc<RefCell<RANSNx16Encode>>>,
     decode_n: Option<Rc<RefCell<RANSNx16Decode>>>,
 }
+thread_local! {
+    // Slice normalization can also be called without an iterator. Keep
+    // its embedded decoder private and independent of data-series state.
+    static EMBEDDED: RefCell<CompressorCache> = RefCell::default();
+}
+
 impl CompressorCache {
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(super) fn embedded(block: &Block) -> io::Result<Vec<u8>> {
+        EMBEDDED.with_borrow_mut(|cache| {
+            let method = block.getCompressionMethod();
+            if matches!(
+                method,
+                Method::RANS | Method::RANSNx16 | Method::NAME_TOKENISER
+            ) {
+                cache.apply_lookup(method, None);
+            }
+            Ok(block.getUncompressedContent(cache)?.into_owned())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embedded_decoder() -> Option<Rc<RefCell<RANSNx16Decode>>> {
+        EMBEDDED.with_borrow(|cache| cache.decode_n.clone())
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    /// Only the lookup bytes of these decoders survive the next table reset.
+    pub(crate) fn apply_lookup(&mut self, method: Method, changes: Option<&[(usize, Vec<u8>)]>) {
+        if method == Method::RANS {
+            return self
+                .decode4
+                .get_or_insert_default()
+                .borrow_mut()
+                .tables
+                .apply(changes);
+        }
+        if method == Method::NAME_TOKENISER {
+            use super::super::compression::nametokenisation::NameTokeniserExternalCompressor;
+            let codec = self
+                .getCompressorForMethod(method, -1)
+                .expect("name decoder");
+            let names = (&*codec as &dyn std::any::Any)
+                .downcast_ref::<NameTokeniserExternalCompressor>()
+                .expect("name decoder");
+            return names.decoder.borrow_mut().rans.tables.apply(changes);
+        }
+        debug_assert_eq!(method, Method::RANSNx16);
+        self.decode_n
+            .get_or_insert_default()
+            .borrow_mut()
+            .tables
+            .apply(changes)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

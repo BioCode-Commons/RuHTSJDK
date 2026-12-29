@@ -20,6 +20,7 @@
 //! separate operation and requires a codec available in the compressor cache.
 #![allow(non_snake_case)]
 use super::{BlockCompressionMethod as Method, BlockContentType as Content};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
         common::{CRAMVersion, CramVersions},
@@ -150,7 +151,7 @@ impl Block {
         uncompressed_length: i32,
     ) -> io::Result<Self> {
         if content_id < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 "Invalid external block content id",
             ));
@@ -174,7 +175,7 @@ impl Block {
     }
     fn require_raw(&self) -> io::Result<()> {
         if self.method != Method::RAW {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 "getRawContent should only be called on blocks with RAW compression method",
             ));
@@ -224,7 +225,7 @@ impl Block {
             // into the value as -1, which the comparison must observe.
             let actual = CramInt::readInt32(&mut crc)?;
             if expected != actual {
-                return Err(io::Error::new(
+                return Err(thrown::runtime(
                     ErrorKind::InvalidData,
                     format!("Block CRC32 mismatch, actual: {actual:04x} expected: {expected:04x}"),
                 ));
@@ -250,7 +251,7 @@ impl Block {
         let compressed_length = ITF8::readUnsignedITF8(input).map_err(eof)?;
         let uncompressed_length = ITF8::readUnsignedITF8(input).map_err(eof)?;
         if compressed_length < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::negative_size(
                 ErrorKind::InvalidInput,
                 compressed_length.to_string(),
             ));

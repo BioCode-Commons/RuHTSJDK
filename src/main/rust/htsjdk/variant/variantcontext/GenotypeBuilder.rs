@@ -31,7 +31,22 @@ use super::{
     VariantAttributes,
 };
 use crate::htsjdk::{tribble::util::ParsingUtils, variant::vcf::VCFConstants};
+use java_behavior::hash_map::{capacity_of_copy, JavaHashMap};
 use std::sync::{Arc, OnceLock, RwLock};
+
+/// The entries in the order in which Java's `new HashMap<>(source)` puts them into the copy: that of
+/// the source's table, not that of its making. It shows where names share a place in the new table.
+fn copied_like_java(source: &VariantAttributes, capacity: u32) -> VariantAttributes {
+    let mut table = JavaHashMap::with_initial_capacity(capacity as i32).unwrap_or_default();
+    for (name, value) in source.iter() {
+        table.put(name, value);
+    }
+    let mut copy = VariantAttributes::with_capacity(source.len());
+    for (name, value) in table {
+        copy.insert(name.to_owned(), value.clone());
+    }
+    copy
+}
 
 #[derive(Debug)]
 pub struct GenotypeBuilder {
@@ -106,12 +121,12 @@ impl GenotypeBuilder {
             initial_attribute_map_size: self.initial_attribute_map_size,
         }
     }
-    /// Replace the allele list with immutable storage that other calls can reuse.
+    /// Replace the alleles with a list that other genotypes can share.
     pub fn shared_alleles(&mut self, alleles: Arc<[Allele]>) {
         self.template.alleles = alleles;
         self.template.kind = OnceLock::new();
     }
-    /// Consume a single-use builder without cloning its template.
+    /// `make` for a builder that is not used again.
     pub fn into_genotype(self) -> Genotype {
         self.template
     }
@@ -125,9 +140,18 @@ impl GenotypeBuilder {
         builder.alleles(alleles);
         builder
     }
-    /// Consuming equivalent of fromGenotype. A genotype may still share
-    /// an attributes map with a builder or an earlier snapshot even when
-    /// the outer object is owned. Keep the snapshot path in that case.
+    pub fn fromGenotype(g: &Genotype) -> Self {
+        // As `copy` into a new builder. The attributes are a map of this builder's own.
+        Self::fromGenotypeWithAttributes(g, g.getExtendedAttributes())
+    }
+    /// `fromGenotype`, `noAttributes` and `attributes` in one step.
+    pub fn fromGenotypeWithAttributes(g: &Genotype, attributes: VariantAttributes) -> Self {
+        let mut template = g.clone();
+        template.attributes = (!attributes.is_empty()).then(|| Arc::new(RwLock::new(attributes)));
+        Self::of_copied(template)
+    }
+    /// `fromGenotype` for a genotype that is not used again. If a builder or another genotype
+    /// can still change its attributes, the new builder gets a copy of them.
     pub fn fromOwnedGenotype(mut g: Genotype) -> Self {
         if let Some(shared) = &mut g.attributes {
             let Some(lock) = Arc::get_mut(shared) else {
@@ -137,40 +161,14 @@ impl GenotypeBuilder {
                 g.attributes = None;
             }
         }
-        g.filters = g.filters.filter(|s| !s.is_empty() && s.as_ref() != VCFConstants::PASSES_FILTERS_v4);
-        g.kind = OnceLock::new();
-        Self {
-            template: g,
-            initial_attribute_map_size: 5,
-        }
+        Self::of_copied(g)
     }
-
-    pub fn fromGenotype(g: &Genotype) -> Self {
-        // A new builder has no existing attributes to merge. Move the
-        // snapshot once instead of cloning it again into an empty map.
-        Self::fromGenotypeWithAttributes(g, g.getExtendedAttributes())
-    }
-
-    /// Equivalent to copying a genotype and replacing all extended attributes.
-    /// Share only the immutable fields. The supplied map becomes independent
-    /// of both the original genotype and any builder that still holds it.
-    pub fn fromGenotypeWithAttributes(g: &Genotype, attributes: VariantAttributes) -> Self {
-        let template = FastGenotype {
-            sample: g.sample.clone(),
-            alleles: g.alleles.clone(),
-            phased: g.phased,
-            gq: g.gq,
-            dp: g.dp,
-            ad: g.ad.clone(),
-            pl: g.pl.clone(),
-            filters: g
-                .filters
-                .as_ref()
-                .filter(|s| !s.is_empty() && s.as_ref() != VCFConstants::PASSES_FILTERS_v4)
-                .cloned(),
-            attributes: (!attributes.is_empty()).then(|| Arc::new(RwLock::new(attributes))),
-            kind: OnceLock::new(),
-        };
+    fn of_copied(mut template: Genotype) -> Self {
+        template.kind = OnceLock::new();
+        template.capacity = 5;
+        template.filters = template
+            .filters
+            .filter(|s| !s.is_empty() && **s != *VCFConstants::PASSES_FILTERS_v4);
         Self {
             template,
             initial_attribute_map_size: 5,
@@ -210,11 +208,14 @@ impl GenotypeBuilder {
         result.alleles = Arc::from(self.template.getAlleles());
         result.ad = self.template.getAD().map(Arc::from);
         result.pl = self.template.getPL().map(Arc::from);
-        result.attributes = self
-            .template
-            .attributes
-            .as_ref()
-            .map(|_| Arc::new(RwLock::new(self.template.getExtendedAttributes())));
+        if self.template.attributes.is_some() {
+            let copy = copied_like_java(
+                &self.template.getExtendedAttributes(),
+                self.template.capacity,
+            );
+            result.capacity = capacity_of_copy(copy.len()).unsigned_abs();
+            result.attributes = Some(Arc::new(RwLock::new(copy)));
+        }
         result
     }
 
@@ -282,14 +283,12 @@ impl GenotypeBuilder {
         self.template.pl = Some(Arc::from(Into::<Vec<i32>>::into(PL)));
         self
     }
-    /// Copy a projection directly into immutable storage. The input may
-    /// be a prefix of a larger vector that must not escape into the call.
-    #[inline]
+    /// `AD` for values that can be a part of a longer list.
     pub fn ADFromSlice(&mut self, values: &[i32]) -> &mut Self {
         self.template.ad = Some(Arc::from(values));
         self
     }
-    #[inline]
+    /// `PL` for values that can be a part of a longer list.
     pub fn PLFromSlice(&mut self, values: &[i32]) -> &mut Self {
         self.template.pl = Some(Arc::from(values));
         self
@@ -309,7 +308,7 @@ impl GenotypeBuilder {
             self.attribute_map()?
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .extend(attributes.clone());
+                .put_all(attributes);
         }
         Ok(self)
     }
@@ -324,6 +323,9 @@ impl GenotypeBuilder {
             return Err(GenotypeError::IllegalArgument(format!(
                 "Illegal initial capacity: {capacity}"
             )));
+        }
+        if self.template.attributes.is_none() {
+            self.template.capacity = capacity.unsigned_abs();
         }
         // HashMap's Java capacity hint does not reserve the whole backing
         // table during construction. Limit the eager Rust allocation.
@@ -343,6 +345,18 @@ impl GenotypeBuilder {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, value);
+        Ok(self)
+    }
+    /// `attribute` for a name that all genotypes of a column share.
+    pub(crate) fn shared_attribute(
+        &mut self,
+        key: &Arc<str>,
+        value: impl Into<VariantAttribute>,
+    ) -> Result<&mut Self, GenotypeError> {
+        self.attribute_map()?
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .put_shared(key, value.into());
         Ok(self)
     }
     /// Both the Java list and varargs forms sort multiple filter names
@@ -365,5 +379,64 @@ impl GenotypeBuilder {
     pub fn maxAttributes(&mut self, i: i32) -> &mut Self {
         self.initial_attribute_map_size = i;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{copied_like_java, Allele, GenotypeBuilder, VariantAttributes};
+
+    #[test]
+    fn a_consumed_genotype_gives_the_builder_of_a_copied_one() {
+        let mut source = GenotypeBuilder::withAlleles("s", vec![Allele::REF_A, Allele::ALT_C]);
+        source.phased(true).GQ(7).DP(9);
+        source.ADFromSlice(&[1, 2, 3][..2]).PLFromSlice(&[0, 4, 5]);
+        for filter in [None, Some(""), Some("PASS"), Some("low")] {
+            source.filter(filter);
+            for fields in 0..3 {
+                source.noAttributes();
+                for name in ["X", "Y"].into_iter().take(fields) {
+                    source.attribute(name, name).unwrap();
+                }
+                let copied = GenotypeBuilder::fromGenotype(&source.make());
+                // The first one still shares its attributes with `source`.
+                let shared = GenotypeBuilder::fromOwnedGenotype(source.make());
+                let own = GenotypeBuilder::fromOwnedGenotype(source.makeWithShallowCopy());
+                source.attribute("Z", 1).unwrap();
+                for other in [shared, own] {
+                    let (a, b) = (copied.make(), other.into_genotype());
+                    assert_eq!(a.toString(), b.toString());
+                    assert_eq!(a.attribute_order(), b.attribute_order());
+                    assert_eq!(a.getExtendedAttributes().len(), fields);
+                    assert_eq!(a.getFilters(), b.getFilters());
+                    assert_eq!(
+                        (b.getAD(), b.getPL()),
+                        (Some(&[1, 2][..]), Some(&[0, 4, 5][..]))
+                    );
+                }
+                let replaced = GenotypeBuilder::fromGenotypeWithAttributes(
+                    &source.make(),
+                    VariantAttributes::new(),
+                );
+                assert!(replaced.make().getExtendedAttributes().is_empty());
+            }
+        }
+    }
+
+    // The orders are those of `new HashMap<>(source)` in Java 17, source made with this capacity.
+    #[test]
+    fn a_copy_is_filled_in_the_order_of_the_source_table() {
+        for (capacity, order) in [
+            (16, "BB Aa q A a Q 1"),
+            (64, "BB Aa A Q a q 1"),
+            (256, "1 BB Aa A Q a q"),
+        ] {
+            let mut source = VariantAttributes::new();
+            for name in ["q", "A", "a", "Q", "1", "BB", "Aa"] {
+                source.insert(name.to_owned(), name.into());
+            }
+            let copy: Vec<_> = copied_like_java(&source, capacity).into_keys().collect();
+            assert_eq!(copy.join(" "), order);
+        }
     }
 }

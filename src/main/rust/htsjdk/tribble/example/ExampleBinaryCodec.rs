@@ -54,7 +54,7 @@ impl ExampleBinaryCodec {
         dest: impl AsRef<Path>,
         codec: impl AsciiFeatureCodec,
     ) -> io::Result<()> {
-        let path = std::env::current_dir()?.join(source);
+        let path = crate::htsjdk::samtools::util::IOUtil::absolutePath(source)?;
         let mut reader = AbstractFeatureReader::getFeatureReaderWithRequirement(
             &path.to_string_lossy(),
             codec,

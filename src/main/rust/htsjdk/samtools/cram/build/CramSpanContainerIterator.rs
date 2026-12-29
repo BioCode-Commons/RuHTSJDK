@@ -8,6 +8,7 @@ use super::super::{
     structure::{Container, CramHeader},
 };
 use super::cram_container_iterator::{iterator_error, read_headers};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{seekablestream::SeekableStream, util::IteratorError, SAMFileHeader};
 use std::{
     io::{self, ErrorKind},
@@ -40,14 +41,14 @@ impl<S: SeekableStream> CramSpanContainerIterator<S> {
         for pair in coordinates.chunks(2) {
             let [start, end] = *pair else {
                 let n = coordinates.len();
-                return Err(io::Error::new(
+                return Err(thrown::array_index(
                     ErrorKind::InvalidInput,
                     format!("Index {n} out of bounds for length {n}"),
                 ));
             };
             // Ordering is checked before the low 16 bits are discarded.
             if start >= end {
-                return Err(io::Error::new(
+                return Err(thrown::runtime(
                     ErrorKind::InvalidInput,
                     "Boundary start is greater than end.",
                 ));
@@ -94,15 +95,12 @@ impl<S: SeekableStream> CramSpanContainerIterator<S> {
             self.input.seek(self.current.start)?;
         }
         if self.input.position()? > self.current.end {
-            return Err(io::Error::new(
+            return Err(thrown::runtime(
                 ErrorKind::UnexpectedEof,
                 "No more containers in this boundary.",
             ));
         }
-        let header = self.header.as_ref().ok_or_else(|| io::Error::new(
-            ErrorKind::BrokenPipe,
-            "Cannot invoke \"htsjdk.samtools.cram.structure.CramHeader.getCRAMVersion()\" because the return value of \"htsjdk.samtools.cram.build.CramSpanContainerIterator.getCramHeader()\" is null",
-        ))?;
+        let header = self.header.as_ref().ok_or_else(|| thrown::null_pointer(ErrorKind::BrokenPipe, "Cannot invoke \"htsjdk.samtools.cram.structure.CramHeader.getCRAMVersion()\" because the return value of \"htsjdk.samtools.cram.build.CramSpanContainerIterator.getCramHeader()\" is null"))?;
         let offset = self.input.position()?;
         Container::fromInputStream(
             &header.getCRAMVersion(),
@@ -113,7 +111,7 @@ impl<S: SeekableStream> CramSpanContainerIterator<S> {
     }
 
     pub fn remove(&mut self) -> io::Result<()> {
-        Err(io::Error::new(ErrorKind::Unsupported, "Not allowed."))
+        Err(thrown::runtime(ErrorKind::Unsupported, "Not allowed."))
     }
     pub fn getCramHeader(&self) -> Option<&CramHeader> {
         self.header.as_ref()

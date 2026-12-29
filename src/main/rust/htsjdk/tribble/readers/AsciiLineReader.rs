@@ -137,6 +137,12 @@ impl<R: Read> LocationAware for AsciiLineReader<R> {
     fn getPosition(&self) -> i64 {
         Self::getPosition(self)
     }
+    fn tryPosition(&self) -> io::Result<i64> {
+        match &self.stream {
+            Source::Positional(s) => s.tryPosition(),
+            Source::Compressed(s) => s.tryPosition(),
+        }
+    }
 }
 
 impl<R: Read> fmt::Display for AsciiLineReader<R> {

@@ -1,11 +1,8 @@
 //! Locate alignment indexes using HTSJDK's suffix priority and symlink fallback.
 #![allow(non_snake_case)]
 
-use super::util::FileExtensions as Ext;
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use super::util::{FileExtensions as Ext, Log};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SamFiles;
@@ -15,11 +12,22 @@ impl SamFiles {
         Self
     }
 
+    /// File.lastModified has millisecond precision and returns zero on failure.
+    pub(super) fn lastModified(path: &Path) -> i128 {
+        let Ok(time) = path.metadata().and_then(|m| m.modified()) else {
+            return 0;
+        };
+        match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(t) => t.as_millis() as i128,
+            Err(e) => (-(e.duration().as_nanos() as i128)).div_euclid(1_000_000),
+        }
+    }
+
     /// Both File and Path overloads accept local paths. Only regular files
     /// qualify, and a nearby index wins over one by a symlink's target.
     pub fn findIndex(sam_path: impl AsRef<Path>) -> Option<PathBuf> {
         Self::findIndexWithWarning(sam_path, |message| {
-            let _ = writeln!(std::io::stderr().lock(), "WARNING\tSamFiles\t{message}");
+            Log::getInstance("SamFiles").warn([message]);
         })
     }
 
@@ -34,7 +42,8 @@ impl SamFiles {
         }
         let target = path.canonicalize().ok()?;
         let index = look_for_index(&target)?;
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let absolute = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)
+            .unwrap_or_else(|_| path.to_owned());
         warn(&format!(
             "The index file {} was found by resolving the canonical path of a symlink: {} -> {}",
             index.display(),

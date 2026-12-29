@@ -29,7 +29,7 @@
 use super::{
     util::{CloseableIterator, IteratorError},
     ConstantMemoryDownsamplingIterator, DownsamplingIterator, HighAccuracyDownsamplingIterator,
-    SAMRecord,
+    SAMException, SAMRecord,
 };
 use std::borrow::Borrow;
 
@@ -43,7 +43,7 @@ where
     I::Item: Borrow<SAMRecord>,
 {
     pub const MIN_ACCURATE_INPUT_READS: i32 = 50000;
-    pub fn new(source: I, proportion: f64, seed: i32) -> Result<Self, &'static str> {
+    pub fn new(source: I, proportion: f64, seed: i32) -> Result<Self, SAMException> {
         let adjusted = Self::adjustProportion(proportion);
         let first = ConstantMemoryDownsamplingIterator::new(source, adjusted, seed)?;
         let inner = HighAccuracyDownsamplingIterator::chained(first, proportion, seed)?;
@@ -54,7 +54,7 @@ where
         // Preserve NaN through Java Math.min.
         (p + adjustment).clamp(f64::NEG_INFINITY, 1.0)
     }
-    pub fn setTargetAccuracy(&mut self, accuracy: f64) -> Result<&mut Self, &'static str> {
+    pub fn setTargetAccuracy(&mut self, accuracy: f64) -> Result<&mut Self, SAMException> {
         self.inner.setTargetAccuracy(accuracy)?;
         Ok(self)
     }
@@ -64,7 +64,7 @@ where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
 {
-    type Item = Result<I::Item, &'static str>;
+    type Item = Result<I::Item, SAMException>;
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next()
     }
@@ -90,7 +90,7 @@ where
     I::Item: Borrow<SAMRecord>,
 {
     type Record = I::Item;
-    fn nextRecord(&mut self) -> Result<Option<Self::Record>, &'static str> {
+    fn nextRecord(&mut self) -> Result<Option<Self::Record>, SAMException> {
         self.inner.nextRecord()
     }
     fn getSeenCount(&self) -> i64 {

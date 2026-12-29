@@ -27,11 +27,61 @@
 //! Without the optional snappy feature the same API passes bytes through.
 #![allow(non_snake_case)]
 
-use super::{super::SAMException, SnappyInputStream, SnappyLoader, SnappyOutputStream};
-use std::{
-    io::{self, BufReader, BufWriter, Read, Write},
-    sync::LazyLock,
+use super::{
+    super::SAMException, nio::DeleteOnExitPathHook, SnappyInputStream, SnappyLoader,
+    SnappyOutputStream,
 };
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
+};
+
+/// A temporary file, removed with this value or else at the end of the process.
+pub(crate) struct TempFile(PathBuf);
+
+impl TempFile {
+    /// A new file that other users cannot read. `name` gets the number of the process and a
+    /// number that no other file of the process has. An error comes with the path.
+    pub(crate) fn create(
+        directory: &Path,
+        name: impl Fn(u32, usize) -> String,
+    ) -> Result<(Self, File), (PathBuf, io::Error)> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(name(std::process::id(), id));
+            match options.open(&path) {
+                Ok(file) => {
+                    let _ = DeleteOnExitPathHook::add(&path);
+                    return Ok((Self(path), file));
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err((path, e)),
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if fs::remove_file(&self.0).map_or_else(|e| e.kind() == ErrorKind::NotFound, |_| true) {
+            DeleteOnExitPathHook::forgetRemoved(&self.0);
+        }
+    }
+}
 
 static LOADER: LazyLock<SnappyLoader> = LazyLock::new(SnappyLoader::new);
 
@@ -49,11 +99,54 @@ impl<R: Read> Read for TempInputStream<R> {
         }
     }
 }
+impl<R: Read> BufRead for TempInputStream<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match self {
+            Self::Plain(reader) => reader.fill_buf(),
+            Self::Snappy(reader) => reader.fill_buf(),
+            Self::Failed(e) => Err(io::Error::other(e.to_string())),
+        }
+    }
+    fn consume(&mut self, n: usize) {
+        match self {
+            Self::Plain(reader) => reader.consume(n),
+            Self::Snappy(reader) => reader.consume(n),
+            Self::Failed(_) => {}
+        }
+    }
+}
 
 pub enum TempOutputStream<W: Write> {
     Plain(BufWriter<W>),
     Snappy(SnappyOutputStream<BufWriter<W>>),
     Failed(SAMException),
+}
+impl<W: Write> TempOutputStream<W> {
+    /// Let the pool compress a long stream. The destination gets the same bytes.
+    pub(super) fn use_pool(&mut self) {
+        if let Self::Snappy(writer) = self {
+            writer.use_pool();
+        }
+    }
+    /// See `SnappyOutputStream::fail_next`. A plain stream meets its failure again by itself.
+    pub(super) fn fail_next(&mut self, error: io::Error) {
+        if let Self::Snappy(writer) = self {
+            writer.fail_next(error);
+        }
+    }
+    /// See `SnappyOutputStream::leave_pool`.
+    pub(super) fn leave_pool(&mut self) {
+        if let Self::Snappy(writer) = self {
+            writer.leave_pool();
+        }
+    }
+    /// Report the failure of an earlier write that has not been noticed yet.
+    pub(super) fn settle(&mut self) -> io::Result<()> {
+        match self {
+            Self::Snappy(writer) => writer.settle(),
+            _ => Ok(()),
+        }
+    }
 }
 impl<W: Write> Write for TempOutputStream<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {

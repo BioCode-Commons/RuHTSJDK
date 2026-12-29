@@ -7,10 +7,8 @@ use crate::htsjdk::{
         plugin::variants::VariantsCodec,
     },
     io::IOPath,
-    samtools::util::{FileExtensions, IOUtil},
+    samtools::util::FileExtensions,
 };
-use flate2::bufread::MultiGzDecoder;
-use std::io::{self, BufRead, Read};
 
 pub trait VCFCodec: VariantsCodec {
     fn getSignatureString(&self) -> &'static str;
@@ -29,7 +27,7 @@ pub trait VCFCodec: VariantsCodec {
     fn matchesSignature(&self, stream: &mut SignatureStream, source: &str) -> Result<bool, Error> {
         let signature = self.getSignatureString().as_bytes();
         let mut bytes = vec![0; signature.len()];
-        let read = signature_read(stream, &mut bytes).map_err(|e| {
+        let read = stream.read_decompressed(&mut bytes).map_err(|e| {
             Error::io(
                 format!("Failure reading signature from stream for {source}"),
                 e,
@@ -43,38 +41,6 @@ pub trait VCFCodec: VariantsCodec {
         }
         Ok(bytes == signature)
     }
-}
-
-// Java's inflater reads 512 compressed bytes at a time after the gzip
-// header. Keep this read-ahead visible on the supplied SignatureStream.
-fn header_length(bytes: &[u8]) -> Option<usize> {
-    let flags = *bytes.get(3)?;
-    let mut n = 10;
-    if flags & 4 != 0 {
-        let extra = bytes.get(n..n + 2)?;
-        n += 2 + usize::from(u16::from_le_bytes([extra[0], extra[1]]));
-    }
-    for flag in [8, 16] {
-        if flags & flag != 0 {
-            n += bytes.get(n..)?.iter().position(|b| *b == 0)? + 1;
-        }
-    }
-    Some(n + if flags & 2 != 0 { 2 } else { 0 })
-}
-fn signature_read(stream: &mut SignatureStream, output: &mut [u8]) -> io::Result<usize> {
-    stream.mark(IOUtil::GZIP_HEADER_READ_LENGTH);
-    let gzip = MultiGzDecoder::new(&mut *stream).read(&mut [0u8]).is_ok();
-    stream.reset();
-    if !gzip {
-        return stream.read(output);
-    }
-    let initial = stream.available();
-    let header = header_length(stream.fill_buf()?).unwrap_or(0);
-    let n = MultiGzDecoder::new(&mut *stream).read(output)?;
-    let consumed = initial - stream.available();
-    let rounded = header + consumed.saturating_sub(header).div_ceil(512) * 512;
-    stream.skip(rounded.saturating_sub(consumed) as i64);
-    Ok(n)
 }
 
 macro_rules! version_codec {

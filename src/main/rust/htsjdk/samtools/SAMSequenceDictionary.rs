@@ -30,8 +30,9 @@
 //! lookup-only aliases.
 #![allow(non_snake_case)]
 
-use super::{util::ListMap, SAMSequenceRecord};
+use super::{util::Log, SAMSequenceRecord};
 use crate::htsjdk::beta::plugin::HtsHeader;
+use java_behavior::hash_map::JavaHashSet;
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 
@@ -269,7 +270,8 @@ impl SAMSequenceDictionary {
     }
 
     pub fn mergeDictionaries(first: &Self, second: &Self, tags: &[&str]) -> Result<Self, String> {
-        Self::mergeDictionariesWithWarnings(first, second, tags, |_| {})
+        let warn = |message: &str| Log::getInstance("SAMSequenceDictionary").warn([message]);
+        Self::mergeDictionariesWithWarnings(first, second, tags, warn)
     }
     /// Merge attributes into a fresh dictionary with identical primary
     /// names in identical order. For optional conflicts the first dictionary
@@ -315,20 +317,21 @@ impl SAMSequenceDictionary {
                 SAMSequenceRecord::UNKNOWN_SEQUENCE_LENGTH,
             )
             .map_err(|e| e.to_string())?;
-            // Linked attributes are populated in the source HashSet's bucket
-            // order. Use the same Java string hashes as the other map ports.
-            let mut keys = ListMap::<&str, ()>::new();
+            // Linked attributes are populated in the order of the source HashSet.
+            let mut keys = JavaHashSet::<&str>::new();
             for (key, _) in a.getAttributes().iter().chain(b.getAttributes()) {
-                keys.put(key.as_str(), Vec::new());
+                keys.add(key.as_str());
             }
-            for &key in keys.keySet() {
+            for &key in keys.iter() {
                 let first_value = a.getAttribute(key);
                 let second_value = b.getAttribute(key);
                 if let (Some(left), Some(right)) = (first_value, second_value) {
                     if left != right {
                         let message=format!("Found sequence entry for which tags differ: {name} and tag {key} has the two values: {left} and {right}.");
                         if tags.contains(&key) {
-                            return Err(format!("Cannot merge dictionaries. {message}"));
+                            let message = format!("Cannot merge dictionaries. {message}");
+                            Log::getInstance("SAMSequenceDictionary").error([&message]);
+                            return Err(message);
                         }
                         warn(&format!("{message} Using {left}"));
                     }

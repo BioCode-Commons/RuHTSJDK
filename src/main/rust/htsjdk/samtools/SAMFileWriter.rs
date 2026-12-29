@@ -26,11 +26,11 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{ProgressLoggerInterface, RuntimeIOException, SortingError},
+    util::{IOUtil, ProgressLoggerInterface, RuntimeIOException, SortingError},
     BAMRecordError, SAMException, SAMFileHeader, SAMHeaderError, SAMRecord, SAMRecordError,
     SamFlagFieldError,
 };
-use std::{fmt, io};
+use std::{cell::RefCell, fmt, io, rc::Rc};
 
 #[derive(Debug)]
 pub enum SAMWriterError {
@@ -87,7 +87,7 @@ impl fmt::Display for SAMWriterError {
             {
                 fmt::Display::fmt(e, f)
             }
-            Self::Io(e) => write!(f, "java.io.IOException: {e}"),
+            Self::Io(e) => write!(f, "java.io.IOException: {}", IOUtil::osReason(e)),
         }
     }
 }
@@ -144,6 +144,16 @@ impl From<SortingError> for SAMWriterError {
 /// explicitly to flush the final run and observe any I/O or sort failures.
 pub trait SAMFileWriter {
     fn addAlignment(&mut self, alignment: SAMRecord) -> Result<(), SAMWriterError>;
+    /// Add a record that the caller may still change. In HTSJDK a presorted
+    /// CRAM writer converts a record only when its slice is complete. A change
+    /// before that reaches the file, unlike with SAM and BAM.
+    fn addAlignmentShared(
+        &mut self,
+        alignment: &Rc<RefCell<SAMRecord>>,
+    ) -> Result<(), SAMWriterError> {
+        let copy = alignment.borrow().clone();
+        self.addAlignment(copy)
+    }
     fn getFileHeader(&self) -> Option<&SAMFileHeader>;
     fn setProgressLogger(&mut self, progress: Option<Box<dyn ProgressLoggerInterface + Send>>);
     fn setSortOrderChecking(&mut self, _check: bool) -> Result<(), SAMWriterError> {
@@ -152,6 +162,12 @@ pub trait SAMFileWriter {
             std::any::type_name::<Self>()
         ))
         .into())
+    }
+    /// Report a failed write of an earlier record that this writer has not noticed yet, because
+    /// it prepares blocks on other threads. Ask for it before reporting an error of the input.
+    #[doc(hidden)]
+    fn settle(&mut self) -> Result<(), SAMWriterError> {
+        Ok(())
     }
     fn close(&mut self) -> Result<(), SAMWriterError>;
 }

@@ -25,7 +25,7 @@
 //! The buffer size controls byte reads. A decoded character can span several reads.
 #![allow(non_snake_case)]
 
-use super::LineReader;
+use super::{LineReader, RuntimeIOException};
 use std::borrow::Cow;
 use std::io::{self, Cursor, Read};
 
@@ -36,6 +36,8 @@ pub struct BufferedLineReader<R: Read> {
     end: usize,
     skip_lf: bool,
     line_number: i32,
+    /// What becomes of an `IOException` of the input.
+    thrown: fn(io::Error) -> io::Error,
 }
 
 impl<'a> BufferedLineReader<Cursor<Cow<'a, [u8]>>> {
@@ -60,6 +62,14 @@ impl<R: Read> BufferedLineReader<R> {
         Self::buffered(input, 128 * 1024)
     }
 
+    /// `java.io.BufferedReader`, which does not wrap an `IOException`.
+    pub(crate) fn ofJava(input: R) -> Self {
+        Self {
+            thrown: |e| e,
+            ..Self::new(input)
+        }
+    }
+
     pub fn withBufferSize(input: R, size: i32) -> io::Result<Self> {
         if size <= 0 {
             return Err(io::Error::new(
@@ -79,6 +89,7 @@ impl<R: Read> BufferedLineReader<R> {
             end: 0,
             skip_lf: false,
             line_number: 0,
+            thrown: RuntimeIOException::rethrow,
         }
     }
 
@@ -98,7 +109,7 @@ impl<R: Read> BufferedLineReader<R> {
             match input.read(&mut self.buffer[self.end..limit]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(0) => return Ok(false),
-                result => self.end += result?,
+                result => self.end += result.map_err(self.thrown)?,
             }
         }
         Ok(true)
@@ -152,6 +163,36 @@ impl<R: Read> BufferedLineReader<R> {
         Ok(Some(decode_utf8(line)))
     }
 
+    /// Append the bytes that `readLine` would look at next, with the same request to the
+    /// input. False stands for its end.
+    pub(in crate::htsjdk) fn read_more(&mut self, bytes: &mut Vec<u8>) -> io::Result<bool> {
+        let start = bytes.len();
+        if self.start < self.end {
+            bytes.extend_from_slice(&self.buffer[self.start..self.end]);
+            self.start = self.end;
+        } else {
+            let input = self
+                .input
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?;
+            bytes.resize(start + self.buffer.len() - 3, 0);
+            let read = loop {
+                match input.read(&mut bytes[start..]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    read => break read,
+                }
+            };
+            bytes.truncate(start + *read.as_ref().unwrap_or(&0));
+            if read.map_err(RuntimeIOException::rethrow)? == 0 {
+                return Ok(false);
+            }
+        }
+        if std::mem::take(&mut self.skip_lf) && bytes[start] == b'\n' {
+            bytes.remove(start);
+        }
+        Ok(true)
+    }
+
     pub fn peek(&mut self) -> io::Result<i32> {
         if !self.prepare()? {
             return Ok(Self::EOF_VALUE);
@@ -189,8 +230,11 @@ impl<R: Read> BufferedLineReader<R> {
     }
 }
 
-// Java's UTF-8 decoder replaces an encoded surrogate with one U+FFFD,
-// while Rust's loss replacement splits its component bytes.
+// Java's documentation promises a replacement for malformed input, but not how many. By observation
+// an encoded surrogate becomes one U+FFFD (rule I5 in docs/stream_buffering.md of java-behavior),
+// for which `from_utf8_lossy` gives two or three. Elsewhere the two agree. The result was the same
+// as that of `new String(bytes, UTF_8)` and `InputStreamReader` in Java 17 for all sequences of 1
+// to 4 bytes from 25 values at the limits of the ranges in Unicode table 3-7.
 pub(crate) fn decode_utf8(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|error| {
         let mut bytes = error.as_bytes();

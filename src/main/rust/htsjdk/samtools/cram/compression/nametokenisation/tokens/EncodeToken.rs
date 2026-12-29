@@ -2,6 +2,7 @@
 //! Materializing a numeric token's string also changes its Java hash code.
 #![allow(non_snake_case)]
 use super::super::TokenStreams as T;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::{beta::plugin::HtsVersion, samtools::cram::CRAMException};
 use std::{
     cell::OnceCell,
@@ -47,9 +48,9 @@ impl EncodeToken {
         let value = self
             .relative
             .get()
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Cannot parse null string"))?;
+            .ok_or_else(|| thrown::number(ErrorKind::InvalidInput, "Cannot parse null string"))?;
         let number = HtsVersion::parseInt(value).ok_or_else(|| {
-            io::Error::new(
+            thrown::number(
                 ErrorKind::InvalidInput,
                 format!("For input string: \"{value}\""),
             )

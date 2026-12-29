@@ -14,6 +14,7 @@ pub struct BlockCompressedAsciiLineReader<R: Read = BlockCompressedInputStream<'
     stream: R,
     read_line: fn(&mut R) -> io::Result<Option<String>>,
     position: fn(&R) -> i64,
+    try_position: fn(&R) -> io::Result<i64>,
     close: fn(&mut R) -> io::Result<()>,
 }
 
@@ -23,6 +24,7 @@ impl<'a> BlockCompressedAsciiLineReader<BlockCompressedInputStream<'a>> {
             stream,
             read_line: BlockCompressedInputStream::readLine,
             position: BlockCompressedInputStream::getPosition,
+            try_position: BlockCompressedInputStream::filePointer,
             close: BlockCompressedInputStream::close,
         }
     }
@@ -66,6 +68,9 @@ impl<R: Read> BlockCompressedAsciiLineReader<R> {
 impl<R: Read> LocationAware for BlockCompressedAsciiLineReader<R> {
     fn getPosition(&self) -> i64 {
         Self::getPosition(self)
+    }
+    fn tryPosition(&self) -> io::Result<i64> {
+        (self.try_position)(&self.stream)
     }
 }
 

@@ -26,9 +26,9 @@
 //! Use `TupleElement` for Java object formatting and hash codes.
 #![allow(non_snake_case)]
 use super::{ListMap, TupleElement};
+use java_behavior::hash_map::{JavaHashMap, JavaHashSet, JavaKey};
 use std::{
     fmt::{self, Write},
-    hash::Hash,
     ops::{Deref, DerefMut},
 };
 
@@ -37,6 +37,11 @@ impl<T: TupleElement + ?Sized> fmt::Display for Java<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmtJava(f)
     }
+}
+
+/// One step of the hash codes of Java's lists, arrays and many classes.
+pub(crate) fn hash_step(hash: i32, value: i32) -> i32 {
+    hash.wrapping_mul(31).wrapping_add(value)
 }
 
 /// Lexical comparison of the string representations of two objects.
@@ -80,7 +85,7 @@ impl CollectionUtil {
     pub fn makeList<T>(items: impl IntoIterator<Item = T>) -> Vec<T> {
         items.into_iter().collect()
     }
-    pub fn makeSet<T: Hash + Eq>(items: impl IntoIterator<Item = T>) -> CollectionSet<T> {
+    pub fn makeSet<T: JavaKey>(items: impl IntoIterator<Item = T>) -> CollectionSet<T> {
         items.into_iter().collect()
     }
     pub fn makeCollection<T>(iterator: impl Iterator<Item = T>) -> Vec<T> {
@@ -123,7 +128,7 @@ impl CollectionUtil {
         Err(format!("{text}], but found {count}."))
     }
 
-    pub fn partition<K: Eq + Hash, V>(
+    pub fn partition<K: JavaKey, V>(
         items: impl IntoIterator<Item = V>,
         mut keyer: impl FnMut(&V) -> K,
     ) -> MultiMap<K, V> {
@@ -135,7 +140,7 @@ impl CollectionUtil {
     }
 
     /// Legacy Partitioner overload.
-    pub fn partitionWithPartitioner<K: Eq + Hash, V>(
+    pub fn partitionWithPartitioner<K: JavaKey, V>(
         items: impl IntoIterator<Item = V>,
         mut partitioner: impl Partitioner<V, K>,
     ) -> MultiMap<K, V> {
@@ -153,16 +158,15 @@ impl<V, K, F: FnMut(&V) -> K> Partitioner<V, K> for F {
     }
 }
 
-/// Mutable HashSet-like result of makeSet. Iteration follows ListMap's Java
-/// key traversal, including its documented hash-bucket limitations.
+/// Mutable result of makeSet, in the iteration order of `java.util.HashSet`.
 #[derive(Clone, Debug)]
-pub struct CollectionSet<T>(ListMap<T, ()>);
-impl<T> Default for CollectionSet<T> {
+pub struct CollectionSet<T: JavaKey>(JavaHashSet<T>);
+impl<T: JavaKey> Default for CollectionSet<T> {
     fn default() -> Self {
-        Self(ListMap::new())
+        Self(JavaHashSet::new())
     }
 }
-impl<T: Hash + Eq> FromIterator<T> for CollectionSet<T> {
+impl<T: JavaKey> FromIterator<T> for CollectionSet<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut set = Self::default();
         for item in iter {
@@ -171,50 +175,49 @@ impl<T: Hash + Eq> FromIterator<T> for CollectionSet<T> {
         set
     }
 }
-impl<T: Hash + Eq> CollectionSet<T> {
+impl<T: JavaKey> CollectionSet<T> {
     pub fn add(&mut self, item: T) -> bool {
-        self.0.put(item, Vec::new()).is_none()
+        self.0.add(item)
     }
     pub fn contains(&self, item: &T) -> bool {
-        self.0.containsKey(item)
+        self.0.contains(item)
     }
     pub fn remove(&mut self, item: &T) -> bool {
-        self.0.remove(item).is_some()
+        self.0.remove(item)
     }
     pub fn clear(&mut self) {
         self.0.clear()
     }
     pub fn size(&self) -> i32 {
-        self.0.size()
+        self.0.len().min(i32::MAX as usize) as i32
     }
     pub fn isEmpty(&self) -> bool {
-        self.0.isEmpty()
+        self.0.is_empty()
     }
     pub fn equals(&self, other: &Self) -> bool {
-        self.0.equals(&other.0)
+        self.0.len() == other.0.len() && self.0.iter().all(|item| other.0.contains(item))
     }
-}
-impl<T: Hash + Eq + TupleElement> CollectionSet<T> {
-    pub fn iter(&self) -> std::vec::IntoIter<&T> {
-        self.0.keySet().into_iter()
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.0.iter()
     }
     pub fn hashCode(&self) -> i32 {
-        self.0
-            .keys()
-            .fold(0i32, |h, k| h.wrapping_add(k.javaHashCode()))
+        self.iter()
+            .fold(0i32, |h, item| h.wrapping_add(item.hash_code()))
     }
+}
+impl<T: JavaKey + TupleElement> CollectionSet<T> {
     pub fn toString(&self) -> String {
         self.to_string()
     }
 }
-impl<'a, T: Hash + Eq + TupleElement> IntoIterator for &'a CollectionSet<T> {
+impl<'a, T: JavaKey> IntoIterator for &'a CollectionSet<T> {
     type Item = &'a T;
     type IntoIter = std::vec::IntoIter<&'a T>;
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.iter().collect::<Vec<_>>().into_iter()
     }
 }
-impl<T: Hash + Eq + TupleElement> fmt::Display for CollectionSet<T> {
+impl<T: JavaKey + TupleElement> fmt::Display for CollectionSet<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[")?;
         for (i, item) in self.iter().enumerate() {
@@ -230,45 +233,41 @@ impl<T: Hash + Eq + TupleElement> fmt::Display for CollectionSet<T> {
 /// Nested CollectionUtil.MultiMap. The mapped collections preserve insertion
 /// order, including duplicates. An empty appendAll still creates its key.
 #[derive(Clone, Debug)]
-pub struct MultiMap<K, V>(ListMap<K, V>);
-impl<K, V> MultiMap<K, V> {
+pub struct MultiMap<K: JavaKey, V>(ListMap<K, V>);
+impl<K: JavaKey, V> MultiMap<K, V> {
     pub fn new() -> Self {
         Self(ListMap::new())
     }
 }
-impl<K, V> Default for MultiMap<K, V> {
+impl<K: JavaKey, V> Default for MultiMap<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<K, V> Deref for MultiMap<K, V> {
+impl<K: JavaKey, V> Deref for MultiMap<K, V> {
     type Target = ListMap<K, V>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-impl<K, V> DerefMut for MultiMap<K, V> {
+impl<K: JavaKey, V> DerefMut for MultiMap<K, V> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
-impl<K: Eq + Hash, V> MultiMap<K, V> {
-    fn collection(&mut self, key: K) -> Result<&mut Vec<V>, &'static str> {
-        if self.0.containsKey(&key) && self.0.get(&key).is_none() {
-            return Err("NullPointerException");
-        }
-        Ok(self.0.initialize(key))
-    }
+impl<K: JavaKey, V> MultiMap<K, V> {
     pub fn append(&mut self, key: K, value: V) -> Result<(), &'static str> {
-        self.collection(key)?.push(value);
-        Ok(())
+        self.appendAll(key, [value])
     }
     pub fn appendAll(
         &mut self,
         key: K,
         values: impl IntoIterator<Item = V>,
     ) -> Result<(), &'static str> {
-        self.collection(key)?.extend(values);
+        if self.0.containsKey(&key) && self.0.get(&key).is_none() {
+            return Err("NullPointerException");
+        }
+        self.0.extend(key, values);
         Ok(())
     }
 }
@@ -294,22 +293,22 @@ enum Defaults<'a, K, V> {
 
 /// A constant default is shared across misses. Factory-generated values are
 /// either transient or retained under their key, as chosen at construction.
-pub struct DefaultingMap<'a, K, V> {
-    values: ListMap<K, V>,
+pub struct DefaultingMap<'a, K: JavaKey, V> {
+    values: JavaHashMap<K, V>,
     defaults: Defaults<'a, K, V>,
 }
 
-impl<'a, K: Hash + Eq, V> DefaultingMap<'a, K, V> {
+impl<'a, K: JavaKey, V> DefaultingMap<'a, K, V> {
     pub fn new(default: V) -> Self {
         Self {
-            values: ListMap::new(),
+            values: JavaHashMap::new(),
             defaults: Defaults::Constant(default),
         }
     }
 
     pub fn withFactory(factory: impl DefaultingMapFactory<V, K> + 'a, inject: bool) -> Self {
         Self {
-            values: ListMap::new(),
+            values: JavaHashMap::new(),
             defaults: Defaults::Generated {
                 factory: Box::new(factory),
                 inject,
@@ -320,62 +319,50 @@ impl<'a, K: Hash + Eq, V> DefaultingMap<'a, K, V> {
 
     /// The returned reference permits in-place mutation of an injected value
     /// or the shared default. A transient value is replaced on the next miss.
-    pub fn get(&mut self, key: K) -> &mut V {
-        if self.values.containsKey(&key) {
-            return &mut self.values.get_mut(&key).expect("present value")[0];
-        }
-        match &mut self.defaults {
-            Defaults::Constant(value) => value,
-            Defaults::Generated {
-                factory,
-                inject,
-                transient,
-            } => {
-                let value = factory.make(&key);
-                if *inject {
-                    let stored = self.values.initialize(key);
-                    stored.push(value);
-                    &mut stored[0]
-                } else {
-                    transient.insert(value)
+    pub fn get(&mut self, key: K) -> &mut V
+    where
+        K: Clone,
+    {
+        if !self.values.contains_key(&key) {
+            match &mut self.defaults {
+                Defaults::Constant(value) => return value,
+                Defaults::Generated {
+                    factory,
+                    inject,
+                    transient,
+                } => {
+                    let value = factory.make(&key);
+                    if !*inject {
+                        return transient.insert(value);
+                    }
+                    self.values.put(key.clone(), value);
                 }
             }
         }
+        self.values.get_mut(&key).expect("present value")
     }
     pub fn put(&mut self, key: K, value: V) -> Option<V> {
-        self.values
-            .put(key, vec![value])
-            .and_then(|mut list| list.pop())
+        self.values.put(key, value)
     }
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        self.values.remove(key).and_then(|mut list| list.pop())
+        self.values.remove(key)
     }
     pub fn containsKey(&self, key: &K) -> bool {
-        self.values.containsKey(key)
+        self.values.contains_key(key)
     }
     pub fn size(&self) -> i32 {
-        self.values.size()
+        self.values.len().min(i32::MAX as usize) as i32
     }
     pub fn isEmpty(&self) -> bool {
-        self.values.isEmpty()
+        self.values.is_empty()
     }
     pub fn clear(&mut self) {
         self.values.clear();
     }
-    pub fn keySet(&self) -> Vec<&K>
-    where
-        K: TupleElement,
-    {
-        self.values.keySet()
+    pub fn keySet(&self) -> Vec<&K> {
+        self.values.iter().map(|(k, _)| k).collect()
     }
-    pub fn entrySet(&self) -> Vec<(&K, &V)>
-    where
-        K: TupleElement,
-    {
-        self.values
-            .entrySet()
-            .into_iter()
-            .map(|(k, v)| (k, &v.expect("present value")[0]))
-            .collect()
+    pub fn entrySet(&self) -> Vec<(&K, &V)> {
+        self.values.iter().collect()
     }
 }

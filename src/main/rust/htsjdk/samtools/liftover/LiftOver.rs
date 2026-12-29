@@ -27,10 +27,14 @@
 //! whose covered span intersects a query only in a gap.
 #![allow(non_snake_case)]
 use super::super::{
-    util::{BufferedLineReader, Interval, Log, OverlapDetector, TupleElement},
+    util::{
+        java17_decimal::{doubleToString, floatToString},
+        BufferedLineReader, Interval, Log, OverlapDetector,
+    },
     SAMSequenceDictionary,
 };
 use super::{Chain, ChainError};
+use java_behavior::hash_map::{JavaHashMap, JavaHashSet};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -86,7 +90,7 @@ impl fmt::Display for PartialLiftover {
                 "{to}({}) using chain {} ; pct matched {}",
                 to.getStrand().encode(),
                 self.chainId,
-                number_text(self.percentLiftedOver)
+                floatToString(self.percentLiftedOver)
             )
         } else {
             write!(f, "null using chain {}", self.chainId)
@@ -268,8 +272,8 @@ impl LiftOver {
                 if self.log_failed {
                     Log::getInstance("LiftOver").infoLazy(||format!(
                         "Interval {} failed to match chain {} because intersection length {} < minMatchSize {} ({} < {})",
-                        interval.getName().unwrap_or("null"),chain.id,hit.length,number_text(required),
-                        number_text(hit.length as f32 /interval.length() as f32),number_text(liftOverMinMatch)));
+                        interval.getName().unwrap_or("null"),chain.id,hit.length,doubleToString(required),
+                        floatToString(hit.length as f32 /interval.length() as f32),doubleToString(liftOverMinMatch)));
                 }
             }
         }
@@ -305,20 +309,13 @@ impl LiftOver {
     }
 }
 
-// The Java API iterates a HashSet built from interval-tree order. Recreate
-// ordinary bucket ordering and the insertion order of equal bucket keys.
-// The API does not guarantee ordering of collision trees across runtimes.
-fn mask(count: usize) -> usize {
-    let mut n = 16usize;
-    while n < (1 << 30) && count > n - (n >> 2) {
-        n *= 2
-    }
-    n - 1
+/// The elements in the order of a `HashSet` to which they were added.
+fn in_set_order(chains: &[Arc<Chain>]) -> Vec<Arc<Chain>> {
+    let mut set = JavaHashSet::new();
+    set.add_all(chains.iter().cloned());
+    set.into_iter().collect()
 }
-fn bucket(hash: i32, mask: usize) -> usize {
-    let h = hash as u32;
-    (h ^ (h >> 16)) as usize & mask
-}
+/// The order of the set that Java's OverlapDetector builds from its interval trees.
 fn ordered(entries: HashSet<Arc<Chain>>, multiple_contigs: bool) -> Vec<Arc<Chain>> {
     let mut values: Vec<_> = entries.into_iter().collect();
     if values.len() < 2 {
@@ -326,55 +323,26 @@ fn ordered(entries: HashSet<Arc<Chain>>, multiple_contigs: bool) -> Vec<Arc<Chai
     }
     values.sort_by_key(|c| (c.fromChainStart, c.fromChainEnd, c.ordinal));
     if multiple_contigs {
-        let mut first = HashMap::<String, usize>::new();
-        for c in &values {
-            let n = first.entry(c.fromSequenceName.clone()).or_insert(c.ordinal);
-            *n = (*n).min(c.ordinal);
+        // The trees are in a HashMap by contig, which got a contig with its first chain.
+        let mut by_input: Vec<_> = values.iter().collect();
+        by_input.sort_by_key(|c| c.ordinal);
+        let mut contigs = JavaHashMap::<&str, usize>::new();
+        for c in by_input {
+            contigs.put_if_absent(&c.fromSequenceName, 0);
         }
-        let cap = mask(first.len());
-        values.sort_by_cached_key(|c| {
-            (
-                bucket(c.fromSequenceName.javaHashCode(), cap),
-                first[&c.fromSequenceName],
-            )
-        });
+        let place: HashMap<String, usize> = contigs
+            .iter()
+            .enumerate()
+            .map(|(place, (name, _))| (name.to_string(), place))
+            .collect();
+        values.sort_by_key(|c| place[&c.fromSequenceName]);
     }
-    // Equal coordinates share an inner overlap set at one tree node.
+    // Chains of equal coordinates share a set at one tree node.
     for group in values.chunk_by_mut(|a, b| a.interval == b.interval) {
         if group.len() > 1 {
-            let cap = mask(group.len());
-            group.sort_by_key(|c| bucket(c.hashCode(), cap));
+            let order = in_set_order(group);
+            group.clone_from_slice(&order);
         }
     }
-    let cap = mask(values.len());
-    values.sort_by_key(|c| bucket(c.hashCode(), cap));
-    values
-}
-
-fn number_text<T: fmt::Display + fmt::LowerExp + Into<f64> + Copy>(value: T) -> String {
-    let n = value.into();
-    if n.is_nan() {
-        return "NaN".into();
-    }
-    if n.is_infinite() {
-        return (if n.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        })
-        .into();
-    }
-    if n != 0.0 && !(0.001..10_000_000.0).contains(&n.abs()) {
-        let mut text = format!("{value:e}");
-        if !text.contains('.') {
-            text = format!("{value:.1e}")
-        }
-        text.replace('e', "E")
-    } else {
-        let mut text = value.to_string();
-        if !text.contains('.') {
-            text.push_str(".0")
-        }
-        text
-    }
+    in_set_order(&values)
 }

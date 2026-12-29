@@ -219,12 +219,15 @@ Examples:
     }
 
     pub fn main(args: &[&str]) -> i32 {
-        Self::run(args, &mut io::stdout().lock(), &mut io::stderr().lock()).unwrap_or_else(
-            |error| {
-                eprintln!("{error}");
-                1
-            },
+        Self::run(
+            args,
+            &mut io::stdout().lock(),
+            &mut crate::system_err::SystemErr,
         )
+        .unwrap_or_else(|error| {
+            crate::err_println!("{error}");
+            1
+        })
     }
 
     /// Return the status that main would pass to System.exit. A failure

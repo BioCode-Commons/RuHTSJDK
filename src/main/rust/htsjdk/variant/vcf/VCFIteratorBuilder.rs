@@ -29,7 +29,7 @@ use super::{VCFCodec, VCFCodecError, VCFHeader, VCFIterator};
 use crate::htsjdk::{
     samtools::{
         seekablestream::SeekablePathStream,
-        util::{CloseableIterator, IOUtil, IteratorError},
+        util::{is_gzip, CharacterReads, CloseableIterator, GzipReader, IOUtil, IteratorError},
     },
     tribble::{
         readers::{LineIteratorImpl, PositionalBufferedStream, SynchronousLineReader},
@@ -40,16 +40,32 @@ use crate::htsjdk::{
         variantcontext::VariantContext,
     },
 };
-use flate2::read::MultiGzDecoder;
+use java_behavior::stream_buffering::{Available, BufferedInput, NoneAvailable, BUFFER_SIZE};
 use std::{
     fs::File,
-    io::{self, BufReader, Cursor, Read, Seek},
+    io::{self, Read, Seek},
     path::Path,
     sync::Arc,
 };
 
-type Input<'a> = Box<dyn Read + 'a>;
-type Lines<'a> = LineIteratorImpl<SynchronousLineReader<Input<'a>>>;
+/// The `InputStream` that a method has chosen, plain or decompressed.
+pub(crate) struct Stream<'a>(pub(crate) Box<dyn Available + 'a>);
+impl Read for Stream<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes)
+    }
+}
+impl Available for Stream<'_> {
+    fn available(&mut self) -> io::Result<usize> {
+        self.0.available()
+    }
+    fn skip(&mut self, n: u64) -> io::Result<u64> {
+        self.0.skip(n)
+    }
+}
+
+type Input<'a> = BufferedInput<Stream<'a>>;
+type Lines<'a> = LineIteratorImpl<SynchronousLineReader<CharacterReads<Input<'a>>>>;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct VCFIteratorBuilder;
@@ -58,15 +74,17 @@ impl VCFIteratorBuilder {
         Self
     }
     pub fn open<'a>(&self, input: impl Read + 'a) -> io::Result<Box<dyn VCFIterator + 'a>> {
-        let size = BCF2Codec::SIZEOF_BCF_HEADER.max(IOUtil::GZIP_HEADER_READ_LENGTH);
-        let (mut input, _) = Self::decompressed(input, size as usize)?;
-        let mut signature = Vec::with_capacity(BCF2Codec::SIZEOF_BCF_HEADER as usize);
-        input
-            .by_ref()
-            .take(BCF2Codec::SIZEOF_BCF_HEADER as u64)
-            .read_to_end(&mut signature)?;
-        let binary = BCFVersion::readBCFVersion(&mut signature.as_slice())?.is_some();
-        let stream: Input<'a> = Box::new(Cursor::new(signature).chain(input));
+        const SIGNATURE: usize = BCF2Codec::SIZEOF_BCF_HEADER as usize;
+        let stream = Stream(Box::new(NoneAvailable(input)));
+        let size = SIGNATURE.max(IOUtil::GZIP_HEADER_READ_LENGTH as usize);
+        let mut stream = BufferedInput::new(stream, size)?;
+        if Self::is_gzip(&mut stream)? {
+            let gzip = GzipReader::new(stream, None)?;
+            stream = BufferedInput::new(Stream(Box::new(gzip)), SIGNATURE)?;
+        }
+        stream.mark(SIGNATURE);
+        let binary = BCFVersion::readBCFVersion(&mut stream)?.is_some();
+        stream.reset()?;
         let (reader, header) = if binary {
             let mut codec = BCF2Codec::new();
             let mut input = PositionalBufferedStream::new(stream);
@@ -79,7 +97,10 @@ impl VCFIteratorBuilder {
             (Source::Binary(Box::new(codec), input), header)
         } else {
             let mut codec = VCFCodec::new();
-            let mut lines = LineIteratorImpl::new(SynchronousLineReader::new(stream));
+            let mut lines = LineIteratorImpl::new(SynchronousLineReader::new(CharacterReads::new(
+                stream,
+                BUFFER_SIZE,
+            )));
             let header = codec
                 .readActualHeader(&mut lines)
                 .map_err(io::Error::other)?;
@@ -126,57 +147,17 @@ impl VCFIteratorBuilder {
         self.open(ParsingUtils::openResourceStreamWithWrapper(path, wrapper)?)
     }
 
-    // IOUtil.isGZIPInputStream tests for a readable first byte and rewinds.
-    // Preserve that behavior on non-seekable streams using a bounded replay
-    // buffer. Limit decoder reads to the Java GZIPInputStream buffer size.
-    pub(crate) fn decompressed<'a>(
-        input: impl Read + 'a,
-        size: usize,
-    ) -> io::Result<(Input<'a>, bool)> {
-        let mut input = BufReader::with_capacity(size, input);
-        let mut prefix = Vec::with_capacity(size);
-        let mut probe = Probe {
-            input: &mut input,
-            saved: &mut prefix,
-            limit: size,
-        };
-        let gzip = MultiGzDecoder::new(&mut probe).read(&mut [0u8]).is_ok();
-        if prefix.len() > size {
-            return Err(io::Error::other(VCFCodecError::new(
+    /// `IOUtil.isGZIPInputStream`
+    pub(crate) fn is_gzip(input: &mut BufferedInput<impl Available>) -> io::Result<bool> {
+        input.mark(IOUtil::GZIP_HEADER_READ_LENGTH as usize);
+        let gzip = is_gzip(&mut *input);
+        input.reset().map_err(|_| {
+            io::Error::other(VCFCodecError::new(
                 "java.lang.IllegalStateException",
                 "isGZIPInputStream(): Could not reset stream.",
-            )));
-        }
-        let replay = Cursor::new(prefix).chain(input);
-        if gzip {
-            Ok((Box::new(MultiGzDecoder::new(Chunked(replay))), true))
-        } else {
-            Ok((Box::new(replay), false))
-        }
-    }
-}
-
-struct Probe<'a, R> {
-    input: &'a mut R,
-    saved: &'a mut Vec<u8>,
-    limit: usize,
-}
-impl<R: Read> Read for Probe<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let len = bytes
-            .len()
-            .min(512)
-            .min((self.limit + 1).saturating_sub(self.saved.len()));
-        let n = self.input.read(&mut bytes[..len])?;
-        self.saved.extend_from_slice(&bytes[..n]);
-        Ok(n)
-    }
-}
-struct Chunked<R>(R);
-impl<R: Read> Read for Chunked<R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let n = bytes.len().min(512);
-        self.0.read(&mut bytes[..n])
+            ))
+        })?;
+        Ok(gzip)
     }
 }
 

@@ -25,8 +25,9 @@ use super::{
     external::*,
     ByteArrayLenEncoding, CRAMCodec, CRAMEncoding, EncodingStream,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
-    io::{BitInputStream, BitOutputStream, CRAMByteReader, CRAMByteWriter},
+    io::{BitInputStream, BitOutputStream, CRAMByteReader, CRAMByteWriter, ITF8},
     structure::{DataSeriesType, EncodingDescriptor, EncodingID},
 };
 use std::{cell::RefCell, collections::BTreeMap, fmt, io, rc::Rc};
@@ -91,7 +92,7 @@ impl EncodingFactory {
                 ByteArrayLenEncoding::fromSerializedEncodingParams(params)
                     .map(FactoryEncoding::ByteArrayLen)
             }
-            _ => Err(io::Error::new(
+            _ => Err(thrown::argument(
                 io::ErrorKind::InvalidInput,
                 format!("Encoding not found: value type={value_type}, encoding id={id}"),
             )),
@@ -167,10 +168,7 @@ macro_rules! encodings {
                 input.retain(|s| s == stream);
                 output.retain(|s| s == stream);
                 if input.shared() || output.shared() {
-                    // Validate once and emit constructor diagnostics here.
-                    self.leaf(None, None, None, None)?;
-                    let shared = SharedLeaf { encoding: self.clone(), input, output };
-                    return Ok(FactoryCodec(Bound::Shared(Box::new(shared))));
+                    return self.shared_leaf(input, output);
                 }
                 let (ri, re) = input.into_selected();
                 let (wi, we) = output.into_selected();
@@ -218,6 +216,51 @@ impl FactoryEncoding {
             Self::ByteArrayLen(pair) => pair.uses(stream),
             _ => self.stream() == stream,
         }
+    }
+    // Equivalence: EQH-CRAM-SERIES
+    // Only the cursors are shared. External codecs have no other state,
+    // while Huffman tables depend solely on the descriptor, not on a cursor.
+    fn shared_leaf<'a>(
+        &self,
+        input: FactoryReadStreams<'a>,
+        output: FactoryWriteStreams<'a>,
+    ) -> io::Result<FactoryCodec<'a>> {
+        macro_rules! external {
+            ($encoding:expr, $ty:ident) => {
+                Bound::$ty(Box::new(SharedExternal {
+                    encoding: *$encoding,
+                    input: input.external.into_values().next(),
+                    output: output.external.into_values().next(),
+                }))
+            };
+        }
+        macro_rules! huffman {
+            ($encoding:expr, $ty:ident) => {
+                Bound::$ty(Box::new(SharedHuffman {
+                    codec: $encoding.buildCodec(None, None)?,
+                    input: input.core,
+                    output: output.core,
+                }))
+            };
+        }
+        Ok(FactoryCodec(match self {
+            Self::ExternalByte(e) => external!(e, Byte),
+            Self::ExternalInteger(e) => external!(e, Integer),
+            Self::ExternalLong(e) => external!(e, Long),
+            Self::ExternalByteArray(e) => external!(e, ByteArray),
+            Self::ByteArrayStop(e) => external!(e, ByteArray),
+            Self::CanonicalHuffmanByte(e) => huffman!(e, Byte),
+            Self::CanonicalHuffmanInteger(e) => huffman!(e, Integer),
+            _ => {
+                // Keep validation and constructor diagnostics in binding order.
+                self.leaf(None, None, None, None)?;
+                Bound::Shared(Box::new(SharedLeaf {
+                    encoding: self.clone(),
+                    input,
+                    output,
+                }))
+            }
+        }))
     }
     fn leaf<'a>(
         &self,
@@ -278,10 +321,7 @@ fn cast_error(source: DataSeriesType, target: DataSeriesType) -> io::Error {
         }
     }
     let (a, b) = (name(source), name(target));
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("class {a} cannot be cast to class {b} ({a} and {b} are in module java.base of loader 'bootstrap')"),
-    )
+    thrown::cast(io::ErrorKind::InvalidInput, format!("class {a} cannot be cast to class {b} ({a} and {b} are in module java.base of loader 'bootstrap')"))
 }
 // A composite can use the same external block for both its lengths and
 // its payload. Split the handle set by content ID, retaining a shared
@@ -345,6 +385,221 @@ macro_rules! streams {
 streams!(FactoryReadStreams, BitInputStream, CRAMByteReader);
 streams!(FactoryWriteStreams, BitOutputStream, CRAMByteWriter);
 
+fn borrow<T>(stream: &Handle<T>) -> io::Result<std::cell::RefMut<'_, T>> {
+    stream
+        .try_borrow_mut()
+        .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))
+}
+
+// Equivalence: EQH-CRAM-INT-TAGS
+/// An external payload preceded by a single zero-bit length symbol.
+/// Keep the general codec in the caller for other payloads and errors.
+pub(super) struct FixedTag<'a> {
+    width: usize,
+    writer: Handle<&'a mut CRAMByteWriter>,
+}
+
+impl<'a> FixedTag<'a> {
+    pub(super) fn bind(
+        output: &FactoryWriteStreams<'a>,
+        encoding: &FactoryEncoding,
+    ) -> Option<Self> {
+        let FactoryEncoding::ByteArrayLen(pair) = encoding else {
+            return None;
+        };
+        let FactoryEncoding::CanonicalHuffmanInteger(length) = pair.lengthEncoding() else {
+            return None;
+        };
+        let FactoryEncoding::ExternalByteArray(bytes) = pair.byteEncoding() else {
+            return None;
+        };
+        let EncodingStream::External(id) = bytes.stream() else {
+            return None;
+        };
+        output.core.as_ref()?;
+        let width = [1, 2, 4]
+            .into_iter()
+            .find(|&n| *length == CanonicalHuffmanIntegerEncoding::new([n], [0]))?;
+        Some(Self {
+            width: width as usize,
+            writer: output.external.get(&id)?.clone(),
+        })
+    }
+
+    pub(super) fn write_integer(&mut self, kind: char, value: i32) -> io::Result<bool> {
+        let width = match kind {
+            'c' | 'C' => 1,
+            's' | 'S' => 2,
+            'i' => 4,
+            _ => return Ok(false),
+        };
+        if width != self.width {
+            return Ok(false);
+        }
+        borrow(&self.writer)?.writeBuffer(&value.to_le_bytes()[..width]);
+        Ok(true)
+    }
+}
+
+// Equivalence: EQH-CRAM-OUTPUT
+// A record writer has already constructed and checked every encoding.
+// Keep the very common external destinations as shared cursors. This
+// lets the writer borrow arrays and append consecutive bases in one go.
+pub(super) enum SeriesWriter<'a> {
+    Byte(Handle<&'a mut CRAMByteWriter>),
+    Integer(Handle<&'a mut CRAMByteWriter>),
+    Array(Handle<&'a mut CRAMByteWriter>),
+    Stop(Handle<&'a mut CRAMByteWriter>, ByteArrayStopEncoding),
+    Codec(FactoryCodec<'a>),
+}
+
+impl<'a> SeriesWriter<'a> {
+    pub(super) fn bind(
+        output: &FactoryWriteStreams<'a>,
+        encoding: &FactoryEncoding,
+    ) -> io::Result<Self> {
+        if let EncodingStream::External(id) = encoding.stream() {
+            if let Some(writer) = output.external.get(&id) {
+                match encoding {
+                    FactoryEncoding::ExternalByte(_) => return Ok(Self::Byte(writer.clone())),
+                    FactoryEncoding::ExternalInteger(_) => {
+                        return Ok(Self::Integer(writer.clone()))
+                    }
+                    FactoryEncoding::ExternalByteArray(_) => {
+                        return Ok(Self::Array(writer.clone()))
+                    }
+                    FactoryEncoding::ByteArrayStop(e) => return Ok(Self::Stop(writer.clone(), *e)),
+                    _ => {}
+                }
+            }
+        }
+        encoding.buildWriteCodec(output.clone()).map(Self::Codec)
+    }
+
+    #[inline]
+    pub(super) fn write(&mut self, value: FactoryValue) -> io::Result<()> {
+        match (self, value) {
+            (Self::Byte(w), FactoryValue::Byte(b)) => borrow(w)?.write(i32::from(b)),
+            (Self::Integer(w), FactoryValue::Integer(n)) => {
+                ITF8::writeUnsignedITF8(n, &mut **borrow(w)?)?;
+            }
+            (Self::Codec(codec), v) => return codec.write(v),
+            (Self::Byte(_), v) => return Err(cast_error(v.valueType(), DataSeriesType::BYTE)),
+            (Self::Integer(_), v) => return Err(cast_error(v.valueType(), DataSeriesType::INT)),
+            (writer, FactoryValue::ByteArray(bytes)) => return writer.array(&bytes),
+            // An INT descriptor may resolve to BYTE_ARRAY through the factory.
+            (_, v) => return Err(cast_error(v.valueType(), DataSeriesType::BYTE_ARRAY)),
+        }
+        Ok(())
+    }
+
+    pub(super) fn array(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Array(w) => {
+                borrow(w)?.writeBuffer(bytes);
+                Ok(())
+            }
+            Self::Stop(w, encoding) => encoding
+                .buildWriteCodec(&mut **borrow(w)?)?
+                .writeBytes(bytes),
+            Self::Codec(codec) => codec.write(FactoryValue::ByteArray(bytes.to_vec())),
+            Self::Byte(_) => Err(cast_error(DataSeriesType::BYTE_ARRAY, DataSeriesType::BYTE)),
+            Self::Integer(_) => Err(cast_error(DataSeriesType::BYTE_ARRAY, DataSeriesType::INT)),
+        }
+    }
+
+    pub(super) fn bases(&mut self, bases: &[u8]) -> io::Result<()> {
+        if let Self::Byte(w) = self {
+            borrow(w)?.writeBuffer(bases);
+        } else {
+            for &base in bases {
+                self.write(FactoryValue::Byte(base as i8))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Equivalence: EQH-CRAM-SERIES
+struct SharedExternal<'a, E> {
+    encoding: E,
+    input: Option<Handle<&'a mut CRAMByteReader>>,
+    output: Option<Handle<&'a mut CRAMByteWriter>>,
+}
+impl<T, E> CRAMCodec<T> for SharedExternal<'_, E>
+where
+    E: for<'a> CRAMEncoding<
+        T,
+        ReadStreams<'a> = &'a mut CRAMByteReader,
+        WriteStreams<'a> = &'a mut CRAMByteWriter,
+    >,
+{
+    fn read(&mut self) -> io::Result<T> {
+        let mut input = self.input.as_ref().map(borrow).transpose()?;
+        let mut codec = self
+            .encoding
+            .buildCodec(input.as_mut().map(|r| &mut ***r), None)?;
+        codec.read()
+    }
+    fn readLength(&mut self, n: i32) -> io::Result<T> {
+        let mut input = self.input.as_ref().map(borrow).transpose()?;
+        let mut codec = self
+            .encoding
+            .buildCodec(input.as_mut().map(|r| &mut ***r), None)?;
+        codec.readLength(n)
+    }
+    fn readReusing(&mut self, length: Option<i32>, spare: T) -> io::Result<T> {
+        let mut input = self.input.as_ref().map(borrow).transpose()?;
+        let mut codec = self
+            .encoding
+            .buildCodec(input.as_mut().map(|r| &mut ***r), None)?;
+        codec.readReusing(length, spare)
+    }
+    fn write(&mut self, value: T) -> io::Result<()> {
+        let mut output = self.output.as_ref().map(borrow).transpose()?;
+        let mut codec = self
+            .encoding
+            .buildCodec(None, output.as_mut().map(|w| &mut ***w))?;
+        codec.write(value)
+    }
+}
+
+// Equivalence: EQH-CRAM-SERIES
+struct SharedHuffman<'a, C> {
+    codec: C,
+    input: Option<Handle<&'a mut dyn BitInputStream>>,
+    output: Option<Handle<&'a mut dyn BitOutputStream>>,
+}
+// The unbound codec retains the constructor checks and the exact errors
+// for missing streams and unsupported length reads.
+macro_rules! shared_huffman {
+    ($codec:ident, $ty:ty) => {
+        impl CRAMCodec<$ty> for SharedHuffman<'_, $codec<'_>> {
+            fn read(&mut self) -> io::Result<$ty> {
+                match &self.input {
+                    Some(reader) => self.codec.helper.read(&mut **borrow(reader)?),
+                    None => self.codec.read(),
+                }
+            }
+            fn readLength(&mut self, n: i32) -> io::Result<$ty> {
+                self.codec.readLength(n)
+            }
+            fn write(&mut self, value: $ty) -> io::Result<()> {
+                match &self.output {
+                    Some(writer) => self
+                        .codec
+                        .helper
+                        .write(&mut **borrow(writer)?, value)
+                        .map(|_| ()),
+                    None => self.codec.write(value),
+                }
+            }
+        }
+    };
+}
+shared_huffman!(CanonicalHuffmanIntegerCodec, i32);
+shared_huffman!(CanonicalHuffmanByteCodec, i8);
+
 struct SharedLeaf<'a> {
     encoding: FactoryEncoding,
     input: FactoryReadStreams<'a>,
@@ -357,11 +612,6 @@ impl SharedLeaf<'_> {
     ) -> io::Result<T> {
         // Child codecs keep all cursor state in their streams. A short reborrow
         // lets siblings interleave accesses to one underlying stream safely.
-        fn borrow<T>(stream: &Handle<T>) -> io::Result<std::cell::RefMut<'_, T>> {
-            stream
-                .try_borrow_mut()
-                .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))
-        }
         let mut input = self.input.core.as_ref().map(borrow).transpose()?;
         let mut output = self.output.core.as_ref().map(borrow).transpose()?;
         let mut reader = self
@@ -417,6 +667,18 @@ impl FactoryCodec<'_> {
     pub fn readLength(&mut self, n: i32) -> io::Result<FactoryValue> {
         self.read_value(Some(n))
     }
+    // Equivalence: EQH-CRAM-SERIES
+    /// The next value. A byte array can use the storage of `spare`.
+    pub(crate) fn read_reusing(
+        &mut self,
+        length: Option<i32>,
+        spare: Vec<u8>,
+    ) -> io::Result<FactoryValue> {
+        match &mut self.0 {
+            Bound::ByteArray(c) => c.readReusing(length, spare).map(FactoryValue::ByteArray),
+            _ => self.read_value(length),
+        }
+    }
     fn read_value(&mut self, length: Option<i32>) -> io::Result<FactoryValue> {
         fn read<T>(c: &mut (impl CRAMCodec<T> + ?Sized), length: Option<i32>) -> io::Result<T> {
             if let Some(n) = length {
@@ -430,43 +692,6 @@ impl FactoryCodec<'_> {
             Bound::Integer(c) => read(c.as_mut(), length).map(FactoryValue::Integer),
             Bound::Long(c) => read(c.as_mut(), length).map(FactoryValue::Long),
             Bound::ByteArray(c) => read(c.as_mut(), length).map(FactoryValue::ByteArray),
-            // External read-only leaves carry no state other than their
-            // shared cursor. Borrow that cursor for one typed call, avoiding
-            // a Box allocation and codec erasure for every CRAM scalar.
-            Bound::Shared(leaf)
-                if leaf.input.core.is_none()
-                    && leaf.output.core.is_none()
-                    && leaf.output.external.is_empty()
-                    && !leaf.input.external.is_empty() =>
-            {
-                let source = leaf.input.external.values().next().unwrap();
-                let mut held = source
-                    .try_borrow_mut()
-                    .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))?;
-                let input = Some(&mut **held);
-                match &leaf.encoding {
-                    FactoryEncoding::ExternalByte(e) => {
-                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::Byte)
-                    }
-                    FactoryEncoding::ExternalInteger(e) => {
-                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::Integer)
-                    }
-                    FactoryEncoding::ExternalLong(e) => {
-                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::Long)
-                    }
-                    FactoryEncoding::ExternalByteArray(e) => {
-                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::ByteArray)
-                    }
-                    FactoryEncoding::ByteArrayStop(e) => {
-                        read(&mut e.buildCodec(input, None)?, length).map(FactoryValue::ByteArray)
-                    }
-                    _ => {
-                        drop(held);
-                        leaf.apply(|c| c.read_value(length))
-                    }
-                }
-            }
-
             Bound::Shared(leaf) => leaf.apply(|c| c.read_value(length)),
         }
     }
@@ -497,7 +722,7 @@ impl CRAMCodec<FactoryValue> for FactoryCodec<'_> {
 // The length codec casts after reading. This order matters when the Java
 // switch accepted a byte-array codec for an INT request by fallthrough.
 macro_rules! child_codec {
-    ($ty:ty,$variant:ident,$target:ident) => {
+    ($ty:ty,$variant:ident,$target:ident $(,$reusing:item)?) => {
         impl CRAMCodec<$ty> for FactoryCodec<'_> {
             fn read(&mut self) -> io::Result<$ty> {
                 match self.read()? {
@@ -514,8 +739,19 @@ macro_rules! child_codec {
             fn write(&mut self, value: $ty) -> io::Result<()> {
                 self.write(FactoryValue::$variant(value))
             }
+            $($reusing)?
         }
     };
 }
 child_codec!(i32, Integer, INT);
-child_codec!(Vec<u8>, ByteArray, BYTE_ARRAY);
+child_codec!(
+    Vec<u8>,
+    ByteArray,
+    BYTE_ARRAY,
+    fn readReusing(&mut self, length: Option<i32>, spare: Vec<u8>) -> io::Result<Vec<u8>> {
+        match self.read_reusing(length, spare)? {
+            FactoryValue::ByteArray(v) => Ok(v),
+            v => Err(cast_error(v.valueType(), DataSeriesType::BYTE_ARRAY)),
+        }
+    }
+);

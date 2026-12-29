@@ -1,28 +1,28 @@
 //! HTS bundle JSON schema 0.1.0. Reading a path creates a resource without opening it.
 #![allow(non_snake_case)]
 use super::{
-    bundle_impl::{argument, string_hash},
-    Bundle, BundleResource, BundleResourceError as Error, IOPathResource,
+    bundle_impl::argument, Bundle, BundleResource, BundleResourceError as Error, IOPathResource,
 };
 use crate::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::util::htsget::ordered_json_documents,
 };
+use java_behavior::hash_map::JavaHashMap;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Error>;
 type Object = Map<String, Value>;
 
-fn sort_fields<T>(fields: &mut [(String, T)]) {
-    let mut capacity = 16usize;
-    while fields.len() > capacity / 4 * 3 {
-        capacity = capacity.saturating_mul(2);
+/// The members of a `JSONObject` in its iteration order: it keeps them in a `HashMap`.
+fn in_json_order<T>(
+    members: impl IntoIterator<Item = (String, T)>,
+) -> impl ExactSizeIterator<Item = (String, T)> {
+    let mut map = JavaHashMap::new();
+    for (name, value) in members {
+        map.put(name, value);
     }
-    fields.sort_by_key(|(name, _)| {
-        let code = string_hash(name) as u32;
-        ((code ^ (code >> 16)) as usize) & (capacity - 1)
-    });
+    map.into_iter()
 }
 fn quote(text: &str) -> String {
     use std::fmt::Write;
@@ -48,8 +48,8 @@ fn quote(text: &str) -> String {
     out.push('"');
     out
 }
-fn object(mut fields: Vec<(String, String)>, depth: usize) -> String {
-    sort_fields(&mut fields);
+fn object(fields: Vec<(String, String)>, depth: usize) -> String {
+    let fields = in_json_order(fields);
     let single = fields.len() == 1;
     let prefix = " ".repeat(depth);
     let indent = if single {
@@ -214,13 +214,13 @@ impl BundleJSON {
                 }
             }
             let primary = required(obj, "primary")?;
-            let mut fields = orders
-                .next()
-                .ok_or_else(|| argument("Invalid bundle member order"))?
-                .into_iter()
-                .map(|k| (k, ()))
-                .collect::<Vec<_>>();
-            sort_fields(&mut fields);
+            let fields = in_json_order(
+                orders
+                    .next()
+                    .ok_or_else(|| argument("Invalid bundle member order"))?
+                    .into_iter()
+                    .map(|k| (k, ())),
+            );
             let mut resources: Vec<Arc<dyn BundleResource>> = Vec::new();
             for (key, _) in fields {
                 if matches!(key.as_str(), "schema" | "primary") {

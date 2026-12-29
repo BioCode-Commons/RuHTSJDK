@@ -23,6 +23,7 @@
 use super::{
     block::Block, AlignmentContext, CompressionHeader, CompressorCache, ContainerHeader, Slice,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
         build::{CRAMReferenceRegion, CramIO},
@@ -30,7 +31,10 @@ use crate::htsjdk::samtools::{
         io::{CramInput, InputStreamUtils},
         BAIEntry, CRAIEntry, CRAMException,
     },
-    util::{BufferedLineReader, RuntimeEOFException},
+    util::{
+        heap_limit, input_warnings, BufferedLineReader, GzipCodec, RuntimeEOFException,
+        RuntimeIOException,
+    },
     SAMFileHeader, SAMRecord, SAMTextHeaderCodec, ValidationStringency,
 };
 use std::{
@@ -55,6 +59,17 @@ fn cram(error: CRAMException) -> io::Error {
 }
 
 impl Container {
+    /// Warn if a block that was read since the last call has fewer bytes than it declares.
+    pub(crate) fn warn_about_short_data(name: Option<&str>) {
+        if GzipCodec::takeShortMember() {
+            input_warnings::warn(
+                name.unwrap_or("A CRAM stream"),
+                "has a compressed block with fewer bytes than it declares. The others were taken \
+                 as zeros. Records can be wrong.",
+            );
+        }
+    }
+
     /// Combine slices that share an encoding header. Landmarks are assigned
     /// once the size of each serialized slice is known.
     pub fn new(
@@ -135,10 +150,7 @@ impl Container {
         output: &mut (impl Write + ?Sized),
     ) -> io::Result<i32> {
         let mut data = Vec::new();
-        let compression = self.compression.as_ref().ok_or_else(|| io::Error::new(
-            ErrorKind::InvalidInput,
-            "Cannot invoke \"htsjdk.samtools.cram.structure.CompressionHeader.write(htsjdk.samtools.cram.common.CRAMVersion, java.io.OutputStream)\" because the return value of \"htsjdk.samtools.cram.structure.Container.getCompressionHeader()\" is null",
-        ))?;
+        let compression = self.compression.as_ref().ok_or_else(|| thrown::null_pointer(ErrorKind::InvalidInput, "Cannot invoke \"htsjdk.samtools.cram.structure.CompressionHeader.write(htsjdk.samtools.cram.common.CRAMVersion, java.io.OutputStream)\" because the return value of \"htsjdk.samtools.cram.structure.Container.getCompressionHeader()\" is null"))?;
         compression
             .try_borrow()
             .map_err(|e| io::Error::new(ErrorKind::WouldBlock, e))?
@@ -156,6 +168,7 @@ impl Container {
         Ok(size.wrapping_add(self.header.getContainerBlocksByteSize()))
     }
 
+    /// With an `id`, which names the input, a short block of the header gives a warning.
     pub fn readSAMFileHeaderContainer(
         version: &CRAMVersion,
         input: &mut (impl CramInput + ?Sized),
@@ -167,8 +180,12 @@ impl Container {
             // steps so a truncated container cannot force a huge allocation.
             let size = header.getContainerBlocksByteSize();
             if size < 0 {
-                return Err(io::Error::new(ErrorKind::InvalidInput, size.to_string()));
+                return Err(thrown::negative_size(
+                    ErrorKind::InvalidInput,
+                    size.to_string(),
+                ));
             }
+            heap_limit::check(size as usize)?;
             let mut data = Vec::new();
             let mut off = 0;
             while off < size {
@@ -188,7 +205,13 @@ impl Container {
             // Some CRAM 2.1 headers understate the size by two or four bytes.
             Block::read(version, input)?
         };
+        if id.is_some() {
+            GzipCodec::takeShortMember();
+        }
         let data = block.getUncompressedContent(&mut CompressorCache::new())?;
+        if id.is_some() {
+            Self::warn_about_short_data(id);
+        }
         // ByteArrayInputStream.read returns -1 beyond the end. Its low byte
         // participates in the signed little-endian length calculation.
         let mut prefix = [0xff; 4];
@@ -196,11 +219,16 @@ impl Container {
         prefix[..present].copy_from_slice(&data[..present]);
         let length = i32::from_le_bytes(prefix);
         if length < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, length.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                length.to_string(),
+            ));
         }
-        let text = data
-            .get(4..4 + length as usize)
-            .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "java.io.EOFException"))?;
+        heap_limit::check(length as usize)?;
+        let text = data.get(4..4 + length as usize).ok_or_else(|| {
+            let (kind, class) = (ErrorKind::UnexpectedEof, "java.io.EOFException");
+            RuntimeIOException::rethrow(RuntimeIOException::checked_of(kind, class, None))
+        })?;
         SAMTextHeaderCodec::new()
             .decode(&mut BufferedLineReader::new(text), id)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
@@ -229,28 +257,85 @@ impl Container {
         cache: &mut CompressorCache,
         header: Arc<SAMFileHeader>,
     ) -> io::Result<Vec<SAMRecord>> {
+        self.records(stringency, region, cache, header, None, None)
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn records(
+        &self,
+        stringency: ValidationStringency,
+        region: &mut CRAMReferenceRegion<'_>,
+        cache: &mut CompressorCache,
+        header: Arc<SAMFileHeader>,
+        mut ahead: Option<crate::htsjdk::samtools::cram_ahead::Decoded>,
+        mut pending: Option<&mut Option<crate::htsjdk::samtools::cram_ahead::Ready>>,
+    ) -> io::Result<Vec<SAMRecord>> {
         let count = self.header.getNumberOfRecords();
         if count < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Illegal Capacity: {count}"),
             ));
         }
-        // A default 10,000-record slice should not have to relocate its
-        // SAM records at element 8193. Keep larger header counts bounded.
-        let mut records = Vec::with_capacity(count.min(10_000) as usize);
+        let mut records = Vec::new();
         for slice in &self.slices {
-            let mut group = slice.deserializeCRAMRecords(cache, stringency)?;
-            slice.normalizeCRAMRecords(&mut group, region)?;
-            for rec in group {
-                let mut record = rec
-                    .toSAMRecord(header.clone())
-                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-                record.setValidationStringency(stringency);
-                records.push(record);
-            }
+            use crate::htsjdk::samtools::cram_ahead::Payload;
+            let (payload, charge) = match ahead.take() {
+                Some(decoded) => {
+                    let (payload, charge) = decoded.accept(slice, cache)?;
+                    (payload, Some(charge))
+                }
+                None if pending.is_some() => (slice.read_payload(cache)?, None),
+                None => {
+                    let group = slice.deserializeCRAMRecords(cache, stringency)?;
+                    Self::append_records(slice, group, region, &header, stringency, &mut records)?;
+                    continue;
+                }
+            };
+            let group = match payload {
+                Payload::Blocks(mut streams) => {
+                    slice.read_records(&slice.getCompressionHeader(), &mut streams, stringency)?
+                }
+                Payload::Records(batch) => {
+                    let mut ready = batch.finish(slice, region, &header, stringency)?;
+                    if self.slices.len() == 1 {
+                        if let Some(slot) = pending.take() {
+                            *slot = Some(ready);
+                            return Ok(records);
+                        }
+                    }
+                    records.reserve(ready.len());
+                    while let Some(record) = ready.next(&header)? {
+                        records.push(record);
+                    }
+                    ready.recycle();
+                    continue;
+                }
+            };
+            drop(charge);
+            Self::append_records(slice, group, region, &header, stringency, &mut records)?;
         }
         Ok(records)
+    }
+    // Equivalence: EQH-CRAM-AHEAD
+    fn append_records(
+        slice: &Slice,
+        mut group: Vec<super::CRAMCompressionRecord>,
+        region: &mut CRAMReferenceRegion<'_>,
+        header: &Arc<SAMFileHeader>,
+        stringency: ValidationStringency,
+        records: &mut Vec<SAMRecord>,
+    ) -> io::Result<()> {
+        slice.normalizeCRAMRecords(&mut group, region)?;
+        records.reserve(group.len());
+        for rec in group {
+            let mut record = rec
+                .into_sam_record(header.clone())
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+            record.setValidationStringency(stringency);
+            records.push(record);
+        }
+        Ok(())
     }
     pub fn getContainerHeader(&self) -> &ContainerHeader {
         &self.header

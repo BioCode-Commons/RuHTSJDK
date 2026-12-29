@@ -31,4 +31,9 @@ pub trait Feature: Locatable {
     fn getChr(&self) -> Option<&str> {
         self.getContig()
     }
+    /// `toString()`, for the messages that contain a feature.
+    fn description(&self) -> String {
+        let contig = self.getContig().unwrap_or("null");
+        format!("{contig}:{}-{}", self.getStart(), self.getEnd())
+    }
 }

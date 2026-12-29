@@ -3,6 +3,7 @@
 use super::super::CompressionUtils as Bytes;
 use super::rans_encode::{Counts, EncodingTables};
 use super::{Constants as C, RANSEncode, RANSNx16Params as Params, RANSOrder, Utils};
+use crate::htsjdk::samtools::cram::thrown;
 use std::borrow::Cow;
 use std::io::{self, ErrorKind};
 
@@ -30,7 +31,7 @@ impl RANSNx16Encode {
         })?;
         let limit = size.wrapping_add(257 * 257 * 3 + 9);
         if limit < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("capacity < 0: ({limit} < 0)"),
             ));
@@ -149,6 +150,7 @@ impl RANSNx16Encode {
         self.encode_states(input, lanes, RANSOrder::ONE, out)
     }
 
+    // Equivalence: EQH-CRAM-NX16
     fn encode_states(
         &self,
         input: &[u8],
@@ -161,7 +163,10 @@ impl RANSNx16Encode {
             .wrapping_add(size / 4)
             .wrapping_add(lanes as i32 * 4 + 64);
         if max < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, max.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                max.to_string(),
+            ));
         }
         let mut payload = vec![0; max as usize];
         let mut pos = max;
@@ -171,7 +176,8 @@ impl RANSNx16Encode {
         match order {
             RANSOrder::ZERO => {
                 for (i, &c) in input.iter().enumerate().rev() {
-                    let state = &mut states[i % lanes];
+                    // The flags select either 4 or 32 lanes.
+                    let state = &mut states[i & (lanes - 1)];
                     *state =
                         symbols[0][c as usize].putSymbolNx16(*state, &mut payload, &mut pos)?;
                 }
@@ -198,7 +204,7 @@ impl RANSNx16Encode {
             }
         }
         if pos < lanes as i32 * 4 {
-            return Err(io::Error::new(
+            return Err(thrown::array_index(
                 ErrorKind::WriteZero,
                 format!("Index -1 out of bounds for length {max}"),
             ));
@@ -264,10 +270,7 @@ impl RANSEncode<Params> for RANSNx16Encode {
 
 fn check_capacity(len: usize, limit: i32) -> io::Result<()> {
     if len > limit as usize {
-        Err(io::Error::new(
-            ErrorKind::WriteZero,
-            "BufferOverflowException",
-        ))
+        Err(thrown::overflow(ErrorKind::WriteZero))
     } else {
         Ok(())
     }

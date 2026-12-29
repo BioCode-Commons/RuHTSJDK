@@ -24,8 +24,8 @@
  */
 
 //! Configure VCF, block-compressed VCF, and BCF output. Each build takes
-//! ownership of an installed stream and custom index creator. Paths can be
-//! reused across builds. Replace a consumed stream before building again.
+//! ownership of an installed stream. Paths can be reused across builds, and
+//! an index creator serves them all. Replace a consumed stream before building again.
 #![allow(non_snake_case, non_camel_case_types)]
 use super::{
     super::{VariantContext, VariantContextError},
@@ -35,14 +35,17 @@ use super::{
 use crate::htsjdk::{
     samtools::{
         util::{
-            AbstractAsyncWriter, BlockCompressedOutputStream, FileExtensions as Ext, IOUtil, Log,
-            Md5CalculatingOutputStream, RuntimeIOException,
+            AbstractAsyncWriter, BlockCompressedOutputStream, BufferedFile, FileExtensions as Ext,
+            IOUtil, Log, Md5CalculatingOutputStream, RuntimeIOException,
         },
         Defaults, SAMSequenceDictionary,
     },
-    tribble::index::{
-        tabix::{TabixFormat, TabixIndexCreator},
-        DynamicIndexCreator, IndexBalanceApproach, IndexCreator,
+    tribble::{
+        index::{
+            tabix::{TabixFormat, TabixIndexCreator},
+            DynamicIndexCreator, IndexBalanceApproach, IndexCreator,
+        },
+        Feature,
     },
     variant::vcf::VCFHeader,
 };
@@ -55,7 +58,7 @@ use std::{
     sync::{
         atomic::{AtomicU8, Ordering},
         mpsc::{sync_channel, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
 };
@@ -117,9 +120,10 @@ pub struct VariantContextWriterBuilder {
     stream: Option<Output>,
     creator: Option<Box<dyn Install>>,
     buffer: i32,
-    discard_unflushed: bool,
     md5: bool,
     options: BTreeSet<Opt>,
+    shares_input_header: bool,
+    discard_unflushed: bool,
 }
 fn argument(message: impl Into<String>) -> io::Error {
     io::Error::new(
@@ -151,9 +155,10 @@ impl VariantContextWriterBuilder {
             stream: None,
             creator: None,
             buffer: Defaults::BUFFER_SIZE,
-            discard_unflushed: false,
             md5: Defaults::CREATE_MD5,
             options,
+            shares_input_header: false,
+            discard_unflushed: true,
         }
     }
     pub fn defaultOptions() -> BTreeSet<Opt> {
@@ -212,25 +217,25 @@ impl VariantContextWriterBuilder {
     pub fn setOutputStream(&mut self, stream: impl Write + Send + 'static) -> &mut Self {
         self.setOutputVCFStream(stream)
     }
+    /// The creator stays in the builder, as in HTSJDK: the writer of the next file, too, adds to
+    /// it, unless `clearIndexCreator` comes first. A block-compressed file sets its own creator.
+    /// Build all writers before the first of them gets a record.
     pub fn setIndexCreator(&mut self, creator: impl IndexCreator + Send + 'static) -> &mut Self {
-        self.creator = Some(Box::new(creator));
+        self.creator = Some(Box::new(Kept::new(creator)));
         self
     }
     pub fn clearIndexCreator(&mut self) -> &mut Self {
         self.creator = None;
         self
     }
-    /// For file-backed writers whose caller explicitly closes on success
-    /// only. Like Java BufferedOutputStream, discard pending bytes if the
-    /// stream is abandoned. Explicit flush/close and already written bytes
-    /// are unaffected. The default remains Rust's flush-on-drop behavior.
-    pub fn setDiscardUnflushedOnDrop(&mut self, discard: bool) -> &mut Self {
-        self.discard_unflushed = discard;
-        self
-    }
-
     pub fn setBuffer(&mut self, size: i32) -> &mut Self {
         self.buffer = size;
+        self
+    }
+    /// What becomes of the bytes in the buffer of a file when a writer is dropped without `close`.
+    /// They are discarded, as in Java. With `false` they are written, as Rust does it by default.
+    pub fn setDiscardUnflushedOnDrop(&mut self, discard: bool) -> &mut Self {
+        self.discard_unflushed = discard;
         self
     }
     pub fn unsetBuffering(&mut self) -> &mut Self {
@@ -264,6 +269,13 @@ impl VariantContextWriterBuilder {
         } else {
             self.unsetOption(option)
         }
+    }
+    /// Says that the header to be written is, in HTSJDK, the very object that the reader of the
+    /// records holds, also after changes. BCF then keeps their genotypes as they are, undecoded,
+    /// if the lines of this header are in sorted order.
+    pub fn shareInputHeader(&mut self) -> &mut Self {
+        self.shares_input_header = true;
+        self
     }
     pub fn clearOptions(&mut self) -> &mut Self {
         self.options.clear();
@@ -317,21 +329,18 @@ impl VariantContextWriterBuilder {
             let file = open.open(path).map_err(|e| {
                 io::Error::other(RuntimeIOException::withMessageAndCause(
                     format!("File not found: {}", path.display()),
-                    e,
+                    IOUtil::nioOpenFailure(path, &e),
                 ))
             })?;
             if self.md5 {
                 digest = Some(IOUtil::addExtension(path, Ext::MD5));
             }
-            if self.buffer > 0 {
-                let buffered = BufWriter::with_capacity(self.buffer as usize, file);
-                if self.discard_unflushed {
-                    Box::new(ExplicitFlush(Some(buffered)))
-                } else {
-                    Box::new(buffered)
+            match self.buffer {
+                size @ 1.. if self.discard_unflushed => {
+                    Box::new(BufferedFile::new(file, size as usize))
                 }
-            } else {
-                Box::new(file)
+                size @ 1.. => Box::new(BufWriter::with_capacity(size as usize, file)),
+                _ => Box::new(file),
             }
         } else {
             self.stream
@@ -368,9 +377,10 @@ impl VariantContextWriterBuilder {
             allow_missing: self.isOptionSet(Opt::ALLOW_MISSING_FIELDS_IN_HEADER),
             full: self.isOptionSet(Opt::WRITE_FULL_FORMAT_FIELD),
             asynchronous: self.isOptionSet(Opt::USE_ASYNC_IO),
+            shares_input_header: self.shares_input_header,
         };
         if self.isOptionSet(Opt::INDEX_ON_THE_FLY) {
-            if let Some(creator) = self.creator.take() {
+            if let Some(creator) = &self.creator {
                 return creator.install(config);
             }
             let index = DynamicIndexCreator::new(
@@ -384,36 +394,61 @@ impl VariantContextWriterBuilder {
     }
 }
 
-// Ownership is taken only by Drop, after the final borrow has ended.
-// into_parts never writes and never masks an earlier I/O failure.
-struct ExplicitFlush(Option<BufWriter<std::fs::File>>);
-impl Write for ExplicitFlush {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.as_mut().expect("active output").write(bytes)
-    }
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.0.as_mut().expect("active output").write_all(bytes)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.as_mut().expect("active output").flush()
-    }
-}
-impl Drop for ExplicitFlush {
-    fn drop(&mut self) {
-        if let Some(buffered) = self.0.take() {
-            let _ = buffered.into_parts();
-        }
-    }
-}
-
 // Erase only the constructor. The actual creator and its output index stay
 // strongly typed throughout indexing and sidecar serialization.
 trait Install: Send {
-    fn install(self: Box<Self>, config: Config) -> io::Result<Writer>;
+    fn install(&self, config: Config) -> io::Result<Writer>;
 }
-impl<I: IndexCreator + Send + 'static> Install for I {
-    fn install(self: Box<Self>, config: Config) -> io::Result<Writer> {
-        config.install(Some(*self))
+impl<I: IndexCreator + Send + 'static> Install for Kept<I> {
+    fn install(&self, config: Config) -> io::Result<Writer> {
+        self.lock().writers += 1;
+        config.install(Some(Self(self.0.clone())))
+    }
+}
+/// An index creator that the builder keeps for further writers.
+struct Kept<I>(Arc<Mutex<KeptCreator<I>>>);
+struct KeptCreator<I> {
+    creator: I,
+    writers: usize,
+}
+impl<I> Kept<I> {
+    fn new(creator: I) -> Self {
+        let writers = 0;
+        Self(Arc::new(Mutex::new(KeptCreator { creator, writers })))
+    }
+    fn lock(&self) -> MutexGuard<'_, KeptCreator<I>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+impl<I: IndexCreator> IndexCreator for Kept<I> {
+    type Output = I::Output;
+    fn addFeature(&mut self, feature: &dyn Feature, position: i64) -> io::Result<()> {
+        self.lock().creator.addFeature(feature, position)
+    }
+    /// The marks of one file mean nothing in another.
+    fn addFeatureAt(
+        &mut self,
+        feature: &dyn Feature,
+        mark: i64,
+        locate: &dyn Fn(i64) -> i64,
+    ) -> io::Result<()> {
+        let mut kept = self.lock();
+        if kept.writers > 1 {
+            return kept.creator.addFeature(feature, locate(mark));
+        }
+        kept.creator.addFeatureAt(feature, mark, locate)
+    }
+    fn relocate(&mut self, locate: &dyn Fn(i64) -> i64) {
+        let mut kept = self.lock();
+        if kept.writers == 1 {
+            kept.creator.relocate(locate);
+        }
+    }
+    fn finalizeIndex(&mut self, position: i64) -> io::Result<Self::Output> {
+        self.lock().creator.finalizeIndex(position)
+    }
+    fn setIndexSequenceDictionary(&mut self, dictionary: &SAMSequenceDictionary) {
+        self.lock().creator.setIndexSequenceDictionary(dictionary);
     }
 }
 struct Config {
@@ -426,6 +461,7 @@ struct Config {
     allow_missing: bool,
     full: bool,
     asynchronous: bool,
+    shares_input_header: bool,
 }
 impl Config {
     fn install<I: IndexCreator + Send + 'static>(self, index: Option<I>) -> io::Result<Writer> {
@@ -457,7 +493,9 @@ impl Config {
             let base = Base::withIndexCreator(name, location, output, self.dictionary, index)
                 .withCloseAction(Destination::close);
             if matches!(self.ty, Type::BCF | Type::BCF_STREAM) {
-                Ok(Box::new(BCF2Writer::fromIndexingWriter(base, self.sites)))
+                let mut writer = BCF2Writer::fromIndexingWriter(base, self.sites);
+                writer.shared_header = self.shares_input_header.then_some(true);
+                Ok(Box::new(writer))
             } else {
                 Ok(Box::new(VCFWriter::fromIndexingWriter(
                     base,
@@ -529,6 +567,18 @@ impl crate::htsjdk::samtools::util::LocationAware for Bgzf {
     fn getPosition(&self) -> i64 {
         self.stream.getPosition()
     }
+    fn count_marks(&mut self) {
+        self.stream.count_marks();
+    }
+    fn mark(&self) -> i64 {
+        self.stream.mark()
+    }
+    fn resolve(&self, mark: i64) -> i64 {
+        self.stream.resolve(mark)
+    }
+    fn settle(&mut self) -> io::Result<()> {
+        self.stream.settle()
+    }
 }
 impl Write for Bgzf {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -546,6 +596,7 @@ impl Write for Bgzf {
 enum Command {
     Header(Box<VCFHeader>, bool, SyncSender<io::Result<()>>),
     Record(Box<VariantContext>),
+    Settle(SyncSender<io::Result<()>>),
 }
 struct Queued {
     input: Option<SyncSender<Command>>,
@@ -574,6 +625,9 @@ impl Queued {
                             let _ = response.send(result);
                         }
                         Command::Record(vc) => writer.add(*vc)?,
+                        Command::Settle(response) => {
+                            let _ = response.send(writer.settle());
+                        }
                     }
                 }
                 writer.close()
@@ -604,8 +658,15 @@ impl Queued {
         Ok(())
     }
     fn header(&mut self, header: &VCFHeader, write: bool) -> io::Result<()> {
+        self.ask(|reply| Command::Header(Box::new(header.clone()), write, reply))
+    }
+    /// Send a command and wait until the worker has done it.
+    fn ask(
+        &mut self,
+        command: impl FnOnce(SyncSender<io::Result<()>>) -> Command,
+    ) -> io::Result<()> {
         let (reply, response) = sync_channel(0);
-        self.send(Command::Header(Box::new(header.clone()), write, reply))?;
+        self.send(command(reply))?;
         match response.recv() {
             Ok(status) => status,
             Err(_) => {
@@ -625,6 +686,9 @@ impl VariantContextWriter for Queued {
     fn add(&mut self, vc: VariantContext) -> io::Result<()> {
         self.send(Command::Record(Box::new(vc)))
     }
+    fn settle(&mut self) -> io::Result<()> {
+        self.ask(Command::Settle)
+    }
     fn checkError(&self) -> bool {
         false
     }
@@ -641,5 +705,79 @@ impl VariantContextWriter for Queued {
 impl Drop for Queued {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::{
+        samtools::SAMSequenceRecord,
+        variant::{variantcontext::VariantContextBuilder, vcf::VCFHeader},
+    };
+
+    /// As SplitVcfs does it: the writer of the second file gets the index creator of the first.
+    #[test]
+    fn the_writer_after_a_compressed_file_shares_its_index_creator() {
+        let contig = SAMSequenceRecord::new("one", 100_000).unwrap();
+        let dictionary = SAMSequenceDictionary::fromSequences([contig]).unwrap();
+        let mut header = VCFHeader::new();
+        header.setSequenceDictionary(&dictionary).unwrap();
+        let folder = std::env::temp_dir().join(format!("shared-creator-{}", std::process::id()));
+        let run = |names: [&str; 2], records: &[(usize, i64)]| {
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut builder = VariantContextWriterBuilder::new();
+            builder.setReferenceDictionary(dictionary.clone());
+            let mut writers = names.map(|name| {
+                builder.setOutputFile(folder.join(name)).unwrap();
+                builder.build().unwrap()
+            });
+            let mut write = || {
+                for writer in &mut writers {
+                    writer.writeHeader(&header)?;
+                }
+                for &(file, start) in records {
+                    let mut record = VariantContextBuilder::new();
+                    record.chr("one").start(start).stop(start);
+                    record.alleleStrings(["A", "G"]).unwrap();
+                    writers[file].add(record.make().unwrap())?;
+                }
+                writers.iter_mut().try_for_each(|writer| writer.close())
+            };
+            let result: io::Result<()> = write();
+            let mut files: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|file| file.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            std::fs::remove_dir_all(&folder).unwrap();
+            (result.map_err(|e| e.to_string()), files.join(" "))
+        };
+
+        let end = |error: &str| Err(error.to_owned());
+        let names = ["a.vcf.gz", "b.vcf"];
+        // The header has 92 bytes, a record of the text 18.
+        let (result, files) = run(names, &[]);
+        assert_eq!(
+            (result, files.as_str()),
+            (Ok(()), "a.vcf.gz a.vcf.gz.tbi b.vcf b.vcf.tbi")
+        );
+        let (result, files) = run(names, &[(1, 5)]);
+        assert_eq!(result, end("sequenceNames.size() != indices.length"));
+        assert_eq!(files, "a.vcf.gz a.vcf.gz.tbi b.vcf");
+        let (result, _) = run(names, &[(0, 5), (0, 6), (1, 7)]);
+        let text = result.unwrap_err();
+        assert!(
+            text.starts_with("Feature start position 110 >= feature end position 92"),
+            "{text}"
+        );
+        // Each of these has a creator of its own.
+        for names in [
+            ["a.vcf", "b.vcf.gz"],
+            ["a.bcf", "b.vcf"],
+            ["a.vcf.gz", "b.vcf.gz"],
+        ] {
+            assert_eq!(run(names, &[(0, 5), (1, 6), (0, 7)]).0, Ok(()), "{names:?}");
+        }
     }
 }

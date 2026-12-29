@@ -40,6 +40,13 @@ impl<'a, T: AsRef<[u8]>> ByteArrayStopCodec<'a, T> {
 }
 impl<T: AsRef<[u8]>> CRAMCodec<Vec<u8>> for ByteArrayStopCodec<'_, T> {
     fn read(&mut self) -> io::Result<Vec<u8>> {
+        self.readReusing(None, Vec::new())
+    }
+    // Equivalence: EQH-CRAM-SERIES
+    fn readReusing(&mut self, length: Option<i32>, spare: Vec<u8>) -> io::Result<Vec<u8>> {
+        if let Some(length) = length {
+            return self.readLength(length);
+        }
         let reader = self.streams.reader("getBuffer()")?;
         let start = reader.getPosition() as usize;
         let data = &reader.getBuffer()[start..];
@@ -53,7 +60,7 @@ impl<T: AsRef<[u8]>> CRAMCodec<Vec<u8>> for ByteArrayStopCodec<'_, T> {
                 )),
             )
         })?;
-        let value = reader.readFully(length as i32)?;
+        let value = reader.readFullyReusing(length as i32, spare)?;
         reader.read();
         Ok(value)
     }

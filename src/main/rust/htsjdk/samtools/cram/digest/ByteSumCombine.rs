@@ -1,6 +1,7 @@
 //! Bytewise addition modulo 256 for CRAM digest tags.
 #![allow(non_snake_case)]
 use super::Combine;
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -15,7 +16,7 @@ impl ByteSumCombine {
     pub fn combineInto<'a>(&self, state: &'a mut [u8], update: &[u8]) -> io::Result<&'a mut [u8]> {
         for (i, value) in state.iter_mut().enumerate() {
             let addend = update.get(i).ok_or_else(|| {
-                io::Error::new(
+                thrown::array_index(
                     ErrorKind::InvalidInput,
                     format!("Index {i} out of bounds for length {}", update.len()),
                 )

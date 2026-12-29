@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 use super::super::CRAMEncoding;
 use super::{huffmanUtils::HuffmanParams, CanonicalHuffmanIntegerCodec};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     io::{BitInputStream, BitOutputStream, ITF8},
     structure::EncodingID,
@@ -62,13 +63,13 @@ impl CanonicalHuffmanIntegerEncoding {
     pub(super) fn count(data: &mut &[u8]) -> io::Result<usize> {
         let n = ITF8::readUnsignedITF8Buffer(data)?;
         if n < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, n.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                n.to_string(),
+            ));
         }
         if n as usize > data.len() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "BufferUnderflowException",
-            ));
+            return Err(thrown::underflow(ErrorKind::UnexpectedEof));
         }
         Ok(n as usize)
     }
@@ -89,17 +90,14 @@ impl CanonicalHuffmanIntegerEncoding {
         let capacity =
             ITF8::MAX_BYTES.wrapping_mul((symbols as i32).wrapping_add(lengths.len() as i32));
         if capacity < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("capacity < 0: ({capacity} < 0)"),
             ));
         }
         Self::write_list(&mut out, lengths)?;
         if out.len() > capacity as usize {
-            return Err(io::Error::new(
-                ErrorKind::WriteZero,
-                "BufferOverflowException",
-            ));
+            return Err(thrown::overflow(ErrorKind::WriteZero));
         }
         Ok(out)
     }

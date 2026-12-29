@@ -2,10 +2,12 @@
 //! The arithmetic models start afresh for each compressed block.
 #![allow(non_snake_case)]
 use super::super::{
-    range::{ByteModel, RangeCoder},
+    range::{ByteModel, Constants, RangeCoder},
     CompressionUtils,
 };
 use super::FQZUtils;
+use crate::htsjdk::samtools::cram::thrown;
+use java_behavior::math;
 use std::io::{self, ErrorKind, Write};
 
 const REVERSE: i32 = 0x10;
@@ -17,10 +19,125 @@ const DELTA_TABLE: u8 = 0x40;
 const POSITION_SHIFT: i32 = 10;
 const DELTA_SHIFT: i32 = 14;
 
+// Equivalence: EQH-CRAM-QUALITY
+// An entire block has the same alphabet. Select the representation
+// once so the indexed context table holds just one pointer per slot.
+#[derive(Default)]
+enum QualityModel {
+    #[default]
+    Empty,
+    Indexed(Vec<Option<Box<IndexedModel>>>),
+    Ordinary(Vec<Option<ByteModel>>),
+}
+
+impl QualityModel {
+    fn new(symbols: i32) -> Self {
+        if (16..64).contains(&symbols) {
+            Self::Indexed(vec![None; 1 << 16])
+        } else {
+            Self::Ordinary(vec![None; 1 << 16])
+        }
+    }
+
+    fn reset(&mut self, symbols: i32) {
+        match self {
+            Self::Empty => unreachable!(),
+            Self::Indexed(models) => {
+                for model in models.iter_mut().flatten() {
+                    **model = IndexedModel::new(symbols);
+                }
+            }
+            Self::Ordinary(models) => {
+                for model in models.iter_mut().flatten() {
+                    model.reset();
+                }
+            }
+        }
+    }
+}
+
+// Equivalence: EQH-CRAM-QUALITY
+#[derive(Clone)]
+struct IndexedModel {
+    // suffix[i] includes rank i. The unused entries, including the
+    // sentinel after the last rank, are zero.
+    suffix: [u16; 64],
+    rank: [u8; 64],
+    symbol: [u8; 64],
+}
+
+impl IndexedModel {
+    fn new(symbols: i32) -> Self {
+        let order = std::array::from_fn(|i| i as u8);
+        Self {
+            suffix: std::array::from_fn(|i| (symbols - i as i32).max(0) as u16),
+            rank: order,
+            symbol: order,
+        }
+    }
+
+    #[inline]
+    fn modelEncode(&mut self, coder: &mut RangeCoder<'_>, q: usize) -> io::Result<()> {
+        let i = self.rank[q] as usize;
+        let a = &mut self.suffix;
+        let total = a[0];
+        coder.encodeQuality(total - a[i], a[i] - a[i + 1], total)?;
+
+        // A window starting at 15 - min(i, 15) contains exactly
+        // min(i + 1, 16) steps followed by zeros. Update the first
+        // sixteen suffixes together, then the remainder through i.
+        const STEP: u16 = Constants::STEP as u16;
+        const ADD: [u16; 32] = {
+            let mut steps = [0; 32];
+            let mut j = 0;
+            while j < 16 {
+                steps[j] = STEP;
+                j += 1;
+            }
+            steps
+        };
+        let offset = 15usize.saturating_sub(i);
+        for j in 0..16 {
+            a[j] += ADD[offset + j];
+        }
+        if i >= 16 {
+            for value in &mut a[16..=i] {
+                *value += STEP;
+            }
+        }
+        if a[0] > Constants::MAX_FREQ as u16 {
+            Self::modelRenormalize(a);
+        }
+        if i > 0 {
+            let freq = a[i] - a[i + 1];
+            let before = a[i - 1] - a[i];
+            if freq > before {
+                // Only the suffix starting between the two ranks changes.
+                a[i] -= freq - before;
+                let previous = self.symbol[i - 1] as usize;
+                self.symbol.swap(i, i - 1);
+                self.rank.swap(q, previous);
+            }
+        }
+        Ok(())
+    }
+
+    fn modelRenormalize(suffix: &mut [u16; 64]) {
+        let mut old = 0;
+        let mut sum = 0;
+        for value in suffix.iter_mut().rev() {
+            let freq = *value - old;
+            old = *value;
+            sum += freq - (freq >> 1);
+            *value = sum;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FQZCompEncode {
     buffer: Vec<u8>,
-    quality: Vec<Option<ByteModel>>,
+    quality: QualityModel,
     symbols: i32,
 }
 
@@ -75,16 +192,50 @@ impl FQZCompEncode {
         // first time its context occurs, then reset it on subsequent calls.
         let symbols = params.max_symbol + 1;
         if self.symbols != symbols {
-            self.quality = vec![None; 1 << 16];
+            self.quality = QualityModel::new(symbols);
             self.symbols = symbols;
         } else {
-            for model in self.quality.iter_mut().flatten() {
-                model.reset();
-            }
+            self.quality.reset(symbols);
         }
         let mut coder = RangeCoder::new();
         coder.setOutput(&mut out, header);
-        self.encode(&mut coder, &params, size, lengths, flags)?;
+        // Keep the whole workspace visible to malformed lengths in
+        // matches_previous. The main loop still stops at the active size.
+        let data = &self.buffer;
+        match &mut self.quality {
+            QualityModel::Empty => unreachable!(),
+            QualityModel::Indexed(models) => Self::encode(
+                data,
+                size,
+                &mut coder,
+                &params,
+                lengths,
+                flags,
+                |coder, last, q| {
+                    let model =
+                        models[last].get_or_insert_with(|| Box::new(IndexedModel::new(symbols)));
+                    model.modelEncode(coder, q as usize)
+                },
+            ),
+            QualityModel::Ordinary(models) => Self::encode(
+                data,
+                size,
+                &mut coder,
+                &params,
+                lengths,
+                flags,
+                |coder, last, q| {
+                    let model = &mut models[last];
+                    if model.is_none() {
+                        *model = Some(ByteModel::new(symbols)?);
+                    }
+                    model
+                        .as_mut()
+                        .expect("model initialized")
+                        .modelEncode(coder, q)
+                },
+            ),
+        }?;
         coder.rangeEncodeEnd()?;
         let written = coder.getOutputPosition() as usize;
         if let Some(flags) = flags {
@@ -94,13 +245,15 @@ impl FQZCompEncode {
         Ok(out)
     }
 
+    // Equivalence: EQH-CRAM-QUALITY
     fn encode(
-        &mut self,
+        data: &[u8],
+        size: i32,
         coder: &mut RangeCoder<'_>,
         params: &Params,
-        size: i32,
         lengths: &[i32],
         flags: Option<&[i32]>,
+        mut encode_quality: impl FnMut(&mut RangeCoder<'_>, usize, i32) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut length_models = vec![ByteModel::new(256)?; 4];
         let mut reverse_model = ByteModel::new(2)?;
@@ -128,8 +281,7 @@ impl FQZCompEncode {
                 }
                 record += 1;
                 if params.flags & DEDUP != 0 {
-                    let duplicate =
-                        i > 0 && len == previous_len && matches_previous(&self.buffer, i, len)?;
+                    let duplicate = i > 0 && len == previous_len && matches_previous(data, i, len)?;
                     duplicate_model.modelEncode(coder, i32::from(duplicate))?;
                     if duplicate {
                         i = i.wrapping_add(len);
@@ -143,15 +295,15 @@ impl FQZCompEncode {
                 changes = 0;
                 previous = 0;
             }
-            let raw = get(&self.buffer, i)?;
+            let raw = get(data, i)?;
             let q = params.map[raw as usize];
-            let model = &mut self.quality[last];
-            if model.is_none() {
-                *model = Some(ByteModel::new(self.symbols)?);
+            // A malformed reversal length can pull a byte into the
+            // active prefix from the preceding block's larger workspace.
+            // The ordinary search fails at the same index in every order.
+            if q > params.max_symbol {
+                return ByteModel::new(params.max_symbol + 1)?.modelEncode(coder, q);
             }
-            if let Some(model) = model {
-                model.modelEncode(coder, q)?;
-            }
+            encode_quality(coder, last, q)?;
             history = (history << params.qshift).wrapping_add(q);
             let position = get(&params.position, remaining.min(1023))? << POSITION_SHIFT;
             let delta = params.delta[changes.min(255)] << DELTA_SHIFT;
@@ -211,7 +363,7 @@ impl FQZCompEncode {
 
 fn overflow(e: io::Error) -> io::Error {
     if e.kind() == ErrorKind::WriteZero {
-        io::Error::new(ErrorKind::WriteZero, "BufferOverflowException")
+        thrown::overflow(ErrorKind::WriteZero)
     } else {
         e
     }
@@ -289,7 +441,7 @@ impl Params {
             (2, 5)
         } else {
             let first = f64::from(lengths.first().copied().unwrap_or(0));
-            let shift = ((first / 16.0).ln() / std::f64::consts::LN_2 + 0.5) as i32;
+            let shift = (math::log(first / 16.0) / std::f64::consts::LN_2 + 0.5) as i32;
             (4, shift.max(0))
         };
 

@@ -29,14 +29,20 @@
 use super::{TabixFormat, TabixIndex};
 use crate::htsjdk::{
     samtools::{
-        BinningIndexBuilder, BinningIndexContent, Chunk, FeatureToBeIndexed, SAMSequenceDictionary,
+        BinningIndexBuilder, BinningIndexContent, Chunk, FeatureToBeIndexed, SAMException,
+        SAMSequenceDictionary,
     },
     tribble::{index::IndexCreator, Feature},
 };
 use std::{borrow::Cow, collections::HashSet, fmt, io};
 
-pub(super) fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    unchecked("java.lang.IllegalArgumentException", message)
+}
+/// No IOException. A writer passes these on as they are.
+pub(super) fn unchecked(class: &'static str, message: impl Into<String>) -> io::Error {
+    let exception = SAMException::withClassName(class, message);
+    io::Error::new(io::ErrorKind::InvalidInput, exception)
 }
 
 #[derive(Debug)]
@@ -48,6 +54,16 @@ struct TabixFeature {
     file_end: i64,
 }
 impl TabixFeature {
+    fn located(&self, locate: &dyn Fn(i64) -> i64) -> Self {
+        let mut feature = Self { ..*self };
+        feature.relocate(locate);
+        feature
+    }
+    /// Replace the marks by file pointers. An end that is not set is -1, which stays.
+    fn relocate(&mut self, locate: &dyn Fn(i64) -> i64) {
+        self.file_start = locate(self.file_start);
+        self.file_end = locate(self.file_end);
+    }
     fn compare(&self, other: &Self) -> i32 {
         if self.reference == other.reference {
             self.start.wrapping_sub(other.start)
@@ -94,6 +110,7 @@ impl PendingFeatures {
         reference: i32,
         feature: &dyn Feature,
         position: i64,
+        locate: &dyn Fn(i64) -> i64,
     ) -> io::Result<()> {
         let next = TabixFeature {
             reference,
@@ -104,32 +121,47 @@ impl PendingFeatures {
         };
         if let Some(previous) = &self.previous {
             if previous.compare(&next) > 0 {
+                let (previous, next) = (previous.located(locate), next.located(locate));
                 return Err(invalid(format!(
                     "Features added out of order: previous ({previous}) > next ({next})"
                 )));
             }
         }
-        self.finalize_feature(position)?;
+        self.finalize_feature(position, locate)?;
         self.previous = Some(next);
         Ok(())
     }
-    fn finalize_feature(&mut self, end: i64) -> io::Result<()> {
+    // Equivalence: EQH-INDEX-MARKS
+    pub(super) fn relocate(&mut self, locate: &dyn Fn(i64) -> i64) {
+        for content in self.contents.iter_mut().flatten() {
+            content.relocate(locate);
+        }
+        if let Some(builder) = &mut self.builder {
+            builder.relocate(locate);
+        }
+        if let Some(previous) = &mut self.previous {
+            previous.relocate(locate);
+        }
+    }
+    fn finalize_feature(&mut self, end: i64, locate: &dyn Fn(i64) -> i64) -> io::Result<()> {
         if let Some(previous) = &mut self.previous {
             previous.file_end = end;
             if previous.file_start >= end {
                 return Err(invalid(format!(
-                    "Feature start position {} >= feature end position {end}",
-                    previous.file_start
+                    "Feature start position {} >= feature end position {}",
+                    locate(previous.file_start),
+                    locate(end)
                 )));
             }
             if end == -1 {
-                return Err(invalid("End position is not set"));
+                let class = "java.lang.IllegalStateException";
+                return Err(unchecked(class, "End position is not set"));
             }
             self.builder
                 .as_mut()
                 .ok_or_else(|| invalid("Missing reference index builder"))?
                 .processFeature(previous)
-                .map_err(invalid)?;
+                .map_err(|e| unchecked("java.lang.ArrayIndexOutOfBoundsException", e))?;
         }
         Ok(())
     }
@@ -138,9 +170,17 @@ impl PendingFeatures {
             self.contents.push(builder.generateIndexContent());
         }
     }
-    pub(super) fn advance(&mut self, reference: i32, length: i32) {
+    /// If there is no length, the old reference is complete all the same. `finish` then completes
+    /// it again and fails, as in HTSJDK: there is no index after a feature that was refused here.
+    pub(super) fn advance(
+        &mut self,
+        reference: i32,
+        length: impl FnOnce() -> io::Result<i32>,
+    ) -> io::Result<()> {
         self.complete_reference();
+        let length = length()?;
         self.builder = Some(BinningIndexBuilder::withSequenceLength(reference, length));
+        Ok(())
     }
     pub(super) fn finish(
         &mut self,
@@ -148,7 +188,7 @@ impl PendingFeatures {
         names: Vec<String>,
         position: i64,
     ) -> io::Result<TabixIndex> {
-        self.finalize_feature(position)?;
+        self.finalize_feature(position, &|position| position)?;
         self.complete_reference();
         let mut indices = self.contents.clone();
         if indices.len() < names.len() {
@@ -200,31 +240,77 @@ impl<'a> TabixIndexCreator<'a> {
 impl IndexCreator for TabixIndexCreator<'_> {
     type Output = TabixIndex;
     fn addFeature(&mut self, feature: &dyn Feature, file_position: i64) -> io::Result<()> {
+        self.addFeatureAt(feature, file_position, &|position| position)
+    }
+    // Equivalence: EQH-INDEX-MARKS
+    fn addFeatureAt(
+        &mut self,
+        feature: &dyn Feature,
+        mark: i64,
+        locate: &dyn Fn(i64) -> i64,
+    ) -> io::Result<()> {
         let name = feature
             .getContig()
             .ok_or_else(|| invalid("Feature has no contig"))?;
         let advance = self.names.last().is_none_or(|current| current != name);
         if advance && self.seen.contains(name) {
             return Err(invalid(format!(
-                "Sequence {name} added out sequence of order"
+                "Sequence {} added out sequence of order",
+                feature.description()
             )));
         }
         let reference = self.names.len() as i32 - i32::from(!advance);
-        self.pending.add(reference, feature, file_position)?;
+        self.pending.add(reference, feature, mark, locate)?;
         if advance {
-            let length = if let Some(dict) = self.dictionary.as_deref() {
-                dict.getSequence(name).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(String)\" is null"))?.getSequenceLength()
-            } else {
-                0
+            let length = || {
+                Ok(if let Some(dict) = self.dictionary.as_deref() {
+                    dict.getSequence(name).ok_or_else(||unchecked("java.lang.NullPointerException", "Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(String)\" is null"))?.getSequenceLength()
+                } else {
+                    0
+                })
             };
-            self.pending.advance(reference, length);
+            self.pending.advance(reference, length)?;
             self.names.push(name.to_owned());
             self.seen.insert(name.to_owned());
         }
         Ok(())
     }
+    fn relocate(&mut self, locate: &dyn Fn(i64) -> i64) {
+        self.pending.relocate(locate);
+    }
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<TabixIndex> {
         self.pending
             .finish(self.format, self.names.clone(), final_file_position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::{samtools::SAMSequenceRecord, tribble::SimpleFeature};
+
+    #[test]
+    fn no_index_after_a_sequence_that_the_dictionary_lacks() {
+        let mut dictionary = SAMSequenceDictionary::new();
+        for name in ["a", "b"] {
+            let record = SAMSequenceRecord::new(name, 1000).unwrap();
+            dictionary.addSequence(record).unwrap();
+        }
+        let run = |names: &[&str]| {
+            let format = TabixFormat::VCF;
+            let mut creator = TabixIndexCreator::withDictionary(&dictionary, format);
+            let mut failed = 0;
+            for (i, &name) in names.iter().enumerate() {
+                let feature = SimpleFeature::new(name, 5, 6);
+                let position = 100 * i as i64;
+                failed += i32::from(creator.addFeature(&feature, position).is_err());
+            }
+            let index = creator.finalizeIndex(1000);
+            (failed, index.map(|_| ()).map_err(|e| e.to_string()))
+        };
+        assert_eq!(run(&["a", "b"]), (0, Ok(())));
+        let message = "sequenceNames.size() != indices.length".to_owned();
+        assert_eq!(run(&["a", "b", "x"]), (1, Err(message)));
+        assert!(matches!(run(&["x"]), (1, Err(_))));
     }
 }

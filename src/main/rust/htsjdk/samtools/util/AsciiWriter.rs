@@ -25,6 +25,7 @@
 //! Call close or flush explicitly to receive I/O errors.
 #![allow(non_snake_case)]
 
+use crate::htsjdk::samtools::util::closed;
 use std::io::{self, Write};
 
 const BUFFER_SIZE: usize = 128 * 1024;
@@ -100,7 +101,7 @@ impl<W: Write> AsciiWriter<W> {
     /// Java Writer.write(String), including both code units for supplementary characters.
     pub fn writeString(&mut self, text: &str) -> io::Result<()> {
         if text.is_ascii() {
-            return self.write_field::<0>(text.as_bytes());
+            return self.copy_bytes(text.as_bytes());
         }
         self.append_bytes(text.encode_utf16().map(|ch| ch as u8))
     }
@@ -110,53 +111,9 @@ impl<W: Write> AsciiWriter<W> {
         self.append_bytes(std::iter::once(ch as u8))
     }
 
-    /// The decimal fields in SAM are ASCII. Keep the same buffer boundaries
-    /// as writeString without constructing a String for each integer.
-    pub(in crate::htsjdk::samtools) fn write_decimal(&mut self, value: i64) -> io::Result<()> {
-        let mut buf = [0u8; 20];
-        let mut n = value.unsigned_abs();
-        let mut pos = buf.len();
-        loop {
-            pos -= 1;
-            buf[pos] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        if value < 0 {
-            pos -= 1;
-            buf[pos] = b'-';
-        }
-        self.write_field::<0>(&buf[pos..])
-    }
-
-    /// All parts have been converted to ASCII and the caller has finished
-    /// validating the record. Preserve every drain and short-write boundary.
-    pub(in crate::htsjdk::samtools) fn write_ascii_row(
-        &mut self,
-        parts: [&[u8]; 4],
-    ) -> io::Result<()> {
-        if self.output.is_some()
-            && parts.iter().map(|p| p.len()).sum::<usize>() < BUFFER_SIZE - self.buffer.len()
-        {
-            for part in parts {
-                self.buffer.extend_from_slice(part);
-            }
-            return Ok(());
-        }
-        for part in parts {
-            self.write_field::<0>(part)?;
-        }
-        Ok(())
-    }
-
-    /// Copy a field into the current buffer, draining at the same boundaries
-    /// as writeString. The caller validates Phred scores before adding 33.
-    pub(in crate::htsjdk::samtools) fn write_field<const OFFSET: u8>(
-        &mut self,
-        mut field: &[u8],
-    ) -> io::Result<()> {
+    // Equivalence: EQH-RECORD-TEXT
+    /// Copy bytes into the current buffer, draining at the same boundaries as `append_bytes`.
+    fn copy_bytes(&mut self, mut field: &[u8]) -> io::Result<()> {
         if self.output.is_none() {
             return Err(closed());
         }
@@ -166,11 +123,7 @@ impl<W: Write> AsciiWriter<W> {
             }
             let n = field.len().min(BUFFER_SIZE - self.buffer.len());
             let (part, rest) = field.split_at(n);
-            if OFFSET == 0 {
-                self.buffer.extend_from_slice(part);
-            } else {
-                self.buffer.extend(part.iter().map(|&b| b + OFFSET));
-            }
+            self.buffer.extend_from_slice(part);
             if self.buffer.len() == BUFFER_SIZE {
                 self.drain()?;
             }
@@ -194,10 +147,6 @@ impl<W: Write> AsciiWriter<W> {
         }
         Ok(())
     }
-}
-
-fn closed() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed")
 }
 
 impl<W: Write> Drop for AsciiWriter<W> {

@@ -50,7 +50,7 @@ impl IOUtils {
                     }
                 }
             }
-            let absolute = std::path::absolute(path)
+            let absolute = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)
                 .map_err(|e| Error::io("Could not resolve local path", e))?;
             let local = HtsPath::new(&absolute.to_string_lossy())?;
             Ok(HtsPath::new(local.getURIString())?)

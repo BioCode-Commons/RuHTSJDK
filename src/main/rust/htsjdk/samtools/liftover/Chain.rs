@@ -26,8 +26,11 @@
 //! and half-open. The indexed Interval is one-based and inclusive.
 #![allow(non_snake_case)]
 use super::super::util::{
-    BufferedLineReader, FormatUtil, IOUtil, IOUtilError, Interval, OverlapDetector, TupleElement,
+    java17_decimal::formatFixed, BufferedLineReader, FormatUtil, IOUtil, IOUtilError, Interval,
+    OverlapDetector, TupleElement,
 };
+use crate::htsjdk::samtools::util::hash_step;
+use java_behavior::hash_map::JavaKey;
 use std::{
     fmt,
     hash::{Hash, Hasher},
@@ -113,7 +116,7 @@ impl ContinuousBlock {
         self == other
     }
     pub fn hashCode(&self) -> i32 {
-        combine(combine(self.fromStart, self.toStart), self.blockLength)
+        hash_step(hash_step(self.fromStart, self.toStart), self.blockLength)
     }
 }
 
@@ -135,9 +138,6 @@ pub struct Chain {
     block_hash: i32,
     pub(super) ordinal: usize,
     pub(super) sorted_blocks: bool,
-}
-fn combine(hash: i32, number: i32) -> i32 {
-    hash.wrapping_mul(31).wrapping_add(number)
 }
 fn double_bits(value: f64) -> u64 {
     if value.is_nan() {
@@ -169,6 +169,14 @@ impl Hash for Chain {
         h.write_i32(self.hashCode())
     }
 }
+impl JavaKey for Chain {
+    fn hash_code(&self) -> i32 {
+        self.hashCode()
+    }
+    fn equals(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 impl Chain {
     pub fn equals(&self, other: &Self) -> bool {
         self == other
@@ -195,7 +203,7 @@ impl Chain {
             self.block_hash,
         ]
         .into_iter()
-        .fold(initial, combine)
+        .fold(initial, hash_step)
     }
     pub fn getBlock(&self, i: i32) -> Result<&ContinuousBlock> {
         self.blocks.get(i as usize).ok_or_else(|| {
@@ -214,7 +222,7 @@ impl Chain {
         writeln!(
             writer,
             "chain\t{}\t{}\t{}\t+\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            score_text(self.score),
+            formatFixed(self.score, 6),
             self.fromSequenceName,
             self.fromSequenceSize,
             self.fromChainStart,
@@ -330,7 +338,7 @@ impl Chain {
     pub fn loadChains(path: impl AsRef<Path>) -> Result<OverlapDetector<Arc<Self>>> {
         let path = path.as_ref();
         IOUtil::assertFileIsReadable(path)?;
-        let mut reader = BufferedLineReader::new(IOUtil::openFileForReading(path)?);
+        let mut reader = BufferedLineReader::new(IOUtil::openFileForBufferedReading(path)?);
         Self::loadChainsFromReader(&mut reader, &path.to_string_lossy())
     }
     pub fn loadChainsFromReader<R: Read>(
@@ -440,7 +448,7 @@ impl Chain {
                 blockLength: size,
             };
             chain.sorted_blocks &= size > 0 && value.getFromEnd() > from;
-            chain.block_hash = combine(chain.block_hash, value.hashCode());
+            chain.block_hash = hash_step(chain.block_hash, value.hashCode());
             chain.blocks.push(value);
             if !terminal {
                 from = from.wrapping_add(size).wrapping_add(number(block[1])?);
@@ -462,43 +470,4 @@ fn split_fields(line: &str) -> Vec<&str> {
     } else {
         text.split(separator).collect()
     }
-}
-fn score_text(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value.is_infinite() {
-        return (if value.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        })
-        .into();
-    }
-    // Decimal half-up rounding, including a carry into the integer part.
-    let raw = value.abs().to_string();
-    let (integer, fraction) = raw.split_once('.').unwrap_or((&raw, ""));
-    let mut digits = integer.as_bytes().to_vec();
-    let keep = fraction.len().min(6);
-    digits.extend_from_slice(&fraction.as_bytes()[..keep]);
-    digits.resize(integer.len() + 6, b'0');
-    if fraction.as_bytes().get(6).is_some_and(|n| *n >= b'5') {
-        let mut carry = true;
-        for digit in digits.iter_mut().rev() {
-            if *digit < b'9' {
-                *digit += 1;
-                carry = false;
-                break;
-            }
-            *digit = b'0';
-        }
-        if carry {
-            digits.insert(0, b'1');
-        }
-    }
-    digits.insert(digits.len() - 6, b'.');
-    if value.is_sign_negative() {
-        digits.insert(0, b'-');
-    }
-    String::from_utf8(digits).expect("Decimal digits are ASCII")
 }

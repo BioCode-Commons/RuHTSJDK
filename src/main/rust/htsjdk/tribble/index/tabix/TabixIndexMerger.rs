@@ -30,7 +30,7 @@ use super::{tabix_index_creator::invalid, TabixFormat, TabixIndex};
 use crate::htsjdk::{
     samtools::{
         util::BlockCompressedFilePointerUtil as Pointer, Bin, BinningIndexContent,
-        BinningIndexContentBinList, IndexMerger, LinearIndex,
+        BinningIndexContentBinList, Chunk, IndexMerger, LinearIndex,
     },
     tribble::index::Index,
 };
@@ -178,10 +178,10 @@ fn merge_bins(parts: &[(&BinningIndexContent, i64)]) -> io::Result<BinningIndexC
             }
             chunks.extend_from_slice(bin.getChunkList());
         }
-        chunks.sort_by(|a, b| a.compareTo(b).cmp(&0));
+        let order = Chunk::sorted_order(&chunks).map_err(|e| invalid(e.to_string()))?;
         let mut bin = Bin::new(reference, number);
-        for chunk in chunks {
-            bin.addChunk(chunk).map_err(invalid)?;
+        for i in order {
+            bin.addChunk(chunks[i]).map_err(invalid)?;
         }
         merged.push(Some(bin));
     }

@@ -2,6 +2,7 @@
 //! used after both encoding and decoding a symbol.
 #![allow(non_snake_case)]
 use super::{Constants, RangeCoder};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Debug)]
@@ -15,7 +16,10 @@ impl ByteModel {
     pub fn new(num_symbols: i32) -> io::Result<Self> {
         let n = num_symbols.wrapping_mul(2);
         if n < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, n.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                n.to_string(),
+            ));
         }
         let mut data = Vec::new();
         data.try_reserve_exact(n as usize)
@@ -56,11 +60,12 @@ impl ByteModel {
         }
     }
     fn invalid_index(&self, index: usize) -> io::Error {
-        io::Error::new(
+        thrown::array_index(
             ErrorKind::InvalidData,
             format!("Index {index} out of bounds for length {}", self.data.len()),
         )
     }
+    #[inline]
     pub fn modelEncode(&mut self, coder: &mut RangeCoder<'_>, symbol: i32) -> io::Result<()> {
         let mut cumulative = 0i32;
         for (i, pair) in self.data.as_chunks::<2>().0.iter().enumerate() {

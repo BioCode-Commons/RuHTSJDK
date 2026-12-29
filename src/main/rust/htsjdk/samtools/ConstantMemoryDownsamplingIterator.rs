@@ -27,9 +27,9 @@
 #![allow(non_snake_case)]
 
 use super::{
-    downsampling_iterator::{unsupported_remove, Counts},
+    downsampling_iterator::{read_name, unsupported_remove, Counts},
     util::{CloseableIterator, IteratorError, Murmur3, PeekableIterator},
-    DownsamplingIterator, SAMRecord,
+    DownsamplingIterator, SAMException, SAMRecord,
 };
 use std::borrow::Borrow;
 
@@ -45,7 +45,7 @@ where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
 {
-    pub fn new(source: I, proportion: f64, seed: i32) -> Result<Self, &'static str> {
+    pub fn new(source: I, proportion: f64, seed: i32) -> Result<Self, SAMException> {
         let counts = Counts::new(proportion)?;
         let span = (f64::from(u32::MAX) * proportion).round() as i64;
         let mut cursor = Self {
@@ -58,11 +58,14 @@ where
         Ok(cursor)
     }
 
-    fn advanceToNextAcceptedRead(&mut self) -> Result<(), &'static str> {
+    fn advanceToNextAcceptedRead(&mut self) -> Result<(), SAMException> {
         while let Some(record) = self.input.peek() {
-            let name = Borrow::<SAMRecord>::borrow(record).getReadName().ok_or(
-                "Cannot invoke \"java.lang.CharSequence.length()\" because \"input\" is null",
-            )?;
+            let name = read_name(record.borrow())?.ok_or_else(|| {
+                SAMException::withClassName(
+                    "java.lang.NullPointerException",
+                    "Cannot invoke \"java.lang.CharSequence.length()\" because \"input\" is null",
+                )
+            })?;
             if self.hasher.hashUnencodedChars(name) <= self.threshold {
                 break;
             }
@@ -78,7 +81,7 @@ where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
 {
-    type Item = Result<I::Item, &'static str>;
+    type Item = Result<I::Item, SAMException>;
     fn next(&mut self) -> Option<Self::Item> {
         if !self.hasNext() {
             return None;
@@ -107,7 +110,7 @@ where
     type Record = I::Item;
     /// A direct Java next() call after exhaustion returns null and still
     /// counts an acceptance because the underlying PeekableIterator does.
-    fn nextRecord(&mut self) -> Result<Option<Self::Record>, &'static str> {
+    fn nextRecord(&mut self) -> Result<Option<Self::Record>, SAMException> {
         let item = self.input.next();
         self.counts.recordAcceptedRecord();
         self.advanceToNextAcceptedRead()?;

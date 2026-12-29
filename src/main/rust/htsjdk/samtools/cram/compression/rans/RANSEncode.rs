@@ -27,9 +27,15 @@ impl EncodingTables {
     pub(super) fn buildSymsOrder0(&mut self, freq: &Counts) {
         Self::update(freq, &mut self.symbols[0]);
     }
+    // Equivalence: EQH-CRAM-CONTEXTS
     pub(super) fn buildSymsOrder1(&mut self, freq: &[Counts]) {
-        for (row, symbols) in freq.iter().zip(&mut self.symbols) {
-            Self::update(row, symbols);
+        // Nx16 has an extra row counting occurrences of each context.
+        // Absent contexts have no symbols to install.
+        let counts = freq.get(SIZE);
+        for (i, (row, symbols)) in freq.iter().zip(&mut self.symbols).enumerate() {
+            if counts.is_none_or(|used| used[i] != 0) {
+                Self::update(row, symbols);
+            }
         }
     }
     fn update(freq: &Counts, symbols: &mut [Symbol; SIZE]) {

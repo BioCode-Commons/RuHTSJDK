@@ -21,6 +21,8 @@
 use super::super::CRAMCodec;
 use super::CoreCodec;
 use crate::htsjdk::samtools::cram::io::{BitInputStream, BitOutputStream};
+use crate::htsjdk::samtools::cram::thrown;
+use java_behavior::math;
 use std::io::{self, ErrorKind};
 
 pub struct SubexponentialIntegerCodec<'a> {
@@ -60,7 +62,7 @@ impl CRAMCodec<i32> for SubexponentialIntegerCodec<'_> {
     fn write(&mut self, value: i32) -> io::Result<()> {
         let n = value.wrapping_add(self.offset);
         if n < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Value is less then offset: {value}"),
             ));
@@ -68,7 +70,7 @@ impl CRAMCodec<i32> for SubexponentialIntegerCodec<'_> {
         let (bits, ones) = if i64::from(n) < 1i64.wrapping_shl(self.k as u32) {
             (self.k, 0)
         } else {
-            let bits = (f64::from(n).ln() / std::f64::consts::LN_2) as i32;
+            let bits = (math::log(f64::from(n)) / std::f64::consts::LN_2) as i32;
             (bits, bits.wrapping_sub(self.k).wrapping_add(1))
         };
         let out = self.core.output("write(boolean, long)")?;

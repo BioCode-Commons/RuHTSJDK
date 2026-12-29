@@ -3,7 +3,8 @@
 #![allow(non_snake_case)]
 use super::super::CRAMException;
 use super::ReferenceContextType;
-use std::fmt;
+use java_behavior::hash_map::JavaKey;
+use std::{cmp::Ordering, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ReferenceContext(i32);
@@ -68,6 +69,17 @@ impl ReferenceContext {
     }
     pub fn toString(&self) -> String {
         self.to_string()
+    }
+}
+impl JavaKey for ReferenceContext {
+    fn hash_code(&self) -> i32 {
+        self.hashCode()
+    }
+    fn equals(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn compare_to(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 impl fmt::Display for ReferenceContext {

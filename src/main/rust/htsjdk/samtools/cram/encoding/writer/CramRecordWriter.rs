@@ -21,19 +21,22 @@
 //! across calls, including a partial write if a later field fails.
 #![allow(non_snake_case)]
 
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     encoding::{
         core::experimental::ExperimentalEncoding,
+        encoding_factory::{FixedTag, SeriesWriter},
         CRAMEncoding, EncodingFactory, FactoryCodec, FactoryEncoding,
         FactoryValue::{self, Byte, ByteArray, Integer},
         FactoryWriteStreams,
     },
     r#ref::ReferenceContext,
     structure::{
+        block::Block,
         CRAMCodecModelContext, CRAMCompressionRecord as Record, CRAMReadFeature as Feature,
         CompressionHeader,
         DataSeries::{self, *},
-        DataSeriesType, EncodingDescriptor, SliceBlocks, SliceBlocksWriteStreams,
+        DataSeriesType, EncodingDescriptor, RawStreams, SliceBlocks, SliceBlocksWriteStreams,
     },
 };
 use std::{
@@ -95,8 +98,7 @@ impl<'a> CramRecordWriter<'a> {
         let map = header.getEncodingMap();
         let mut fixed = Vec::with_capacity(SERIES.len());
         for &series in SERIES {
-            let descriptor=map.getEncodingDescriptorForDataSeries(series).ok_or_else(||io::Error::new(
-                ErrorKind::InvalidInput,format!("Attempt to create data series writer for data series {series} for which no encoding can be found")))?;
+            let descriptor=map.getEncodingDescriptorForDataSeries(series).ok_or_else(||thrown::argument(ErrorKind::InvalidInput, format!("Attempt to create data series writer for data series {series} for which no encoding can be found")))?;
             fixed.push((series, prepare(series.getType(), &descriptor)?));
         }
         let scores = prepare(
@@ -125,6 +127,21 @@ impl<'a> CramRecordWriter<'a> {
         records: &[Record],
         initial_start: i32,
     ) -> io::Result<SliceBlocks> {
+        self.write_records(records, initial_start)?;
+        self.streams.flushStreamsToBlocks(context)
+    }
+
+    /// The streams of the slice before their compression.
+    pub(crate) fn into_streams(
+        mut self,
+        records: &[Record],
+        initial_start: i32,
+    ) -> io::Result<(Block, RawStreams)> {
+        self.write_records(records, initial_start)?;
+        self.streams.into_streams()
+    }
+
+    fn write_records(&mut self, records: &[Record], initial_start: i32) -> io::Result<()> {
         // Keep encodings fixed for the lifetime of this writer, and reborrow
         // their shared cursors for a batch. The constructor already validated
         // these codecs and issued any experimental codec warnings.
@@ -138,15 +155,21 @@ impl<'a> CramRecordWriter<'a> {
             writers.record(self.header, self.reference, record, previous)?;
             previous = record.getAlignmentStart();
         }
-        drop(writers);
-        self.streams.flushStreamsToBlocks(context)
+        Ok(())
     }
 }
 
+// Equivalence: EQH-CRAM-INT-TAGS
+struct TagWriter<'a> {
+    codec: FactoryCodec<'a>,
+    fixed: Option<FixedTag<'a>>,
+}
+
+// Equivalence: EQH-CRAM-OUTPUT, EQH-CRAM-INT-TAGS
 struct Writers<'a> {
-    fixed: [Option<FactoryCodec<'a>>; DataSeries::values().len()],
-    scores: FactoryCodec<'a>,
-    tags: BTreeMap<i32, FactoryCodec<'a>>,
+    fixed: [Option<SeriesWriter<'a>>; DataSeries::values().len()],
+    scores: SeriesWriter<'a>,
+    tags: BTreeMap<i32, TagWriter<'a>>,
 }
 
 impl<'a> Writers<'a> {
@@ -158,12 +181,18 @@ impl<'a> Writers<'a> {
     ) -> io::Result<Self> {
         let mut fixed = std::array::from_fn(|_| None);
         for (series, encoding) in encodings {
-            fixed[*series as usize] = Some(encoding.buildWriteCodec(output.clone())?);
+            fixed[*series as usize] = Some(SeriesWriter::bind(&output, encoding)?);
         }
-        let scores = quality.buildWriteCodec(output.clone())?;
+        let scores = SeriesWriter::bind(&output, quality)?;
         let mut tags = BTreeMap::new();
         for (&id, encoding) in tag_encodings {
-            tags.insert(id, encoding.buildWriteCodec(output.clone())?);
+            tags.insert(
+                id,
+                TagWriter {
+                    codec: encoding.buildWriteCodec(output.clone())?,
+                    fixed: FixedTag::bind(&output, encoding),
+                },
+            );
         }
         Ok(Self {
             fixed,
@@ -172,18 +201,19 @@ impl<'a> Writers<'a> {
         })
     }
 
-    fn write(&mut self, series: DataSeries, value: FactoryValue) -> io::Result<()> {
+    fn series(&mut self, series: DataSeries) -> &mut SeriesWriter<'a> {
         self.fixed[series as usize]
             .as_mut()
             .expect("all writer series are bound")
-            .write(value)
+    }
+
+    fn write(&mut self, series: DataSeries, value: FactoryValue) -> io::Result<()> {
+        self.series(series).write(value)
     }
 
     fn name(&mut self, r: &Record) -> io::Result<()> {
-        let name=r.getReadName().ok_or_else(||invalid(
-            "Cannot invoke \"String.getBytes(java.nio.charset.Charset)\" because the return value of \"htsjdk.samtools.cram.structure.CRAMCompressionRecord.getReadName()\" is null"
-        ))?;
-        self.write(RN_ReadName, ByteArray(name.as_bytes().to_vec()))
+        let name=r.getReadName().ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"String.getBytes(java.nio.charset.Charset)\" because the return value of \"htsjdk.samtools.cram.structure.CRAMCompressionRecord.getReadName()\" is null"))?;
+        self.series(RN_ReadName).array(name.as_bytes())
     }
 
     fn record(
@@ -231,18 +261,27 @@ impl<'a> Writers<'a> {
             )?;
         }
 
-        let id=r.getTagIdsIndex().ok_or_else(||invalid(
-            "Cannot read field \"value\" because the return value of \"htsjdk.samtools.cram.structure.CRAMCompressionRecord.getTagIdsIndex()\" is null"
-        ))?.lock().unwrap_or_else(|e|e.into_inner()).value;
+        let id=r.getTagIdsIndex().ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot read field \"value\" because the return value of \"htsjdk.samtools.cram.structure.CRAMCompressionRecord.getTagIdsIndex()\" is null"))?.lock().unwrap_or_else(|e|e.into_inner()).value;
         self.write(TL_TagIdList, Integer(id))?;
         for tag in r.getTags().unwrap_or_default() {
+            let mut writer = self.tags.get_mut(&tag.keyType3BytesAsInt);
+            if let (
+                Some(TagWriter {
+                    fixed: Some(fixed), ..
+                }),
+                crate::htsjdk::samtools::SAMTagValue::Integer(n),
+            ) = (writer.as_deref_mut(), tag.getValue())
+            {
+                if fixed.write_integer(tag.getType(), *n)? {
+                    continue;
+                }
+            }
+            // Convert the value before reporting an absent destination.
             let data = tag
                 .getValueAsByteArray()
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-            let writer=self.tags.get_mut(&tag.keyType3BytesAsInt).ok_or_else(||invalid(
-                "Cannot invoke \"htsjdk.samtools.cram.encoding.writer.DataSeriesWriter.writeData(Object)\" because \"writer\" is null"
-            ))?;
-            writer.write(ByteArray(data))?;
+            let writer=writer.ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"htsjdk.samtools.cram.encoding.writer.DataSeriesWriter.writeData(Object)\" because \"writer\" is null"))?;
+            writer.codec.write(ByteArray(data))?;
         }
 
         if !r.isSegmentUnmapped() {
@@ -262,15 +301,12 @@ impl<'a> Writers<'a> {
             }
             self.write(MQ_MappingQualityScore, Integer(r.getMappingQuality()))?;
         } else if !r.isUnknownBases() {
-            for &base in r.getReadBases() {
-                self.write(BA_Base, Byte(base as i8))?;
-            }
+            self.series(BA_Base).bases(r.getReadBases())?;
         }
         // Unlike the reader, this write also occurs for unmapped records
         // that carry both the unknown-bases and preserve-as-array flags.
         if r.isForcePreserveQualityScores() {
-            self.scores
-                .write(ByteArray(r.getQualityScores().to_vec()))?;
+            self.scores.array(r.getQualityScores())?;
         }
         Ok(())
     }
@@ -283,36 +319,40 @@ impl<'a> Writers<'a> {
             }
             Feature::Substitution(v) => {
                 let code = if v.getCode() < 0 {
-                    header.getSubstitutionMatrix().ok_or_else(||invalid(
-                        "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.code(byte, byte)\" because the return value of \"htsjdk.samtools.cram.structure.CompressionHeader.getSubstitutionMatrix()\" is null"
-                    ))?.code(v.getReferenceBase(),v.getBase()).map_err(invalid)?
+                    header.getSubstitutionMatrix().ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.code(byte, byte)\" because the return value of \"htsjdk.samtools.cram.structure.CompressionHeader.getSubstitutionMatrix()\" is null"))?.code(v.getReferenceBase(),v.getBase()).map_err(invalid)?
                 } else {
                     v.getCode()
                 };
                 self.write(BS_BaseSubstitutionCode, Byte(code))
             }
-            Feature::Insertion(v) => self.write(IN_Insertion, sequence(v.getSequence())?),
-            Feature::SoftClip(v) => self.write(SC_SoftClip, sequence(v.getSequence())?),
+            Feature::Insertion(v) => self.series(IN_Insertion).array(sequence(v.getSequence())?),
+            Feature::SoftClip(v) => self.series(SC_SoftClip).array(sequence(v.getSequence())?),
             Feature::HardClip(v) => self.write(HC_HardClip, Integer(v.getLength())),
             Feature::Padding(v) => self.write(PD_padding, Integer(v.getLength())),
             Feature::Deletion(v) => self.write(DL_DeletionLength, Integer(v.getLength())),
             Feature::RefSkip(v) => self.write(RS_RefSkip, Integer(v.getLength())),
             Feature::InsertBase(v) => self.write(BA_Base, Byte(v.getBase())),
             Feature::BaseQualityScore(v) => self.write(QS_QualityScore, Byte(v.getQualityScore())),
-            Feature::Bases(_) | Feature::Scores(_) => Err(invalid(format!(
-                "Unknown read feature operator: {}",
-                f.getOperator() as u8 as char
-            ))),
+            Feature::Bases(_) | Feature::Scores(_) => Err(thrown::runtime(
+                ErrorKind::InvalidData,
+                format!(
+                    "Unknown read feature operator: {}",
+                    f.getOperator() as u8 as char
+                ),
+            )),
         }
     }
 }
 
-fn sequence(bytes: Option<&[u8]>) -> io::Result<FactoryValue> {
-    let data =
-        bytes.ok_or_else(|| invalid("Cannot read the array length because \"b\" is null"))?;
-    Ok(ByteArray(data.to_vec()))
+fn sequence(bytes: Option<&[u8]>) -> io::Result<&[u8]> {
+    bytes.ok_or_else(|| {
+        thrown::null_pointer(
+            ErrorKind::InvalidData,
+            "Cannot read the array length because \"b\" is null",
+        )
+    })
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message.into())
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, error)
 }

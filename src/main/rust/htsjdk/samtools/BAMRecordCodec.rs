@@ -29,7 +29,10 @@
 
 use super::{
     cram::io::CramInput,
-    util::{BinaryCodec, BlockCompressedInputStream, RuntimeEOFException, SortingCollectionCodec},
+    util::{
+        heap_limit, BinaryCodec, BlockCompressedInputStream, Log, RuntimeEOFException,
+        SortingCollectionCodec,
+    },
     BAMFileConstants, BAMRecord, BAMRecordError, BinaryCigarCodec, BinaryTagCodec, Cigar,
     CigarElement, CigarOperator, DefaultSAMRecordFactory, GenomicIndexUtil, SAMFileHeader,
     SAMRecord, SAMRecordError, SAMRecordFactory, SAMTag, SAMTagValue, ValidationStringency,
@@ -124,10 +127,14 @@ impl<'stream> BAMRecordCodec<'stream> {
     /// Decode directly only when the full frame already resides in one
     /// synchronous BGZF buffer. For an invalid length, a split frame or EOF
     /// the original codec still performs every read and reports its filename.
+    /// `limit`: see `warn_about_end`.
+    // Equivalence: EQH-VALIDATION-BATCHES
     pub(super) fn decodeFromBGZF(
         &self,
         stream: &mut BlockCompressedInputStream<'_>,
         filename: Option<&str>,
+        limit: Option<i64>,
+        deferred_end: Option<&mut Option<bool>>,
     ) -> Result<Option<BAMRecord>> {
         const FIXED: usize = BAMFileConstants::FIXED_BLOCK_SIZE as usize;
         let frame = stream.takeBuffered(|bytes| {
@@ -137,7 +144,22 @@ impl<'stream> BAMRecordCodec<'stream> {
             Some((4 + length, fields))
         });
         let Some((fixed, variable)) = frame else {
-            return self.decodeFromCramInput(stream, filename);
+            let left = stream.buffered();
+            let record = self.decodeFromCramInput(&mut *stream, filename)?;
+            if record.is_none() {
+                // See EQH-VALIDATION-BATCHES
+                if let Some(end) = deferred_end {
+                    *end = Some(left > 0);
+                } else {
+                    stream.warn_about_end(None, left > 0, limit);
+                }
+            }
+            // The Java iterator asks for the position behind each record. The
+            // fast path above never sees a member of more than 64 KiB.
+            stream
+                .tryFilePointer()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            return Ok(record);
         };
         self.decode_fields(fixed, variable).map(Some)
     }
@@ -148,10 +170,39 @@ impl<'stream> BAMRecordCodec<'stream> {
         let (fixed, variable) = frame.split_first_chunk::<32>()?;
         Some((fixed, variable, rest))
     }
+    // In line in the loop of the iterator, although ValidationBatch calls it too.
+    // As calls, this and `validateFields` made QualityScoreDistribution 1 to 2 % slower.
+    #[inline(always)]
     pub(super) fn decode_fields(&self, fixed: &[u8; 32], variable: &[u8]) -> Result<BAMRecord> {
         let mut bytes = Vec::with_capacity(variable.len() + self.output_reserve);
         bytes.extend_from_slice(variable);
         Self::from_fixed(self.factory.as_ref(), self.header.clone(), fixed, bytes)
+    }
+
+    // Equivalence: EQH-BAM-METRIC-BATCH, EQH-SPARSE-BAM
+    /// `decode_fields` with the default factory, see `SAMRecord::for_bam_after`.
+    pub(super) fn decode_after(
+        last: Option<Box<SAMRecord>>,
+        header: &Arc<SAMFileHeader>,
+        fixed: &[u8; 32],
+        variable: &[u8],
+    ) -> Result<BAMRecord> {
+        let int =
+            |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
+        let ushort = |i: usize| i32::from(u16::from_le_bytes([fixed[i], fixed[i + 1]]));
+        let record = SAMRecord::for_bam_after(last, header, int(0), int(20))?;
+        Ok(BAMRecord::with_fields(
+            record,
+            int(4).wrapping_add(1),
+            i16::from(fixed[8]),
+            i16::from(fixed[9]),
+            ushort(12),
+            ushort(14),
+            int(16),
+            int(24).wrapping_add(1),
+            int(28),
+            variable.to_vec(),
+        ))
     }
 
     fn from_fixed(
@@ -237,6 +288,7 @@ impl<'stream> BAMRecordCodec<'stream> {
     /// A short corrupt frame cannot force a multi-gigabyte allocation.
     fn readVariable(binary: &mut BinaryCodec<'_>, length: usize) -> Result<Vec<u8>> {
         const STEP: usize = 1024 * 1024;
+        heap_limit::check(length)?;
         let mut data = vec![0; length.min(STEP)];
         if length <= STEP {
             binary.readBytes(&mut data)?;
@@ -246,7 +298,8 @@ impl<'stream> BAMRecordCodec<'stream> {
         while received < length {
             if received == data.len() {
                 let chunk = (length - received).min(STEP);
-                data.try_reserve(chunk).map_err(io::Error::other)?;
+                data.try_reserve(chunk)
+                    .map_err(|_| heap_limit::exhausted())?;
                 data.resize(received + chunk, 0);
             }
             let remaining = data.len() - received;
@@ -309,25 +362,6 @@ impl<'stream> BAMRecordCodec<'stream> {
             alignment,
         )
     }
-    // Return false before writing anything if this CIGAR needs temporary
-    // CG mutation. A failed lazy CIGAR or tag access must never be retried.
-    pub(super) fn stage_sorted_record(
-        &mut self,
-        alignment: &SAMRecord,
-        output: &mut Vec<u8>,
-    ) -> Result<bool> {
-        let cigar = alignment.getCigar()?;
-        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
-            return Ok(false);
-        }
-        Self::writeDecoded(
-            &mut BinaryCodec::borrowed_writer(output),
-            &mut self.warned,
-            alignment,
-            cigar,
-        )?;
-        Ok(true)
-    }
     pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
         Self::writeBAM(
             &mut BinaryCodec::fromOutputStream(stream),
@@ -335,49 +369,81 @@ impl<'stream> BAMRecordCodec<'stream> {
             alignment,
         )
     }
-    // SAMFileWriterImpl supplies its own default codec per record. Most
-    // encodes only need the borrowed record, not a factory or a header Arc.
+    // For the runs of a sort, which only borrow the record. `warned` belongs to the codec of
+    // the sort, as in HTSJDK: it warns once.
     pub(super) fn encode_spill(
         value: &SAMRecord,
         stream: &mut dyn Write,
-        header: &Arc<SAMFileHeader>,
+        warned: &mut bool,
     ) -> io::Result<()> {
-        let cigar = value.getCigar().map_err(io::Error::other)?;
-        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
-            return Self::new(header.clone())
-                .encodeTo(&mut value.clone(), stream)
-                .map_err(io::Error::other);
-        }
-        Self::writeDecoded(
-            &mut BinaryCodec::fromOutputStream(stream),
-            &mut false,
-            value,
-            cigar,
-        )
-        .map_err(io::Error::other)
+        Self::write_borrowed(&mut BinaryCodec::fromOutputStream(stream), value, warned)
     }
 
     /// Write a private mate-sort frame. The destination is always an
     /// internal temporary stream, so the validated 36-byte length and
     /// fixed fields can be submitted together without a boxed writer.
+    ///
+    /// `warned` is where the codec of the sort keeps that it has warned about a reference that is
+    /// too long. With the header instead, each record can repeat this warning.
     pub fn encode_mate_spill(
         value: &SAMRecord,
         stream: &mut dyn Write,
-        header: &Arc<SAMFileHeader>,
+        warned: impl SpillWarning,
+    ) -> io::Result<()> {
+        warned.with(|warned| {
+            Self::write_borrowed(&mut BinaryCodec::borrowed_writer(stream), value, warned)
+        })
+    }
+
+    fn write_borrowed(
+        binary: &mut BinaryCodec<'_>,
+        value: &SAMRecord,
+        warned: &mut bool,
     ) -> io::Result<()> {
         let cigar = value.getCigar().map_err(io::Error::other)?;
         if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
-            return Self::new(header.clone())
-                .encodeTo(&mut value.clone(), stream)
-                .map_err(io::Error::other);
+            Self::writeSAM(binary, warned, &mut value.clone())
+        } else {
+            Self::writeDecoded(binary, warned, value, cigar)
+        }
+        .map_err(io::Error::other)
+    }
+
+    // Equivalence: EQH-SPILL-POOL
+    /// Append the bytes of a sort run for this record, on any thread. Return false, without any
+    /// effect, for a record whose encoder does more than that: one with a long CIGAR is copied,
+    /// one on a reference that is too long for a bin can print a warning, and one with an error
+    /// in store reports it. Its turn comes only after the records before it.
+    #[doc(hidden)]
+    pub fn encode_ahead(value: &SAMRecord, out: &mut Vec<u8>) -> io::Result<bool> {
+        if value.hasPendingError() {
+            return Ok(false);
+        }
+        let cigar = value.getCigar().map_err(io::Error::other)?;
+        let warns = || {
+            value.getValidationStringency() != ValidationStringency::SILENT
+                && Self::has_no_bin(value)
+        };
+        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS || warns() {
+            return Ok(false);
         }
         Self::writeDecoded(
-            &mut BinaryCodec::borrowed_writer(stream),
+            &mut BinaryCodec::borrowed_writer(out),
             &mut false,
             value,
             cigar,
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+        Ok(true)
+    }
+
+    /// The reference of an aligned record is too long for the bins of an index.
+    fn has_no_bin(alignment: &SAMRecord) -> bool {
+        alignment.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START
+            && alignment
+                .getHeader()
+                .and_then(|h| h.getSequence(alignment.getReferenceName()))
+                .is_some_and(|s| s.getSequenceLength() > GenomicIndexUtil::BIN_GENOMIC_SPAN)
     }
 
     // Check the length before reading the 32 fixed bytes of a temporary
@@ -424,34 +490,24 @@ impl<'stream> BAMRecordCodec<'stream> {
         Self::from_fixed(&factory, Some(header.clone()), &fixed, variable).map(Some)
     }
 
-    /// Read a private, header-bound BAM sort run using the writer's checked
-    /// decoder. Never defer fields that could fail during eager decoding.
+    // Equivalence: EQH-SORTED-RUNS
+    /// Read a record of a private, header-bound BAM sort run. Like `decode` of HTSJDK, this
+    /// decodes no field of variable length. A damaged one fails when something reads it.
+    pub fn decode_spill(
+        stream: &mut dyn Read,
+        header: &Arc<SAMFileHeader>,
+    ) -> io::Result<Option<SAMRecord>> {
+        Self::read_spill_frame(stream, header)
+            .and_then(|v| v.map(BAMRecord::intoReaderRecord).transpose())
+            .map_err(io::Error::other)
+    }
+
+    /// `decode_spill` for a run that is sorted by name
     pub fn decode_query_spill(
         stream: &mut dyn Read,
         header: &Arc<SAMFileHeader>,
     ) -> io::Result<Option<SAMRecord>> {
-        Self::decode_spill(stream, header, true, false)
-    }
-
-    pub(super) fn decode_spill(
-        stream: &mut dyn Read,
-        header: &Arc<SAMFileHeader>,
-        defer_payload: bool,
-        opaque_tags: bool,
-    ) -> io::Result<Option<SAMRecord>> {
-        Self::read_spill_frame(stream, header)
-            .and_then(|v| {
-                v.map(|mut row| {
-                    // Keep name, CIGAR and frame validation ahead of tag access.
-                    if defer_payload && row.can_defer_spill_fields(true, opaque_tags)? {
-                        row.intoReaderRecord()
-                    } else {
-                        row.intoSAMRecord()
-                    }
-                })
-                .transpose()
-            })
-            .map_err(io::Error::other)
+        Self::decode_spill(stream, header)
     }
 
     fn writeBAM(
@@ -472,7 +528,7 @@ impl<'stream> BAMRecordCodec<'stream> {
             if let Some(data) = alignment.getVariableBinaryRepresentation() {
                 let name_len = alignment.getReadNameLength()?;
                 let block_size =
-                    Self::blockSize(name_len, count, alignment.getReadLength(), tag_len)?;
+                    Self::blockSize(name_len, count, alignment.getReadLength(), tag_len);
                 Self::writeFixed(
                     binary,
                     warned,
@@ -506,16 +562,16 @@ impl<'stream> BAMRecordCodec<'stream> {
         alignment.setAttribute(SAMTag::CG, None)?;
         Ok(())
     }
-    fn blockSize(name_len: i32, count: i32, read_len: i32, tag_len: i32) -> Result<i32> {
-        let n = i64::from(BAMFileConstants::FIXED_BLOCK_SIZE)
-            + i64::from(name_len)
-            + 1
-            + i64::from(count) * i64::from(BAMRecord::CIGAR_SIZE_MULTIPLIER)
-            + (i64::from(read_len) + 1) / 2
-            + i64::from(read_len)
-            + i64::from(tag_len);
-        i32::try_from(n)
-            .map_err(|_| SAMRecordError::Format(format!("Invalid record length: {n}")).into())
+    /// The sum of HTSJDK in Java's int. With a damaged length of the read the terms can leave its
+    /// range, and `tag_len`, the rest of the data, has the same excess with the other sign.
+    fn blockSize(name_len: i32, count: i32, read_len: i32, tag_len: i32) -> i32 {
+        BAMFileConstants::FIXED_BLOCK_SIZE
+            .wrapping_add(name_len)
+            .wrapping_add(1)
+            .wrapping_add(count.wrapping_mul(i32::from(BAMRecord::CIGAR_SIZE_MULTIPLIER)))
+            .wrapping_add(read_len.wrapping_add(1) / 2)
+            .wrapping_add(read_len)
+            .wrapping_add(tag_len)
     }
     fn writeFixed(
         binary: &mut BinaryCodec<'_>,
@@ -528,20 +584,17 @@ impl<'stream> BAMRecordCodec<'stream> {
     ) -> Result<()> {
         let mut bin = 0;
         if alignment.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START {
-            let too_large = alignment
-                .getHeader()
-                .and_then(|h| h.getSequence(alignment.getReferenceName()))
-                .is_some_and(|s| s.getSequenceLength() > GenomicIndexUtil::BIN_GENOMIC_SPAN);
-            if !too_large {
+            if !Self::has_no_bin(alignment) {
                 bin = alignment.computeIndexingBin()?;
             } else if !*warned
                 && alignment.getValidationStringency() != ValidationStringency::SILENT
             {
-                eprintln!("Reference length is too large for BAM bin field.");
-                eprintln!(
+                let log = Log::getInstance("BAMRecordCodec");
+                log.warn(["Reference length is too large for BAM bin field."]);
+                log.warn([format!(
                     "Reads on references longer than {}bp will have bin set to 0.",
                     GenomicIndexUtil::BIN_GENOMIC_SPAN
-                );
+                )]);
                 *warned = true;
             }
         }
@@ -605,15 +658,12 @@ impl<'stream> BAMRecordCodec<'stream> {
         let mut tag_len = 0_i32;
         if let Some(head) = attributes {
             for tag in head.iter() {
-                tag_len = tag_len
-                    .checked_add(BinaryTagCodec::getTagSize(tag.value())?)
-                    .ok_or_else(|| {
-                        SAMRecordError::Format("BAM attributes exceed record length".into())
-                    })?;
+                tag_len = tag_len.wrapping_add(BinaryTagCodec::getTagSize(tag.value())?);
             }
         }
         Ok(tag_len)
     }
+    // Equivalence: EQH-RECORD-OUTPUT
     fn writeDecoded(
         binary: &mut BinaryCodec<'_>,
         warned: &mut bool,
@@ -623,11 +673,18 @@ impl<'stream> BAMRecordCodec<'stream> {
         let read_len = alignment.getReadLength();
         let name_len = alignment.getReadNameLength()?;
         let count = cigar.numCigarElements();
+        let mut encoded = None;
         let tag_len = match alignment.getAttributesBinarySize() {
-            -1 => Self::tagSize(alignment.tryGetBinaryAttributes()?)?,
+            -1 => {
+                encoded = alignment.encoded_tags()?;
+                match &encoded {
+                    Some(tags) => tags.len() as i32,
+                    None => Self::tagSize(alignment.tryGetBinaryAttributes()?)?,
+                }
+            }
             n => n,
         };
-        let block_size = Self::blockSize(name_len, count, read_len, tag_len)?;
+        let block_size = Self::blockSize(name_len, count, read_len, tag_len);
         Self::writeFixed(
             binary, warned, alignment, block_size, name_len, count, read_len,
         )?;
@@ -691,7 +748,9 @@ impl<'stream> BAMRecordCodec<'stream> {
                 binary.writeBytes(qualities)?;
             }
         }
-        if let Some(head) = alignment.tryGetBinaryAttributes()? {
+        if let Some(tags) = encoded {
+            binary.writeBytes(&tags)?;
+        } else if let Some(head) = alignment.tryGetBinaryAttributes()? {
             let mut tags = BinaryTagCodec::new(binary);
             for tag in head.iter() {
                 tags.writeTag(tag.tag(), tag.value(), tag.isUnsignedArray())?;
@@ -726,36 +785,43 @@ fn pack_bases(bases: &[u8], name: &str, packed: &mut [u8]) -> Result<()> {
                 ("Low", pair[1])
             };
             let ch = char::from_u32(b as i8 as u16 as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
-            return Err(SAMRecordError::IllegalState(format!(
-                "Bad base passed to charToCompressedBase{side}: {ch}({}) in read: {name}",
+            let cause = format!(
+                "Bad base passed to charToCompressedBase{side}: {ch}({})",
                 b as i8
-            ))
-            .into());
+            );
+            let error = SAMRecordError::IllegalState(format!("{cause} in read: {name}"));
+            let cause = SAMRecordError::IllegalArgument(cause);
+            return Err(SAMRecordError::Caused(Box::new((error, cause))).into());
         }
         *dst = (hi << 4) | lo;
     }
     Ok(())
 }
 
+/// Whether the encoder of a sort run has warned about a reference that is too long for a bin
+pub trait SpillWarning {
+    #[doc(hidden)]
+    fn with<R>(self, encode: impl FnOnce(&mut bool) -> R) -> R;
+}
+impl SpillWarning for &mut bool {
+    fn with<R>(self, encode: impl FnOnce(&mut bool) -> R) -> R {
+        encode(self)
+    }
+}
+/// The header of the records. Each call is one of a new codec.
+impl SpillWarning for &Arc<SAMFileHeader> {
+    fn with<R>(self, encode: impl FnOnce(&mut bool) -> R) -> R {
+        encode(&mut false)
+    }
+}
+
 impl SortingCollectionCodec<SAMRecord> for BAMRecordCodec<'_> {
     fn encode(&mut self, value: &SAMRecord, stream: &mut dyn Write) -> io::Result<()> {
-        let cigar = value.getCigar().map_err(io::Error::other)?;
-        if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
-            return self
-                .encodeTo(&mut value.clone(), stream)
-                .map_err(io::Error::other);
-        }
-        Self::writeDecoded(
-            &mut BinaryCodec::fromOutputStream(stream),
-            &mut self.warned,
-            value,
-            cigar,
-        )
-        .map_err(io::Error::other)
+        Self::encode_spill(value, stream, &mut self.warned)
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<SAMRecord>> {
         self.decodeFrom(stream)
-            .and_then(|v| v.map(BAMRecord::intoSAMRecord).transpose())
+            .and_then(|v| v.map(BAMRecord::intoReaderRecord).transpose())
             .map_err(io::Error::other)
     }
 }
@@ -782,37 +848,45 @@ mod opaque_spill_tests {
         out
     }
 
-    fn read(bytes: &[u8], opaque_tags: bool) -> io::Result<SAMRecord> {
+    fn header() -> Arc<SAMFileHeader> {
         let mut h = SAMFileHeader::new();
         h.addSequence(SAMSequenceRecord::new("chr1", 10).unwrap())
             .unwrap();
-        BAMRecordCodec::decode_spill(
-            &mut &bytes[..],
-            &Arc::new(h),
-            true,
-            opaque_tags,
-        )
-        .map(|v| v.unwrap())
+        Arc::new(h)
+    }
+
+    /// Both spill decoders, and the ordinary codec
+    fn read(bytes: &[u8]) -> [io::Result<SAMRecord>; 3] {
+        let header = header();
+        let mut codec = BAMRecordCodec::new(header.clone());
+        [
+            BAMRecordCodec::decode_spill(&mut &bytes[..], &header),
+            BAMRecordCodec::decode_query_spill(&mut &bytes[..], &header),
+            SortingCollectionCodec::decode(&mut codec, &mut &bytes[..]),
+        ]
+        .map(|v| v.map(|v| v.unwrap()))
+    }
+
+    /// The error of a reader that decodes all fields at once
+    fn eager(bytes: &[u8]) -> BAMRecordError {
+        let codec = BAMRecordCodec::new(header());
+        let mut record = codec.decodeFrom(bytes).unwrap().unwrap();
+        record.eagerDecode().unwrap_err()
     }
 
     #[test]
     fn bam_merge_keeps_opaque_tags_until_an_explicit_getter() {
         for tags in [b"HIZx".as_slice(), b"ZZZx", b"NMC"] {
             let bytes = frame(b"s\0", 2, 16, tags);
-            let ordinary = read(&bytes, false).unwrap_err();
-            let record = read(&bytes, true).unwrap();
-            assert_eq!(record.getVariableBinaryRepresentation(), Some(&bytes[36..]));
-            assert_eq!(record.getReadName(), Some("s"));
-            let deferred = record.tryGetBinaryAttributes().unwrap_err();
-            // A missing message is displayed differently by the transport
-            // and attribute error wrappers. Compare the actual Java fields.
-            let direct = ordinary
-                .get_ref()
-                .unwrap()
-                .downcast_ref::<BAMRecordError>()
-                .unwrap();
-            assert_eq!(direct.className(), deferred.className());
-            assert_eq!(direct.getMessage().as_deref(), deferred.getMessageOrNull());
+            let direct = eager(&bytes);
+            for record in read(&bytes) {
+                let record = record.unwrap();
+                assert_eq!(record.getVariableBinaryRepresentation(), Some(&bytes[36..]));
+                assert_eq!(record.getReadName(), Some("s"));
+                let deferred = record.tryGetBinaryAttributes().unwrap_err();
+                assert_eq!(direct.className(), deferred.className());
+                assert_eq!(direct.getMessage().as_deref(), deferred.getMessageOrNull());
+            }
         }
     }
 
@@ -820,22 +894,48 @@ mod opaque_spill_tests {
     fn bam_merge_keeps_frame_and_cigar_error_order() {
         let good = frame(b"q\0", 1, 16, b"NMCH");
         for end in 4..good.len() {
-            let a = read(&good[..end], false).unwrap_err();
-            let b = read(&good[..end], true).unwrap_err();
-            assert_eq!(a.kind(), b.kind());
-            assert_eq!(a.to_string(), b.to_string());
+            let [a, b, c] = read(&good[..end]).map(|record| record.unwrap_err());
+            assert_eq!((a.kind(), b.kind()), (c.kind(), c.kind()));
+            assert_eq!(
+                (a.to_string(), b.to_string()),
+                (c.to_string(), c.to_string())
+            );
         }
+        // HTSJDK's codec decodes no field. The first getter of the damaged one fails, before
+        // anything asks for the damaged tag.
         let mut bad_name = frame(b"q\0", 1, 31, b"HIZx");
         bad_name[12] = 255;
-        for bytes in [
-            bad_name,
-            frame(b"q\0", 1, 31, b"HIZx"),
-            frame(b"q\0", 1, 15, b"HIZx"),
+        for (bytes, name) in [
+            (bad_name, true),
+            (frame(b"q\0", 1, 31, b"HIZx"), false),
+            (frame(b"q\0", 1, 15, b"HIZx"), false),
         ] {
-            let early = read(&bytes, false).unwrap_err();
-            let later = read(&bytes, true).unwrap_err();
-            assert_eq!(early.to_string(), later.to_string());
+            let early = eager(&bytes);
+            for record in read(&bytes) {
+                let record = record.unwrap();
+                let later = if name {
+                    record.tryGetReadName().unwrap_err()
+                } else {
+                    assert_eq!(record.tryGetReadName().unwrap(), Some("q"));
+                    record.getCigar().unwrap_err()
+                };
+                assert_eq!(early.className(), later.className());
+                assert_eq!(early.getMessage().as_deref(), later.getMessageOrNull());
+            }
         }
     }
 
+    #[test]
+    fn a_spill_takes_the_header_or_the_state_of_the_codec() {
+        let bytes = frame(b"q\0", 1, 16, b"NMc\x03");
+        let header = header();
+        for record in read(&bytes) {
+            let record = record.unwrap();
+            let (mut one, mut two) = (Vec::new(), Vec::new());
+            BAMRecordCodec::encode_mate_spill(&record, &mut one, &header).unwrap();
+            BAMRecordCodec::encode_mate_spill(&record, &mut two, &mut false).unwrap();
+            assert_eq!(one, two);
+            assert_eq!(one[36..], bytes[36..]);
+        }
+    }
 }

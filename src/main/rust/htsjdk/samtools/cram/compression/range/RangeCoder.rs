@@ -2,6 +2,7 @@
 //! caller owns the output buffer and the input slice advances as bytes are read.
 #![allow(non_snake_case)]
 use super::Constants;
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 pub struct RangeCoder<'a> {
@@ -22,14 +23,14 @@ impl Default for RangeCoder<'_> {
 fn get(input: &mut &[u8]) -> io::Result<i64> {
     let (&value, rest) = input
         .split_first()
-        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException"))?;
+        .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
     *input = rest;
     Ok(i64::from(value))
 }
 #[inline]
 fn divide(x: i64, y: i64) -> io::Result<i64> {
     if y == 0 {
-        Err(io::Error::new(ErrorKind::InvalidData, "/ by zero"))
+        Err(thrown::arithmetic(ErrorKind::InvalidData, "/ by zero"))
     } else if let (Ok(a), Ok(b)) = (u32::try_from(x), u32::try_from(y)) {
         // A nonnegative representable quotient is identical at either
         // width. Retain signed Java division on all other inputs.
@@ -89,6 +90,27 @@ impl<'a> RangeCoder<'a> {
         }
         Ok(())
     }
+    // Equivalence: EQH-CRAM-INTERVAL
+    // Only indexed quality models supply these nonempty intervals. Both
+    // products fit because neither factor multiplying scale exceeds total.
+    #[inline]
+    pub(in super::super) fn encodeQuality(
+        &mut self,
+        cumulative: u16,
+        freq: u16,
+        total: u16,
+    ) -> io::Result<()> {
+        let scale = self.range as u32 / u32::from(total);
+        let (low, carry) = (self.low as u32).overflowing_add(scale * u32::from(cumulative));
+        self.low = i64::from(low);
+        self.carry |= carry;
+        self.range = i64::from(scale * u32::from(freq));
+        while self.range < 1 << 24 {
+            self.range <<= 8;
+            self.rangeShiftLow()?;
+        }
+        Ok(())
+    }
     pub(super) fn rangeEncode(
         &mut self,
         cumulative: i32,
@@ -127,7 +149,7 @@ impl<'a> RangeCoder<'a> {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "NullPointerException"))?;
         let size = buf.len();
         let slot = buf.get_mut(i as usize).ok_or_else(|| {
-            io::Error::new(
+            thrown::array_index(
                 ErrorKind::WriteZero,
                 format!("Index {i} out of bounds for length {size}"),
             )

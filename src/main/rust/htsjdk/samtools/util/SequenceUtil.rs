@@ -113,6 +113,12 @@ impl SequenceUtilError {
     pub fn getMessage(&self) -> String {
         self.to_string()
     }
+    pub fn getMessageOrNull(&self) -> Option<String> {
+        match self {
+            Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
+            _ => Some(self.to_string()),
+        }
+    }
     pub fn getCause(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Sam(e) => e.getCause(),
@@ -177,7 +183,9 @@ const BAM_LOOKUP: [u8; 127] = {
     lookup
 };
 
-const fn mask(base: u8) -> u8 {
+// Equivalence: EQH-BASE-MASKS
+/// The bases that an IUPAC code stands for, one bit each.
+const fn iupac_mask(base: u8) -> u8 {
     match base.to_ascii_uppercase() {
         b'A' => 1,
         b'C' => 2,
@@ -196,6 +204,21 @@ const fn mask(base: u8) -> u8 {
         b'N' | b'.' => 15,
         _ => 0,
     }
+}
+// Equivalence: EQH-BASE-MASKS
+/// `MASKS[b] == iupac_mask(b)` for every byte `b`.
+static MASKS: [u8; 256] = {
+    let mut masks = [0; 256];
+    let mut base = 0;
+    while base < masks.len() {
+        masks[base] = iupac_mask(base as u8);
+        base += 1;
+    }
+    masks
+};
+#[inline]
+const fn mask(base: u8) -> u8 {
+    MASKS[base as usize]
 }
 fn checked_mask(base: u8) -> Result<u8> {
     if base >= 127 {
@@ -221,14 +244,8 @@ fn describe(sequence: &Sequence) -> String {
     out
 }
 fn absolute(path: &Path) -> String {
-    if path.is_absolute() {
-        return path.display().to_string();
-    }
-    std::env::current_dir()
-        .unwrap_or_default()
-        .join(path)
-        .display()
-        .to_string()
+    let full = super::IOUtil::absolutePath(path).unwrap_or_else(|_| path.to_owned());
+    full.display().to_string()
 }
 
 pub struct SequenceUtil;
@@ -254,24 +271,30 @@ impl SequenceUtil {
         Self::reverseComplementInPlace(&mut bytes);
         StringUtil::bytesToString(&bytes)
     }
+    #[inline]
     pub const fn basesEqual(left: u8, right: u8) -> bool {
         left < 127 && right < 127 && mask(left) == mask(right)
     }
+    #[inline]
     pub const fn readBaseMatchesRefBaseWithAmbiguity(read: u8, reference: u8) -> bool {
         read < 127 && reference < 127 && (mask(read) & mask(reference)) == mask(read)
     }
+    #[inline]
     pub const fn isNoCall(base: u8) -> bool {
         matches!(base, b'N' | b'n' | b'.')
     }
+    #[inline]
     pub const fn isValidBase(base: u8) -> bool {
         matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
     }
+    #[inline]
     pub const fn isUpperACGTN(base: u8) -> bool {
         matches!(base, b'A' | b'C' | b'G' | b'T' | b'N')
     }
     pub const fn getIUPACCodesString() -> &'static str {
         ".aAbBcCdDgGhHkKmMnNrRsStTvVwWyY"
     }
+    #[inline]
     pub const fn isIUPAC(base: u8) -> bool {
         mask(base) != 0
     }
@@ -439,9 +462,8 @@ impl SequenceUtil {
             format!("{length}S")
         }
     }
-    /// Count the ordinary (non-bisulfite, non-ambiguous) mismatches directly
-    /// from a decoded alignment. Invalid spans return None so a caller can
-    /// rerun the SAMRecord path with its full read-specific error message.
+    /// `countMismatches` of a decoded alignment. A block outside of the bases or of the reference
+    /// gives None. Then the caller can count with the record, for the full message.
     pub fn tryCountMismatchesFromCigar(
         bases: &[u8],
         cigar: &Cigar,
@@ -560,6 +582,7 @@ impl SequenceUtil {
     }
 
     /// HTSJDK complements only the four canonical bases in either case.
+    #[inline]
     pub const fn complement(b: u8) -> u8 {
         match b {
             b'a' => b't',
@@ -573,20 +596,25 @@ impl SequenceUtil {
             _ => b,
         }
     }
+    #[inline]
     pub const fn bisulfiteBasesEqual(read: u8, reference: u8) -> bool {
         Self::bisulfiteBasesEqualOnStrand(false, read, reference)
     }
+    #[inline]
     pub const fn bisulfiteBasesEqualOnStrand(negative: bool, read: u8, reference: u8) -> bool {
         Self::basesEqual(read, reference)
             || Self::isBisulfiteConvertedOnStrand(read, reference, negative)
     }
+    #[inline]
     pub const fn bisulfiteBasesMatchWithAmbiguity(negative: bool, read: u8, reference: u8) -> bool {
         Self::readBaseMatchesRefBaseWithAmbiguity(read, reference)
             || Self::isBisulfiteConvertedOnStrand(read, reference, negative)
     }
+    #[inline]
     pub const fn isBisulfiteConverted(read: u8, reference: u8) -> bool {
         Self::isBisulfiteConvertedOnStrand(read, reference, false)
     }
+    #[inline]
     pub const fn isBisulfiteConvertedOnStrand(read: u8, reference: u8, negative: bool) -> bool {
         if negative {
             Self::basesEqual(reference, b'G') && Self::basesEqual(read, b'A')
@@ -601,23 +629,23 @@ impl SequenceUtil {
         record: &SAMRecord,
         include_deletions: bool,
     ) -> Result<Vec<u8>> {
-        let name = record.getReadName().unwrap_or("null");
-        let md = record.getStringAttribute(SAMTag::MD)?.ok_or_else(|| {
-            Failure::sam(format!(
-                "Cannot create reference from SAMRecord with no MD tag, read: {name}"
-            ))
-        })?;
-        let cigar = record.getCigarOrNull()?.ok_or_else(|| {
-            Failure::sam(format!(
-                "Cannot create reference from SAMRecord with no CIGAR, read: {name}"
-            ))
-        })?;
+        let missing = |what: &str| match record.tryGetReadName() {
+            Ok(name) => Failure::sam(format!(
+                "Cannot create reference from SAMRecord with no {what}, read: {}",
+                name.unwrap_or("null")
+            )),
+            Err(e) => e.into(),
+        };
+        let md = record
+            .getStringAttribute(SAMTag::MD)?
+            .ok_or_else(|| missing("MD tag"))?;
+        let cigar = record.getCigarOrNull()?.ok_or_else(|| missing("CIGAR"))?;
         let max_output = count_ops(cigar, |_| true);
         if max_output < 0 {
             return Err(Failure::NegativeArraySize(max_output));
         }
         let mut result = Vec::new();
-        let bases = record.getReadBases().unwrap_or_default();
+        let bases = record.tryGetReadBases()?.unwrap_or_default();
         let mut cursor = 0i32;
         let mut saved = 0i32;
         let mut tokens = MdCursor(md);
@@ -665,10 +693,11 @@ impl SequenceUtil {
                             }
                         }
                         None => {
+                            let name = record.tryGetReadName()?.unwrap_or("null");
                             return Err(Failure::sam(format!(
                                 "Illegal MD pattern: {md} for read {name} with CIGAR {}",
                                 record.getCigarString().unwrap_or("null")
-                            )))
+                            )));
                         }
                     }
                 }
@@ -810,7 +839,7 @@ impl SequenceUtil {
         }
         let tags = Self::calculateMdAndNm(
             record.getCigar()?.getCigarElements(),
-            record.getReadBases().unwrap_or_default(),
+            record.tryGetReadBases()?.unwrap_or_default(),
             reference,
             0,
             record.getAlignmentStart(),
@@ -924,7 +953,6 @@ fn count_ops(cigar: &Cigar, include: impl Fn(Op) -> bool) -> i32 {
         .fold(0i32, |total, e| total.wrapping_add(e.getLength()))
 }
 
-#[inline]
 fn mismatch_block(
     bases: &[u8],
     reference: &[u8],
@@ -932,23 +960,33 @@ fn mismatch_block(
     target: i32,
     len: i32,
 ) -> Option<i32> {
-    if query < 0 || target < 0 || len < 0 {
-        return None;
+    let range = |start: i32| -> Option<std::ops::Range<usize>> {
+        Some(usize::try_from(start).ok()?..usize::try_from(start.checked_add(len)?).ok()?)
+    };
+    let (q, r) = (bases.get(range(query)?)?, reference.get(range(target)?)?);
+    // Java's basesEqual tells equal bytes from 127 on apart.
+    if q == r && q.iter().all(|&base| base < 127) {
+        return Some(0);
     }
-    let q = bases.get(query as usize..query.checked_add(len)? as usize)?;
-    let r = reference.get(target as usize..target.checked_add(len)? as usize)?;
-    // Java basesEqual rejects identical non-ASCII bytes.
-    let mut score = 0i32;
-    if q != r || !q.is_ascii() || q.contains(&127) {
-        for (&a, &b) in q.iter().zip(r) {
-            if (a != b || a >= 127) && !SequenceUtil::basesEqual(a, b) {
-                score = score.wrapping_add(1);
-            }
-        }
-    }
-    Some(score)
+    let equal = |(&a, &b): &(&u8, &u8)| (a == b && a < 127) || SequenceUtil::basesEqual(a, b);
+    Some(q.iter().zip(r).filter(|pair| !equal(pair)).count() as i32)
 }
 
+const RUN: usize = 16;
+// Equivalence: EQH-MISMATCH-RUNS
+/// Whether `RUN` bases from the two positions exist, have equal bytes and are valid bases.
+#[inline]
+fn equal_run(read: &[u8], query: i32, reference: &[u8], target: i32) -> bool {
+    let run = |bases: &[u8], start: i32| -> Option<[u8; RUN]> {
+        let start = usize::try_from(start).ok()?;
+        bases.get(start..)?.first_chunk().copied()
+    };
+    let (Some(a), Some(b)) = (run(read, query), run(reference, target)) else {
+        return false;
+    };
+    a == b && a.iter().fold(true, |valid, &base| valid & (base < 127))
+}
+// Equivalence: EQH-MISMATCH-RUNS
 fn mismatch_score(
     read: &SAMRecord,
     reference: &[u8],
@@ -958,11 +996,11 @@ fn mismatch_score(
     qualities: bool,
 ) -> Result<i32> {
     let mut score = 0i32;
-    let bases = read.getReadBases().unwrap_or_default();
+    let bases = read.tryGetReadBases()?.unwrap_or_default();
     // Counting mismatches reads only SEQ. A shallow clone of a BAM record
     // must still be able to decode QUAL independently after that operation.
     let quals = if qualities {
-        let values = read.getBaseQualities().unwrap_or_default();
+        let values = read.tryGetBaseQualities()?.unwrap_or_default();
         // This check follows both getters in sumQualitiesOfMismatches.
         if read.getAlignmentStart() <= offset {
             return Err(Failure::invalid(format!(
@@ -981,19 +1019,19 @@ fn mismatch_score(
             .getReferenceStart()
             .wrapping_sub(1)
             .wrapping_sub(offset);
-        // The ordinary mismatch counter needs only SEQ and the alignment
-        // block. Bound both spans once. Bad coordinates must take the original
-        // checked path, preserving the first failing index and error.
-        if !qualities && !bisulfite && !ambiguous {
-            if let Some(n) = mismatch_block(bases, reference, query, target, block.getLength()) {
-                score = score.wrapping_add(n);
+        let length = block.getLength();
+        let mut i = 0;
+        while i < length {
+            let q = query.wrapping_add(i);
+            let r = target.wrapping_add(i);
+            // Equal bytes below 127 match in each of the four modes, so a run of them adds nothing.
+            if length - i >= RUN as i32 && equal_run(bases, q, reference, r) {
+                i += RUN as i32;
                 continue;
             }
-        }
-        for i in 0..block.getLength() {
-            let q = query.wrapping_add(i);
+            i += 1;
             let a = byte(bases, q)?;
-            let b = byte(reference, target.wrapping_add(i))?;
+            let b = byte(reference, r)?;
             let matches = match (bisulfite, ambiguous) {
                 (false, false) => SequenceUtil::basesEqual(a, b),
                 (false, true) => SequenceUtil::readBaseMatchesRefBaseWithAmbiguity(a, b),
@@ -1085,6 +1123,98 @@ impl<'a> MdCursor<'a> {
             Ok(Some(Md::Deletion(deleted.as_bytes())))
         } else {
             Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The loop of HTSJDK. `None` stands for an index out of bounds.
+    fn single_bases(
+        read: &SAMRecord,
+        reference: &[u8],
+        bisulfite: bool,
+        ambiguous: bool,
+    ) -> Option<i32> {
+        let bases = read.getReadBases().unwrap();
+        let negative = read.getReadNegativeStrandFlag();
+        let mut count = 0;
+        for block in read.getAlignmentBlocks().unwrap() {
+            for i in 0..block.getLength() {
+                let a = *bases.get((block.getReadStart() - 1 + i) as usize)?;
+                let b = *reference.get((block.getReferenceStart() - 1 + i) as usize)?;
+                let equal = if ambiguous {
+                    SequenceUtil::readBaseMatchesRefBaseWithAmbiguity(a, b)
+                } else {
+                    SequenceUtil::basesEqual(a, b)
+                };
+                let converted =
+                    bisulfite && SequenceUtil::isBisulfiteConvertedOnStrand(a, b, negative);
+                count += i32::from(!equal && !converted);
+            }
+        }
+        Some(count)
+    }
+
+    #[test]
+    fn skipped_runs_have_no_mismatch_and_no_failure() {
+        let mut seed = 3_u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let mut failures = 0;
+        for round in 0..3000 {
+            let alphabet = b"ACGTNacgtn.RYSWKMBDHV=\x7f\x80\xff";
+            let letters = [4, 10, alphabet.len()][round % 3];
+            let reference: Vec<_> = (0..random(200))
+                .map(|_| alphabet[random(letters)])
+                .collect();
+            let (head, gap, tail) = (1 + random(60), 1 + random(5), 1 + random(60));
+            let start = random(100);
+            let length = head + tail - if random(8) == 0 { 1 + random(tail) } else { 0 };
+            let bases = (0..length).map(|i| {
+                let at = start + i + if i < head { 0 } else { gap };
+                let copy = reference.get(at).copied().unwrap_or(b'A');
+                if random(30) == 0 {
+                    alphabet[random(letters)]
+                } else {
+                    copy
+                }
+            });
+            let mut read = SAMRecord::new(None);
+            read.setReadBases(bases.collect::<Vec<_>>());
+            read.setReadName(Some("read"));
+            read.setFlags(16 * (round as i32 % 2));
+            read.setAlignmentStart(start as i32 + 1);
+            read.setCigarString(format!("{head}M{gap}D{tail}M").as_str());
+            for (bisulfite, ambiguous) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let expected = single_bases(&read, &reference, bisulfite, ambiguous);
+                let actual = SequenceUtil::countMismatchesWithOptions(
+                    &read, &reference, 0, bisulfite, ambiguous,
+                );
+                assert_eq!(actual.ok(), expected);
+                failures += usize::from(expected.is_none());
+            }
+            let count = SequenceUtil::tryCountMismatchesFromCigar(
+                read.getReadBases().unwrap(),
+                read.getCigar().unwrap(),
+                read.getAlignmentStart(),
+                &reference,
+            );
+            assert_eq!(count, single_bases(&read, &reference, false, false));
+        }
+        assert!(failures > 100, "{failures}");
+    }
+
+    #[test]
+    fn the_table_holds_the_mask_of_every_byte() {
+        for base in 0..=u8::MAX {
+            assert_eq!(mask(base), iupac_mask(base));
         }
     }
 }

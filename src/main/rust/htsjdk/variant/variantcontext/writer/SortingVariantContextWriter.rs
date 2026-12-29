@@ -75,6 +75,9 @@ impl<W: VariantContextWriter> VariantContextWriter for SortingVariantContextWrit
     fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
         self.0.setHeader(header)
     }
+    fn settle(&mut self) -> io::Result<()> {
+        self.0.settle()
+    }
 }
 impl<W> fmt::Display for SortingVariantContextWriter<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

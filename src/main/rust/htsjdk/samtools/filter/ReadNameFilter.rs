@@ -26,15 +26,15 @@
 #![allow(non_snake_case)]
 
 use super::super::{
-    util::{file_uri, BufferedLineReader},
-    SAMException, SAMRecord, SAMRecordError,
+    util::{file_uri, BufferedLineReader, GzipReader},
+    Defaults, SAMException, SAMRecord, SAMRecordError,
 };
 use super::SamRecordFilter;
-use flate2::bufread::MultiGzDecoder;
+use crate::htsjdk::samtools::util::java_trim;
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, Read},
     path::Path,
 };
 
@@ -96,12 +96,13 @@ impl ReadNameFilter {
             } else {
                 SAMException::withMessageAndCause(
                     format!("Error opening file: {}", path.display()),
-                    e,
+                    crate::htsjdk::samtools::util::IOUtil::unopened(path)(e),
                 )
             }
         })?;
         if metadata.len() == 0 {
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            let absolute = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)
+                .unwrap_or_else(|_| path.to_path_buf());
             return Err(SAMException::withMessage(format!(
                 "{} has length 0",
                 absolute.display()
@@ -113,14 +114,12 @@ impl ReadNameFilter {
             .iter()
             .any(|&ext| filename.ends_with(ext))
         {
-            let decoder = MultiGzDecoder::new(BufReader::new(file));
-            if decoder.header().is_none() {
-                return Err(SAMException::withMessage(format!(
-                    "Error opening file: {}",
-                    path.display()
-                )));
-            }
-            Self::read_names(decoder, includeReads)
+            let decoder = GzipReader::from_read(file, Some(path)).map_err(|e| {
+                let message = format!("Error opening file: {}", path.display());
+                SAMException::withMessageAndCause(message, e)
+            })?;
+            let size = Defaults::NON_ZERO_BUFFER_SIZE as usize;
+            Self::read_names(decoder.text(size), includeReads)
         } else {
             Self::read_names(file, includeReads)
         }
@@ -135,7 +134,7 @@ impl ReadNameFilter {
         {
             // Java checks trim().isEmpty() but splits the original line.
             // A leading whitespace run therefore produces an empty first token.
-            if !line.trim_matches(|ch: char| ch <= ' ').is_empty() {
+            if !java_trim(&line).is_empty() {
                 let end = line
                     .find([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
                     .unwrap_or(line.len());

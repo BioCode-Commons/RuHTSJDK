@@ -30,29 +30,36 @@ use super::{
     DuplicateScoringStrategy, SAMAttributeError, SAMFileHeader, SAMRecord, SAMRecordComparator,
     SAMRecordError, SAMRecordQueryNameComparator, ScoringStrategy,
 };
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+};
 
 type CompareResult<T> = Result<T, SAMRecordError>;
+type Keys = [Option<i32>; 3];
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+// Equivalence: EQH-DUPLICATE-KEYS
+/// The keys of the transient attributes. A record keeps their values in an array.
+#[derive(Debug, Clone, Copy)]
 enum Attr {
     LibraryId,
     ReadCoordinate,
     MateCoordinate,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct State {
     ids: HashMap<String, i16>,
     next: i16,
-    strategy: ScoringStrategy,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             ids: HashMap::new(),
             next: 1,
-            strategy: ScoringStrategy::TOTAL_MAPPED_REFERENCE_LENGTH,
         }
     }
 }
@@ -81,42 +88,42 @@ impl State {
             self.library_id(name);
         }
     }
-    fn cache(&mut self, record: &SAMRecord) -> CompareResult<()> {
-        if record
-            .duplicate_order_key(Attr::LibraryId as usize)
-            .is_some()
-        {
-            return Ok(());
+    // Equivalence: EQH-DUPLICATE-KEYS
+    fn cache(&mut self, record: &SAMRecord) -> CompareResult<Keys> {
+        if let Some(keys) = record.duplicate_keys() {
+            return Ok(keys);
         }
         if self.ids.is_empty() {
             let header=record.getHeader().ok_or_else(||SAMRecordError::NullPointer(
                 "Cannot invoke \"htsjdk.samtools.SAMFileHeader.getReadGroups()\" because \"header\" is null".into()))?;
             self.populate([header]);
         }
-        let name = record
-            .getReadGroup()?
-            .and_then(|group| group.getLibrary())
-            .unwrap_or(SAMRecordDuplicateComparator::UNKNOWN_LIBRARY_STRING);
-        let library = self.library_id(name);
-        // Preserve the order of stores, including a partial cache on failure.
-        record.set_duplicate_order_key(Attr::LibraryId as usize, i32::from(library));
-        let coordinate = if record.getReadNegativeStrandFlag() {
-            record.getUnclippedEnd()?
-        } else {
-            record.getUnclippedStart()?
-        };
-        record.set_duplicate_order_key(Attr::ReadCoordinate as usize, coordinate);
-        let mate = mate_coordinate(record)?;
-        record.set_duplicate_order_key(Attr::MateCoordinate as usize, mate);
-        Ok(())
+        let library = self.library_id(library_name(record)?);
+        Self::coordinates(record, library)
+    }
+
+    fn coordinates(record: &SAMRecord, library: i16) -> CompareResult<Keys> {
+        record.init_duplicate_keys(library, |keys| {
+            keys[Attr::ReadCoordinate as usize] = Some(if record.getReadNegativeStrandFlag() {
+                record.getUnclippedEnd()?
+            } else {
+                record.getUnclippedStart()?
+            });
+            keys[Attr::MateCoordinate as usize] = Some(mate_coordinate(record)?);
+            Ok(())
+        })
     }
 }
 
-fn cached(record: &SAMRecord, key: Attr) -> CompareResult<i32> {
-    if let Some(n) = record.duplicate_order_key(key as usize) {
-        return Ok(n);
-    }
-    Err(SAMRecordError::NullPointer(
+fn library_name(record: &SAMRecord) -> CompareResult<&str> {
+    Ok(record
+        .getReadGroup()?
+        .and_then(|group| group.getLibrary())
+        .unwrap_or(SAMRecordDuplicateComparator::UNKNOWN_LIBRARY_STRING))
+}
+
+fn cached(keys: &Keys, key: Attr) -> CompareResult<i32> {
+    keys[key as usize].ok_or_else(|| SAMRecordError::NullPointer(
         "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"htsjdk.samtools.SAMRecord.getTransientAttribute(Object)\" is null".into()))
 }
 fn both_mapped(record: &SAMRecord) -> CompareResult<bool> {
@@ -186,14 +193,31 @@ fn compare_orientation(a: i32, b: i32, collapse: bool) -> i32 {
 /// The comparator assigns library identifiers in Java string order when
 /// initialized with headers. Additional libraries receive ids on first use.
 /// Coordinate and library caches belong to the records, not the comparator.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SAMRecordDuplicateComparator {
-    state: Mutex<State>,
+    header_ids: State,
+    // Only allocated for a comparator without headers or an extra library.
+    state: Mutex<Option<State>>,
+    /// The position in `ScoringStrategy::values()`.
+    strategy: AtomicUsize,
+}
+impl Default for SAMRecordDuplicateComparator {
+    fn default() -> Self {
+        Self::with(State::default())
+    }
 }
 impl SAMRecordDuplicateComparator {
     pub const UNKNOWN_LIBRARY_STRING: &'static str = "Unknown Library";
     pub fn new() -> Self {
         Self::default()
+    }
+    fn with(state: State) -> Self {
+        let strategy = ScoringStrategy::TOTAL_MAPPED_REFERENCE_LENGTH;
+        Self {
+            header_ids: state,
+            state: Mutex::new(None),
+            strategy: AtomicUsize::new(strategy as usize),
+        }
     }
     pub fn withHeader(header: &SAMFileHeader) -> Self {
         Self::withHeaders([header])
@@ -201,26 +225,38 @@ impl SAMRecordDuplicateComparator {
     pub fn withHeaders<'a>(headers: impl IntoIterator<Item = &'a SAMFileHeader>) -> Self {
         let mut state = State::default();
         state.populate(headers);
-        Self {
-            state: Mutex::new(state),
-        }
+        Self::with(state)
     }
     pub fn setScoringStrategy(&self, strategy: ScoringStrategy) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .strategy = strategy;
+        self.strategy.store(strategy as usize, Ordering::Relaxed);
     }
-    fn prepare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<ScoringStrategy> {
+    // Equivalence: EQH-DUPLICATE-KEYS
+    /// Reading a header-assigned ID cannot change any subsequent ID.
+    /// Retain the serial path for a first CIGAR validation, a comparator
+    /// without headers or a library outside those headers.
+    fn keys_for(&self, record: &SAMRecord) -> CompareResult<Keys> {
+        if let Some(keys) = record.duplicate_keys() {
+            return Ok(keys);
+        }
+        if !self.header_ids.ids.is_empty() && record.has_decoded_cigar() {
+            if let Some(&id) = self.header_ids.ids.get(library_name(record)?) {
+                return State::coordinates(record, id);
+            }
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.cache(a)?;
-        state.cache(b)?;
-        Ok(state.strategy)
+        state
+            .get_or_insert_with(|| self.header_ids.clone())
+            .cache(record)
+    }
+
+    fn keys(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<[Keys; 2]> {
+        Ok([self.keys_for(a)?, self.keys_for(b)?])
     }
     fn compare_keys(
         &self,
         a: &SAMRecord,
         b: &SAMRecord,
+        [keys_a, keys_b]: [Keys; 2],
         collapse: bool,
         consider_pairing: bool,
     ) -> CompareResult<i32> {
@@ -229,8 +265,9 @@ impl SAMRecordDuplicateComparator {
                 "Records must have non-null SAMFileHeaders to be compared".into(),
             ));
         }
-        let difference =
-            |key: Attr| -> CompareResult<i32> { Ok(cached(a, key)?.wrapping_sub(cached(b, key)?)) };
+        let difference = |key: Attr| -> CompareResult<i32> {
+            Ok(cached(&keys_a, key)?.wrapping_sub(cached(&keys_b, key)?))
+        };
         let mut cmp = difference(Attr::LibraryId)?;
         if cmp == 0 {
             cmp = match (a.getReferenceIndex()?, b.getReferenceIndex()?) {
@@ -273,24 +310,25 @@ impl SAMRecordDuplicateComparator {
     /// Compare for set membership, collapsing fragment and paired orientations
     /// that share the same read strand.
     pub fn duplicateSetCompare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<i32> {
-        self.prepare(a, b)?;
-        self.compare_keys(a, b, true, false)
+        let keys = self.keys(a, b)?;
+        self.compare_keys(a, b, keys, true, false)
     }
 }
 
 impl SAMRecordComparator for SAMRecordDuplicateComparator {
     fn fileOrderCompare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<i32> {
-        self.prepare(a, b)?;
-        self.compare_keys(a, b, false, true)
+        let keys = self.keys(a, b)?;
+        self.compare_keys(a, b, keys, false, true)
     }
     fn compare(&self, a: &SAMRecord, b: &SAMRecord) -> CompareResult<i32> {
-        let strategy = self.prepare(a, b)?;
-        let mut cmp = self.compare_keys(a, b, false, true)?;
+        let keys = self.keys(a, b)?;
+        let mut cmp = self.compare_keys(a, b, keys, false, true)?;
         if cmp == 0 {
+            let strategy = ScoringStrategy::values()[self.strategy.load(Ordering::Relaxed)];
             cmp = DuplicateScoringStrategy::compareWithMate(a, b, strategy, true)?;
         }
         if cmp == 0 {
-            if a.getReadName().is_none() {
+            if a.tryGetReadName()?.is_none() {
                 return Err(SAMRecordError::NullPointer("Cannot invoke \"String.compareTo(String)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadName()\" is null".into()));
             }
             cmp = SAMRecordQueryNameComparator.fileOrderCompare(a, b)?;
@@ -303,27 +341,127 @@ impl SAMRecordComparator for SAMRecordDuplicateComparator {
 }
 
 #[cfg(test)]
-mod duplicate_order_tests {
+mod tests {
     use super::*;
+    use crate::htsjdk::samtools::{SAMReadGroupRecord, SAMTagValue};
 
+    #[test]
+    fn a_record_keeps_its_keys_like_transient_attributes() {
+        let header = std::sync::Arc::new(SAMFileHeader::new());
+        let record = |start| {
+            let mut record = SAMRecord::new(header.clone());
+            record.setReadName(Some("read"));
+            record.setAlignmentStart(start);
+            record.setCigarString("4M");
+            record
+        };
+        let comparator = SAMRecordDuplicateComparator::new();
+        let compare = |a: &SAMRecord, b: &SAMRecord| comparator.fileOrderCompare(a, b).unwrap();
+        let (mut a, b) = (record(10), record(10));
+        let before = a.clone();
+        assert_eq!(compare(&a, &b), 0);
+        // HTSJDK computes the coordinate once. No setter changes it, and a copy made later has it.
+        a.setAlignmentStart(30);
+        assert_eq!(compare(&a, &b), 0);
+        assert_eq!(compare(&a.clone(), &b), 0);
+        // A copy made before the first comparison computes its own.
+        let mut before = before;
+        before.setAlignmentStart(30);
+        assert_eq!(compare(&before, &b), 20);
+    }
+
+    /// EQH-DUPLICATE-KEYS
+    #[test]
+    fn a_record_keeps_the_library_number_of_its_first_comparator() {
+        let header = |libraries: &[&str]| {
+            let mut header = SAMFileHeader::new();
+            for library in libraries {
+                let mut group = SAMReadGroupRecord::new(*library);
+                group.setAttribute("LB", Some(library));
+                header.addReadGroup(group).unwrap();
+            }
+            std::sync::Arc::new(header)
+        };
+        // "b" has another number in each of them.
+        let (one, two) = (header(&["b"]), header(&["a", "b"]));
+        let record = || {
+            let mut record = SAMRecord::new(two.clone());
+            record.setAlignmentStart(10);
+            record.setCigarString("4M");
+            record
+                .setAttribute("RG", SAMTagValue::String("b".into()))
+                .unwrap();
+            record
+        };
+        let [one, two] = [one, two.clone()].map(|h| SAMRecordDuplicateComparator::withHeader(&h));
+        let (old, new) = (record(), record());
+        assert_eq!(one.fileOrderCompare(&old, &old).unwrap(), 0);
+        let difference = two.fileOrderCompare(&old, &new).unwrap();
+        assert_ne!(difference, 0);
+        assert_eq!(one.fileOrderCompare(&old, &new).unwrap(), difference);
+    }
+
+    /// EQH-DUPLICATE-KEYS
     #[test]
     fn shared_partial_keys_and_independent_copy() {
         let rec = SAMRecord::new(None);
         let early = rec.clone();
-        rec.set_duplicate_order_key(Attr::LibraryId as usize, i32::from(i16::MIN));
+        let stop = || SAMRecordError::IllegalState("no more keys".into());
+        let first = rec.init_duplicate_keys(i16::MIN, |keys| {
+            keys[1] = Some(i32::MIN);
+            Err(stop())
+        });
+        assert_eq!(first, Err(stop()));
         let shared = rec.clone();
-        assert!(cached(&early, Attr::LibraryId).is_err());
-        assert_eq!(cached(&shared, Attr::LibraryId).unwrap(), -32768);
-        assert!(cached(&shared, Attr::ReadCoordinate).is_err());
-        shared.set_duplicate_order_key(Attr::ReadCoordinate as usize, i32::MIN);
-        assert_eq!(cached(&rec, Attr::ReadCoordinate).unwrap(), i32::MIN);
-        assert!(cached(&rec, Attr::MateCoordinate).is_err());
-        rec.set_duplicate_order_key(Attr::MateCoordinate as usize, i32::MAX);
-        assert_eq!(cached(&shared, Attr::MateCoordinate).unwrap(), i32::MAX);
-        assert!(cached(&rec.deepCopy().unwrap(), Attr::LibraryId).is_err());
+        let keys = Some([Some(-32768), Some(i32::MIN), None]);
+        assert_eq!(early.duplicate_keys(), None);
+        assert_eq!(shared.duplicate_keys(), keys);
+        // The prefix stays.
+        let later = shared.init_duplicate_keys(7, |_| unreachable!("the keys are there"));
+        assert_eq!(later.ok(), keys);
+        assert_eq!(rec.duplicate_keys(), keys);
+        assert_eq!(rec.deepCopy().unwrap().duplicate_keys(), None);
         assert_eq!(rec.duplicate_score(), None);
         rec.set_duplicate_score(-17);
         assert_eq!(shared.duplicate_score(), Some(-17));
-        assert_eq!(cached(&rec, Attr::LibraryId).unwrap(), -32768);
+        assert_eq!(rec.duplicate_keys(), keys);
+    }
+
+    /// EQH-DUPLICATE-KEYS
+    #[test]
+    fn only_the_first_comparison_reports_a_missing_mate_cigar() {
+        let header = std::sync::Arc::new(SAMFileHeader::new());
+        let record = || {
+            let mut record = SAMRecord::new(header.clone());
+            record.setReadName(Some("read"));
+            record.setFlags(65);
+            record.setAlignmentStart(10);
+            record.setMateAlignmentStart(20);
+            record.setCigarString("4M");
+            record
+        };
+        // The first comparator has to take its lock, the second finds the library in its table.
+        for comparator in [
+            SAMRecordDuplicateComparator::new(),
+            SAMRecordDuplicateComparator::withHeader(&header),
+        ] {
+            let error =
+                |a: &SAMRecord, b: &SAMRecord| comparator.compare(a, b).unwrap_err().to_string();
+            let (mut good, bad) = (record(), record());
+            good.setAttribute("MC", SAMTagValue::String("4M".into()))
+                .unwrap();
+            bad.getCigar().unwrap();
+            // A copy shares the attributes that the record already has.
+            bad.set_duplicate_score(1);
+            let copy = bad.clone();
+            assert!(error(&good, &bad).contains("Mate CIGAR (Tag MC) not found"));
+            // The library and the coordinate of the read stay.
+            assert_eq!(
+                bad.duplicate_keys().unwrap().map(|k| k.is_some()),
+                [true, true, false]
+            );
+            assert!(error(&good, &bad).contains("Integer.intValue()"));
+            assert!(error(&copy, &good).contains("Integer.intValue()"));
+        }
     }
 }

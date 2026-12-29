@@ -87,12 +87,12 @@ impl SAMRecordComparator for SAMRecordQueryNameComparator {
     }
 
     fn fileOrderCompare(&self, a: &SAMRecord, b: &SAMRecord) -> Result<i32, SAMRecordError> {
-        let lhs = a.getReadName().ok_or_else(|| {
+        let lhs = a.tryGetReadName()?.ok_or_else(|| {
             SAMRecordError::NullPointer(
                 "Cannot invoke \"String.compareTo(String)\" because \"readName1\" is null".into(),
             )
         })?;
-        let rhs = b.getReadName().ok_or_else(|| {
+        let rhs = b.tryGetReadName()?.ok_or_else(|| {
             SAMRecordError::NullPointer(
                 "Cannot read field \"value\" because \"anotherString\" is null".into(),
             )

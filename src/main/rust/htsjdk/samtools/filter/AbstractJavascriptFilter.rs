@@ -22,294 +22,345 @@
  * THE SOFTWARE.
  */
 
-//! Stateful ECMAScript predicates. Each filter has its own Boa realm and parsed
-//! script. Header and record values cross the boundary as data, never as source.
-//! No JVM, host objects, network functions or filesystem module loader are installed.
+//! Stateful ECMAScript predicates on Boa. Each filter has its own context, and
+//! the script is parsed and compiled once. The header and the record are host
+//! objects that read the Rust value when the script calls a method.
+//! No JVM, network functions or filesystem module loader are installed.
 //! Only run trusted scripts. Loop limits do not provide process isolation.
 #![allow(non_snake_case)]
 
+use super::script::{
+    bind,
+    distant::Refusal,
+    host::{take_back, Exception},
+    install_globals, prepare, Hooks, Missing, Texts, Uses,
+};
 use crate::htsjdk::samtools::util::RuntimeScriptException as Error;
-use boa_engine::{js_string, module::IdleModuleLoader, Context, JsObject, JsValue, Script, Source};
-use serde_json::Value;
-use std::{cell::RefCell, fs::File, io::Read, path::Path, rc::Rc};
+use boa_engine::{
+    builtins::error::Error as JsErrorData,
+    error::{EngineError, RuntimeLimitError},
+    js_string,
+    module::IdleModuleLoader,
+    Context, JsError, JsObject, JsResult, JsString, JsValue, Script, Source,
+};
+use std::{
+    cell::{Cell, RefCell},
+    io::Read,
+    path::Path,
+    rc::Rc,
+};
 
 type Result<T> = std::result::Result<T, Error>;
-type SampleReader = (boa_engine::NativeFunction, fn(&JsValue) -> Option<Error>);
 
-/// Observe whether a lazy field was used. When preparing the field failed,
-/// also track whether that exact exception escaped the predicate. Catching
-/// it and throwing another error is distinguishable.
-pub(super) struct DeferredGetter<'a> {
-    pub(super) class: Option<&'static str>,
-    pub(super) message: Option<&'a str>,
-    /// First uses of the adapter's lazy accessors, in call order. Each
-    /// nonzero nibble denotes one accessor, earliest in the low bits.
-    pub(super) access_order: u32,
-    pub(super) escaped: bool,
-    /// The adapter can associate an opaque exception with a native
-    /// accessor. Only the identity of the escaping object is inspected.
-    pub(super) failed_getter: Option<u32>,
-}
+/// Records whose script objects have not been collected yet keep their data.
+/// The collector of the engine sees only the small objects, so the filter
+/// asks for a collection after this many bytes of record data.
+const RETAINED_BYTES: usize = 32 << 20;
+
+/// The name of the script in the messages of Java and of the engine.
+const NAME: &str = "<eval>";
 
 /// Common implementation for SAM and VCF predicates.
 /// Use a separate instance per worker to preserve script-local state.
 pub struct AbstractJavascriptFilter {
     context: RefCell<Context>,
     script: Script,
-    key: String,
-    header: JsValue,
-    wrap_record: JsObject,
-}
-fn error(e: impl std::fmt::Display) -> Error {
-    Error::withMessage(e.to_string())
+    key: JsString,
+    uses: Uses,
+    texts: Texts,
+    retained: Cell<usize>,
 }
 
 impl AbstractJavascriptFilter {
     pub const DEFAULT_HEADER_KEY: &'static str = "header";
-    /// The adapter supplies wrapHeader(data) and wrapRecord(data, header).
-    /// Its local helper functions are isolated from the user's global bindings.
-    pub fn new(script: &str, header: Value, key: &str, adapter: &'static str) -> Result<Self> {
+
+    /// Compile the script and bind the header. `missing` names the methods of
+    /// the bound classes that a script can't call. A script that uses one of
+    /// them, or a Java class, is an error here, before any record is read. So
+    /// is one that needs more than `limit` KB of the stack.
+    pub(crate) fn new(
+        source: &str,
+        key: &str,
+        missing: &[Missing],
+        limit: usize,
+        header: impl FnOnce(&mut Context) -> JsObject,
+    ) -> std::result::Result<Self, Refusal> {
+        let prepared = prepare(source, key, missing, limit)?;
         let mut context = Context::builder()
             .module_loader(Rc::new(IdleModuleLoader))
+            .host_hooks(Rc::new(Hooks))
             .build()
-            .map_err(error)?;
-        context
-            .runtime_limits_mut()
-            .set_loop_iteration_limit(10_000_000);
-        let code =
-            format!("(function(){{\n{HELPERS}\n{adapter}\nreturn [wrapHeader,wrapRecord];\n}})()");
-        let wrappers = context
-            .eval(Source::from_bytes(&code))
-            .map_err(error)?
-            .as_object()
-            .ok_or_else(|| error("Missing script bindings"))?;
-        let wrap_header = wrappers
-            .get(0u32, &mut context)
-            .map_err(error)?
-            .as_callable()
-            .ok_or_else(|| error("Missing header adapter"))?;
-        let wrap_record = wrappers
-            .get(1u32, &mut context)
-            .map_err(error)?
-            .as_callable()
-            .ok_or_else(|| error("Missing record adapter"))?;
-        let raw = JsValue::from_json(&header, &mut context).map_err(error)?;
-        let header = wrap_header
-            .call(&JsValue::undefined(), &[raw], &mut context)
-            .map_err(error)?;
-        context
-            .global_object()
-            .set(
-                js_string!(Self::DEFAULT_HEADER_KEY),
-                header.clone(),
-                true,
-                &mut context,
-            )
-            .map_err(error)?;
-        let script =
-            Script::parse(Source::from_bytes(script), None, &mut context).map_err(|err| {
-                Error::withMessageAndCause(
-                    "Script error in input",
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
-                )
-            })?;
+            .map_err(setup_error)?;
+        let limits = context.runtime_limits_mut();
+        limits.set_loop_iteration_limit(10_000_000);
+        // Nashorn gets to a depth of about 1000 with the usual stack of Java.
+        limits.set_recursion_limit(2000);
+        limits.set_stack_size_limit(200_000);
+        install_globals(prepared.uses, &mut context).map_err(setup_error)?;
+        let header = header(&mut context);
+        let name = js_string!(Self::DEFAULT_HEADER_KEY);
+        bind::<false>(&name, &header, prepared.uses.header, &mut context);
+        let functions = parse(&prepared.functions, &mut context)?;
+        let script = parse(&prepared.text, &mut context)?;
+        functions.evaluate(&mut context).map_err(setup_error)?;
         Ok(Self {
             context: RefCell::new(context),
             script,
-            key: key.to_owned(),
-            header,
-            wrap_record,
+            key: JsString::from(key),
+            uses: prepared.uses,
+            texts: Texts {
+                source: source.to_owned(),
+                run: [prepared.text, prepared.functions],
+            },
+            retained: Cell::new(0),
         })
     }
-    pub fn fromReader(
-        mut reader: impl Read,
-        header: Value,
-        key: &str,
-        adapter: &'static str,
-    ) -> Result<Self> {
+
+    /// Read a script like java.io.FileReader does with UTF-8.
+    pub(crate) fn read(mut reader: impl Read) -> Result<String> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).map_err(Error::withCause)?;
-        Self::new(&String::from_utf8_lossy(&bytes), header, key, adapter)
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
-    pub fn fromFile(
-        path: impl AsRef<Path>,
-        header: Value,
-        key: &str,
-        adapter: &'static str,
-    ) -> Result<Self> {
-        Self::fromReader(
-            File::open(path).map_err(Error::withCause)?,
-            header,
-            key,
-            adapter,
-        )
+
+    /// The error for a text that isn't a script.
+    pub(crate) fn syntax_error(message: String) -> Error {
+        Error::withMessageAndCause("Script error in input", ScriptException::new(message))
     }
+
+    /// Whether the script can assign to an element of an array.
+    pub(crate) fn changes_elements(&self) -> bool {
+        self.uses.element_changes
+    }
+
     pub fn getHeaderKey(&self) -> &'static str {
         Self::DEFAULT_HEADER_KEY
     }
-    pub fn getRecordKey(&self) -> &str {
-        &self.key
-    }
-    /// A numeric result is converted with Java Number.intValue semantics.
-    /// In particular, a truthy object, a string, or a nonzero number other
-    /// than one after truncation is not a match.
-    pub fn accept(&self, record: Value) -> Result<bool> {
-        self.evaluate(record, None, None)
-    }
 
-    pub(super) fn accept_with_getter(
+    /// Evaluate the script for one record. `size` estimates the memory that
+    /// the record occupies. `after` runs with the record's object even if the
+    /// script failed.
+    ///
+    /// A numeric result is converted with Java's Number.intValue. A truthy
+    /// object, a string, or a number other than one after truncation is not a
+    /// match.
+    pub(crate) fn accept<T>(
         &self,
-        record: Value,
-        deferred: &mut DeferredGetter<'_>,
-        read_arrays: boa_engine::NativeFunction,
-    ) -> Result<bool> {
-        self.evaluate(record, Some((deferred, read_arrays)), None)
-    }
-
-    pub(crate) fn accept_with_samples(
-        &self,
-        record: Value,
-        samples: boa_engine::NativeFunction,
-        recover: fn(&JsValue) -> Option<Error>,
-    ) -> Result<bool> {
-        self.evaluate(record, None, Some((samples, recover)))
-    }
-
-    fn evaluate(
-        &self,
-        record: Value,
-        deferred: Option<(&mut DeferredGetter<'_>, boa_engine::NativeFunction)>,
-        samples: Option<SampleReader>,
-    ) -> Result<bool> {
-        let mut context = self.context.try_borrow_mut().map_err(error)?;
-        let raw = JsValue::from_json(&record, &mut context).map_err(error)?;
-        let mut args = [
-            raw,
-            self.header.clone(),
-            JsValue::undefined(),
-            JsValue::undefined(),
-        ];
-        // The SAM adapter receives a deferred getter marker and a reader
-        // for this record's byte arrays. Neither is exposed as a global.
-        let mut observation = None;
-        let recover = samples.as_ref().map(|(_, recover)| *recover);
-        let count = if let Some((status, read_arrays)) = deferred {
-            let failure = status
-                .class
-                .map(|name| serde_json::json!({"name": name, "message": status.message}));
-            args[2] = JsValue::from_json(
-                &serde_json::json!({
-                    "accessed": false, "order": 0, "failure": failure, "lookup": null
-                }),
-                &mut context,
-            )
-            .map_err(error)?;
-            let state = args[2]
-                .as_object()
-                .ok_or_else(|| error("Missing deferred getter state"))?;
-            let marker = state
-                .get(js_string!("failure"), &mut context)
-                .map_err(error)?;
-            observation = Some((status, state, marker));
-            args[3] = read_arrays.to_js_function(context.realm()).into();
-            4
-        } else if let Some((read, _)) = samples {
-            args[2] = read.to_js_function(context.realm()).into();
-            3
-        } else {
-            2
-        };
-        let wrapped = self
-            .wrap_record
-            .call(&JsValue::undefined(), &args[..count], &mut context)
-            .map_err(error)?;
-        context
-            .global_object()
-            .set(js_string!(self.key.as_str()), wrapped, true, &mut context)
-            .map_err(error)?;
-        let evaluation = self.script.evaluate(&mut context);
-        if let Some((status, state, marker)) = observation {
-            status.access_order = state
-                .get(js_string!("order"), &mut context)
-                .map_err(error)?
-                .as_number()
-                .unwrap_or_default() as u32;
-            if let Some(thrown) = evaluation.as_ref().err().and_then(|err| err.as_opaque()) {
-                status.escaped = status.class.is_some() && thrown.strict_equals(&marker);
-                if let Some(lookup) = state
-                    .get(js_string!("lookup"), &mut context)
-                    .map_err(error)?
-                    .as_callable()
-                {
-                    status.failed_getter = lookup
-                        .call(
-                            &JsValue::undefined(),
-                            std::slice::from_ref(thrown),
-                            &mut context,
-                        )
-                        .map_err(error)?
-                        .as_number()
-                        .map(|key| key as u32);
-                }
-            }
-        }
-        // Only recover a native error if the same object escaped the script.
-        if let (Some(recover), Err(e)) = (recover, &evaluation) {
-            if let Some(cause) = e.as_opaque().and_then(recover) {
-                return Err(cause);
-            }
-        }
-        let value = evaluation.map_err(error)?;
-        Ok(value
+        size: usize,
+        record: impl FnOnce(&mut Context) -> JsObject,
+        after: impl FnOnce(&JsObject, &mut Context) -> T,
+    ) -> Result<(bool, T)> {
+        let mut context = self
+            .context
+            .try_borrow_mut()
+            .map_err(|error| Error::withMessage(error.to_string()))?;
+        let context = &mut *context;
+        let object = record(context);
+        let evaluation = self.evaluate(&object, context);
+        let kept = after(&object, context);
+        self.collect(size);
+        let value = evaluation.map_err(|error| self.script_error(&error, context))?;
+        let accepted = value
             .as_boolean()
-            .unwrap_or_else(|| value.as_number().is_some_and(|number| number as i32 == 1)))
+            .unwrap_or_else(|| value.as_number().is_some_and(|number| number as i32 == 1));
+        Ok((accepted, kept))
+    }
+
+    fn evaluate(&self, record: &JsObject, context: &mut Context) -> JsResult<JsValue> {
+        bind::<true>(&self.key, record, self.uses.record, context);
+        let result = self.script.evaluate(context);
+        if !self.uses.element_changes {
+            return result;
+        }
+        let unchanged = take_back(context);
+        result.and_then(|value| unchanged.map(|()| value))
+    }
+
+    fn collect(&self, size: usize) {
+        let retained = self.retained.get() + size;
+        if retained < RETAINED_BYTES {
+            self.retained.set(retained);
+        } else {
+            self.retained.set(0);
+            boa_gc::force_collect();
+        }
     }
 }
 
-const HELPERS: &str = r#"
-function method(obj,key,func) {
-    if (!Object.prototype.hasOwnProperty.call(obj,key))
-        Object.defineProperty(obj,key,{value:func,writable:true,enumerable:false,configurable:true});
+fn parse(source: &str, context: &mut Context) -> Result<Script> {
+    let source = Source::from_bytes(source).with_path(Path::new(NAME));
+    Script::parse(source, None, context)
+        .map_err(|error| AbstractJavascriptFilter::syntax_error(error.to_string()))
 }
-function javaList(a) {
-    if(a==null)return null;
-    method(a,'size',()=>a.length);
-    method(a,'isEmpty',()=>a.length===0);
-    method(a,'get',function(i) {
-        if(!Number.isInteger(i)||i<0||i>=a.length) throw new RangeError('Index out of bounds: '+i);
-        return a[i];
-    });
-    method(a,'contains',x=>a.includes(x));
-    method(a,'toArray',()=>a.slice());
-    // Count the backing list without materializing lazy sequence or genotype
-    // wrappers. A terminal operation consumes this stream, not the list.
-    method(a,'stream',()=>{
-        let consumed=false;
-        return {count:()=>{
-            if(consumed)throw new Error('stream has already been operated upon or closed');
-            consumed=true;
-            return a.length;
-        }};
-    });
-    method(a,'iterator',()=>{let i=0;return {hasNext:()=>i<a.length,next:()=>a.get(i++)};});
-    method(a,'toString',()=>'['+a.join(', ')+']');
-    return a;
+
+/// What the engine finds wrong with a script, or what the script has thrown.
+#[derive(Debug)]
+pub(crate) struct ScriptException {
+    message: String,
+    /// The exception of Java that the script has thrown again.
+    cause: Option<Error>,
 }
-function javaMap(m) {
-    if(m==null)return null;
-    const keys=Object.keys(m), values=keys.map(k=>m[k]);
-    const present=k=>keys.includes(String(k));
-    method(m,'get',k=>present(k)?m[k]:null);
-    method(m,'getOrDefault',(k,d)=>present(k)?m[k]:d);
-    method(m,'containsKey',present);
-    method(m,'keySet',()=>javaList(keys.slice()));
-    method(m,'values',()=>javaList(values.slice()));
-    method(m,'isEmpty',()=>keys.length===0);
-    method(m,'size',()=>keys.length);
-    return m;
+
+impl ScriptException {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            cause: None,
+        }
+    }
+    pub(crate) fn getCause(&self) -> Option<&Error> {
+        self.cause.as_ref()
+    }
+    pub(crate) fn getClassName(&self) -> &'static str {
+        "javax.script.ScriptException"
+    }
+    pub(crate) fn getMessage(&self) -> &str {
+        &self.message
+    }
 }
-method(String.prototype,'equals',function(x){return typeof x==='string'&&String(this)===x;});
-method(String.prototype,'equalsIgnoreCase',function(x){return typeof x==='string'&&String(this).toLowerCase()===x.toLowerCase();});
-method(String.prototype,'contains',function(x){return String(this).includes(x);});
-method(String.prototype,'matches',function(x){return new RegExp('^(?:'+x+')$').test(String(this));});
-"#;
+impl std::fmt::Display for ScriptException {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ScriptException {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_ref().map(|cause| cause as _)
+    }
+}
+
+fn setup_error(error: JsError) -> Error {
+    Error::withMessage(error.to_string())
+}
+
+/// The line and column of each function that an error has left, the last call first. The engine only
+/// shows them in the text of the error, where lines such as `    at name (<eval>:3:14)` follow the
+/// message. A native function and a text for `eval` have no such place.
+fn places_of(error: &JsError) -> Vec<Option<(usize, usize)>> {
+    let text = error.to_string();
+    let calls = text.lines().rev();
+    let calls = calls.take_while(|line| line.starts_with("    at "));
+    let place = |call: &str| {
+        let (_, place) = call.strip_suffix(')')?.rsplit_once(" (")?;
+        let place = place.strip_prefix(NAME)?.strip_prefix(':')?;
+        let (line, column) = place.split_once(':')?;
+        Some((line.parse().ok()?, column.parse().ok()?))
+    };
+    let mut places: Vec<_> = calls.map(place).collect();
+    places.reverse();
+    places
+}
+
+/// Whether the engine knows the place of an error. It does for calls and for
+/// `throw`. For most others it shows the last place that it knows.
+fn is_placed(error: &JsError) -> bool {
+    error
+        .as_native()
+        .is_none_or(|error| error.message().starts_with("not a c"))
+}
+
+/// The exception for a script that has ended with `text`, at a place such as ` in <eval> at line
+/// number 3`. `cause` is the exception of Java that it has thrown again.
+fn failure(text: &str, place: &str, cause: Option<Error>) -> Error {
+    let message = format!("{text}{place}");
+    Error::withCause(ScriptException { message, cause }).of_class("java.lang.RuntimeException")
+}
+
+/// The text of a thrown object of the script. Java's engine doesn't call its function `toString`. An
+/// object with an error as its prototype has the text of an error, and a list of Java its own.
+fn plain(object: &JsObject, context: &Context) -> Option<&'static str> {
+    if object.is_array() {
+        let arrays = context.intrinsics().constructors().array().prototype();
+        return (object.prototype() == Some(arrays)).then_some("[object Array]");
+    }
+    let mut above = std::iter::successors(object.prototype(), JsObject::prototype);
+    let is_plain = object.is_ordinary() && !above.any(|object| object.is::<JsErrorData>());
+    is_plain.then_some("[object Object]")
+}
+
+impl AbstractJavascriptFilter {
+    /// Report what ended the script. An exception of a Java method passes through the engine as it
+    /// is. One of an HTSJDK method also keeps its type, so that the caller sees the same error as
+    /// without a script. Of the others, `accept` makes a `RuntimeException`, also of an exception
+    /// that the script has caught and thrown again.
+    fn script_error(&self, error: &JsError, context: &mut Context) -> Error {
+        let line = places_of(error).into_iter().flatten().next();
+        let line = line.map(|(line, _)| line);
+        if let Some(EngineError::Panic(reason)) = error.as_engine() {
+            let place = line.map_or_else(String::new, |line| format!("Line {line}: "));
+            return Error::withMessage(format!("{place}{}", reason.message()));
+        }
+        if let Some(EngineError::RuntimeLimit(limit)) = error.as_engine() {
+            if !matches!(limit, RuntimeLimitError::LoopIteration) {
+                return Error::withOptionalMessageAndCause(None, None)
+                    .of_class("java.lang.StackOverflowError");
+            }
+        }
+        if let Some((text, line)) = self.named(error) {
+            return failure(&text, &format!(" in {NAME} at line number {line}"), None);
+        }
+        let known = line.map_or_else(String::new, |line| {
+            let later = if is_placed(error) { "" } else { " or later" };
+            format!(" in {NAME} at line number {line}{later}")
+        });
+        let Some(thrown) = error.as_opaque() else {
+            let text = match (error.as_native(), error.as_engine()) {
+                (Some(error), _) => format!("{}: {}", error.kind(), error.message()),
+                (None, Some(error)) => error.to_string(),
+                (None, None) => error.to_string(),
+            };
+            return failure(&text, &known, None);
+        };
+        let innermost = places_of(error).into_iter().next().flatten();
+        let place = |any: bool| {
+            let (line, column) = innermost?;
+            let (line, column) = self.texts.thrown(line, column, any)?;
+            Some(format!(
+                " in {NAME} at line number {line} at column number {column}"
+            ))
+        };
+        let object = thrown.as_object();
+        if let Some(object) = &object {
+            if let Some(exception) = object.downcast_ref::<Exception>() {
+                let cause = exception.cause();
+                let same = Error::withOptionalMessageAndCause(exception.message(), cause)
+                    .of_class(exception.class());
+                return match place(false) {
+                    Some(place) => failure(&exception.describe_error(), &place, Some(same)),
+                    None => same,
+                };
+            }
+        }
+        let text = object.as_ref().and_then(|object| plain(object, context));
+        let text = text.map_or_else(
+            || match thrown.to_string(context) {
+                Ok(text) => text.to_std_string_lossy(),
+                Err(_) => error.to_string(),
+            },
+            str::to_owned,
+        );
+        failure(&text, &place(true).unwrap_or(known), None)
+    }
+
+    /// The text of an error that names a part of the script, and its line. The engine leaves the
+    /// name out, or doesn't know the line.
+    fn named(&self, error: &JsError) -> Option<(String, usize)> {
+        let native = error.as_native()?;
+        let message = native.message();
+        let creates = message == "not a constructor";
+        if creates || message == "not a callable function" {
+            let (line, column) = places_of(error).into_iter().next()??;
+            let (callee, line) = self.texts.callee(creates, line, column)?;
+            return Some((
+                format!("{}: {callee} is not a function", native.kind()),
+                line,
+            ));
+        }
+        let name = message.strip_suffix(" is not defined")?;
+        let line = self.texts.name(name)?;
+        Some((
+            format!("{}: \"{name}\" is not defined", native.kind()),
+            line,
+        ))
+    }
+}

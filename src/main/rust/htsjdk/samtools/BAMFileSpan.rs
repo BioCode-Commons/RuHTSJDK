@@ -25,7 +25,7 @@
 //! A collection of half-open regions in a BAM file.
 #![allow(non_snake_case)]
 
-use super::{Chunk, SAMFileSpan};
+use super::{BAMIndexError, Chunk, SAMFileSpan};
 use std::fmt;
 
 #[derive(Clone, Debug, Default)]
@@ -164,14 +164,16 @@ impl BAMFileSpan {
 
     /// Merge all present spans. In HTSJDK the leading chunk of a coalesced run
     /// is extended in the input span too. The result owns the merged values.
-    pub fn merge(spans: &mut [Option<Self>]) -> Self {
-        let mut chunks: Vec<_> = spans
+    pub fn merge(spans: &mut [Option<Self>]) -> Result<Self, BAMIndexError> {
+        let chunks: Vec<_> = spans
             .iter_mut()
             .flatten()
             .flat_map(|s| s.chunks.iter_mut())
             .collect();
-        chunks.sort_by(|a, b| a.compareTo(b).cmp(&0));
-        Self::fromChunks(Chunk::coalesce(chunks.into_iter(), 0))
+        let order = Chunk::sorted_order(&chunks)?;
+        let mut chunks = Vec::from_iter(chunks.into_iter().map(Some));
+        let sorted = order.into_iter().filter_map(|index| chunks[index].take());
+        Ok(Self::fromChunks(Chunk::coalesce(sorted, 0)))
     }
 }
 

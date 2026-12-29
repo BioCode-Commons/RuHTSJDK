@@ -23,6 +23,7 @@ use super::{
     ByteArrayLenCodec, CRAMEncoding, EncodingFactory, EncodingStream, FactoryCodec,
     FactoryEncoding, FactoryReadStreams, FactoryWriteStreams,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     io::ITF8,
     structure::{DataSeriesType, EncodingID},
@@ -68,21 +69,21 @@ impl ByteArrayLenEncoding {
     }
     fn child(data: &mut &[u8], kind: DataSeriesType, depth: usize) -> io::Result<FactoryEncoding> {
         fn underflow() -> io::Error {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "BufferUnderflowException")
+            thrown::underflow(io::ErrorKind::UnexpectedEof)
         }
         let (&byte, rest) = data.split_first().ok_or_else(underflow)?;
         *data = rest;
         let index = byte as i8;
         let ids = EncodingID::values();
         let id = *ids.get(index as usize).ok_or_else(|| {
-            io::Error::new(
+            thrown::array_index(
                 io::ErrorKind::InvalidInput,
                 format!("Index {index} out of bounds for length {}", ids.len()),
             )
         })?;
         let size = ITF8::readUnsignedITF8Buffer(data)?;
         if size < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::negative_size(
                 io::ErrorKind::InvalidInput,
                 size.to_string(),
             ));

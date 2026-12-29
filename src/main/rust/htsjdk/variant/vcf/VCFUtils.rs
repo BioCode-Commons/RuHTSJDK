@@ -34,7 +34,7 @@ use super::{
 };
 use crate::htsjdk::{
     samtools::{
-        util::{FileExtensions, FormatUtil},
+        util::{FileExtensions, FormatUtil, IOUtil},
         SAMSequenceDictionary,
     },
     tribble::TribbleException,
@@ -193,7 +193,7 @@ struct ConflictWarnings {
 impl ConflictWarnings {
     fn warn(&mut self, line: &Line, message: impl FnOnce() -> String) {
         if self.enabled && self.issued.insert(line.getKey().to_owned()) {
-            eprintln!("{}", message());
+            crate::err_println!("{}", message());
         }
     }
 }
@@ -355,12 +355,12 @@ impl VCFUtils {
                     .map_or(name.as_ref(), |(stem, _)| stem)
                     .to_owned()
             } else {
-                let full = if path.is_absolute() {
-                    path.to_owned()
+                let full = IOUtil::displayPath(path);
+                if full.is_absolute() {
+                    format!("file://{}", full.display())
                 } else {
-                    std::env::current_dir()?.join(path)
-                };
-                format!("file://{}", full.display())
+                    full.display().to_string()
+                }
             };
             lines.push(VCFHeaderLine::new(VCFHeader::REFERENCE_KEY, reference)?.into());
         }
@@ -506,11 +506,7 @@ impl VCFUtils {
         tempFilePrefix: &str,
     ) -> Result<TemporaryIndexedVcf, Error> {
         let input = input.as_ref();
-        let absolute = if input.is_absolute() {
-            input.to_owned()
-        } else {
-            std::env::current_dir()?.join(input)
-        };
+        let absolute = IOUtil::displayPath(input);
         let name = absolute.to_string_lossy();
         let extension = if name.ends_with(FileExtensions::VCF) {
             FileExtensions::VCF

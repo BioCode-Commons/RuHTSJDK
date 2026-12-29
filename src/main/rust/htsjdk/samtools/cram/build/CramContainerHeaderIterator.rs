@@ -6,6 +6,7 @@ use super::super::{
     structure::{Container, ContainerHeader, CramHeader},
 };
 use super::CramContainerIterator;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::SAMFileHeader;
 use std::{
     io::{self, ErrorKind},
@@ -24,10 +25,7 @@ impl<S: CramInput> CramContainerHeaderIterator<S> {
         header: Option<&CramHeader>,
     ) -> io::Result<Container> {
         let offset = input.getCount();
-        let header = header.ok_or_else(|| io::Error::new(
-            ErrorKind::BrokenPipe,
-            "Cannot invoke \"htsjdk.samtools.cram.structure.CramHeader.getCRAMVersion()\" because the return value of \"htsjdk.samtools.cram.build.CramContainerHeaderIterator.getCramHeader()\" is null",
-        ))?;
+        let header = header.ok_or_else(|| thrown::null_pointer(ErrorKind::BrokenPipe, "Cannot invoke \"htsjdk.samtools.cram.structure.CramHeader.getCRAMVersion()\" because the return value of \"htsjdk.samtools.cram.build.CramContainerHeaderIterator.getCramHeader()\" is null"))?;
         let h = ContainerHeader::fromInputStream(&header.getCRAMVersion(), input)?;
         InputStreamUtils::skipFully(input, i64::from(h.getContainerBlocksByteSize()))?;
         Ok(Container::fromContainerHeader(h, offset))

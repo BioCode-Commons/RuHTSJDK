@@ -32,9 +32,12 @@ use super::{
     CRAMCodecModelContext as Context, CRAMEncodingStrategy, CompressorCache, CompressorDescriptor,
     DataSeries, DataSeriesType, EncodingDescriptor, EncodingID,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
-        compression::{ExternalCompressor, TrialCompressor},
+        compression::{
+            CompressionPlan, ExternalCompressor, RAWExternalCompressor, TrialCompressor,
+        },
         encoding::{
             external::{
                 ByteArrayStopEncoding, ExternalByteEncoding, ExternalIntegerEncoding,
@@ -44,7 +47,7 @@ use crate::htsjdk::samtools::{
         },
         io::{CRAMByteWriter, CramInput, InputStreamUtils, ITF8},
     },
-    util::decode_utf8,
+    util::{decode_utf8, Log},
 };
 use std::{
     borrow::Cow,
@@ -79,7 +82,10 @@ impl CompressionHeaderEncodingMap {
     }
     pub fn new<M>(strategy: &CRAMEncodingStrategy<M>) -> io::Result<Self> {
         let map = strategy.getCompressorMap().ok_or_else(|| {
-            invalid("Encoding strategy must have a compressor map cannot be null.")
+            thrown::argument(
+                ErrorKind::InvalidInput,
+                "Encoding strategy must have a compressor map cannot be null.",
+            )
         })?;
         let mut out = Self::empty();
         for (&series, descriptor) in map {
@@ -130,7 +136,10 @@ impl CompressionHeaderEncodingMap {
         }
     }
     pub fn fromInputStream(input: &mut (impl CramInput + ?Sized)) -> io::Result<Self> {
-        Self::fromInputStreamWithWarning(input, |msg| eprintln!("{msg}"))
+        Self::fromInputStreamWithWarning(input, Self::log)
+    }
+    pub(super) fn log(message: &str) {
+        Log::getInstance("CompressionHeaderEncodingMap").warn([message]);
     }
     pub fn fromInputStreamWithWarning(
         input: &mut (impl CramInput + ?Sized),
@@ -158,9 +167,10 @@ impl CompressionHeaderEncodingMap {
             .iter()
             .any(|ds| ds.getExternalBlockContentId() == id)
         {
-            return Err(invalid(format!(
-                "tagID {id} overlaps with data series content ID"
-            )));
+            return Err(thrown::argument(
+                ErrorKind::InvalidInput,
+                format!("tagID {id} overlaps with data series content ID"),
+            ));
         }
         self.compressors.borrow_mut().insert(id, codec);
         Ok(())
@@ -177,6 +187,49 @@ impl CompressionHeaderEncodingMap {
     ) -> Option<RefMut<'_, EncodingDescriptor>> {
         RefMut::filter_map(self.entries.borrow_mut(), |m| m.get_mut(&series)).ok()
     }
+    /// A map with the given encodings for a writer that leaves the compression to others. RAW
+    /// stands for the compressors of the external blocks.
+    pub(super) fn of_streams(
+        entries: BTreeMap<DataSeries, EncodingDescriptor>,
+        ids: &[i32],
+    ) -> Self {
+        let raw: Compressor = Rc::new(RAWExternalCompressor::new());
+        let mut out = Self::empty();
+        out.entries = Rc::new(RefCell::new(entries));
+        out.compressors = Rc::new(RefCell::new(
+            ids.iter().map(|&id| (id, raw.clone())).collect(),
+        ));
+        out
+    }
+    pub(super) fn series(&self) -> BTreeMap<DataSeries, EncodingDescriptor> {
+        self.entries.borrow().clone()
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// What a job computes for each external block, see `ExternalCompressor::plan`.
+    pub(crate) fn plans(&self, ahead: i32) -> Option<BTreeMap<i32, CompressionPlan>> {
+        let compressors = self.compressors.borrow();
+        let plan = |(&id, codec): (&i32, &Compressor)| {
+            let valid = id != Block::NO_CONTENT_ID;
+            Some((id, codec.plan(ahead).filter(|_| valid)?))
+        };
+        compressors.iter().map(plan).collect()
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// The block that `createCompressedBlockForStream` makes, from the results of a job.
+    pub(crate) fn settle(
+        &self,
+        content_id: i32,
+        plan: &CompressionPlan,
+        raw_length: i32,
+        results: Vec<Vec<u8>>,
+    ) -> io::Result<Block> {
+        if raw_length == 0 {
+            return self.createCompressedBlockForStream(None, content_id, &[]);
+        }
+        let codec = self.compressors.borrow()[&content_id].clone();
+        let (method, bytes) = codec.settle(plan, results)?;
+        Block::createExternalBlock(method, content_id, bytes, raw_length)
+    }
     pub fn getExternalIDs(&self) -> Vec<i32> {
         self.compressors.borrow().keys().copied().collect()
     }
@@ -186,7 +239,7 @@ impl CompressionHeaderEncodingMap {
         content_id: i32,
         bytes: &[u8],
     ) -> io::Result<Block> {
-        let codec=self.compressors.borrow().get(&content_id).cloned().ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.cram.compression.ExternalCompressor.compress(byte[], htsjdk.samtools.cram.structure.CRAMCodecModelContext)\" because \"compressor\" is null"))?;
+        let codec=self.compressors.borrow().get(&content_id).cloned().ok_or_else(||thrown::null_pointer(ErrorKind::InvalidInput, "Cannot invoke \"htsjdk.samtools.cram.compression.ExternalCompressor.compress(byte[], htsjdk.samtools.cram.structure.CRAMCodecModelContext)\" because \"compressor\" is null"))?;
         let raw_len = bytes.len() as i32;
         let compressed = codec.compress(bytes, context)?;
         // TrialCompressor only knows its method after compression.
@@ -203,7 +256,7 @@ impl CompressionHeaderEncodingMap {
         content_id: i32,
         writer: &CRAMByteWriter,
     ) -> io::Result<Block> {
-        self.createCompressedBlockForStream(context, content_id, &writer.toByteArray())
+        self.createCompressedBlockForStream(context, content_id, writer.as_slice())
     }
     pub fn write(&self, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
         const MAX: usize = 100 * 1024;
@@ -219,12 +272,12 @@ impl CompressionHeaderEncodingMap {
                 continue;
             }
             if params.getEncodingParameters().len() > MAX.saturating_sub(data.len()) {
-                return Err(invalid("BufferOverflowException"));
+                return Err(thrown::overflow(ErrorKind::InvalidInput));
             }
             data.extend_from_slice(series.getCanonicalName().as_bytes());
             write_descriptor(&mut data, params)?;
             if data.len() > MAX {
-                return Err(invalid("BufferOverflowException"));
+                return Err(thrown::overflow(ErrorKind::InvalidInput));
             }
         }
         drop(entries);
@@ -274,7 +327,8 @@ impl CompressionHeaderEncodingMap {
         descriptor: EncodingDescriptor,
     ) -> io::Result<()> {
         if descriptor.getEncodingID().isExternalEncoding() {
-            return Err(invalid(
+            return Err(thrown::argument(
+                ErrorKind::InvalidInput,
                 "Attempt to use an external encoding as a core encoding",
             ));
         }
@@ -291,7 +345,8 @@ impl CompressionHeaderEncodingMap {
         codec: Compressor,
     ) -> io::Result<()> {
         if !descriptor.getEncodingID().isExternalEncoding() {
-            return Err(invalid(
+            return Err(thrown::argument(
+                ErrorKind::InvalidInput,
                 "Attempt to use an external encoding as a core encoding",
             ));
         }
@@ -351,14 +406,15 @@ impl ExternalCompressor for UnavailableCodec {
     }
 }
 
-pub(super) fn invalid(reason: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, reason.into())
+pub(super) fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, error)
 }
 pub(super) fn take<'a>(data: &mut &'a [u8], n: i32) -> io::Result<&'a [u8]> {
-    let len = usize::try_from(n).map_err(|_| invalid(n.to_string()))?;
+    let len = usize::try_from(n)
+        .map_err(|_| thrown::negative_size(ErrorKind::InvalidInput, n.to_string()))?;
     let (part, rest) = data
         .split_at_checked(len)
-        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException"))?;
+        .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
     *data = rest;
     Ok(part)
 }
@@ -366,10 +422,10 @@ pub(super) fn read_descriptor(data: &mut &[u8]) -> io::Result<EncodingDescriptor
     let code = take(data, 1)?[0] as i8;
     let values = EncodingID::values();
     let id = *values.get(code as usize).ok_or_else(|| {
-        invalid(format!(
-            "Index {code} out of bounds for length {}",
-            values.len()
-        ))
+        thrown::array_index(
+            ErrorKind::InvalidInput,
+            format!("Index {code} out of bounds for length {}", values.len()),
+        )
     })?;
     let n = ITF8::readUnsignedITF8Buffer(data)?;
     Ok(EncodingDescriptor::new(id, take(data, n)?.to_vec()))
@@ -386,7 +442,8 @@ pub(super) fn write_descriptor(
 }
 pub(super) fn read_map(input: &mut (impl CramInput + ?Sized)) -> io::Result<Vec<u8>> {
     let n = ITF8::readUnsignedITF8(input)?;
-    let n = usize::try_from(n).map_err(|_| invalid(n.to_string()))?;
+    let n = usize::try_from(n)
+        .map_err(|_| thrown::negative_size(ErrorKind::InvalidInput, n.to_string()))?;
     // A corrupt length must not cause a multi-gigabyte allocation on short input.
     let mut bytes = Vec::new();
     while bytes.len() < n {

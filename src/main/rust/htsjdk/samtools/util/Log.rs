@@ -26,7 +26,12 @@
 //! The default timestamp uses UTC. A per-logger fixed offset is available.
 #![allow(non_snake_case)]
 
-use super::date_parser::date_parts;
+use super::{
+    date_parser::date_parts,
+    held_messages::{self, HeldMessage},
+    java17_decimal::{doubleToString, floatToString},
+    Iso8601Date,
+};
 use std::{
     cell::Cell,
     fmt::{self, Display, Write as _},
@@ -82,7 +87,7 @@ impl LogStream {
     pub fn new(output: impl Write + Send + 'static) -> Self {
         Self(Arc::new(Mutex::new(Box::new(output))))
     }
-    fn emit(&self, message: &str) {
+    pub(super) fn emit(&self, message: &str) {
         let mut output = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // PrintStream records write failures internally, never propagating
         // them to the caller of a logging method.
@@ -108,7 +113,7 @@ thread_local! {
 }
 fn output() -> &'static Mutex<LogStream> {
     static OUT: OnceLock<Mutex<LogStream>> = OnceLock::new();
-    OUT.get_or_init(|| Mutex::new(LogStream::new(io::stderr())))
+    OUT.get_or_init(|| Mutex::new(LogStream::new(crate::system_err::SystemErr)))
 }
 pub(super) fn now_millis() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -148,34 +153,6 @@ fn array(
     }
     f.write_str("]")
 }
-// Java uses plain notation in [1e-3, 1e7), a decimal point even on whole
-// numbers and an uppercase exponent with no explicit plus sign.
-pub(super) fn number_text<T: fmt::Display + fmt::LowerExp + Into<f64> + Copy>(value: T) -> String {
-    let n = value.into();
-    if n.is_nan() {
-        return "NaN".into();
-    }
-    if n == f64::INFINITY {
-        return "Infinity".into();
-    }
-    if n == f64::NEG_INFINITY {
-        return "-Infinity".into();
-    }
-    if n != 0.0 && !(0.001..10_000_000.).contains(&n.abs()) {
-        let mut raw = format!("{value:e}");
-        if !raw.contains('.') {
-            raw = format!("{value:.1e}");
-        }
-        raw.replace('e', "E")
-    } else {
-        let mut raw = value.to_string();
-        if !raw.contains('.') {
-            raw.push_str(".0");
-        }
-        raw
-    }
-}
-
 impl Display for LogPart<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -188,8 +165,8 @@ impl Display for LogPart<'_> {
             Self::Shorts(values) => array(f, values),
             Self::Ints(values) => array(f, values),
             Self::Longs(values) => array(f, values),
-            Self::Floats(values) => array(f, values.iter().copied().map(number_text)),
-            Self::Doubles(values) => array(f, values.iter().copied().map(number_text)),
+            Self::Floats(values) => array(f, values.iter().copied().map(floatToString)),
+            Self::Doubles(values) => array(f, values.iter().copied().map(doubleToString)),
             Self::Objects(values) => {
                 array(f, values.iter().map(|v| v.map_or(Self::Null, Self::Value)))
             }
@@ -200,7 +177,7 @@ impl Display for LogPart<'_> {
 #[derive(Clone, Debug)]
 pub struct Log {
     class_name: String,
-    zone_minutes: i32,
+    zone_minutes: Option<i32>,
 }
 
 macro_rules! level_methods {
@@ -232,11 +209,12 @@ impl Log {
             .unwrap_or(class_name);
         Self {
             class_name: name.to_owned(),
-            zone_minutes: 0,
+            zone_minutes: None,
         }
     }
+    /// A fixed offset instead of the default time zone of `Iso8601Date`.
     pub fn withTimezoneOffset(mut self, minutes_east: i32) -> Self {
-        self.zone_minutes = minutes_east;
+        self.zone_minutes = Some(minutes_east);
         self
     }
     pub fn setGlobalLogLevel(level: LogLevel) {
@@ -271,8 +249,9 @@ impl Log {
         level <= SCOPED_LEVEL.get().unwrap_or_else(Self::getGlobalLogLevel)
     }
     pub fn getTimestamp(&self) -> String {
-        let [year, month, day, hour, minute, second, _] =
-            date_parts(now_millis().wrapping_add(i64::from(self.zone_minutes) * 60_000));
+        let now = now_millis();
+        let offset = Iso8601Date::offsetAt(self.zone_minutes, now);
+        let [year, month, day, hour, minute, second, _] = date_parts(now.wrapping_add(offset));
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
     }
     fn emit(
@@ -281,9 +260,26 @@ impl Log {
         trace: Option<&dyn Display>,
         parts: impl IntoIterator<Item = impl Display>,
     ) {
-        if !Self::isEnabled(level) {
-            return;
+        if Self::isEnabled(level) {
+            held_messages::log(self.format(level, trace, parts));
         }
+    }
+    // Equivalence: EQH-HELD-MESSAGES
+    /// What the method of this level would print now, for a program that prints it later. There
+    /// is no counterpart in HTSJDK.
+    pub fn message(
+        &self,
+        level: LogLevel,
+        parts: impl IntoIterator<Item = impl Display>,
+    ) -> Option<HeldMessage> {
+        Self::isEnabled(level).then(|| HeldMessage::new(self.format(level, None, parts)))
+    }
+    fn format(
+        &self,
+        level: LogLevel,
+        trace: Option<&dyn Display>,
+        parts: impl IntoIterator<Item = impl Display>,
+    ) -> String {
         let mut message = format!("{level}\t{}\t{}\t", self.getTimestamp(), self.class_name);
         for part in parts {
             let _ = write!(message, "{part}");
@@ -295,10 +291,40 @@ impl Log {
                 message.push('\n');
             }
         }
-        Self::getGlobalPrintStream().emit(&message);
+        message
     }
     level_methods!(error, errorLazy, errorWithThrowable, ERROR);
     level_methods!(warn, warnLazy, warnWithThrowable, WARNING);
     level_methods!(info, infoLazy, infoWithThrowable, INFO);
     level_methods!(debug, debugLazy, debugWithThrowable, DEBUG);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_levels_are_local_and_restored_on_unwind() {
+        let global = Log::getGlobalLogLevel();
+        Log::withLogLevel(LogLevel::ERROR, || {
+            assert!(!Log::isEnabled(LogLevel::WARNING));
+            assert_eq!(Log::getGlobalLogLevel(), global);
+            thread_check(global);
+            let result = std::panic::catch_unwind(|| {
+                Log::withLogLevel(LogLevel::DEBUG, || {
+                    assert!(Log::isEnabled(LogLevel::DEBUG));
+                    panic!("leave scope");
+                });
+            });
+            assert!(result.is_err());
+            assert!(!Log::isEnabled(LogLevel::WARNING));
+        });
+        assert!(Log::isEnabled(global));
+    }
+
+    fn thread_check(global: LogLevel) {
+        std::thread::spawn(move || assert!(Log::isEnabled(global)))
+            .join()
+            .unwrap();
+    }
 }

@@ -83,9 +83,9 @@ impl<W: Write> SAMSequenceDictionaryCodec<W> {
         source: Option<&str>,
     ) -> Result<SAMSequenceDictionary, SAMHeaderError> {
         let mut header = SAMFileHeader::new();
-        let result = self
-            .codec
-            .decodeInto(reader, source, |s| eprintln!("{s}"), &mut header);
+        let result =
+            self.codec
+                .decodeInto(reader, source, |s| crate::err_println!("{s}"), &mut header);
         if self.writer.is_some() {
             // Java installs a fresh header before reading the first line.
             // A bad @SQ after a valid @HD still leaves that @HD visible.

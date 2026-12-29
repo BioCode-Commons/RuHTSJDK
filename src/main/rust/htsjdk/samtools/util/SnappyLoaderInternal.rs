@@ -4,7 +4,10 @@
 //! Compressed bytes can vary by encoder even for identical block boundaries.
 #![allow(non_snake_case)]
 
-use std::io::{self, Read, Write};
+#[cfg(feature = "snappy")]
+use super::parallelism::{threads, Ordered};
+use super::Log;
+use std::io::{self, BufRead, Read, Write};
 
 const HEADER: [u8; 16] = *b"\x82SNAPPY\0\0\0\0\x01\0\0\0\x01";
 const BLOCK: usize = 32768;
@@ -28,7 +31,11 @@ impl SnappyLoaderInternal {
         let Ok(mut writer) = SnappyOutputStream::new(Vec::with_capacity(1000)) else {
             return false;
         };
-        writer.write_all(b"Hello World!").is_ok() && writer.close().is_ok()
+        let available = writer.write_all(b"Hello World!").is_ok() && writer.close().is_ok();
+        if available {
+            Log::getInstance("SnappyLoaderInternal").debug(["Snappy successfully loaded."]);
+        }
+        available
     }
     pub fn getInputStreamWrapper<R: Read>() -> fn(R) -> io::Result<SnappyInputStream<R>> {
         SnappyInputStream::new
@@ -38,8 +45,68 @@ impl SnappyLoaderInternal {
     }
 }
 
+/// Blocks at the start of a stream that the calling thread compresses itself.
+#[cfg(feature = "snappy")]
+const FIRST_BLOCKS: usize = 8;
+/// Blocks for one job of the pool, about a quarter of a millisecond.
+#[cfg(feature = "snappy")]
+const BLOCKS: usize = 4;
+
+/// The most that the chunk of one block can take in the stream.
+#[cfg(feature = "snappy")]
+fn chunk_limit(raw: usize) -> usize {
+    4 + snap::raw::max_compress_len(raw)
+}
+
+/// Append the chunk of a block.
+#[cfg(feature = "snappy")]
+fn compress(encoder: &mut snap::raw::Encoder, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let start = out.len();
+    out.resize(start + chunk_limit(raw.len()), 0);
+    let used = encoder
+        .compress(raw, &mut out[start + 4..])
+        .map_err(io::Error::other)?;
+    out[start..start + 4].copy_from_slice(&(used as i32).to_be_bytes());
+    out.truncate(start + 4 + used);
+    Ok(())
+}
+
+// Equivalence: EQH-SPILL-POOL
+/// Some blocks and, after `compress`, their chunks and where each of them ends.
+#[cfg(feature = "snappy")]
+#[derive(Default)]
+struct Blocks {
+    raw: Vec<u8>,
+    encoded: Vec<u8>,
+    ends: Vec<usize>,
+}
+#[cfg(feature = "snappy")]
+impl Blocks {
+    fn compress(&mut self) -> io::Result<()> {
+        thread_local! {
+            static ENCODER: std::cell::RefCell<snap::raw::Encoder> =
+                std::cell::RefCell::new(snap::raw::Encoder::new());
+        }
+        self.encoded.clear();
+        self.ends.clear();
+        ENCODER.with_borrow_mut(|encoder| {
+            for raw in self.raw.chunks(BLOCK) {
+                compress(encoder, raw, &mut self.encoded)?;
+                self.ends.push(self.encoded.len());
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Compatible with Xerial SnappyOutputStream using HTSJDK's fixed block size.
 /// Close explicitly to propagate delayed I/O failures. Dropping is best effort.
+///
+/// After `use_pool`, the pool of [`super::parallelism`] compresses the blocks of a long stream.
+/// The destination receives the same `write` calls: the blocks are cut at the same places, a
+/// chunk depends on the data of its block only, and the calling thread passes the chunks on in
+/// order, collected by the same rule. The failure of a write is noticed later. The stream is
+/// closed then.
 pub struct SnappyOutputStream<W: Write> {
     output: Option<W>,
     block: Vec<u8>,
@@ -47,6 +114,15 @@ pub struct SnappyOutputStream<W: Write> {
     header_written: bool,
     #[cfg(feature = "snappy")]
     encoder: Box<snap::raw::Encoder>,
+    /// Blocks before the pool takes over, if it is wanted.
+    #[cfg(feature = "snappy")]
+    until_pool: Option<usize>,
+    #[cfg(feature = "snappy")]
+    ahead: Option<Ordered<io::Result<Blocks>>>,
+    #[cfg(feature = "snappy")]
+    spare: Vec<Blocks>,
+    /// Belongs to an earlier write.
+    late_failure: Option<io::Error>,
 }
 
 impl<W: Write> SnappyOutputStream<W> {
@@ -62,7 +138,26 @@ impl<W: Write> SnappyOutputStream<W> {
             encoded: Vec::with_capacity(HEADER.len() + 4 + snap::raw::max_compress_len(BLOCK)),
             header_written: false,
             encoder: Box::new(snap::raw::Encoder::new()),
+            until_pool: None,
+            ahead: None,
+            spare: Vec::new(),
+            late_failure: None,
         })
+    }
+    // Equivalence: EQH-SPILL-POOL
+    pub(super) fn use_pool(&mut self) {
+        #[cfg(feature = "snappy")]
+        if threads() > 1 && self.ahead.is_none() {
+            self.until_pool = Some(FIRST_BLOCKS);
+        }
+    }
+    /// How much data `block` collects.
+    fn block_size(&self) -> usize {
+        #[cfg(feature = "snappy")]
+        if self.ahead.is_some() {
+            return BLOCKS * BLOCK;
+        }
+        BLOCK
     }
     pub fn get_ref(&self) -> Option<&W> {
         self.output.as_ref()
@@ -91,23 +186,101 @@ impl<W: Write> SnappyOutputStream<W> {
         }
         #[cfg(feature = "snappy")]
         {
-            let maximum = snap::raw::max_compress_len(self.block.len());
-            let capacity = HEADER.len() + 4 + snap::raw::max_compress_len(BLOCK);
-            // Xerial uses a strict less-than comparison. A first block of
-            // exactly 32768 bytes therefore flushes just the header first.
-            if self.encoded.len() + 4 + maximum >= capacity {
-                self.dump()?;
+            if self.ahead.is_some() {
+                self.take_chunks(false)?;
+                self.submit();
+                return Ok(());
             }
-            let start = self.encoded.len();
-            self.encoded.resize(start + 4 + maximum, 0);
-            let used = self
-                .encoder
-                .compress(&self.block, &mut self.encoded[start + 4..])
-                .map_err(io::Error::other)?;
-            self.encoded[start..start + 4].copy_from_slice(&(used as i32).to_be_bytes());
-            self.encoded.truncate(start + 4 + used);
+            self.make_room(self.block.len())?;
+            compress(&mut self.encoder, &self.block, &mut self.encoded)?;
             self.block.clear();
+            if let Some(blocks) = self.until_pool.take() {
+                if blocks == 1 {
+                    self.ahead = Some(Ordered::new());
+                } else {
+                    self.until_pool = Some(blocks - 1);
+                }
+            }
             Ok(())
+        }
+    }
+    /// Write the collected chunks if the next one might not fit behind them.
+    #[cfg(feature = "snappy")]
+    fn make_room(&mut self, raw: usize) -> io::Result<()> {
+        // Xerial uses a strict less-than comparison. A first block of
+        // exactly 32768 bytes therefore flushes just the header first.
+        if self.encoded.len() + chunk_limit(raw) >= HEADER.len() + chunk_limit(BLOCK) {
+            self.dump()?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "snappy")]
+    fn submit(&mut self) {
+        let Some(ahead) = &mut self.ahead else { return };
+        let mut blocks = self.spare.pop().unwrap_or_default();
+        // Keep the buffer of this thread, as in BlockCompressedOutputStream.
+        blocks.raw.clear();
+        blocks.raw.extend_from_slice(&self.block);
+        self.block.clear();
+        ahead.submit(move || blocks.compress().map(|()| blocks));
+    }
+    // Equivalence: EQH-SPILL-POOL
+    /// Collect the chunks of the pool in order: all of them, or those that are ready and as
+    /// many as it takes to make room for another job.
+    #[cfg(feature = "snappy")]
+    fn take_chunks(&mut self, all: bool) -> io::Result<()> {
+        let Some(mut ahead) = self.ahead.take() else {
+            return Ok(());
+        };
+        while all || ahead.is_full() || ahead.is_ready() {
+            let Some(blocks) = ahead.take() else { break };
+            let result = blocks.and_then(|blocks| {
+                let mut start = 0;
+                for (raw, &end) in blocks.raw.chunks(BLOCK).zip(&blocks.ends) {
+                    self.make_room(raw.len())?;
+                    self.encoded.extend_from_slice(&blocks.encoded[start..end]);
+                    start = end;
+                }
+                self.spare.push(blocks);
+                Ok(())
+            });
+            if result.is_err() {
+                // The rest of the data is lost.
+                self.output = None;
+                return result;
+            }
+        }
+        self.ahead = Some(ahead);
+        Ok(())
+    }
+    // Equivalence: EQH-SPILL-POOL
+    /// Report the failure of an earlier write that has not been noticed yet.
+    pub(super) fn settle(&mut self) -> io::Result<()> {
+        #[cfg(feature = "snappy")]
+        self.take_chunks(true)?;
+        Ok(())
+    }
+    /// Let the next `write` fail with this error of an earlier one.
+    pub(super) fn fail_next(&mut self, error: io::Error) {
+        self.late_failure = Some(error);
+    }
+    // Equivalence: EQH-SPILL-POOL
+    /// Go on without the pool, in the state that the stream would have without it. The next
+    /// `write` reports a failure. A codec can thus give it the message that it gives to all of
+    /// its writes, as long as it still has something to write.
+    pub(super) fn leave_pool(&mut self) {
+        #[cfg(feature = "snappy")]
+        if self.ahead.is_some() {
+            let mut result = self.take_chunks(true);
+            self.ahead = None;
+            let data = std::mem::take(&mut self.block);
+            for raw in data.chunks(BLOCK) {
+                self.block.extend_from_slice(raw);
+                if raw.len() == BLOCK {
+                    result = result.and_then(|()| self.compress());
+                }
+            }
+            self.late_failure = result.err();
         }
     }
     /// Java's write(int) compresses a full buffer on the next call, whereas
@@ -116,7 +289,7 @@ impl<W: Write> SnappyOutputStream<W> {
         if self.output.is_none() {
             return Err(closed());
         }
-        if self.block.len() == BLOCK {
+        if self.block.len() == self.block_size() {
             self.compress()?;
         }
         self.block.push(value as u8);
@@ -139,25 +312,34 @@ impl<W: Write> SnappyOutputStream<W> {
 }
 impl<W: Write> Write for SnappyOutputStream<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(error) = self.late_failure.take() {
+            self.output = None;
+            return Err(error);
+        }
         if self.output.is_none() {
             return Err(closed());
         }
         let mut data = bytes;
         while !data.is_empty() {
-            let n = data.len().min(BLOCK - self.block.len());
+            let n = data.len().min(self.block_size() - self.block.len());
             self.block.extend_from_slice(&data[..n]);
             data = &data[n..];
-            if self.block.len() == BLOCK {
+            if self.block.len() == self.block_size() {
                 self.compress()?;
             }
         }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(error) = self.late_failure.take() {
+            self.output = None;
+            return Err(error);
+        }
         if self.output.is_none() {
             return Err(closed());
         }
         self.compress()?;
+        self.settle()?;
         self.dump()?;
         self.output.as_mut().ok_or_else(closed)?.flush()
     }
@@ -335,6 +517,20 @@ impl<R: Read> SnappyInputStream<R> {
         self.decoded = Vec::new();
         self.compressed = Vec::new();
         self.position = 0;
+    }
+}
+impl<R: Read> BufRead for SnappyInputStream<R> {
+    /// The rest of the current chunk, or the next one. An error does not lose earlier data.
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.position == self.decoded.len() {
+            if !self.next_chunk()? {
+                break;
+            }
+        }
+        Ok(&self.decoded[self.position..])
+    }
+    fn consume(&mut self, n: usize) {
+        self.position += n;
     }
 }
 impl<R: Read> Read for SnappyInputStream<R> {

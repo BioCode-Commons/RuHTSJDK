@@ -27,9 +27,10 @@
 //! the most recent header. A zero-length interval has start equal to end + 1.
 #![allow(non_snake_case)]
 
+use crate::htsjdk::samtools::util::java_trim;
 use crate::htsjdk::{
     samtools::{
-        util::{FileExtensions, FormatUtil, Interval, LineReader},
+        util::{FileExtensions, FormatUtil, IOUtilError, Interval, LineReader},
         SAMFileHeader, SAMSequenceDictionary, SAMTextHeaderCodec,
     },
     tribble::{
@@ -68,7 +69,7 @@ impl IntervalListCodec {
         line: &str,
         mut warn: impl FnMut(&str),
     ) -> io::Result<Option<Interval>> {
-        if line.starts_with('@') || line.trim_matches(|c| c <= ' ').is_empty() {
+        if line.starts_with('@') || java_trim(line).is_empty() {
             return Ok(None);
         }
         let dict = self.dictionary.as_ref().ok_or_else(|| {
@@ -76,7 +77,14 @@ impl IntervalListCodec {
                 "IntervalList dictionary cannot be null when decoding a record",
             ))
         })?;
-        let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let failure = |class, message: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                IOUtilError::new(class, message),
+            )
+        };
+        let invalid = |message| failure("java.lang.IllegalArgumentException", message);
+        let number = |message| failure("java.lang.NumberFormatException", message);
         // Java split discards trailing empty fields. An absent interval name
         // therefore fails the same field-count check as a truncated record.
         let record = line.trim_end_matches('\t');
@@ -90,8 +98,8 @@ impl IntervalListCodec {
             ))));
         };
         let format = FormatUtil::new();
-        let start = format.parseInt(start).map_err(invalid)?;
-        let end = format.parseInt(end).map_err(invalid)?;
+        let start = format.parseInt(start).map_err(number)?;
+        let end = format.parseInt(end).map_err(number)?;
         if start < 1 {
             return Err(invalid(format!(
                 "Coordinate less than 1: start value of {start} is less than 1 and thus illegal"

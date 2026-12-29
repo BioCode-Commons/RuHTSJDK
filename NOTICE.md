@@ -18,6 +18,8 @@ The Rust adaptations of the CRAM read feature classes and `ReadTag` retain their
 
 The BAM, FASTQ, downsampling, sequence and CRAM digest adaptations retain the upstream source notices. The default DEFLATE backend uses the Rust `libdeflater` bindings and the C `libdeflate` library. Their source distributions include their respective licenses.
 
+The [Intel inflater model](src/main/rust/htsjdk/samtools/util/zip/IntelInflater.rs) reproduces the decoding rules and messages of the inflater in the [Intel Genomics Kernel Library 0.8.11](https://github.com/Intel-HLS/GKL/tree/0.8.11) (MIT License, retained in the file) and of the igzip decoder of the Intel Intelligent Storage Acceleration Library contained in it. The Rust code is written anew. It includes the header of igzip's default Huffman tables. The [BSD license of ISA-L](LICENSES/ISA-L.txt) applies to that part. The files that the model follows, `igzip_inflate.c` and `hufftables_c.c`, state the years 2011 to 2016, the license file of ISA-L 2011 to 2017. The function that decodes one Huffman code is an altered version of the one in `puff.c` by Mark Adler, which is part of zlib. Its [license](LICENSES/puff.txt) applies to that function.
+
 The Tribble indexing, BED, Tabix, interval codec and SAM filter ports retain the applicable upstream source notices.
 
 The FASTA, Tribble, GFF3, metrics, utilities, and VCF ports retain their applicable upstream source notices.
@@ -35,3 +37,5 @@ The stream, variant, bundle, query and mapping modules retain their applicable H
 The VCF readers, variant writer builder, dictionary utilities, examples and beta BAM, FASTA and VCF codecs retain their applicable HTSJDK notices. Their dependency versions are recorded in Cargo.lock.
 
 The type catalog is derived from HTSJDK 5.0.0 declaration metadata. The zip crate reads archive entries and Boa provides the native JavaScript interpreter. Applicable upstream notices are retained in the source files.
+
+The package [java-behavior](java-behavior/) is written anew from public documentation and from the answers of a running JVM. Its [log1p and expm1](java-behavior/src/math/fdlibm.rs) translate fdlibm 5.3: Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved. The file retains both original [notices](LICENSES/fdlibm.txt). The [character tables](java-behavior/src/regex/data) of its regular expressions are made from the Unicode Character Database 13.0, Copyright © 1991-2023 Unicode, Inc. The [Unicode License](LICENSES/Unicode-3.0.txt) applies to them.

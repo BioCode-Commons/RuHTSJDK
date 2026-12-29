@@ -2,6 +2,8 @@
 //! Golomb codecs. The Rice variant writes each unary bit individually.
 use super::{super::CoreCodec, ExperimentalEncoding};
 use crate::htsjdk::samtools::cram::io::{BitInputStream, BitOutputStream};
+use crate::htsjdk::samtools::cram::thrown;
+use java_behavior::math;
 use std::io;
 
 pub struct ExperimentalCodec<'a> {
@@ -26,7 +28,7 @@ impl<'a> ExperimentalCodec<'a> {
     ) -> io::Result<Self> {
         let streams = Self::new(input, output, subclass);
         if m < 2 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 io::ErrorKind::InvalidInput,
                 "M parameter must be at least 2.",
             ));
@@ -35,7 +37,7 @@ impl<'a> ExperimentalCodec<'a> {
     }
     // The reference uses floor(log2(m)) + 1 even at powers of two.
     fn layout(m: i32) -> (i32, i64) {
-        let bits = (f64::from(m).ln() / std::f64::consts::LN_2 + 1.0) as i32;
+        let bits = (math::log(f64::from(m)) / std::f64::consts::LN_2 + 1.0) as i32;
         (bits, (1i64 << bits) - i64::from(m))
     }
     pub(super) fn read_golomb(&mut self, m: i32) -> io::Result<i64> {

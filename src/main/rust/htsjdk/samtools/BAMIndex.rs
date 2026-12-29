@@ -25,7 +25,10 @@
 //! Span queries and metadata for indexed BAM files.
 #![allow(non_snake_case)]
 
-use super::{util::FileExtensions, BAMFileSpan, BAMIndexMetaData, SAMException};
+use super::{
+    util::{BinaryCodec, FileExtensions},
+    BAMFileSpan, BAMIndexMetaData, SAMException,
+};
 use std::{fmt, io};
 
 pub trait BAMIndex {
@@ -65,12 +68,6 @@ impl BAMIndexError {
         match self {
             Self::Sam(e) => e.getClassName(),
             Self::Io(e)
-                if e.get_ref()
-                    .is_some_and(|source| source.is::<super::util::RuntimeEOFException>()) =>
-            {
-                "htsjdk.samtools.util.RuntimeEOFException"
-            }
-            Self::Io(e)
                 if e.kind() == io::ErrorKind::UnexpectedEof
                     && e.to_string() == "BufferUnderflowException" =>
             {
@@ -82,7 +79,8 @@ impl BAMIndexError {
             {
                 "java.lang.IllegalArgumentException"
             }
-            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Io(e) => BinaryCodec::read_exception_class(e)
+                .unwrap_or("htsjdk.samtools.util.RuntimeIOException"),
             Self::Index(_) => "java.lang.ArrayIndexOutOfBoundsException",
             Self::BitIndex(_) => "java.lang.IndexOutOfBoundsException",
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
@@ -95,6 +93,7 @@ impl BAMIndexError {
             Self::Sam(e) => e.getMessage().map(str::to_owned),
             Self::Unsupported => None,
             Self::Io(_) if self.className() == "java.nio.BufferUnderflowException" => None,
+            Self::Io(e) => BinaryCodec::read_message(e),
             _ => Some(self.to_string()),
         }
     }

@@ -29,6 +29,7 @@
 #![allow(non_snake_case)]
 use super::super::structure::{block::BlockCompressionMethod as Method, CRAMCodecModelContext};
 use super::ExternalCompressor;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::util::{BlockCompressedStreamConstants, GzipCodec};
 use std::{
     borrow::Cow,
@@ -58,7 +59,7 @@ impl GZIPExternalCompressor {
     }
     pub fn withStrategy(level: i32, strategy: i32) -> io::Result<Self> {
         if !(0..=9).contains(&level) {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Invalid compression level ({level}) requested for CRAM GZIP compression"),
             ));
@@ -87,6 +88,9 @@ impl ExternalCompressor for GZIPExternalCompressor {
     }
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::GZIP)
+    }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((Method::GZIP, self.level))
     }
     fn comparison_arg(&self) -> Option<i32> {
         Some(self.level)

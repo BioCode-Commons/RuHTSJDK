@@ -2,7 +2,24 @@
 #![allow(non_snake_case)]
 
 use super::util::CoordMath;
+use java_behavior::object_sort::{sort_by, CONTRACT_VIOLATED};
+use std::convert::Infallible;
 use std::fmt;
+
+/// `Arrays.sort` with a comparator that keeps its contract if no item is `suspect`. Otherwise the
+/// order, and whether Java refuses the items, depends on the steps of its sort.
+pub(crate) fn sort_intervals<T: Clone>(
+    items: &mut [T],
+    suspect: impl Fn(&T) -> bool,
+    compare: impl Fn(&T, &T) -> i32,
+) -> Result<(), String> {
+    if items.iter().any(suspect) {
+        return sort_by(items, |a, b| Ok::<_, Infallible>(compare(a, b)))
+            .map_err(|_| CONTRACT_VIOLATED.to_owned());
+    }
+    items.sort_by(|a, b| compare(a, b).cmp(&0));
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct QueryInterval {
@@ -66,11 +83,13 @@ impl QueryInterval {
     }
 
     /// Sort the caller's intervals in place and return a separate list merging
-    /// adjacent or overlapping intervals on the same reference.
-    pub fn optimizeIntervals(input: &mut [Self]) -> Vec<Self> {
-        input.sort_by(|a, b| a.compareTo(b).cmp(&0));
+    /// adjacent or overlapping intervals on the same reference. The differences of the
+    /// comparison can overflow if a field is negative, and Java may then refuse the intervals.
+    pub fn optimizeIntervals(input: &mut [Self]) -> Result<Vec<Self>, String> {
+        let suspect = |i: &Self| i.referenceIndex.min(i.start).min(i.end) < 0;
+        sort_intervals(input, suspect, Self::compareTo)?;
         let Some((&first, rest)) = input.split_first() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut previous = first;
         let mut unique = Vec::new();
@@ -87,7 +106,7 @@ impl QueryInterval {
             }
         }
         unique.push(previous);
-        unique
+        Ok(unique)
     }
 
     /// Report the first out-of-order, overlapping or adjacent pair.

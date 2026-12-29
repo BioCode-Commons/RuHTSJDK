@@ -53,7 +53,7 @@ impl FastqEncoder {
     }
 
     pub fn asFastqRecord(record: &SAMRecord) -> Result<FastqRecord, Error> {
-        let mut name = record.getReadName().map(str::to_owned);
+        let mut name = record.tryGetReadName()?.map(str::to_owned);
         if record.getReadPairedFlag() {
             let suffix = if record.getFirstOfPairFlag()? {
                 Some(FastqConstants::FIRST_OF_PAIR)

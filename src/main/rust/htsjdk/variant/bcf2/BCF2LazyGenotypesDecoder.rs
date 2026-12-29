@@ -26,89 +26,109 @@
 //! Deferred decoder for the sample block of one BCF record. Each parse
 //! uses its own builders so records can be decoded in any order.
 #![allow(non_snake_case)]
+use super::bcf2_codec::{number, typed, Dictionary, SHORT};
 use super::{BCF2Codec, BCF2Decoder, BCF2Error as Error, BCF2GenotypeFieldDecoders, BCF2LazyData};
 use crate::htsjdk::variant::{
     variantcontext::{
-        Allele, Genotype, GenotypeBuilder, GenotypesContext, GenotypesContextError, LazyData,
-        LazyParser,
+        Allele, Genotype, GenotypeBuilder, GenotypesContextError, LazyData, LazyParser,
+        SharedLookup,
     },
     vcf::VCFHeader,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
+
+#[derive(Debug, Default)]
+pub(super) struct Samples {
+    names: Vec<Arc<str>>,
+    lookup: SharedLookup,
+}
+impl Samples {
+    pub(super) fn new(header: &VCFHeader) -> Self {
+        Self {
+            names: header
+                .getGenotypeSamples()
+                .iter()
+                .map(|s| Arc::from(s.as_str()))
+                .collect(),
+            lookup: (
+                Arc::new(header.getSampleNameToOffset().cloned().unwrap_or_default()),
+                Arc::new(
+                    header
+                        .getSampleNamesInOrder()
+                        .unwrap_or_default()
+                        .iter()
+                        .cloned()
+                        .map(Some)
+                        .collect(),
+                ),
+            ),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BCF2LazyGenotypesDecoder {
-    header: Arc<VCFHeader>,
-    dictionary: Arc<[String]>,
-    sample_names: Arc<[Arc<str>]>,
-    alleles: Vec<Allele>,
+    samples: Arc<Samples>,
+    dictionary: Arc<Dictionary>,
+    alleles: Arc<[Allele]>,
     nSamples: i32,
     nFields: i32,
 }
 impl BCF2LazyGenotypesDecoder {
     pub(super) fn new(
-        header: Arc<VCFHeader>,
-        dictionary: Arc<[String]>,
-        sample_names: Arc<[Arc<str>]>,
-        alleles: Vec<Allele>,
+        samples: Arc<Samples>,
+        dictionary: Arc<Dictionary>,
+        alleles: Arc<[Allele]>,
         nSamples: i32,
         nFields: i32,
     ) -> Self {
         Self {
-            header,
+            samples,
             dictionary,
-            sample_names,
             alleles,
             nSamples,
             nFields,
         }
     }
-    /// A lazy record keeps the header lookup it was read with. Unsorted
-    /// headers require immediate decoding, so the decoder can own the block.
-    pub(super) fn into_context(
-        self,
-        data: BCF2LazyData,
-        offsets: Arc<HashMap<String, i32>>,
-        ordered: Arc<Vec<Option<String>>>,
-    ) -> Result<GenotypesContext, GenotypesContextError> {
-        if !self.header.samplesWereAlreadySorted() {
-            let calls = self.decode_calls(data.bytes).map_err(Self::decode_error)?;
-            return Ok(GenotypesContext::with_shared_lookup(
-                calls, offsets, ordered,
-            ));
+    // Equivalence: EQH-BCF-READ
+    /// Limit speculative expansion to few samples and short, complete arrays.
+    pub(super) fn bounded(&self, data: &BCF2LazyData) -> bool {
+        if self.nFields > 12 || data.bytes.len() > SHORT {
+            return false;
         }
-        Ok(GenotypesContext::deferred_with_shared_lookup(
-            data,
-            self.nSamples,
-            offsets,
-            ordered,
-            move |raw| {
-                self.decode_calls(raw.bytes.clone())
-                    .map_err(Self::decode_error)
-            },
-        ))
+        let mut bytes = &data.bytes[..];
+        for _ in 0..self.nFields {
+            let Some(field) = number(&mut bytes).and_then(|i| self.dictionary.get(i)) else {
+                return false;
+            };
+            let Some((_, n)) = typed(&mut bytes, self.nSamples as usize) else {
+                return false;
+            };
+            if n > 16
+                || n == 0
+                || field.name.len() > 64
+                || (matches!(&*field.name, "DP" | "GQ") && n != 1)
+            {
+                return false;
+            }
+        }
+        true
     }
 
-    fn decode_error(e: Error) -> GenotypesContextError {
-        GenotypesContextError::Decode {
-            class: e.className().to_owned(),
-            message: e.getMessage().map(str::to_owned),
-        }
-    }
-
-    fn decode_calls(&self, bytes: Vec<u8>) -> Result<Vec<Arc<Genotype>>, Error> {
-        let mut decoder = BCF2Decoder::fromRecordBytes(bytes);
-        let fields = BCF2GenotypeFieldDecoders::new(&self.header);
-        let empty = GenotypeBuilder::new();
+    fn calls(&self, data: &BCF2LazyData) -> Result<Vec<Arc<Genotype>>, Error> {
+        let mut decoder = BCF2Decoder::fromRecordBytes(data.bytes.clone());
+        let fields = BCF2GenotypeFieldDecoders::new(&data.header);
+        let template = GenotypeBuilder::new();
         let mut builders: Vec<_> = self
-            .sample_names
+            .samples
+            .names
             .iter()
             .take(self.nSamples as usize)
-            .map(|name| empty.for_sample(name.clone()))
+            .map(|s| template.for_sample(s.clone()))
             .collect();
         for _ in 0..self.nFields {
             let offset = BCF2Codec::decode_offset(&mut decoder)?;
-            let field = BCF2Codec::lookup(&self.dictionary, offset)?;
+            let field = &BCF2Codec::lookup(&self.dictionary, offset)?.name;
             let descriptor = decoder.readTypeDescriptor()?;
             let size = decoder.decodeNumberOfElements(descriptor)?;
             fields.getDecoder(field).decode(&self.alleles,field,&mut decoder,descriptor,size,&mut builders).map_err(|e|{
@@ -122,24 +142,27 @@ impl BCF2LazyGenotypesDecoder {
             .map(|gb| Arc::new(gb.into_genotype()))
             .collect())
     }
-
-    /// Explicit LazyParser callers receive independent, owned lookup tables.
     pub fn parse(&self, data: &BCF2LazyData) -> Result<LazyData, Error> {
         Ok(LazyData::new(
-            self.decode_calls(data.bytes.clone())?,
-            self.header
-                .getSampleNamesInOrder()
-                .unwrap_or_default()
-                .to_vec(),
-            self.header
-                .getSampleNameToOffset()
-                .cloned()
-                .unwrap_or_default(),
+            self.calls(data)?,
+            self.samples.lookup.1.iter().flatten().cloned().collect(),
+            (*self.samples.lookup.0).clone(),
         ))
+    }
+    pub(super) fn shared(&self, data: &BCF2LazyData) -> Result<LazyData, GenotypesContextError> {
+        self.calls(data)
+            .map(|calls| LazyData::withSharedLookup(calls, self.samples.lookup.clone()))
+            .map_err(|e| GenotypesContextError::Decode {
+                class: e.className(),
+                message: e.getMessage().map(str::to_owned),
+            })
     }
 }
 impl LazyParser<BCF2LazyData> for BCF2LazyGenotypesDecoder {
     fn parse(&self, data: &BCF2LazyData) -> Result<LazyData, GenotypesContextError> {
-        Self::parse(self, data).map_err(Self::decode_error)
+        Self::parse(self, data).map_err(|e| GenotypesContextError::Decode {
+            class: e.className(),
+            message: e.getMessage().map(str::to_owned),
+        })
     }
 }

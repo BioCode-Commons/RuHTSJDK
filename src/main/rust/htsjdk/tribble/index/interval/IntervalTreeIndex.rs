@@ -24,7 +24,9 @@ use crate::htsjdk::tribble::{
     index::{AbstractIndex, Block, ChrIndex, IndexType},
     util::{LittleEndianInputStream, LittleEndianOutputStream},
 };
+use java_behavior::object_sort::{sort_by, SortFailure};
 use std::{
+    convert::Infallible,
     io::{self, Read, Write},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -139,10 +141,24 @@ impl ChrIndex for IntervalChrIndex {
         {
             return Err(Self::missing_block());
         }
-        // The upstream comparator puts equal starting offsets before the
-        // previous equal entry. Keep the resulting reverse encounter order.
-        hits.reverse();
-        hits.sort_by_key(|&id| tree.interval(id).getBlock().unwrap().getStartPosition());
+        // The comparator of HTSJDK calls each of two blocks with one start the smaller one, and
+        // blocks one byte apart equal. So the order comes from the steps of Java's sort, which
+        // may also fail.
+        let start = |id| tree.interval(id).getBlock().unwrap().getStartPosition();
+        let sorted = sort_by(&mut hits, |&a, &b| {
+            Ok::<_, Infallible>(match start(a).wrapping_sub(start(b)) {
+                ..=0 => -1,
+                1 => 0,
+                _ => 1,
+            })
+        });
+        match sorted {
+            Ok(()) => {}
+            Err(SortFailure::IllegalArgument(message)) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            }
+            Err(SortFailure::Comparison(never)) => match never {},
+        }
 
         let mut merged = Vec::new();
         let mut last = hits[0];

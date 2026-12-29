@@ -3,6 +3,7 @@
 use super::super::CRAMCodec;
 use super::ExternalCodec;
 use crate::htsjdk::samtools::cram::io::{CRAMByteReader, CRAMByteWriter, LTF8};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::util::RuntimeEOFException;
 use std::io;
 
@@ -31,10 +32,7 @@ impl<T: AsRef<[u8]>> CRAMCodec<i64> for ExternalLongCodec<'_, T> {
     fn read(&mut self) -> io::Result<i64> {
         // A null stream is diagnosed inside the static reader or writer helper.
         let reader = self.streams.reader("read()").map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                r#"Cannot invoke "htsjdk.samtools.cram.io.CRAMByteReader.read()" because "reader" is null"#,
-            )
+            thrown::null_pointer(e.kind(), r#"Cannot invoke "htsjdk.samtools.cram.io.CRAMByteReader.read()" because "reader" is null"#)
         })?;
         LTF8::readUnsignedLTF8(reader).map_err(|error| {
             if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -46,10 +44,7 @@ impl<T: AsRef<[u8]>> CRAMCodec<i64> for ExternalLongCodec<'_, T> {
     }
     fn write(&mut self, value: i64) -> io::Result<()> {
         let writer = self.streams.writer("write(int)").map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                r#"Cannot invoke "htsjdk.samtools.cram.io.CRAMByteWriter.write(int)" because "writer" is null"#,
-            )
+            thrown::null_pointer(e.kind(), r#"Cannot invoke "htsjdk.samtools.cram.io.CRAMByteWriter.write(int)" because "writer" is null"#)
         })?;
         LTF8::writeUnsignedLTF8(value, writer)?;
         Ok(())

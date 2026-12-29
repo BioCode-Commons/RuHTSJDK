@@ -26,12 +26,11 @@
 //! while the rest use append-only files in a private temporary directory.
 #![allow(non_snake_case)]
 
-use super::util::{FileAppendStreamLRUCache, TupleElement};
+use super::util::FileAppendStreamLRUCache;
+use java_behavior::hash_map::{JavaHashMap, JavaHashSet, JavaKey};
 use std::{
-    collections::HashMap,
     fmt,
     fs::{self, File},
-    hash::Hash,
     io::{self, BufReader, Read, Write},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -102,79 +101,7 @@ impl std::error::Error for PairInfoMapError {
     }
 }
 
-// Match ordinary Java HashMap bucket traversal, including insertion order
-// within buckets and the retained capacity of a cleared map. The API does
-// not guarantee iteration order for colliding keys.
-fn bucket(key: &impl TupleElement, capacity: usize) -> usize {
-    let hash = key.javaHashCode() as u32;
-    ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
-}
-pub(super) struct BucketMap<K, V> {
-    items: HashMap<K, (usize, V)>,
-    capacity: usize,
-    ordinal: usize,
-    cache_order: bool,
-}
-impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
-    pub(super) fn new() -> Self {
-        Self {
-            items: HashMap::new(),
-            capacity: 16,
-            ordinal: 0,
-            cache_order: false,
-        }
-    }
-    pub(super) fn insert(&mut self, key: K, value: V) {
-        if let Some(item) = self.items.get_mut(&key) {
-            item.1 = value;
-            return;
-        }
-        self.items.insert(key, (self.ordinal, value));
-        self.ordinal = self.ordinal.wrapping_add(1);
-        if self.items.len() > self.capacity / 4 * 3 && self.capacity < (1 << 30) {
-            self.capacity *= 2;
-        }
-    }
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
-        self.items.remove(key).map(|(_, v)| v)
-    }
-    pub(super) fn entries(&self) -> Vec<(&K, &V)> {
-        let mut entries: Vec<_> = self.items.iter().collect();
-        if self.cache_order && entries.len() >= 32 {
-            // Cache the exact same (bucket, insertion ordinal) pair only
-            // for this snapshot. Long names no longer require a full Java
-            // string hash for every comparison. No key outlives the sort.
-            entries
-                .sort_by_cached_key(|(key, (ordinal, _))| (bucket(*key, self.capacity), *ordinal));
-        } else {
-            entries.sort_unstable_by_key(|(key, (ordinal, _))| {
-                (bucket(*key, self.capacity), *ordinal)
-            });
-        }
-        entries
-            .into_iter()
-            .map(|(key, (_, value))| (key, value))
-            .collect()
-    }
-}
-
-impl<V> BucketMap<String, V> {
-    pub(super) fn cache_name_order(&mut self) {
-        self.cache_order = true;
-    }
-}
-
-impl<V, C, O> CoordinateSortedPairInfoMap<String, V, C, O> {
-    pub(super) fn cache_name_order(&mut self) {
-        self.resident.cache_name_order();
-    }
-}
-
 use super::util::nio::DeleteOnExitPathHook;
-
-// Java starts at this index with a null map. Once loaded, even this
-// index may have a real resident partition.
-const INVALID_SEQUENCE_INDEX: i32 = -2;
 
 /// Optional external iteration order. Each instance follows one map's life.
 /// Observe puts (true) and removes (false), including misses and replacements.
@@ -197,13 +124,30 @@ pub trait PairInfoOrder<K> {
 }
 impl<K> PairInfoOrder<K> for () {}
 
-fn check_order<K: Eq + Hash>(
+fn check_order<K: JavaKey>(
     keys: &[K],
     len: usize,
     contains: impl Fn(&K) -> bool,
 ) -> io::Result<()> {
-    let mut seen = std::collections::HashSet::with_capacity(len);
-    if keys.len() != len || !keys.iter().all(|key| contains(key) && seen.insert(key)) {
+    // Match the map's equality even for keys without Rust Eq or Hash.
+    struct Borrowed<'a, K>(&'a K);
+    impl<K: JavaKey> JavaKey for Borrowed<'_, K> {
+        fn hash_code(&self) -> i32 {
+            self.0.hash_code()
+        }
+        fn equals(&self, other: &Self) -> bool {
+            self.0.equals(other.0)
+        }
+        fn compare_to(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            self.0.compare_to(other.0)
+        }
+    }
+    let mut seen = JavaHashSet::new();
+    if keys.len() != len
+        || !keys
+            .iter()
+            .all(|key| contains(key) && seen.add(Borrowed(key)))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid pair map iteration order",
@@ -212,25 +156,48 @@ fn check_order<K: Eq + Hash>(
     Ok(())
 }
 
-impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
-    pub(super) fn ordered<'a>(&'a self, keys: Option<&'a [K]>) -> io::Result<Vec<(&'a K, &'a V)>> {
-        let Some(keys) = keys else {
-            return Ok(self.entries());
-        };
-        check_order(keys, self.items.len(), |k| self.items.contains_key(k))?;
-        Ok(keys.iter().map(|key| (key, &self.items[key].1)).collect())
+pub(super) enum Ordered<'a, K: JavaKey, V> {
+    Native(java_behavior::hash_map::Iter<'a, K, V>),
+    Custom(&'a JavaHashMap<K, V>, std::slice::Iter<'a, K>),
+}
+
+impl<'a, K: JavaKey, V> Iterator for Ordered<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Native(entries) => entries.next(),
+            Self::Custom(map, keys) => keys
+                .next()
+                .map(|key| (key, map.get(key).expect("checked permutation"))),
+        }
     }
 }
 
-pub struct CoordinateSortedPairInfoMap<K, V, C, O = ()> {
+pub(super) fn ordered<'a, K: JavaKey, V>(
+    map: &'a JavaHashMap<K, V>,
+    keys: Option<&'a [K]>,
+) -> io::Result<Ordered<'a, K, V>> {
+    if let Some(keys) = keys {
+        check_order(keys, map.len(), |key| map.contains_key(key))?;
+        Ok(Ordered::Custom(map, keys.iter()))
+    } else {
+        Ok(Ordered::Native(map.iter()))
+    }
+}
+
+// Java starts at this index with a null map. Once loaded, even this
+// index may have a real resident partition.
+const INVALID_SEQUENCE_INDEX: i32 = -2;
+
+pub struct CoordinateSortedPairInfoMap<K: JavaKey, V, C, O = ()> {
     order: O,
     registered: std::collections::HashSet<i32>,
     dir: PathBuf,
     streams: FileAppendStreamLRUCache,
     codec: C,
     active: Option<i32>,
-    resident: BucketMap<K, V>,
-    counts: BucketMap<i32, i32>,
+    resident: JavaHashMap<K, V>,
+    counts: JavaHashMap<i32, i32>,
 }
 
 fn directory() -> io::Result<PathBuf> {
@@ -258,25 +225,18 @@ fn directory() -> io::Result<PathBuf> {
     }
 }
 
-impl<K: Eq + Hash + TupleElement + fmt::Display, V, C: PairInfoCodec<K, V>>
-    CoordinateSortedPairInfoMap<K, V, C>
-{
+impl<K: JavaKey + fmt::Display, V, C: PairInfoCodec<K, V>> CoordinateSortedPairInfoMap<K, V, C> {
     pub fn new(maxOpenFiles: i32, codec: C) -> Result<Self, PairInfoMapError> {
         Self::newWithOrder(maxOpenFiles, codec, ())
     }
 }
-impl<
-        K: Eq + Hash + TupleElement + fmt::Display,
-        V,
-        C: PairInfoCodec<K, V>,
-        O: PairInfoOrder<K>,
-    > CoordinateSortedPairInfoMap<K, V, C, O>
+impl<K: JavaKey + fmt::Display, V, C: PairInfoCodec<K, V>, O: PairInfoOrder<K>>
+    CoordinateSortedPairInfoMap<K, V, C, O>
 {
     pub fn newWithOrder(maxOpenFiles: i32, codec: C, order: O) -> Result<Self, PairInfoMapError> {
         let streams = FileAppendStreamLRUCache::new(maxOpenFiles)
             .map_err(PairInfoMapError::IllegalArgument)?;
         Ok(Self {
-            order,
             registered: Default::default(),
             dir: directory().map_err(|error| {
                 io::Error::new(
@@ -288,10 +248,11 @@ impl<
                 )
             })?,
             streams,
+            order,
             codec,
             active: None,
-            resident: BucketMap::new(),
-            counts: BucketMap::new(),
+            resident: JavaHashMap::new(),
+            counts: JavaHashMap::new(),
         })
     }
     fn file(&self, index: i32) -> PathBuf {
@@ -309,7 +270,7 @@ impl<
                     path.display()
                 )));
             }
-            if !self.resident.items.is_empty() {
+            if !self.resident.is_empty() {
                 let mut missing = MissingOutput;
                 let output: &mut dyn Write = match self.streams.get(&path)? {
                     Some(stream) => stream,
@@ -319,13 +280,12 @@ impl<
                     let _ = DeleteOnExitPathHook::add(&path);
                 }
                 let keys = self.order.keys(true)?;
-                for (name, value) in self.resident.ordered(keys.as_deref())? {
+                for (name, value) in ordered(&self.resident, keys.as_deref())? {
                     self.codec.encode(output, name, value)?;
                 }
                 self.order.updateReference(previous, true)?;
-                self.counts
-                    .insert(previous, self.resident.items.len() as i32);
-                self.resident.items.clear();
+                self.counts.put(previous, self.resident.len() as i32);
+                self.resident.clear();
             }
         }
         self.active = Some(index);
@@ -345,13 +305,13 @@ impl<
             );
             for _ in 0..count {
                 let (key, value) = self.codec.decode(&mut input)?;
-                if self.resident.items.contains_key(&key) {
+                if self.resident.contains_key(&key) {
                     return Err(PairInfoMapError::Duplicate(format!(
                         "Value was put into PairInfoMap more than once.  {index}: {key}"
                     )));
                 }
                 self.order.update(&key, true)?;
-                self.resident.insert(key, value);
+                self.resident.put(key, value);
             }
             drop(input);
             fs::remove_file(&path)?;
@@ -370,13 +330,13 @@ impl<
             return Err(null_pointer(r#"Cannot invoke "java.util.Map.containsKey(Object)" because "this.mapInRam" is null"#).into());
         }
         if self.active == Some(index) {
-            if self.resident.items.contains_key(&key) {
+            if self.resident.contains_key(&key) {
                 return Err(PairInfoMapError::IllegalArgument(format!(
                     "Putting value into PairInfoMap that already existed. {index}: {key}"
                 )));
             }
             self.order.update(&key, true)?;
-            self.resident.insert(key, record);
+            self.resident.put(key, record);
         } else {
             let path = self.file(index);
             let mut missing = MissingOutput;
@@ -388,9 +348,9 @@ impl<
                 let _ = DeleteOnExitPathHook::add(&path);
             }
             self.codec.encode(writer, &key, &record)?;
-            let count = self.counts.items.get(&index).map_or(0, |(_, count)| *count);
             self.order.updateReference(index, true)?;
-            self.counts.insert(index, count.wrapping_add(1));
+            let count = self.counts.get(&index).copied().unwrap_or(0);
+            self.counts.put(index, count.wrapping_add(1));
         }
         Ok(())
     }
@@ -407,24 +367,19 @@ impl<
     }
     pub fn size(&self) -> i32 {
         self.counts
-            .items
-            .values()
+            .iter()
             .fold(self.sizeInRam(), |total, (_, n)| total.wrapping_add(*n))
     }
     pub fn sizeInRam(&self) -> i32 {
-        self.resident.items.len() as i32
+        self.resident.len() as i32
     }
-    fn default_indices(&self) -> Vec<i32> {
-        let mut indices: Vec<i32> = self
-            .counts
-            .entries()
-            .into_iter()
-            .map(|(index, _)| *index)
-            .collect();
-        let capacity = (indices.len() * 4 / 3 + 1).max(16).next_power_of_two();
-        indices.extend(self.active.filter(|&index| index != INVALID_SEQUENCE_INDEX));
-        indices.sort_by_key(|index| bucket(index, capacity));
-        indices
+    /// `new HashSet<>(sizeOfMapOnDisk.keySet())` and the index of the map in memory.
+    fn indices(&self) -> Vec<i32> {
+        let mut indices = JavaHashSet::from_elements(self.counts.iter().map(|(&index, _)| index));
+        if let Some(index) = self.active.filter(|&index| index != INVALID_SEQUENCE_INDEX) {
+            indices.add(index);
+        }
+        indices.into_iter().collect()
     }
     /// An exclusive borrow enforces the upstream prohibition on simultaneous
     /// iteration, insertion or removal. Drop also closes the iterator.
@@ -436,12 +391,12 @@ impl<
         let indices = if let Some(keys) = self.order.references(self.active)? {
             check_order(
                 &keys,
-                self.counts.items.len() + usize::from(self.active.is_some()),
-                |key| self.active == Some(*key) || self.counts.items.contains_key(key),
+                self.counts.len() + usize::from(self.active.is_some()),
+                |key| self.active == Some(*key) || self.counts.contains_key(key),
             )?;
             keys
         } else {
-            self.default_indices()
+            self.indices()
         };
         let mut iter = PairInfoIterator {
             map: self,
@@ -472,7 +427,7 @@ impl Write for MissingOutput {
         ))
     }
 }
-impl<K, V, C, O> Drop for CoordinateSortedPairInfoMap<K, V, C, O> {
+impl<K: JavaKey, V, C, O> Drop for CoordinateSortedPairInfoMap<K, V, C, O> {
     fn drop(&mut self) {
         // A codec can fail before the new part gets its first count.
         self.streams.discard_all();
@@ -487,32 +442,27 @@ impl<K, V, C, O> Drop for CoordinateSortedPairInfoMap<K, V, C, O> {
     }
 }
 
-pub struct PairInfoIterator<'a, K, V, C, O = ()> {
+pub struct PairInfoIterator<'a, K: JavaKey, V, C, O = ()> {
     map: &'a mut CoordinateSortedPairInfoMap<K, V, C, O>,
     indices: std::vec::IntoIter<i32>,
     keys: std::vec::IntoIter<K>,
     closed: bool,
 }
-impl<
-        K: Eq + Hash + Clone + TupleElement + fmt::Display,
-        V: Clone,
-        C: PairInfoCodec<K, V>,
-        O: PairInfoOrder<K>,
-    > PairInfoIterator<'_, K, V, C, O>
+impl<K: Clone + JavaKey + fmt::Display, V: Clone, C: PairInfoCodec<K, V>, O: PairInfoOrder<K>>
+    PairInfoIterator<'_, K, V, C, O>
 {
     fn advance(&mut self) -> Result<(), PairInfoMapError> {
         for index in self.indices.by_ref() {
             self.map.load(index)?;
-            if !self.map.resident.items.is_empty() {
-                let keys = self.map.order.keys(false)?;
-                self.keys = self
-                    .map
-                    .resident
-                    .ordered(keys.as_deref())?
-                    .into_iter()
-                    .map(|(key, _)| key.clone())
-                    .collect::<Vec<_>>()
-                    .into_iter();
+            if !self.map.resident.is_empty() {
+                let map = &self.map.resident;
+                let keys = if let Some(keys) = self.map.order.keys(false)? {
+                    check_order(&keys, map.len(), |key| map.contains_key(key))?;
+                    keys
+                } else {
+                    map.iter().map(|(key, _)| key.clone()).collect()
+                };
+                self.keys = keys.into_iter();
                 break;
             }
         }
@@ -532,7 +482,12 @@ impl<
     pub fn nextEntry(&mut self) -> Result<(K, V), PairInfoMapError> {
         self.hasNext()?;
         let key = self.keys.next().ok_or(PairInfoMapError::NoSuchElement)?;
-        let value = self.map.resident.items[&key].1.clone();
+        let value = self
+            .map
+            .resident
+            .get(&key)
+            .cloned()
+            .ok_or(PairInfoMapError::NoSuchElement)?;
         if self.keys.len() == 0 {
             self.advance()?;
         }
@@ -542,12 +497,8 @@ impl<
         Err(PairInfoMapError::UnsupportedOperation)
     }
 }
-impl<
-        K: Eq + Hash + Clone + TupleElement + fmt::Display,
-        V: Clone,
-        C: PairInfoCodec<K, V>,
-        O: PairInfoOrder<K>,
-    > Iterator for PairInfoIterator<'_, K, V, C, O>
+impl<K: Clone + JavaKey + fmt::Display, V: Clone, C: PairInfoCodec<K, V>, O: PairInfoOrder<K>>
+    Iterator for PairInfoIterator<'_, K, V, C, O>
 {
     type Item = Result<(K, V), PairInfoMapError>;
     fn next(&mut self) -> Option<Self::Item> {

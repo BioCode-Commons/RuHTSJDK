@@ -4,6 +4,7 @@
 use super::super::CompressionUtils as Bytes;
 use super::rans_decode::DecodingTables;
 use super::{Constants as C, RANSDecode, RANSNx16Params as Params, RANSOrder, Utils};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::CRAMException;
 use std::io::{self, ErrorKind};
 
@@ -12,7 +13,7 @@ const SHIFT: i32 = C::TOTAL_FREQ_SHIFT;
 
 #[derive(Default)]
 pub struct RANSNx16Decode {
-    tables: DecodingTables,
+    pub(crate) tables: DecodingTables,
 }
 
 impl RANSNx16Decode {
@@ -22,6 +23,7 @@ impl RANSNx16Decode {
 
     /// Decode a framed stream. Sizes omitted under NOSZ are supplied by
     /// a parent stripe, or zero at the public entry point.
+    // Equivalence: EQH-CRAM-AHEAD
     pub fn uncompress(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
         let mut source = Source::new(input)?;
         let mut stripes = Vec::<Stripe>::new();
@@ -33,6 +35,9 @@ impl RANSNx16Decode {
                 Vec::new()
             } else {
                 let params = Params::new(i32::from(source.byte()?));
+                if self.tables.written.is_some() && !stripes.is_empty() && !params.isNosz() {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
                 if !params.isNosz() {
                     size = source.uint()?;
                 }
@@ -41,6 +46,10 @@ impl RANSNx16Decode {
                     // The compressed lengths do not bound child decoders.
                     for _ in 0..count {
                         source.uint()?;
+                    }
+                    self.check_size(size)?;
+                    if self.tables.written.is_some() && !stripes.is_empty() {
+                        return Err(io::ErrorKind::Unsupported.into());
                     }
                     if count > 0 {
                         let frame = Stripe {
@@ -78,6 +87,8 @@ impl RANSNx16Decode {
         params: Params,
         mut size: i32,
     ) -> io::Result<Vec<u8>> {
+        // Bound intermediate arrays as well as the final block during read-ahead.
+        self.check_size(size)?;
         let lanes = params.getNumInterleavedRANSStates() as usize;
         let pack = if params.isPack() {
             let count = source.byte()?;
@@ -91,6 +102,7 @@ impl RANSNx16Decode {
         } else {
             None
         };
+        self.check_size(size)?;
         let runs = if params.isRLE() {
             let meta_size = source.uint()?;
             let length = size;
@@ -129,6 +141,13 @@ impl RANSNx16Decode {
         Ok(out)
     }
 
+    fn check_size(&self, size: i32) -> io::Result<()> {
+        if self.tables.written.is_some() && !(0..=2 * 1024 * 1024).contains(&size) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(())
+    }
+
     fn raw(
         &mut self,
         source: &mut Source<'_>,
@@ -139,6 +158,7 @@ impl RANSNx16Decode {
         if size < 0 {
             return Err(negative(size));
         }
+        self.check_size(size)?;
         let shift = match order {
             RANSOrder::ZERO => {
                 self.read_table(source, order, SHIFT)?;
@@ -159,6 +179,21 @@ impl RANSNx16Decode {
                 bits
             }
         };
+        match self.tables.written.as_deref() {
+            Some(prefix) => self.decode_states(source, size, lanes, order, shift, Some(prefix)),
+            None => self.decode_states(source, size, lanes, order, shift, None),
+        }
+    }
+    #[inline(always)]
+    fn decode_states(
+        &self,
+        source: &mut Source<'_>,
+        size: i32,
+        lanes: usize,
+        order: RANSOrder,
+        shift: i32,
+        written: Option<&[usize; SIZE]>,
+    ) -> io::Result<Vec<u8>> {
         let mut states = [0; 32];
         let states = &mut states[..lanes];
         for state in states.iter_mut() {
@@ -170,7 +205,7 @@ impl RANSNx16Decode {
                 // All states, including a partial final group, renormalize.
                 for group in out.chunks_mut(lanes) {
                     for (c, state) in group.iter_mut().zip(states.iter_mut()) {
-                        *c = self.advance(source, 0, state, shift)?;
+                        *c = self.advance(source, 0, state, shift, written)?;
                     }
                 }
             }
@@ -179,14 +214,14 @@ impl RANSNx16Decode {
                 let span = out.len() / lanes;
                 for offset in 0..span {
                     for (lane, state) in states.iter_mut().enumerate() {
-                        let c = self.advance(source, context[lane], state, shift)?;
+                        let c = self.advance(source, context[lane], state, shift, written)?;
                         out[lane * span + offset] = c;
                         context[lane] = c as usize;
                     }
                 }
                 let last = lanes - 1;
                 for c in &mut out[span * lanes..] {
-                    *c = self.advance(source, context[last], &mut states[last], shift)?;
+                    *c = self.advance(source, context[last], &mut states[last], shift, written)?;
                     context[last] = *c as usize;
                 }
             }
@@ -194,19 +229,37 @@ impl RANSNx16Decode {
         Ok(out)
     }
     #[inline]
+    // Equivalence: EQH-CRAM-AHEAD, EQH-CRAM-NX16
     fn advance(
         &self,
         source: &mut Source<'_>,
         context: usize,
         state: &mut i64,
         shift: i32,
+        written: Option<&[usize; SIZE]>,
     ) -> io::Result<u8> {
         let index = Utils::RANSGetCumulativeFrequency(*state, shift) as usize;
+        // A malformed stream can read a byte left by a preceding slice. Only
+        // the ordered reader has that byte, so let it decode the slice itself.
+        if written.is_some_and(|prefix| index >= prefix[context]) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let row = &self.tables.lookup[context];
         let c = *row.get(index).ok_or_else(|| bounds(index, row.len()))?;
         let next = self.tables.symbols[context][c as usize].advanceSymbolStep(*state, shift);
-        *state = Utils::RANSDecodeRenormalizeNx16(next, source.input, &mut source.pos)
-            .map_err(|e| io::Error::new(ErrorKind::UnexpectedEof, e))?;
+        // Look at the next word without consuming it. Only states below
+        // the lower bound take the word. At the tail keep the bytewise
+        // checks, including the exact error for a missing second byte.
+        let pos = source.pos as usize;
+        if let Some(pair) = source.input.get(pos..pos + 2) {
+            let bits = i64::from(u16::from_le_bytes([pair[0], pair[1]]));
+            let refill = next < i64::from(C::RANS_Nx16_LOWER_BOUND);
+            *state = if refill { (next << 16) | bits } else { next };
+            source.pos += 2 * i32::from(refill);
+        } else {
+            *state = Utils::RANSDecodeRenormalizeNx16(next, source.input, &mut source.pos)
+                .map_err(|e| io::Error::new(ErrorKind::UnexpectedEof, e))?;
+        }
         Ok(c)
     }
     fn read_table(
@@ -250,19 +303,22 @@ impl RANSNx16Decode {
                 self.tables.symbols[context][i].set(start, n);
                 let end = start.wrapping_add(n);
                 if end < start {
-                    return Err(io::Error::new(
+                    return Err(thrown::argument(
                         ErrorKind::InvalidInput,
                         format!("fromIndex({start}) > toIndex({end})"),
                     ));
                 }
                 if end > C::TOTAL_FREQ {
-                    return Err(io::Error::new(
+                    return Err(thrown::array_index(
                         ErrorKind::InvalidData,
                         format!("Array index out of range: {end}"),
                     ));
                 }
                 self.tables.lookup[context][start as usize..end as usize].fill(i as u8);
                 start = end;
+            }
+            if let Some(written) = &mut self.tables.written {
+                written[context] = written[context].max(start as usize);
             }
         }
         Ok(())
@@ -278,13 +334,13 @@ fn cram(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, CRAMException::withMessage(message))
 }
 fn bounds(index: usize, len: usize) -> io::Error {
-    io::Error::new(
+    thrown::array_index(
         ErrorKind::InvalidData,
         format!("Index {index} out of bounds for length {len}"),
     )
 }
 fn negative(size: i32) -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, size.to_string())
+    thrown::negative_size(ErrorKind::InvalidInput, size.to_string())
 }
 fn array(size: i32) -> io::Result<Vec<u8>> {
     if size < 0 {
@@ -337,7 +393,7 @@ impl<'a> Source<'a> {
         let start = self.pos as usize;
         let end = start + n as usize;
         let data = self.input.get(start..end).ok_or_else(|| {
-            io::Error::new(
+            thrown::array_index(
                 ErrorKind::UnexpectedEof,
                 format!(
                     "arraycopy: last source index {end} out of bounds for byte[{}]",
@@ -396,6 +452,7 @@ impl Runs {
             size,
         })
     }
+    // Equivalence: EQH-CRAM-NX16
     fn expand(mut self, data: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = array(self.size)?;
         let mut i = 0;
@@ -403,11 +460,12 @@ impl Runs {
             if i == out.len() {
                 break;
             }
-            let run = if self.symbols[c as usize] {
-                Bytes::readUint7Bytes(&self.meta, &mut self.pos)?
-            } else {
-                0
-            };
+            if !self.symbols[c as usize] {
+                out[i] = c;
+                i += 1;
+                continue;
+            }
+            let run = Bytes::readUint7Bytes(&self.meta, &mut self.pos)?;
             if run < 0 {
                 continue;
             }

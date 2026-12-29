@@ -39,8 +39,7 @@ impl SeekableFileStream {
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
         let file = File::open(&path)?;
-        let source = std::env::current_dir()?
-            .join(&path)
+        let source = crate::htsjdk::samtools::util::IOUtil::displayPath(&path)
             .to_string_lossy()
             .into_owned();
         Ok(Self {
@@ -59,6 +58,9 @@ impl SeekableFileStream {
 impl SeekableStream for SeekableFileStream {
     fn getSource(&self) -> Option<&str> {
         Some(&self.source)
+    }
+    fn file_metadata(&self) -> Option<fs::Metadata> {
+        self.file.with(|file| file.metadata()).ok()
     }
     fn mark_slot(&mut self) -> &mut Option<i64> {
         &mut self.mark

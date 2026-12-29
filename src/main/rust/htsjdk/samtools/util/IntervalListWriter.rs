@@ -28,8 +28,9 @@
 
 use super::{
     super::{SAMFileHeader, SAMTextHeaderCodec},
-    Interval,
+    Interval, RuntimeIOException,
 };
+use crate::htsjdk::samtools::util::closed;
 use std::{
     io::{self, BufWriter, Write},
     path::Path,
@@ -48,22 +49,36 @@ impl IntervalListWriter {
         path: impl AsRef<Path>,
         header: impl Into<Option<&'a SAMFileHeader>>,
     ) -> io::Result<Self> {
-        let file = super::IOUtil::openFileForWriting(path).map_err(|e| {
-            io::Error::new(e.getCause().map_or(io::ErrorKind::Other, io::Error::kind), e)
+        Self::open(path.as_ref(), header.into(), false)
+    }
+
+    pub(super) fn open(
+        path: &Path,
+        header: Option<&SAMFileHeader>,
+        bulk: bool,
+    ) -> io::Result<Self> {
+        let mut out = if bulk {
+            super::IOUtil::openFileForBulkWriting(path)
+        } else {
+            super::IOUtil::openFileForWriting(path)
+                .map(|file| BufWriter::with_capacity(128 * 1024, file))
+        }
+        .map_err(|e| {
+            io::Error::new(
+                e.getCause().map_or(io::ErrorKind::Other, io::Error::kind),
+                e,
+            )
         })?;
-        let mut out = BufWriter::with_capacity(128 * 1024, file);
-        if let Some(header) = header.into() {
-            SAMTextHeaderCodec::new().encode(&mut out, header)?;
+        if let Some(header) = header {
+            SAMTextHeaderCodec::new()
+                .encode(&mut out, header)
+                .map_err(|e| io::Error::new(e.kind(), RuntimeIOException::withCause(e)))?;
         }
         Ok(Self { out: Some(out) })
     }
 
-    fn closed() -> io::Error {
-        io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed")
-    }
-
     pub fn write(&mut self, interval: &Interval) -> io::Result<()> {
-        let writer = self.out.as_mut().ok_or_else(Self::closed)?;
+        let writer = self.out.as_mut().ok_or_else(closed)?;
         let contig = interval.getContig().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -83,7 +98,7 @@ impl IntervalListWriter {
 
     /// Explicit close reports buffered write errors and finalizes the gzip trailer.
     pub fn close(&mut self) -> io::Result<()> {
-        let mut out = self.out.take().ok_or_else(Self::closed)?;
+        let mut out = self.out.take().ok_or_else(closed)?;
         out.flush()?;
         out.get_mut().close()?;
         Ok(())

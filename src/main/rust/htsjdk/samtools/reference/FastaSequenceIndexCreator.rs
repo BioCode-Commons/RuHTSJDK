@@ -26,10 +26,13 @@
 //! member boundary does not change the position used in the .fai file.
 #![allow(non_snake_case)]
 
-use super::super::{SAMException, SAMSequenceRecord};
+use super::super::{
+    util::{GzipReader, IOUtil},
+    SAMException, SAMSequenceRecord,
+};
 use super::{FastaSequenceIndex, FastaSequenceIndexEntry, ReferenceSequenceFileFactory};
+use crate::htsjdk::samtools::util::java_trim;
 use crate::htsjdk::tribble::readers::AsciiLineReader;
-use flate2::read::MultiGzDecoder;
 use std::{fs::File, io::Read, path::Path};
 
 pub struct FastaSequenceIndexCreator;
@@ -53,7 +56,7 @@ impl Entry {
     ) -> Result<Self, SAMException> {
         let line = first
             .ok_or_else(|| SAMException::withMessage("Empty sequences could not be indexed"))?;
-        let name = header[1..].trim_matches(|c| c <= ' ');
+        let name = java_trim(&header[1..]);
         let bases = line.encode_utf16().count() as i32;
         Ok(Self {
             index,
@@ -119,12 +122,19 @@ impl FastaSequenceIndexCreator {
     /// FAI back through FastaSequenceIndex assigns zero-based ordinals.
     pub fn buildFromFasta(fastaFile: impl AsRef<Path>) -> Result<FastaSequenceIndex, SAMException> {
         let path = fastaFile.as_ref();
-        let file = File::open(path).map_err(SAMException::withCause)?;
+        let opening = |e| {
+            let message = format!("Error opening file: {}", path.display());
+            SAMException::withMessageAndCause(message, e)
+        };
+        let file = File::open(path)
+            .map_err(IOUtil::unopened(path))
+            .map_err(opening)?;
         let input: Box<dyn Read> = if [".gz", ".gzip", ".bfq"]
             .iter()
             .any(|ext| path.to_string_lossy().ends_with(*ext))
         {
-            Box::new(MultiGzDecoder::new(file))
+            let input = GzipReader::from_read(file, Some(path)).map_err(opening)?;
+            Box::new(input.joined(512_000))
         } else {
             Box::new(file)
         };

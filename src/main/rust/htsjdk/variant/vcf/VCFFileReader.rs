@@ -26,26 +26,71 @@
 //! Unlike VCFIteratorBuilder, the file reader chooses its codec by suffix.
 #![allow(non_snake_case)]
 use super::{
-    vcf_codec::VCFStreamCodec, VCFCodec, VCFCodecError, VCFConstants, VCFHeader, VCFReader,
-    VCFStreamRecord,
+    vcf_codec::{VCFCallsCodec, VCFSiteCodec, VCFStreamCodec},
+    VCFCallRecord, VCFCodec, VCFCodecError, VCFConstants, VCFHeader, VCFHeaderLineType, VCFReader,
+    VCFSiteReader, VCFStreamRecord,
 };
 use crate::htsjdk::{
     samtools::{
         util::{file_uri, FileExtensions, Interval, IntervalList, RuntimeIOException},
         SAMSequenceDictionary,
     },
-    tribble::{AbstractFeatureReader, CloseableTribbleIterator, FeatureReader, TribbleException},
+    tribble::{
+        index::tabix::TabixFormat, lines_ahead, readers::LineIterator, AbstractFeatureReader,
+        AsciiFeatureCodec, CloseableTribbleIterator, FeatureCodec, FeatureReader, TribbleException,
+    },
     variant::{
-        bcf2::{BCF2Codec, BCF2Error},
-        variantcontext::VariantContext,
+        bcf2::{transfer, BCF2Codec, BCF2Error, BCF2Type as Type, BCF2Utils},
+        variantcontext::{
+            writer::{BCF2Encoder, VariantContextWriter},
+            VariantContext,
+        },
     },
 };
-use std::{io, path::Path, sync::Arc};
+use crate::throwable::is_io_exception;
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    io,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+};
 
 type Cursor<'a> = Box<dyn CloseableTribbleIterator<VariantContext> + 'a>;
 
 pub struct VCFFileReader {
     reader: Box<dyn FeatureReader<Record = VariantContext, Header = Arc<VCFHeader>>>,
+}
+
+fn translate(error: io::Error, context: &str) -> io::Error {
+    // VCFFileReader catches IOException only. Preserve runtime codec and
+    // Tribble diagnostics already attached by the underlying reader.
+    if error.get_ref().is_some_and(|cause| {
+        cause.is::<RuntimeIOException>()
+            || cause.is::<TribbleException>()
+            || cause.is::<VCFCodecError>()
+            || cause.is::<BCF2Error>()
+    }) || !is_io_exception(&error)
+    {
+        error
+    } else {
+        io::Error::other(TribbleException::new(context).withCause(error))
+    }
+}
+pub(super) fn translate_iterator_error(error: io::Error) -> io::Error {
+    translate(error, "Could not create an iterator from a feature reader.")
+}
+pub(super) fn translate_close_error(error: io::Error) -> io::Error {
+    translate(error, "Could not close a variant context feature reader.")
+}
+fn require_header(header: Option<&Arc<VCFHeader>>) -> io::Result<()> {
+    if header.is_none() {
+        return Err(io::Error::other(TribbleException::invalidHeader(
+            "No VCF header found",
+        )));
+    }
+    Ok(())
 }
 
 /// Sequential or indexed read of records whose original encoded blocks
@@ -135,11 +180,7 @@ impl VCFStreamReader {
             codec,
             required,
         )?;
-        if reader.getHeader().is_none() {
-            return Err(io::Error::other(TribbleException::invalidHeader(
-                "No VCF header found",
-            )));
-        }
+        require_header(reader.getHeader())?;
         Ok(Self(StreamSource::Text(reader)))
     }
     pub fn getHeader(&self) -> &Arc<VCFHeader> {
@@ -155,7 +196,7 @@ impl VCFStreamReader {
             StreamSource::Text(reader) => reader
                 .iterator()
                 .map(VCFStreamCursor::Text)
-                .map_err(iterator_failure),
+                .map_err(translate_iterator_error),
             StreamSource::Binary(reader) => reader.iterator().map(VCFStreamCursor::Binary),
         }
     }
@@ -164,7 +205,7 @@ impl VCFStreamReader {
             StreamSource::Text(reader) => reader
                 .query(chrom, start, end)
                 .map(VCFStreamCursor::Text)
-                .map_err(iterator_failure),
+                .map_err(translate_iterator_error),
             StreamSource::Binary(reader) => {
                 reader.query(chrom, start, end).map(VCFStreamCursor::Binary)
             }
@@ -172,40 +213,20 @@ impl VCFStreamReader {
     }
     pub fn close(&mut self) -> io::Result<()> {
         match &mut self.0 {
-            StreamSource::Text(reader) => reader.close().map_err(|error| {
-                translate(error, "Could not close a variant context feature reader.")
-            }),
+            StreamSource::Text(reader) => reader.close().map_err(translate_close_error),
             StreamSource::Binary(reader) => reader.close(),
         }
     }
 }
 
-fn translate(error: io::Error, context: &str) -> io::Error {
-    // VCFFileReader catches IOException only. Preserve runtime codec and
-    // Tribble diagnostics already attached by the underlying reader.
-    if error.get_ref().is_some_and(|cause| {
-        cause.is::<RuntimeIOException>()
-            || cause.is::<TribbleException>()
-            || cause.is::<VCFCodecError>()
-            || cause.is::<BCF2Error>()
-    }) {
-        error
-    } else {
-        io::Error::other(TribbleException::new(context).withCause(error))
-    }
-}
-fn iterator_failure(error: io::Error) -> io::Error {
-    translate(error, "Could not create an iterator from a feature reader.")
-}
-
 /// Text reader for callers prepared to handle validated GT-only blocks.
 /// Preserve the ordinary reader's error wrappers and look-ahead behavior.
 pub struct VCFCallsReader {
-    reader: Box<dyn FeatureReader<Record = super::VCFCallRecord, Header = Arc<VCFHeader>>>,
+    reader: Box<dyn FeatureReader<Record = VCFCallRecord, Header = Arc<VCFHeader>>>,
 }
 impl VCFCallsReader {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::with_codec(path, super::vcf_codec::VCFCallsCodec::default())
+        Self::with_codec(path, VCFCallsCodec::default())
     }
 
     /// Attempt a caller-validated FORMAT projection on simple text records.
@@ -219,24 +240,17 @@ impl VCFCallsReader {
         path: &Path,
         project: impl FnMut(&VCFHeader, &str) -> Option<(String, &'static str, bool)> + 'static,
     ) -> io::Result<Self> {
-        Self::with_codec(
-            path,
-            super::vcf_codec::VCFCallsCodec::with_projection(Box::new(project)),
-        )
+        Self::with_codec(path, VCFCallsCodec::with_projection(Box::new(project)))
     }
 
-    fn with_codec(path: &Path, codec: super::vcf_codec::VCFCallsCodec) -> io::Result<Self> {
+    fn with_codec(path: &Path, codec: VCFCallsCodec) -> io::Result<Self> {
         let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
             &file_uri(path)?,
             None,
             codec,
             false,
         )?;
-        if reader.getHeader().is_none() {
-            return Err(io::Error::other(TribbleException::invalidHeader(
-                "No VCF header found",
-            )));
-        }
+        require_header(reader.getHeader())?;
         Ok(Self { reader })
     }
     pub fn getFileHeader(&self) -> &VCFHeader {
@@ -244,39 +258,24 @@ impl VCFCallsReader {
     }
     pub fn iterator(
         &mut self,
-    ) -> io::Result<Box<dyn CloseableTribbleIterator<super::VCFCallRecord> + '_>> {
-        self.reader.iterator().map_err(iterator_failure)
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<VCFCallRecord> + '_>> {
+        self.reader.iterator().map_err(translate_iterator_error)
     }
     pub fn close(&mut self) -> io::Result<()> {
-        self.reader
-            .close()
-            .map_err(|error| translate(error, "Could not close a variant context feature reader."))
-    }
-}
-
-pub struct VCFSiteReader {
-    reader: Box<dyn FeatureReader<Record = super::VCFSiteRecord, Header = Arc<VCFHeader>>>,
-}
-
-impl VCFSiteReader {
-    pub fn getHeader(&self) -> Option<&Arc<VCFHeader>> {
-        self.reader.getHeader()
-    }
-
-    pub fn iterator(
-        &mut self,
-    ) -> io::Result<Box<dyn CloseableTribbleIterator<super::VCFSiteRecord> + '_>> {
-        self.reader.iterator().map_err(iterator_failure)
-    }
-
-    pub fn close(&mut self) -> io::Result<()> {
-        self.reader
-            .close()
-            .map_err(|error| translate(error, "Could not close a variant context feature reader."))
+        self.reader.close().map_err(translate_close_error)
     }
 }
 
 impl VCFFileReader {
+    // Equivalence: EQH-VCF-AHEAD
+    /// Like iterator, with bounded speculative decoding for streaming consumers.
+    /// Keeping the records is safe, but forfeits the benefit of releasing them in batches.
+    pub fn streamingIterator(&mut self) -> io::Result<Cursor<'_>> {
+        self.reader
+            .streamingIterator()
+            .map_err(translate_iterator_error)
+    }
+
     /// Open a text VCF with an optional compact representation for sites
     /// requiring no genotype, annotation or allele conversion.
     pub fn openSites(path: &Path) -> io::Result<VCFSiteReader> {
@@ -329,11 +328,7 @@ impl VCFFileReader {
             codec,
             require_index,
         )?;
-        if reader.getHeader().is_none() {
-            return Err(io::Error::other(TribbleException::invalidHeader(
-                "No VCF header found",
-            )));
-        }
+        require_header(reader.getHeader())?;
         Ok(VCFSiteReader {
             reader: Box::new(reader),
         })
@@ -353,15 +348,18 @@ impl VCFFileReader {
         let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
             &file_uri(path)?,
             None,
-            super::vcf_codec::VCFSiteCodec::<COPY, PROJECT>::default(),
+            VCFSiteCodec::<COPY, PROJECT>::default(),
             require_index,
         )?;
-        if reader.getHeader().is_none() {
-            return Err(io::Error::other(TribbleException::invalidHeader(
-                "No VCF header found",
-            )));
-        }
+        require_header(reader.getHeader())?;
         Ok(VCFSiteReader { reader })
+    }
+
+    /// Whether `streamingIterator` can decode this text on more processors. If it can't, a reader
+    /// of sites is the faster one.
+    pub fn decodesTextAhead(path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref().to_string_lossy();
+        lines_ahead::usable() && !AbstractFeatureReader::hasBlockCompressedExtension(&path)
     }
 
     pub fn isBCF(path: impl AsRef<Path>) -> bool {
@@ -404,11 +402,7 @@ impl VCFFileReader {
                     required,
                 )?
             };
-        if reader.getHeader().is_none() {
-            return Err(io::Error::other(TribbleException::invalidHeader(
-                "No VCF header found",
-            )));
-        }
+        require_header(reader.getHeader())?;
         Ok(Self { reader })
     }
     pub fn getSequenceDictionary(
@@ -464,7 +458,7 @@ impl VCFFileReader {
         includeFiltered: bool,
     ) -> io::Result<impl Iterator<Item = io::Result<Interval>> + '_> {
         let mut interval_count = 0_i32;
-        Ok(self.iterator()?.filter_map(move |value| {
+        Ok(self.streamingIterator()?.filter_map(move |value| {
             let vc = match value {
                 Ok(vc) if !includeFiltered && vc.isFiltered() => return None,
                 Ok(vc) => vc,
@@ -498,31 +492,20 @@ impl VCFReader for VCFFileReader {
         self.reader.getHeader().expect("header checked on open")
     }
     fn iterator(&mut self) -> io::Result<Cursor<'_>> {
-        self.reader.iterator().map_err(iterator_failure)
+        self.reader.iterator().map_err(translate_iterator_error)
     }
     fn query(&mut self, chrom: &str, start: i32, end: i32) -> io::Result<Cursor<'_>> {
         self.reader
             .query(chrom, start, end)
-            .map_err(iterator_failure)
+            .map_err(translate_iterator_error)
     }
     fn close(&mut self) -> io::Result<()> {
-        self.reader
-            .close()
-            .map_err(|error| translate(error, "Could not close a variant context feature reader."))
+        self.reader.close().map_err(translate_close_error)
     }
     fn isQueryable(&mut self) -> io::Result<bool> {
         self.reader.isQueryable()
     }
 }
-
-use crate::htsjdk::{
-    tribble::{index::tabix::TabixFormat, readers::LineIterator, AsciiFeatureCodec, FeatureCodec},
-    variant::{bcf2::transfer, variantcontext::writer::VariantContextWriter},
-};
-use std::{
-    cell::{OnceCell, RefCell},
-    rc::Rc,
-};
 
 enum CopyMode {
     Binary(Rc<OnceCell<transfer::Plan>>),
@@ -538,8 +521,8 @@ struct TextCopyCodec {
 impl FeatureCodec for TextCopyCodec {
     type Record = transfer::Record;
     type Header = Arc<VCFHeader>;
-    type Source<R: std::io::Read> = <VCFCodec as FeatureCodec>::Source<R>;
-    type IndexableSource<R: std::io::Read> = <VCFCodec as FeatureCodec>::IndexableSource<R>;
+    type Source<R: io::Read> = <VCFCodec as FeatureCodec>::Source<R>;
+    type IndexableSource<R: io::Read> = <VCFCodec as FeatureCodec>::IndexableSource<R>;
     fn getFeatureType(&self) -> &'static str {
         self.normal.borrow().getFeatureType()
     }
@@ -591,12 +574,16 @@ impl AsciiFeatureCodec for TextCopyCodec {
     }
 }
 
+type AfterRecord = Box<dyn FnMut(&str, i32)>;
+
+// Equivalence: EQH-VCF-COPY
 /// One sequential conversion. Only a compatible writer can opt in.
 /// The regular reader always returns complete VariantContext objects.
 #[doc(hidden)]
 pub struct BCFCopyReader {
     reader: Box<dyn FeatureReader<Record = transfer::Record, Header = Arc<VCFHeader>>>,
     plan: CopyMode,
+    written: AfterRecord,
 }
 
 impl BCFCopyReader {
@@ -615,15 +602,20 @@ impl BCFCopyReader {
                 plan = CopyMode::Text(codec.plan.clone());
                 AbstractFeatureReader::getFeatureReaderWithOptions(&uri, None, codec, required)?
             };
-        if reader.getHeader().is_none() {
-            return Err(io::Error::other(TribbleException::invalidHeader(
-                "No VCF header found",
-            )));
-        }
-        Ok(Self { reader, plan })
+        require_header(reader.getHeader())?;
+        Ok(Self {
+            reader,
+            plan,
+            written: Box::new(|_, _| ()),
+        })
     }
     pub fn getFileHeader(&self) -> &VCFHeader {
         self.reader.getHeader().expect("header checked on open")
+    }
+    /// `written` gets the contig and the start of each record after the writer has taken it.
+    pub fn afterEach(mut self, written: impl FnMut(&str, i32) + 'static) -> Self {
+        self.written = Box::new(written);
+        self
     }
     pub(crate) fn project_to_text(&self, output: &VCFHeader) {
         if let CopyMode::Binary(slot) = &self.plan {
@@ -654,27 +646,22 @@ impl BCFCopyReader {
             }
         }
         {
-            let mut records = self.reader.iterator().map_err(iterator_failure)?;
+            let mut records = self.reader.iterator().map_err(translate_iterator_error)?;
             for record in records.by_ref() {
-                match record? {
+                let record = record?;
+                let (contig, start) = record.contig_and_start();
+                match record {
                     transfer::Record::Encoded(raw) => write(writer, raw)?,
                     transfer::Record::Parsed(record) => writer.add(*record)?,
                 }
+                (self.written)(&contig, start);
             }
             records.close();
         }
-        self.reader
-            .close()
-            .map_err(|e| translate(e, "Could not close a variant context feature reader."))
+        self.reader.close().map_err(translate_close_error)
     }
 }
 
-use crate::htsjdk::variant::{
-    bcf2::{BCF2Type as Ty, BCF2Utils},
-    variantcontext::writer::BCF2Encoder,
-    vcf::VCFHeaderLineType as Kind,
-};
-use std::collections::HashMap;
 type EncodedSite = (Arc<str>, i32, i32, Vec<u8>, Vec<u8>);
 struct TextPlan {
     ids: HashMap<Arc<str>, i32>,
@@ -687,7 +674,7 @@ impl TextPlan {
         if !source.samplesWereAlreadySorted()
             || !source.hasGenotypingData()
             || source.getNGenotypeSamples() > 0x000f_ffff
-            || gt.getType() != Kind::String
+            || gt.getType() != VCFHeaderLineType::String
             || gt.getCount().ok() != Some(1)
             || source.getGenotypeSamples() != out.getGenotypeSamples()
             || source.getMetaDataInSortedOrder().ok()? != out.getMetaDataInSortedOrder().ok()?
@@ -709,7 +696,7 @@ impl TextPlan {
             .position(|name| name == "GT")?;
         let mut encoder = BCF2Encoder::new();
         encoder.encodeTypedInt(pos.try_into().ok()?).ok()?;
-        encoder.encodeType(2, Ty::INT8).ok()?;
+        encoder.encodeType(2, Type::INT8).ok()?;
         Some(Self {
             ids,
             gt: encoder.getRecordBytes(),
@@ -773,17 +760,17 @@ impl TextPlan {
             calls.push(allele(span[2])? | u8::from(span[1] == b'|'));
         }
         for n in [chromosome, pos - 1, reference.len() as i32] {
-            out.encodeRawInt(n, Ty::INT32).ok()?;
+            out.encodeRawInt(n, Type::INT32).ok()?;
         }
-        out.encodeRawMissingValue(Ty::FLOAT).ok()?;
-        out.encodeRawInt(2 << 16, Ty::INT32).ok()?;
-        out.encodeRawInt((1 << 24) | self.count as i32, Ty::INT32)
+        out.encodeRawMissingValue(Type::FLOAT).ok()?;
+        out.encodeRawInt(2 << 16, Type::INT32).ok()?;
+        out.encodeRawInt((1 << 24) | self.count as i32, Type::INT32)
             .ok()?;
         out.encodeTypedString(id).ok()?;
         out.encodeTypedString(reference).ok()?;
         out.encodeTypedString(alternate).ok()?;
         if filter == "." {
-            out.encodeTypedMissing(Ty::INT8).ok()?;
+            out.encodeTypedMissing(Type::INT8).ok()?;
         } else {
             out.encodeTypedInt(0).ok()?;
         }
@@ -795,5 +782,33 @@ impl TextPlan {
             site,
             calls,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        htsjdk::tribble::index::{linear::LinearChrIndex, Block, ChrIndex},
+        throwable::throwable,
+    };
+
+    #[test]
+    fn a_query_passes_on_what_the_index_throws() {
+        let mut index = LinearChrIndex::withBinWidth("c1", 8000);
+        index.addBlock(Block::new(0, 100));
+        index.addBlock(Block::new(100, 50));
+        let end = i32::MIN + 5;
+        let thrown = translate_iterator_error(index.getBlocks(end - 1, end).unwrap_err());
+        assert_eq!(
+            throwable(&thrown).unwrap().toString(),
+            "java.lang.IndexOutOfBoundsException: Index -268435 out of bounds for length 2"
+        );
+        // An IOException is the cause of a new exception.
+        let wrapped = translate_iterator_error(io::Error::other("unreadable"));
+        assert_eq!(
+            throwable(&wrapped).unwrap().toString(),
+            "htsjdk.tribble.TribbleException: Could not create an iterator from a feature reader."
+        );
     }
 }

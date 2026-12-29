@@ -70,7 +70,7 @@ impl SAMRecordComparator for SAMRecordCoordinateComparator {
         if !strand.is_eq() {
             return Ok(strand as i32);
         }
-        if a.getReadName().is_none() {
+        if a.tryGetReadName()?.is_none() {
             return Err(SAMRecordError::NullPointer("Cannot invoke \"String.compareTo(String)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadName()\" is null".into()));
         }
         let cmp = SAMRecordQueryNameComparator.fileOrderCompare(a, b)?;

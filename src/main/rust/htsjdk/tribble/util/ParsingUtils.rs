@@ -31,7 +31,7 @@
 use super::{RemoteURLHelper, URLHelper, URLHelperFactory, URLInputStream};
 use crate::htsjdk::samtools::{
     seekablestream::SeekableStreamFactory,
-    util::{HttpError, JavaComparable, StringUtil},
+    util::{is_pipe, HttpError, IOUtil, JavaComparable, StringUtil},
 };
 use std::{
     fmt::Display,
@@ -99,7 +99,13 @@ impl ParsingUtils {
 
     /// Open a local file or file URI. For arbitrary URL input use openResourceStream.
     pub fn openInputStream(path: &str) -> io::Result<File> {
-        File::open(local_path(path)?)
+        let path = local_path(path)?;
+        File::open(&path).map_err(|e| io::Error::new(e.kind(), IOUtil::nioOpenFailure(&path, &e)))
+    }
+    pub(crate) fn is_pipe(path: &str) -> bool {
+        local_path(path)
+            .and_then(std::fs::metadata)
+            .is_ok_and(|m| is_pipe(&m))
     }
 
     /// HTSJDK only invokes wrappers for custom filesystem providers.

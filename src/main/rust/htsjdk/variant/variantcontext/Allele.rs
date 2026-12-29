@@ -24,7 +24,7 @@
  */
 
 //! Canonical allele values and factories. The Java Allele interface has
-//! one built-in implementation. The Rust alias keeps a concrete, immutable
+//! one built-in implementation. The Rust alias keeps a concrete
 //! value in genotype vectors and exposes the same factories on both names.
 #![allow(non_snake_case, deprecated)]
 
@@ -67,14 +67,14 @@ impl std::error::Error for AlleleError {}
 
 // The static is distinct for each expansion, including REF_A and ALT_A.
 macro_rules! singleton {
-    ($byte:literal,$reference:expr) => {{
+    ($byte:literal, $reference:expr) => {{
         static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new($byte);
         Self::single(&CELL, $reference)
     }};
-    ($bytes:expr, $reference:expr, $symbolic:expr) => {{
-        static SLOT: std::sync::OnceLock<crate::htsjdk::samtools::SAMRecordBuffer> =
-            std::sync::OnceLock::new();
-        Self::constant($bytes, $reference, $symbolic, &SLOT)
+    (array $bytes:expr, $symbolic:expr) => {{
+        use super::simple_allele::Constant;
+        static BASES: Constant = Constant::new($bytes);
+        Self::constant(&BASES, $symbolic)
     }};
 }
 
@@ -100,14 +100,14 @@ impl SimpleAllele {
     pub const REF_N: Self = singleton!(b'N', true);
     pub const ALT_N: Self = singleton!(b'N', false);
     pub const SPAN_DEL: Self = singleton!(b'*', false);
-    pub const NO_CALL: Self = singleton!(b"", false, false);
-    pub const NON_REF_ALLELE: Self = singleton!(b"<NON_REF>", false, true);
-    pub const UNSPECIFIED_ALTERNATE_ALLELE: Self = singleton!(b"<*>", false, true);
-    pub const SV_SIMPLE_DEL: Self = singleton!(b"<DEL>", false, true);
-    pub const SV_SIMPLE_INS: Self = singleton!(b"<INS>", false, true);
-    pub const SV_SIMPLE_INV: Self = singleton!(b"<INV>", false, true);
-    pub const SV_SIMPLE_CNV: Self = singleton!(b"<CNV>", false, true);
-    pub const SV_SIMPLE_DUP: Self = singleton!(b"<DUP>", false, true);
+    pub const NO_CALL: Self = singleton!(array b"", false);
+    pub const NON_REF_ALLELE: Self = singleton!(array b"<NON_REF>", true);
+    pub const UNSPECIFIED_ALTERNATE_ALLELE: Self = singleton!(array b"<*>", true);
+    pub const SV_SIMPLE_DEL: Self = singleton!(array b"<DEL>", true);
+    pub const SV_SIMPLE_INS: Self = singleton!(array b"<INS>", true);
+    pub const SV_SIMPLE_INV: Self = singleton!(array b"<INV>", true);
+    pub const SV_SIMPLE_CNV: Self = singleton!(array b"<CNV>", true);
+    pub const SV_SIMPLE_DUP: Self = singleton!(array b"<DUP>", true);
 
     /// String and byte-array overloads. Single bases use shared static storage.
     pub fn create(bases: impl AsRef<[u8]>, isRef: bool) -> Result<Self, AlleleError> {
@@ -193,7 +193,10 @@ impl SimpleAllele {
     /// Allele.create(Allele, boolean) revalidates getBases(). For a symbolic
     /// or no-call input that array is empty and the null-allele check fails.
     pub fn createFromAllele(allele: &Self, ignoreRefState: bool) -> Result<Self, AlleleError> {
-        allele.revalidated_copy(allele.isReference() && !ignoreRefState)
+        Self::fromSharedBases(
+            allele.getBasesBuffer(),
+            allele.isReference() && !ignoreRefState,
+        )
     }
     pub fn extend(left: &Self, right: &[u8]) -> Result<Self, AlleleError> {
         if left.isSymbolic() {

@@ -326,10 +326,10 @@ impl<'a> BAMIndexMerger<'a> {
             }
             chunks.extend_from_slice(bin.getChunkList());
         }
-        chunks.sort_by(|a, b| a.compareTo(b).cmp(&0));
+        let order = Chunk::sorted_order(&chunks).map_err(|e| invalid(e.to_string()))?;
         let mut merged = Bin::new(reference, number);
-        for chunk in chunks {
-            merged.addChunk(chunk).map_err(invalid)?;
+        for i in order {
+            merged.addChunk(chunks[i]).map_err(invalid)?;
         }
         Ok(merged)
     }

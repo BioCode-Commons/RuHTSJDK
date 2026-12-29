@@ -13,6 +13,7 @@ use super::{
     htsget_response::check_uri, HtsgetClass, HtsgetErrorResponse, HtsgetFormat, HtsgetRequestField,
     HtsgetResponse, HtsgetResponseError,
 };
+use java_behavior::hash_map::{JavaHashMap, JavaHashSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -215,8 +216,8 @@ pub struct HtsgetRequest {
     class: Option<HtsgetClass>,
     pub(super) interval: Option<Interval>,
     fields: BTreeSet<HtsgetRequestField>,
-    tags: Vec<String>,
-    notags: Vec<String>,
+    tags: JavaHashSet<String>,
+    notags: JavaHashSet<String>,
 }
 impl HtsgetRequest {
     pub const UNMAPPED_UNPLACED_INTERVAL: &'static LazyLock<Interval> = &UNMAPPED;
@@ -232,8 +233,8 @@ impl HtsgetRequest {
             class: None,
             interval: None,
             fields: BTreeSet::new(),
-            tags: Vec::new(),
-            notags: Vec::new(),
+            tags: JavaHashSet::new(),
+            notags: JavaHashSet::new(),
         })
     }
     pub fn getEndpoint(&self) -> &str {
@@ -262,11 +263,13 @@ impl HtsgetRequest {
     pub fn getFields(&self) -> &BTreeSet<HtsgetRequestField> {
         &self.fields
     }
-    pub fn getTags(&self) -> &[String] {
-        &self.tags
+    /// In the iteration order of Java's set.
+    pub fn getTags(&self) -> Vec<&str> {
+        self.tags.iter().map(String::as_str).collect()
     }
-    pub fn getNoTags(&self) -> &[String] {
-        &self.notags
+    /// In the iteration order of Java's set.
+    pub fn getNoTags(&self) -> Vec<&str> {
+        self.notags.iter().map(String::as_str).collect()
     }
     pub fn setFormat(&mut self, format: impl Into<Option<HtsgetFormat>>) {
         self.format = format.into();
@@ -284,7 +287,7 @@ impl HtsgetRequest {
         self.fields.extend(fields);
     }
     pub fn addTag(&mut self, tag: impl Into<String>) {
-        insert_tag(&mut self.tags, tag.into());
+        self.tags.add(tag.into());
     }
     pub fn addTags(&mut self, tags: impl IntoIterator<Item = impl Into<String>>) {
         for tag in tags {
@@ -292,7 +295,7 @@ impl HtsgetRequest {
         }
     }
     pub fn addNotag(&mut self, tag: impl Into<String>) {
-        insert_tag(&mut self.notags, tag.into());
+        self.notags.add(tag.into());
     }
     pub fn addNotags(&mut self, tags: impl IntoIterator<Item = impl Into<String>>) {
         for tag in tags {
@@ -377,43 +380,36 @@ impl HtsgetRequest {
     }
     pub fn toURI(&self) -> Result<String> {
         self.validateRequest()?;
-        let mut params = Vec::new();
+        let mut params = JavaHashMap::<&str, String>::new();
         if let Some(f) = self.format {
-            params.push(("format", f.to_string()));
+            params.put("format", f.to_string());
         }
         if let Some(c) = self.class {
-            params.push(("class", c.to_string()));
+            params.put("class", c.to_string());
         }
         if let Some(i) = &self.interval {
             if let Some(contig) = i.getContig() {
-                params.push(("referenceName", contig.to_owned()));
+                params.put("referenceName", contig.to_owned());
                 if contig != "*" {
-                    params.push(("start", i.getStart().wrapping_sub(1).to_string()));
+                    params.put("start", i.getStart().wrapping_sub(1).to_string());
                     if !matches!(i.getEnd(), -1 | i32::MAX) {
-                        params.push(("end", i.getEnd().to_string()));
+                        params.put("end", i.getEnd().to_string());
                     }
                 }
             }
         }
         if !self.fields.is_empty() {
-            params.push((
-                "fields",
-                self.fields
-                    .iter()
-                    .map(|v| v.name())
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ));
+            let fields: Vec<_> = self.fields.iter().map(|v| v.name()).collect();
+            params.put("fields", fields.join(","));
         }
         if !self.tags.is_empty() {
-            params.push(("tags", self.tags.join(",")));
+            params.put("tags", join(&self.tags));
         }
         if !self.notags.is_empty() {
-            params.push(("notags", self.notags.join(",")));
+            params.put("notags", join(&self.notags));
         }
-        params.sort_by_key(|(k, _)| bucket(k, 16));
         let query = params
-            .into_iter()
+            .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("&");
@@ -438,24 +434,9 @@ impl HtsgetRequest {
         self.getResponseWithTransport(&NativeHttpTransport)
     }
 }
-fn bucket(key: &str, capacity: usize) -> usize {
-    let hash = key
-        .encode_utf16()
-        .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
-    ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
-}
-// Java HashSet iterates buckets in table order. Resize above a 3/4 load,
-// preserving insertion order for strings that share a bucket.
-fn insert_tag(tags: &mut Vec<String>, tag: String) {
-    if tags.contains(&tag) {
-        return;
-    }
-    tags.push(tag);
-    let mut capacity = 16;
-    while tags.len() > capacity / 4 * 3 {
-        capacity *= 2;
-    }
-    tags.sort_by_key(|s| bucket(s, capacity));
+fn join(tags: &JavaHashSet<String>) -> String {
+    let tags: Vec<_> = tags.iter().map(String::as_str).collect();
+    tags.join(",")
 }
 fn decode(raw: &str) -> String {
     let mut bytes = Vec::with_capacity(raw.len());

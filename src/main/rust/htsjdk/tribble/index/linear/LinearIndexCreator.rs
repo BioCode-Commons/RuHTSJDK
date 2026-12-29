@@ -27,9 +27,9 @@
 
 use super::{LinearChrIndex, LinearIndex};
 use crate::htsjdk::{
-    samtools::SAMSequenceDictionary,
+    samtools::{util::heap_limit, SAMSequenceDictionary},
     tribble::{
-        index::{Block, ChrIndex, IndexCreator, MutableIndex, TribbleIndexCreator},
+        index::{tabix::invalid, Block, ChrIndex, IndexCreator, MutableIndex, TribbleIndexCreator},
         Feature,
     },
 };
@@ -48,6 +48,8 @@ pub struct LinearIndexCreator {
     occupied_limit: i64,
     chromosomes: Vec<LinearChrIndex>,
     blocks: Vec<Block>,
+    /// Memory has run out, as it would again in `finalizeIndex`.
+    exhausted: bool,
 }
 
 impl LinearIndexCreator {
@@ -65,6 +67,7 @@ impl LinearIndexCreator {
             occupied_limit: LinearIndex::MAX_BIN_WIDTH_FOR_OCCUPIED_CHR_INDEX,
             chromosomes: Vec::new(),
             blocks: Vec::new(),
+            exhausted: false,
         }
     }
     /// Set explicit limits for the optimization performed by finalizeIndex.
@@ -92,7 +95,7 @@ impl LinearIndexCreator {
                     for &block in &self.blocks[..i] {
                         chr.addBlock(block);
                     }
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+                    return Err(invalid(message));
                 }
             }
             chr.appendCommittedBlocks(&mut self.blocks);
@@ -100,6 +103,33 @@ impl LinearIndexCreator {
         self.blocks.clear();
         Ok(())
     }
+}
+
+/// Bytes of a block and of the references to it on the heap of a JVM.
+const BLOCK_IN_JAVA: usize = 40;
+
+/// The number of bins after Java's loop `while (start > bins * width) bins++`, or None if it
+/// adds bins until the memory is full. The product is an `int`. For a start in the last bins
+/// below 2^31 it becomes negative, and the loop goes on until a later product is large enough.
+fn bins(start: i32, mut bins: usize, width: i32) -> Option<usize> {
+    let end = |bins: usize| (bins as i32).wrapping_mul(width);
+    if start <= end(bins) {
+        return Some(bins);
+    }
+    if start > 0 {
+        let needed = 1 + (start - 1) / width;
+        if needed as usize > bins && needed.checked_mul(width).is_some() {
+            return Some(needed as usize);
+        }
+    }
+    // The products repeat after this many bins.
+    for _ in 0..1_u64 << (32 - width.trailing_zeros()) {
+        bins += 1;
+        if start <= end(bins) {
+            return Some(bins);
+        }
+    }
+    None
 }
 
 impl IndexCreator for LinearIndexCreator {
@@ -123,26 +153,25 @@ impl IndexCreator for LinearIndexCreator {
                 .push(LinearChrIndex::withBinWidth(name, self.bin_width));
             self.blocks.push(Block::new(file_position, 0));
         }
-        // Bound the calculation before constructing bins. Java's loop can
-        // fail to advance for zero widths or a wrapped 32-bit product.
+        // Bound the calculation before constructing bins. Java's loop does not end for a width of
+        // zero.
         if self.bin_width <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Bin width must be positive",
             ));
         }
-        if feature.getStart() > 0 {
-            let needed = 1 + (feature.getStart() - 1) / self.bin_width;
-            if needed.checked_mul(self.bin_width).is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Bin coordinate overflow",
-                ));
+        let bins = bins(feature.getStart(), self.blocks.len(), self.bin_width);
+        if bins != Some(self.blocks.len()) {
+            let room = bins
+                .ok_or_else(heap_limit::exhausted)
+                .and_then(|bins| heap_limit::reserve(bins.saturating_mul(BLOCK_IN_JAVA)));
+            if let Err(e) = room {
+                self.exhausted = true;
+                return Err(e);
             }
-            if (needed as usize) > self.blocks.len() {
-                self.blocks
-                    .resize(needed as usize, Block::new(file_position, 0));
-            }
+            self.blocks
+                .resize(bins.unwrap_or_default(), Block::new(file_position, 0));
         }
         let current = self.chromosomes.last_mut().expect("current contig");
         current.updateLongestFeature(
@@ -157,10 +186,10 @@ impl IndexCreator for LinearIndexCreator {
 
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<LinearIndex> {
         if final_file_position == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "finalFilePosition != 0, -> 0",
-            ));
+            return Err(invalid("finalFilePosition != 0, -> 0"));
+        }
+        if self.exhausted {
+            return Err(heap_limit::exhausted());
         }
         self.commit(final_file_position)?;
         let mut index = LinearIndex::new(&self.input_file)?;
@@ -193,5 +222,38 @@ impl IndexCreator for LinearIndexCreator {
             index.putChrIndex(result);
         }
         Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{htsjdk::tribble::SimpleFeature, throwable::throwable};
+
+    #[test]
+    fn a_position_without_a_bin_exhausts_the_memory() {
+        let mut creator = LinearIndexCreator::new("x.vcf");
+        let feature = |start| SimpleFeature::new("1", start, start);
+        creator.addFeature(&feature(2_147_480_000), 1).unwrap();
+        let class = |e| throwable(&e).unwrap().toString();
+        let full = "java.lang.OutOfMemoryError: Java heap space";
+        // No multiple of 8000 is between this and 2^31, also not modulo 2^32.
+        let added = creator.addFeature(&feature(2_147_483_585), 2);
+        assert_eq!(class(added.unwrap_err()), full);
+        assert_eq!(class(creator.finalizeIndex(3).err().unwrap()), full);
+    }
+
+    #[test]
+    fn bins_are_added_until_the_wrapped_product_is_large_enough() {
+        assert_eq!(bins(8000, 1, 8000), Some(1));
+        assert_eq!(bins(8001, 1, 8000), Some(2));
+        assert_eq!(bins(-5, 1, 8000), Some(1));
+        assert_eq!(bins(2_147_480_000, 1, 8000), Some(268_435));
+        assert_eq!(bins(2_147_480_001, 1, 8000), Some(805_306));
+        assert_eq!(bins(2_147_483_000, 268_435, 8000), Some(2_952_790));
+        assert_eq!(bins(2_147_483_584, 1, 8000), Some(51_808_043));
+        // After such a feature the product is large enough for all that lie before it.
+        assert_eq!(bins(2_147_482_999, 2_952_790, 8000), Some(2_952_790));
+        assert_eq!(bins(2_147_483_585, 1, 8000), None);
     }
 }

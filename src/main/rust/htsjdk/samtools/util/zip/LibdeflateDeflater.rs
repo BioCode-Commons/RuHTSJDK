@@ -132,6 +132,8 @@ pub struct LibdeflateDeflater {
     #[cfg(feature = "libdeflate")]
     native: Option<libdeflater::Compressor>,
     stream: Option<Compress>,
+    /// The stream has input, but not all of its output has been taken.
+    unfinished: bool,
     nowrap: bool,
     level: Compression,
     closed: bool,
@@ -148,7 +150,7 @@ impl LibdeflateDeflater {
 
     pub fn new(level: i32, nowrap: bool) -> Result<Self, &'static str> {
         let compression = match level {
-            -1 => Compression::default(),
+            -1 => return Err("Compression level must be between 0 and 12, got -1"),
             0..=9 => Compression::new(level as u32),
             _ => return Err("invalid compression level"),
         };
@@ -161,6 +163,7 @@ impl LibdeflateDeflater {
             #[cfg(feature = "libdeflate")]
             native: Some(native),
             stream: None,
+            unfinished: false,
             nowrap,
             level: compression,
             closed: false,
@@ -173,7 +176,15 @@ impl LibdeflateDeflater {
         self.finishing = false;
         self.done = false;
         self.counts = (0, 0);
-        if let Some(s) = self.stream.as_mut() {
+        self.restart();
+    }
+    /// At level 1, `reset` of zlib-rs 0.6.9 leaves the block of an unfinished stream open, and the
+    /// next output then lacks the header of its block. So such a stream is not used again.
+    fn restart(&mut self) {
+        if self.unfinished {
+            self.stream = None;
+            self.unfinished = false;
+        } else if let Some(s) = self.stream.as_mut() {
             s.reset();
         }
     }
@@ -220,14 +231,16 @@ impl LibdeflateDeflater {
                 }
             }
         }
+        self.restart();
         let s = self
             .stream
             .get_or_insert_with(|| Compress::new(self.level, !self.nowrap));
-        s.reset();
+        self.unfinished = true;
         self.done = s
             .compress(input, output, FlushCompress::Finish)
             .map_err(io::Error::other)?
             == Status::StreamEnd;
+        self.unfinished = !self.done;
         self.counts = (s.total_in(), s.total_out());
         Ok(if self.done { s.total_out() as usize } else { 0 })
     }
@@ -255,9 +268,11 @@ impl LibdeflateDeflater {
         let s = self
             .stream
             .get_or_insert_with(|| Compress::new(self.level, !self.nowrap));
+        self.unfinished = true;
         let result = s.compress(input, output, flush).map_err(io::Error::other)?;
         self.finishing = flush == FlushCompress::Finish;
         self.done = result == Status::StreamEnd;
+        self.unfinished = !self.done;
         self.counts = (s.total_in(), s.total_out());
         Ok(result)
     }
@@ -268,5 +283,63 @@ impl LibdeflateDeflater {
         }
         self.stream = None;
         self.closed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Random;
+    use std::io::Read;
+
+    #[test]
+    fn libdeflate_rejects_the_jdk_default_level() {
+        use crate::htsjdk::samtools::util::zip::DeflaterFactory;
+        for nowrap in [false, true] {
+            assert!(DeflaterFactory::intel().makeDeflater(-1, nowrap).is_ok());
+            assert_eq!(
+                DeflaterFactory::new().makeDeflater(-1, nowrap).is_err(),
+                cfg!(feature = "libdeflate")
+            );
+            assert_eq!(
+                LibdeflateDeflater::new(-1, nowrap).err(),
+                Some("Compression level must be between 0 and 12, got -1")
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_of_output_that_did_not_fit() {
+        let mut random = Random::new(5);
+        let noise: Vec<u8> = (0..60_000).map(|_| random.below(256) as u8).collect();
+        let text = b"ACGTTGCA".repeat(100);
+        for level in 0..=9 {
+            let mut used = LibdeflateDeflater::new(level, true).unwrap();
+            for room in [1000, 59_000] {
+                used.reset();
+                used.finish();
+                assert_eq!(used.deflate(&noise, &mut vec![0; room]).unwrap(), 0);
+                // The same for a caller that takes the output in pieces and stops early
+                used.reset();
+                used.compress(&noise, &mut vec![0; room], FlushCompress::None)
+                    .unwrap();
+                let run = |deflater: &mut LibdeflateDeflater| {
+                    let mut output = vec![0; 2000];
+                    deflater.reset();
+                    deflater.finish();
+                    let size = deflater.deflate(&text, &mut output).unwrap();
+                    output.truncate(size);
+                    output
+                };
+                let output = run(&mut used);
+                let fresh = run(&mut LibdeflateDeflater::new(level, true).unwrap());
+                assert_eq!(output, fresh, "{level} {room}");
+                let mut input = Vec::new();
+                flate2::read::DeflateDecoder::new(&output[..])
+                    .read_to_end(&mut input)
+                    .unwrap();
+                assert!(input == text, "{level} {room}");
+            }
+        }
     }
 }

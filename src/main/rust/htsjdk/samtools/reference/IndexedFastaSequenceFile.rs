@@ -32,7 +32,8 @@ use super::super::{
 use super::{
     abstract_indexed_fasta_sequence_file::{indexed_reader, Positioned},
     AbstractFastaSequenceFile as Metadata, AbstractIndexedFastaSequenceFile as Indexed,
-    FastaSequenceIndex, ReferenceSequenceFile, ReferenceSequenceFileFactory as Factory,
+    FastaSequenceIndex, FileIdentity, ReferenceSequenceFile,
+    ReferenceSequenceFileFactory as Factory,
 };
 use std::{io, path::Path};
 
@@ -43,6 +44,12 @@ impl<S: SeekableStream, const FILE_CHANNEL: bool> Positioned for Plain<S, FILE_C
         FILE_CHANNEL
     }
     fn read_at(&mut self, position: i64, output: &mut [u8]) -> io::Result<usize> {
+        // A path-backed channel is private and every read starts with a
+        // seek. Only a caller-supplied stream has a cursor to restore.
+        if FILE_CHANNEL {
+            self.0.seek(position)?;
+            return Ok(self.0.readBuffer(output)?.max(0) as usize);
+        }
         let old = self.0.position()?;
         let result = self
             .0
@@ -50,6 +57,9 @@ impl<S: SeekableStream, const FILE_CHANNEL: bool> Positioned for Plain<S, FILE_C
             .and_then(|_| self.0.readBuffer(output));
         self.0.seek(old)?;
         Ok(result?.max(0) as usize)
+    }
+    fn identity(&self) -> Option<FileIdentity> {
+        FileIdentity::new(&self.0.file_metadata()?, None)
     }
     fn close(&mut self) -> io::Result<()> {
         self.0.close()
@@ -80,6 +90,7 @@ impl IndexedFastaSequenceFile<'static> {
         metadata: Metadata,
         index: FastaSequenceIndex,
     ) -> Result<Self, SAMException> {
+        Metadata::assert_readable(path)?;
         let failure = |error| {
             SAMException::withMessageAndCause(
                 format!(

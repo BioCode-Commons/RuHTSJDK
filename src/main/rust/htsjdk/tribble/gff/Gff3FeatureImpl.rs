@@ -378,6 +378,8 @@ struct Snapshot {
     co_features: Vec<HashSet<Data>>,
 }
 impl Snapshot {
+    // The cell in a record only delays its hash, whose value never changes.
+    #[allow(clippy::mutable_key_type)]
     fn of(feature: &Gff3FeatureImpl) -> Self {
         let mut s = Self::default();
         for root in feature.getTopLevelFeatures() {

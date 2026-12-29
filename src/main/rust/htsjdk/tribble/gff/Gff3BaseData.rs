@@ -1,6 +1,6 @@
 //! GFF3 record data. Attribute iteration preserves input order, while equality
 //! follows Java Map equality and ignores key order. The optional mutable alias
-//! view leaves the original attributes and construction-time hash unchanged.
+//! view leaves the original attributes and the hash unchanged.
 #![allow(non_snake_case)]
 
 use super::Gff3Constants as Keys;
@@ -8,7 +8,10 @@ use crate::htsjdk::{
     samtools::util::{Locatable, TupleElement},
     tribble::{annotation::Strand, TribbleException},
 };
-use std::hash::{Hash, Hasher};
+use std::{
+    hash::{Hash, Hasher},
+    sync::OnceLock,
+};
 
 #[derive(Clone, Debug)]
 pub struct Gff3BaseData {
@@ -22,7 +25,8 @@ pub struct Gff3BaseData {
     phase: i32,
     attributes: Vec<(String, Vec<String>)>,
     alias_override: Option<Vec<String>>,
-    hash: i32,
+    /// Computed when it is asked for. Java does so in the constructor.
+    hash: OnceLock<i32>,
 }
 
 fn score_bits(value: f64) -> u64 {
@@ -63,7 +67,7 @@ impl Gff3BaseData {
             phase,
             attributes: Vec::new(),
             alias_override: None,
-            hash: 0,
+            hash: OnceLock::new(),
         };
         for (key, values) in attributes {
             if let Some((_, existing)) = data.attributes.iter_mut().find(|(k, _)| k == &key) {
@@ -74,7 +78,6 @@ impl Gff3BaseData {
         }
         Self::single(data.getAttribute(Keys::ID_ATTRIBUTE_KEY))?;
         Self::single(data.getAttribute(Keys::NAME_ATTRIBUTE_KEY))?;
-        data.hash = data.hashCodeWithStrandHash(strand.ordinal());
         Ok(data)
     }
     pub(super) fn single(values: &[String]) -> Result<Option<&str>, TribbleException> {
@@ -158,7 +161,9 @@ impl Gff3BaseData {
     /// JVM enum object hashes vary across processes. Native collections use
     /// the strand ordinal to give equal records a stable hash.
     pub fn hashCode(&self) -> i32 {
-        self.hash
+        *self
+            .hash
+            .get_or_init(|| self.hashCodeWithStrandHash(self.strand.ordinal()))
     }
     /// Supply the enum identity hash to reproduce a specific JVM's hash.
     pub fn hashCodeWithStrandHash(&self, strand_hash: i32) -> i32 {
@@ -198,7 +203,7 @@ impl Locatable for Gff3BaseData {
 }
 impl PartialEq for Gff3BaseData {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash
+        self.hashCode() == other.hashCode()
             && self.contig == other.contig
             && self.source == other.source
             && self.feature_type == other.feature_type
@@ -219,6 +224,6 @@ impl PartialEq for Gff3BaseData {
 impl Eq for Gff3BaseData {}
 impl Hash for Gff3BaseData {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash.hash(state);
+        self.hashCode().hash(state);
     }
 }

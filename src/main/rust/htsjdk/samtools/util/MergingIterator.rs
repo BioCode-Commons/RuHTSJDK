@@ -26,7 +26,8 @@
 #![allow(non_snake_case)]
 
 use super::{CloseableIterator, IteratorError, PeekableIterator};
-use std::fmt;
+use java_behavior::priority_queue::{JavaComparator, JavaPriorityQueue};
+use std::{convert::Infallible, fmt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MergingIteratorError {
@@ -55,13 +56,36 @@ impl fmt::Display for MergingIteratorError {
 }
 impl std::error::Error for MergingIteratorError {}
 
+/// Orders the inputs by their next items. Only inputs with a next item enter the queue.
+struct ByNextItem<F>(F);
+impl<I, F> JavaComparator<PeekableIterator<I>> for ByNextItem<F>
+where
+    I: CloseableIterator,
+    F: Fn(&I::Item, &I::Item) -> i32,
+{
+    type Error = Infallible;
+    fn compare(
+        &mut self,
+        a: &PeekableIterator<I>,
+        b: &PeekableIterator<I>,
+    ) -> Result<i32, Infallible> {
+        Ok(match (a.peek(), b.peek()) {
+            (Some(a), Some(b)) => (self.0)(a, b),
+            _ => 0,
+        })
+    }
+}
+
 /// The comparator returns a signed Java comparison result. The previous item
 /// is cloned to detect unsorted input. Use shared references for large items.
 /// `nextOrError` distinguishes exhausted and unsorted inputs. The Rust
 /// iterator uses None for exhaustion and yields errors for ordering failures.
-pub struct MergingIterator<I: CloseableIterator, F> {
-    queue: Vec<PeekableIterator<I>>,
-    compare: F,
+pub struct MergingIterator<I, F>
+where
+    I: CloseableIterator,
+    F: Fn(&I::Item, &I::Item) -> i32,
+{
+    queue: JavaPriorityQueue<PeekableIterator<I>, ByNextItem<F>>,
     name: String,
     last: Option<I::Item>,
 }
@@ -83,8 +107,7 @@ where
         name: impl Into<String>,
     ) -> Result<Self, &'static str> {
         let mut merge = Self {
-            queue: Vec::new(),
-            compare,
+            queue: JavaPriorityQueue::new(ByNextItem(compare)),
             name: name.into(),
             last: None,
         };
@@ -98,48 +121,17 @@ where
         Ok(merge)
     }
 
-    fn less(&self, a: usize, b: usize) -> bool {
-        // Only iterators with a non-null lookahead enter the heap.
-        (self.compare)(self.queue[a].peek().unwrap(), self.queue[b].peek().unwrap()) < 0
-    }
-
     fn offer(&mut self, mut source: PeekableIterator<I>) {
-        if !source.hasNext() {
+        if source.hasNext() {
+            let Ok(()) = self.queue.offer(source);
+        } else {
             source.close();
-            return;
-        }
-        let mut i = self.queue.len();
-        self.queue.push(source);
-        while i > 0 {
-            let parent = (i - 1) / 2;
-            if !self.less(i, parent) {
-                break;
-            }
-            self.queue.swap(i, parent);
-            i = parent;
         }
     }
 
     fn poll(&mut self) -> Option<PeekableIterator<I>> {
-        if self.queue.is_empty() {
-            return None;
-        }
-        let top = self.queue.swap_remove(0);
-        let mut i = 0;
-        // As in PriorityQueue, choose the left child on a tie and never
-        // move a replacement below a child with an equal key.
-        while i < self.queue.len() / 2 {
-            let mut child = i * 2 + 1;
-            if child + 1 < self.queue.len() && self.less(child + 1, child) {
-                child += 1;
-            }
-            if !self.less(child, i) {
-                break;
-            }
-            self.queue.swap(i, child);
-            i = child;
-        }
-        Some(top)
+        let Ok(first) = self.queue.poll();
+        first
     }
 
     pub fn hasNext(&self) -> bool {
@@ -156,7 +148,7 @@ where
         if self
             .last
             .as_ref()
-            .is_some_and(|last| (self.compare)(last, &next) > 0)
+            .is_some_and(|last| (self.queue.comparator().0)(last, &next) > 0)
         {
             return Err(MergingIteratorError::IllegalStateException(format!(
                 "The elements of the input Iterators are not sorted according to the comparator {}",

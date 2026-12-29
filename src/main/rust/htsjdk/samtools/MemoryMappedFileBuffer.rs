@@ -1,6 +1,6 @@
 //! Read-only little-endian access to a file with its initial length as the limit.
-//! Positional reads see in-place edits without copying the entire file into
-//! memory. As with a fixed-size mapping, appended bytes require reopening it.
+//! The file is not copied into memory as a whole. In-place edits are seen, except in the
+//! window that is held. As with a fixed-size mapping, appended bytes require reopening it.
 #![allow(non_snake_case)]
 
 use super::IndexFileBuffer;
@@ -12,10 +12,20 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+/// Large enough that a walk over the bins of a sequence needs few reads, small enough for a
+/// single query on a large index.
+const WINDOW: usize = 1 << 16;
+
+// Equivalence: EQH-INDEX-WINDOW
+/// The file is read through a window instead of being mapped. A read outside the window moves it
+/// to the cursor. If the bytes cannot be had that way, the read goes to the file directly, so that
+/// a file which became shorter gives its error at the same position as without a window.
 pub struct MemoryMappedFileBuffer {
     file: Option<File>,
     limit: i32,
     cursor: i32,
+    window: Vec<u8>,
+    window_start: i32,
 }
 
 impl MemoryMappedFileBuffer {
@@ -32,7 +42,29 @@ impl MemoryMappedFileBuffer {
             file: Some(file),
             limit: length as i32,
             cursor: 0,
+            window: Vec::new(),
+            window_start: 0,
         })
+    }
+
+    /// The bytes at the cursor, if they lie in the window.
+    fn windowed(&self, length: usize) -> Option<&[u8]> {
+        let start = usize::try_from(self.cursor.checked_sub(self.window_start)?).ok()?;
+        self.window.get(start..start.checked_add(length)?)
+    }
+
+    #[cold]
+    fn move_window(&mut self) {
+        self.window.clear();
+        self.window_start = self.cursor;
+        let Some(file) = &self.file else {
+            return;
+        };
+        let length = WINDOW.min((self.limit - self.cursor) as usize);
+        self.window.resize(length, 0);
+        if read_at(file, &mut self.window, self.cursor as u64).is_err() {
+            self.window.clear();
+        }
     }
 
     fn file(&self) -> io::Result<&File> {
@@ -42,9 +74,20 @@ impl MemoryMappedFileBuffer {
     }
 }
 
+fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return file.read_exact_at(bytes, offset);
+    #[cfg(not(unix))]
+    {
+        let mut view = file;
+        view.seek(SeekFrom::Start(offset))?;
+        view.read_exact(bytes)
+    }
+}
+
 impl IndexFileBuffer for MemoryMappedFileBuffer {
     fn readBytes(&mut self, bytes: &mut [u8]) -> io::Result<()> {
-        let file = self.file()?;
+        self.file()?;
         if bytes.len() > (self.limit - self.cursor) as usize {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -54,14 +97,12 @@ impl IndexFileBuffer for MemoryMappedFileBuffer {
         if bytes.is_empty() {
             return Ok(());
         }
-        let offset = self.cursor as u64;
-        #[cfg(unix)]
-        file.read_exact_at(bytes, offset)?;
-        #[cfg(not(unix))]
-        {
-            let mut view = file;
-            view.seek(SeekFrom::Start(offset))?;
-            view.read_exact(bytes)?;
+        if self.windowed(bytes.len()).is_none() && bytes.len() <= WINDOW {
+            self.move_window();
+        }
+        match self.windowed(bytes.len()) {
+            Some(found) => bytes.copy_from_slice(found),
+            None => read_at(self.file()?, bytes, self.cursor as u64)?,
         }
         // A failed read, including a concurrent truncation, leaves the
         // logical position unchanged. Each attempt starts at that position.
@@ -101,6 +142,7 @@ impl IndexFileBuffer for MemoryMappedFileBuffer {
 
     fn close(&mut self) -> io::Result<()> {
         self.file = None;
+        self.window = Vec::new();
         Ok(())
     }
 }

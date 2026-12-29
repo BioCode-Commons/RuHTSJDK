@@ -6,11 +6,10 @@ use super::{
     cram::{structure::Container, CRAIEntry, CRAIIndex},
     cram_indexer::{read_container, read_headers, sam_error},
     seekablestream::SeekableStream,
-    util::{CustomGzipOutputStream, RuntimeIOException},
+    util::{CustomGzipOutputStream, GzipReader, RuntimeIOException},
     CRAMIndexer, SAMException, SAMFileHeader, SortOrder, ValidationStringency,
 };
-use flate2::read::MultiGzDecoder;
-use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufWriter, ErrorKind, Read, Write};
 
 pub struct CRAMCRAIIndexer<'a> {
     index: CRAIIndex,
@@ -87,41 +86,65 @@ impl<'a> CRAMCRAIIndexer<'a> {
     }
 
     /// Java Scanner treats I/O failures after the GZIP header as exhaustion.
-    /// Emit any remaining text before returning the partial index. A malformed
-    /// entry still fails even if the GZIP trailer is also invalid.
+    /// The remaining text is still used, so the end of a partial entry fails.
     pub fn readIndex(input: impl Read) -> io::Result<CRAIIndex> {
-        let decoded = MultiGzDecoder::new(input);
-        if decoded.header().is_none() {
-            return Err(failure("Error reading CRAI index from output stream"));
-        }
-        let mut reader = BufReader::new(decoded);
+        let gzip = GzipReader::from_read(input, None)
+            .map_err(|_| failure("Error reading CRAI index from output stream"))?;
+        // A Scanner asks for the free space of its buffer of 1024 characters. If there is none,
+        // it drops the lines it has given, or doubles the buffer. The sizes of the requests
+        // decide what a damaged stream still gives.
+        let mut space = 1024;
+        let mut reader = gzip.text(space);
         let mut result = CRAIIndex::new();
-        let mut bytes = Vec::new();
+        let (mut text, mut given, mut ended) = (Vec::new(), 0, false);
         loop {
-            bytes.clear();
-            let count = reader.read_until(b'\n', &mut bytes);
-            if bytes.is_empty() {
-                break;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            // Scanner recognizes CRLF as one separator and accepts lone CR,
-            // next-line, line-separator and paragraph-separator characters.
-            let text = text
-                .strip_suffix("\r\n")
-                .map(|s| format!("{s}\n"))
-                .map_or(text, std::borrow::Cow::Owned);
-            for line in text.split_terminator(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            while let Some((line, length)) = next_line(&text[given..], ended) {
                 result.addEntry(
-                    CRAIEntry::fromString(line)
+                    CRAIEntry::fromString(&String::from_utf8_lossy(line))
                         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?,
                 );
+                given += length;
             }
-            if count.is_err() {
-                break;
+            if ended {
+                return Ok(result);
             }
+            if characters(&text) == space {
+                if given == 0 {
+                    space *= 2;
+                }
+                text.drain(..given);
+                given = 0;
+            }
+            reader.set_size(space - characters(&text));
+            let bytes = reader.fill_buf().unwrap_or_default();
+            let count = bytes.len();
+            text.extend_from_slice(bytes);
+            reader.consume(count);
+            ended = count == 0;
         }
-        Ok(result)
     }
+}
+
+fn characters(text: &[u8]) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    String::from_utf8_lossy(text).encode_utf16().count()
+}
+
+/// The next line of `Scanner.nextLine()` and its length with the separator, if both are complete.
+fn next_line(text: &[u8], ended: bool) -> Option<(&[u8], usize)> {
+    for at in 0..text.len() {
+        let separator = match &text[at..] {
+            [b'\r'] if !ended => return None,
+            [b'\r', b'\n', ..] | [0xc2, 0x85, ..] => 2,
+            [b'\n' | b'\r', ..] => 1,
+            [0xe2, 0x80, 0xa8 | 0xa9, ..] => 3,
+            _ => continue,
+        };
+        return Some((&text[..at], at + separator));
+    }
+    (ended && !text.is_empty()).then_some((text, text.len()))
 }
 
 impl CRAMIndexer for CRAMCRAIIndexer<'_> {

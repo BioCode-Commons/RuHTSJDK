@@ -86,8 +86,7 @@ impl<'a> CachingBamFileIndexOptimizedForMerging<'a> {
             return Ok(None);
         };
         Ok(index
-            .getChunksOverlapping(start, end)
-            .map_err(Error::Index)?
+            .getChunksOverlapping(start, end)?
             .map(BAMFileSpan::fromChunks))
     }
     pub fn getBinsOverlapping(&self, reference: i32, start: i32, end: i32) -> Option<BinList> {
@@ -121,7 +120,7 @@ impl<'a> CachingBamFileIndexOptimizedForMerging<'a> {
         Ok(Some(BAMFileSpan::fromChunks(Chunk::optimizeChunkList(
             &mut chunks,
             minimum,
-        ))))
+        )?)))
     }
 }
 impl BAMIndex for CachingBamFileIndexOptimizedForMerging<'_> {

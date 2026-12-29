@@ -17,7 +17,7 @@ impl<S: SeekableStream> CoordSpanInputSteam<S> {
     /// Construct from consecutive start/end pairs. As in HTSJDK, the
     /// constructor reports each accepted pair to standard error.
     pub fn new(delegate: S, coords: &[i64]) -> io::Result<Self> {
-        Self::withDiagnostics(delegate, coords, io::stderr().lock())
+        Self::withDiagnostics(delegate, coords, crate::system_err::SystemErr)
     }
 
     /// Supply a writer to redirect the constructor's chunk diagnostics.

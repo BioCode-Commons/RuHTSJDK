@@ -27,6 +27,7 @@
 //! any order. Writing emits core first, followed by ascending signed IDs.
 #![allow(non_snake_case)]
 use super::block::{Block, BlockContentType as Content};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{common::CRAMVersion, io::CramInput, CRAMException};
 use std::{
     collections::BTreeMap,
@@ -44,7 +45,7 @@ impl SliceBlocks {
         external: impl Into<Option<Vec<Block>>>,
     ) -> io::Result<Self> {
         let core = core.into().ok_or_else(|| {
-            io::Error::new(
+            thrown::argument(
                 ErrorKind::InvalidInput,
                 "A core block is required cannot be null.",
             )
@@ -52,9 +53,9 @@ impl SliceBlocks {
         let blocks = external
             .into()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "A core block is required"))?;
+            .ok_or_else(|| thrown::argument(ErrorKind::InvalidInput, "A core block is required"))?;
         if core.getContentType() != Content::CORE {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 "Invalid slice core block",
             ));
@@ -79,7 +80,7 @@ impl SliceBlocks {
             match block.getContentType() {
                 Content::CORE => {
                     if core.is_some() {
-                        return Err(io::Error::new(
+                        return Err(thrown::argument(
                             ErrorKind::InvalidInput,
                             "Can't reset slice core block",
                         ));
@@ -88,7 +89,7 @@ impl SliceBlocks {
                 }
                 Content::EXTERNAL => Self::insert(&mut external, block)?,
                 kind => {
-                    return Err(io::Error::new(
+                    return Err(thrown::runtime(
                         ErrorKind::InvalidData,
                         format!("Not a slice block, content type id {kind}"),
                     ))
@@ -107,7 +108,7 @@ impl SliceBlocks {
     }
     fn insert(external: &mut BTreeMap<i32, Block>, block: Block) -> io::Result<()> {
         if block.getContentType() != Content::EXTERNAL {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 "Invalid external block",
             ));

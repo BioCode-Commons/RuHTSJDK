@@ -25,11 +25,22 @@
 //! Native DEFLATE encoders with Java compression-level semantics.
 #![allow(non_snake_case)]
 use super::LibdeflateDeflater;
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DeflaterFactory;
+use crate::htsjdk::samtools::util::Log;
+use std::sync::Once;
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct DeflaterFactory {
+    intel: bool,
+}
 impl DeflaterFactory {
+    /// HTSJDK's own factory, which uses libdeflate.
     pub const fn new() -> Self {
-        Self
+        Self { intel: false }
+    }
+    /// The place of the IntelDeflaterFactory of the Intel GKL. It uses the same encoder, but
+    /// does not ask for libdeflate, so nothing is logged about it.
+    pub const fn intel() -> Self {
+        Self { intel: true }
     }
     /// Use raw DEFLATE for a gzip member and zlib framing otherwise.
     pub fn makeDeflater(
@@ -37,9 +48,28 @@ impl DeflaterFactory {
         compressionLevel: i32,
         gzipCompatible: bool,
     ) -> Result<LibdeflateDeflater, &'static str> {
-        LibdeflateDeflater::new(compressionLevel, gzipCompatible)
+        if !self.intel {
+            Self::isLibdeflateAvailable();
+        }
+        // Only the fallback and Intel factories accept the JDK default.
+        let level = if compressionLevel == -1 && (self.intel || !cfg!(feature = "libdeflate")) {
+            flate2::Compression::default().level() as i32
+        } else {
+            compressionLevel
+        };
+        LibdeflateDeflater::new(level, gzipCompatible)
     }
-    pub const fn isLibdeflateAvailable() -> bool {
-        cfg!(feature = "libdeflate")
+    /// As in HTSJDK, the first call logs the answer.
+    pub fn isLibdeflateAvailable() -> bool {
+        static LOGGED: Once = Once::new();
+        let available = cfg!(feature = "libdeflate");
+        LOGGED.call_once(|| {
+            Log::getInstance("DeflaterFactory").info([if available {
+                "libdeflate is available; using libdeflate for DEFLATE compression."
+            } else {
+                "libdeflate is not available; falling back to JDK deflater."
+            }]);
+        });
+        available
     }
 }

@@ -29,10 +29,11 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{FormatUtil, InvalidDateException, Iso8601Date, StringUtil},
+    util::{FormatUtil, IOUtilError, InvalidDateException, Iso8601Date, StringUtil},
     BinaryTagCodec, SAMFormatException, SAMTagValue as Value, TagValueAndUnsignedArrayFlag,
 };
-use std::fmt::{Display, Write};
+use java_behavior::decimal::float_to_string;
+use std::fmt::Display;
 
 /// Immutable key and value returned by decode. The flag is explicit even
 /// for scalar types so a caller can pass this directly to a record.
@@ -45,8 +46,8 @@ impl DecodedTag {
     pub fn getKey(&self) -> &str {
         &self.key
     }
-    /// An unsigned array retains the Java wrapper behavior for encode().
-    /// Use encodeUnsignedArray() or transfer the separate flag via intoParts().
+    /// An unsigned array keeps the behavior of the Java wrapper: `encode` rejects it. Use
+    /// `encodeUnsignedArray`, or take the array and its flag with `intoParts`.
     pub fn getValue(&self) -> &Value {
         &self.value.value
     }
@@ -57,9 +58,9 @@ impl DecodedTag {
         (self.key, Self::record_value(self.value))
     }
 
+    /// A record has a flag of its own. Unwrap only this view of an array, and leave
+    /// other decoded entries that share its storage.
     fn record_value(mut flagged: TagValueAndUnsignedArrayFlag) -> TagValueAndUnsignedArrayFlag {
-        // A SAMRecord carries its own flag. Unwrap only this array view,
-        // leaving other decoded entries sharing the storage untouched.
         if flagged.isUnsignedArray {
             flagged.value.set_text_unsigned(false);
         }
@@ -79,94 +80,30 @@ impl TextTagCodec {
         Self
     }
 
-    // SAM numeric columns and scalar tags are signed decimal. Emit pairs
-    // directly for the frequent small values and use bounded stack space
-    // for larger fields, including unsigned BAM integers widened to i64.
-    pub(super) fn append_decimal(text: &mut String, value: i64) {
-        const PAIRS: [[u8; 2]; 100] = {
-            let mut pairs = [[0; 2]; 100];
-            let mut i = 0;
-            while i < 100 {
-                pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
-                i += 1;
-            }
-            pairs
-        };
-        let mut n = value.unsigned_abs();
-        if value < 0 {
-            text.push('-');
-        }
-        if n < 10 {
-            text.push(char::from(b'0' + n as u8));
-            return;
-        }
-        if n < 100 {
-            let [hi, lo] = PAIRS[n as usize];
-            text.push(char::from(hi));
-            text.push(char::from(lo));
-            return;
-        }
-        let mut bytes = [0u8; 20];
-        let mut pos = bytes.len();
-        while n >= 100 {
-            pos -= 2;
-            bytes[pos..pos + 2].copy_from_slice(&PAIRS[(n % 100) as usize]);
-            n /= 100;
-        }
-        pos -= 2;
-        bytes[pos..pos + 2].copy_from_slice(&PAIRS[n as usize]);
-        pos += usize::from(n < 10);
-        text.push_str(std::str::from_utf8(&bytes[pos..]).expect("decimal ASCII"));
-    }
-
     pub fn encode(&self, name: &str, value: &Value) -> Result<String, String> {
-        let mut text = String::with_capacity(name.len() + 16);
-        self.encode_into(&mut text, name, value, false)?;
-        Ok(text)
+        self.text(name, value, false)
     }
-
-    /// Append directly to a SAM line and preserve the ordinary codec's
-    /// validation and numeric formatting. Discard the line on error.
-    pub(super) fn encode_into(
+    fn text(&self, name: &str, value: &Value, unsigned: bool) -> Result<String, String> {
+        let mut text = Vec::with_capacity(name.len() + 16);
+        self.append(&mut text, name, value, unsigned)?;
+        Ok(String::from_utf8(text).expect("text of a tag"))
+    }
+    /// Append what `encode` returns, or `encodeUnsignedArray` for an unsigned array, in
+    /// UTF-8. After an error `text` is as before.
+    pub(super) fn append(
         &self,
-        text: &mut String,
+        text: &mut Vec<u8>,
         name: &str,
         value: &Value,
         unsigned: bool,
     ) -> Result<(), String> {
-        if unsigned {
-            text.push_str(name);
-            return append_array(text, value, true);
+        let start = text.len();
+        text.extend_from_slice(name.as_bytes());
+        let result = append_value(text, value, unsigned);
+        if result.is_err() {
+            text.truncate(start);
         }
-        if value.is_text_unsigned() {
-            return Err("When writing BAM, unrecognized tag type htsjdk.samtools.TagValueAndUnsignedArrayFlag".to_owned());
-        }
-        text.push_str(name);
-        if let Some(number) = value.asInteger() {
-            BinaryTagCodec::getTagValueType(value).map_err(|e| e.to_string())?;
-            text.push_str(":i:");
-            Self::append_decimal(text, number);
-            return Ok(());
-        }
-        match value {
-            Value::String(s) => {
-                text.push_str(":Z:");
-                text.push_str(s);
-            }
-            Value::Character(c) => {
-                text.push_str(":A:");
-                text.push(
-                    char::from_u32(u32::from(*c))
-                        .ok_or("Unpaired UTF-16 code unit in character tag")?,
-                );
-            }
-            Value::Float(n) => {
-                text.push_str(":f:");
-                format_float(*n, text);
-            }
-            _ => append_array(text, value, false)?,
-        }
-        Ok(())
+        result
     }
     /// Preserve a single Java surrogate code unit in a character tag.
     pub fn encodeUtf16(&self, name: &str, value: &Value) -> Result<Vec<u16>, String> {
@@ -178,9 +115,7 @@ impl TextTagCodec {
         Ok(self.encode(name, value)?.encode_utf16().collect())
     }
     pub fn encodeUnsignedArray(&self, name: &str, array: &Value) -> Result<String, String> {
-        let mut text = String::with_capacity(name.len() + 16);
-        self.encode_into(&mut text, name, array, true)?;
-        Ok(text)
+        self.text(name, array, true)
     }
     pub fn encodeUntypedTag(&self, name: &str, value: impl Display) -> String {
         format!("{name}:{value}")
@@ -194,9 +129,9 @@ impl TextTagCodec {
         })
     }
 
-    // A canonical key is already two ASCII bytes in SAM binary order.
-    // Use the regular decoder for wide integers, non-ASCII digits, arrays,
-    // and all other cases so their exact diagnostics and flags are kept.
+    // Equivalence: EQH-TEXT-FIELDS
+    /// A plain integer or text under a valid key, with the code of the key. The regular decoder
+    /// takes all others, so that their messages and flags stay what they are.
     pub(super) fn simple_record_tag(&self, text: &str) -> Option<(i16, Value)> {
         let &[lo, hi, b':', kind, b':', ..] = text.as_bytes() else {
             return None;
@@ -212,8 +147,7 @@ impl TextTagCodec {
         Some((i16::from_le_bytes([lo, hi]), value))
     }
 
-    // The parser immediately packs a key and stores only its numeric code.
-    // Borrow the current field until the original setter finishes.
+    /// Like `decode`, for a caller that only needs the key until it has set the value.
     pub(super) fn decode_for_record<'a>(
         &self,
         text: &'a str,
@@ -293,7 +227,11 @@ impl TextTagCodec {
     pub fn decodeDate(&self, text: &str) -> Result<Iso8601Date, InvalidDateException> {
         Iso8601Date::new(text).or_else(|_| {
             legacy_date(text).ok_or_else(|| {
-                InvalidDateException::withMessage(format!("Could not parse as date: {text}"))
+                let cause = format!("Unparseable date: \"{text}\"");
+                InvalidDateException::withMessageAndCause(
+                    format!("Could not parse as date: {text}"),
+                    IOUtilError::new("java.text.ParseException", cause),
+                )
             })
         })
     }
@@ -306,94 +244,78 @@ fn parse_float(text: &str) -> Option<f32> {
     FormatUtil::new().parseFloat(text).ok()
 }
 
-// Java Float.toString changes to scientific notation below 1e-3 and at
-// 1e7. A fractional digit is required even for an integral significand.
-fn format_float(n: f32, out: &mut String) {
-    if n.is_nan() {
-        out.push_str("NaN");
-        return;
+fn append_value(out: &mut Vec<u8>, value: &Value, unsigned: bool) -> Result<(), String> {
+    if unsigned {
+        return append_array(out, value, true);
     }
-    if n.is_sign_negative() {
-        out.push('-');
+    if value.is_text_unsigned() {
+        return Err(
+            "When writing BAM, unrecognized tag type htsjdk.samtools.TagValueAndUnsignedArrayFlag"
+                .to_owned(),
+        );
     }
-    let n = n.abs();
-    if n.is_infinite() {
-        out.push_str("Infinity");
-        return;
+    if let Some(number) = value.asInteger() {
+        BinaryTagCodec::getTagValueType(value).map_err(|e| e.to_string())?;
+        out.extend_from_slice(b":i:");
+        StringUtil::append_number(out, number);
+        return Ok(());
     }
-    if n == 0.0 {
-        out.push_str("0.0");
-        return;
-    }
-    if (1e-3..1e7).contains(&n) {
-        let _ = write!(out, "{n:?}");
-        return;
-    }
-    let scientific = format!("{n:e}");
-    if let Some((sig, exp)) = scientific.split_once('e') {
-        if sig.contains('.') {
-            out.push_str(sig);
-        } else {
-            // Very small subnormals may have only one round-tripping
-            // digit. Choose the closest two-digit decimal in this case.
-            let rounded = format!("{n:.1e}");
-            if let Some((digits, power)) = rounded.split_once('e') {
-                out.push_str(digits);
-                out.push('E');
-                out.push_str(power);
-                return;
-            }
-        }
-        out.push('E');
-        out.push_str(exp);
-    }
-}
-fn append_array(out: &mut String, value: &Value, unsigned: bool) -> Result<(), String> {
-    out.push_str(":B:");
     match value {
-        Value::ByteArray(a) => a.read(|xs| {
-            out.push(if unsigned { 'C' } else { 'c' });
-            for &x in xs {
-                let n = if unsigned {
-                    i32::from(x)
-                } else {
-                    i32::from(x as i8)
-                };
-                let _ = write!(out, ",{n}");
-            }
-        }),
-        Value::ShortArray(a) => a.read(|xs| {
-            out.push(if unsigned { 'S' } else { 's' });
-            for &x in xs {
-                let n = if unsigned {
-                    i32::from(x as u16)
-                } else {
-                    i32::from(x)
-                };
-                let _ = write!(out, ",{n}");
-            }
-        }),
-        Value::IntArray(a) => a.read(|xs| {
-            out.push(if unsigned { 'I' } else { 'i' });
-            for &x in xs {
-                let n = if unsigned {
-                    i64::from(x as u32)
-                } else {
-                    i64::from(x)
-                };
-                let _ = write!(out, ",{n}");
-            }
-        }),
+        Value::String(s) => {
+            out.extend_from_slice(b":Z:");
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::Character(c) => {
+            let c = char::from_u32(u32::from(*c))
+                .ok_or("Unpaired UTF-16 code unit in character tag")?;
+            out.extend_from_slice(b":A:");
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        Value::Float(n) => {
+            let mut digits = String::new();
+            float_to_string(*n, &mut digits);
+            out.extend_from_slice(b":f:");
+            out.extend_from_slice(digits.as_bytes());
+        }
+        _ => append_array(out, value, false)?,
+    }
+    Ok(())
+}
+
+fn append_array(out: &mut Vec<u8>, value: &Value, unsigned: bool) -> Result<(), String> {
+    let mut list = |kind: u8, numbers: &mut dyn Iterator<Item = i64>| {
+        out.extend_from_slice(&[b':', b'B', b':', kind]);
+        for number in numbers {
+            out.push(b',');
+            StringUtil::append_number(out, number);
+        }
+    };
+    match value {
+        Value::ByteArray(a) if unsigned => {
+            a.read(|xs| list(b'C', &mut xs.iter().map(|&x| i64::from(x))));
+        }
+        Value::ByteArray(a) => a.read(|xs| list(b'c', &mut xs.iter().map(|&x| i64::from(x as i8)))),
+        Value::ShortArray(a) if unsigned => {
+            a.read(|xs| list(b'S', &mut xs.iter().map(|&x| i64::from(x as u16))));
+        }
+        Value::ShortArray(a) => a.read(|xs| list(b's', &mut xs.iter().map(|&x| i64::from(x)))),
+        Value::IntArray(a) if unsigned => {
+            a.read(|xs| list(b'I', &mut xs.iter().map(|&x| i64::from(x as u32))));
+        }
+        Value::IntArray(a) => a.read(|xs| list(b'i', &mut xs.iter().map(|&x| i64::from(x)))),
         Value::FloatArray(_) if unsigned => {
             return Err("Unrecognized unsigned array type float".to_owned())
         }
-        Value::FloatArray(a) => a.read(|xs| {
-            out.push('f');
-            for &x in xs {
-                out.push(',');
-                format_float(x, out);
-            }
-        }),
+        Value::FloatArray(a) => {
+            let mut digits = String::from(":B:f");
+            a.read(|xs| {
+                for &x in xs {
+                    digits.push(',');
+                    float_to_string(x, &mut digits);
+                }
+            });
+            out.extend_from_slice(digits.as_bytes());
+        }
         _ => {
             return Err(format!(
                 "Non-array passed to encodeUnsignedArray: class {}",

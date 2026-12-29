@@ -11,6 +11,15 @@ pub trait SAMRecordFactory {
     fn supports_read_end_projection(&self) -> bool {
         false
     }
+    /// Only the ordinary lazy BAM constructor can be replaced by checks
+    /// on a complete frame with two resolved reference indices.
+    fn supports_validation_batches(&self) -> bool {
+        false
+    }
+    /// Only the default factory permits delayed construction by another default instance.
+    fn supports_metric_batches(&self) -> bool {
+        false
+    }
     /// Opt in to compact indexing of standard BAM records after all
     /// applicable validation checks have succeeded. Custom factories
     /// otherwise keep seeing the full input, including every lookahead.

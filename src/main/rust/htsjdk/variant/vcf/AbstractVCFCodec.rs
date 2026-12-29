@@ -29,28 +29,34 @@
 #![allow(non_snake_case, deprecated)]
 use super::{
     VCFAltHeaderLine, VCFConstants as C, VCFContigHeaderLine, VCFEncoderError, VCFFilterHeaderLine,
-    VCFFormatHeaderLine, VCFHeader, VCFHeaderLine, VCFHeaderLineError, VCFHeaderLineType,
-    VCFHeaderVersion as Version, VCFInfoHeaderLine, VCFMetaHeaderLine, VCFMetadataLine as Line,
-    VCFPedigreeHeaderLine, VCFPercentEncodedTextTransformer, VCFSampleHeaderLine,
-    VCFStandardHeaderLines, VCFUtils, VCFUtilsError, HEADER_FIELDS,
+    VCFFormatHeaderLine, VCFHeader, VCFHeaderLine, VCFHeaderLineError, VCFHeaderVersion as Version,
+    VCFInfoHeaderLine, VCFMetaHeaderLine, VCFMetadataLine as Line, VCFPedigreeHeaderLine,
+    VCFPercentEncodedTextTransformer, VCFSampleHeaderLine, VCFStandardHeaderLines, VCFUtils,
+    VCFUtilsError, VariantSite, HEADER_FIELDS,
 };
 use crate::htsjdk::{
     samtools::{
-        util::{BlockCompressedInputStream, IOUtil, TupleElement},
+        util::{fast_hash::FastHashMap, BlockCompressedInputStream, FormatUtil, IOUtil},
         Defaults,
     },
     tribble::{
-        index::tabix::TabixFormat, readers::LineIterator, util::ParsingUtils, TribbleException,
+        index::tabix::TabixFormat,
+        lines_ahead::{Job, Kept, LineDecoder, Lines, LinesAhead, RecordsAhead, FIRST},
+        readers::LineIterator,
+        util::ParsingUtils,
+        TribbleException,
     },
     variant::variantcontext::{
         Allele, AlleleError, Genotype, GenotypeBuilder, GenotypeError, GenotypeLikelihoods,
-        GenotypeLikelihoodsError, GenotypesContext, GenotypesContextError, LazyData,
-        VariantAttribute as Value, VariantAttributes, VariantContext, VariantContextBuilder,
-        VariantContextError,
+        GenotypeLikelihoodsError, GenotypesContext, GenotypesContextError, InfoTypes, LazyData,
+        LazyGenotypesContext, SharedLookup, VariantAttributes, VariantContext,
+        VariantContextBuilder, VariantContextError, VariantType,
     },
 };
+use java_behavior::hash_map::JavaHashSet;
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     fmt,
     fs::File,
@@ -60,14 +66,14 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VCFCodecError {
-    class: String,
+    class: &'static str,
     message: Option<String>,
 }
 use VCFCodecError as Error;
 impl Error {
-    pub(super) fn new(class: &str, message: impl Into<String>) -> Self {
+    pub(super) fn new(class: &'static str, message: impl Into<String>) -> Self {
         Self {
-            class: class.into(),
+            class,
             message: Some(message.into()),
         }
     }
@@ -83,8 +89,8 @@ impl Error {
     fn bounds(message: impl Into<String>) -> Self {
         Self::new("java.lang.ArrayIndexOutOfBoundsException", message)
     }
-    pub fn className(&self) -> &str {
-        &self.class
+    pub fn className(&self) -> &'static str {
+        self.class
     }
     pub fn getMessage(&self) -> Option<&str> {
         self.message.as_deref()
@@ -99,7 +105,7 @@ impl std::error::Error for Error {}
 impl From<TribbleException> for Error {
     fn from(e: TribbleException) -> Self {
         Self {
-            class: e.getClassName().into(),
+            class: e.getClassName(),
             message: e.getMessageOption(),
         }
     }
@@ -135,7 +141,7 @@ convert_optional_error!(VCFEncoderError, GenotypesContextError, VariantContextEr
 impl From<GenotypeLikelihoodsError> for Error {
     fn from(e: GenotypeLikelihoodsError) -> Self {
         Self {
-            class: e.className().into(),
+            class: e.className(),
             message: e.getMessage(),
         }
     }
@@ -149,39 +155,51 @@ impl From<Error> for GenotypesContextError {
     }
 }
 
-struct SampleLookup {
-    offsets: Arc<HashMap<String, i32>>,
-    ordered: Arc<Vec<Option<String>>>,
+/// The parts of a FORMAT column, kept for the next record with the same column.
+#[derive(Default)]
+struct FormatColumn {
+    text: String,
+    keys: Vec<Arc<str>>,
 }
 
 #[derive(Default)]
 struct ParserState {
+    /// Keep only unphased alleles and these extended fields of a genotype. The others are read
+    /// and checked all the same.
+    retained_format: Option<&'static [&'static str]>,
     header: Option<Arc<VCFHeader>>,
+    /// How often the header was set. A clone of the codec can do that during a scan.
+    headers: u64,
     version: Option<Version>,
     line: i32,
     // The Java codec allocates each split buffer on first use and keeps
     // its original length, including across calls to setVCFHeader.
     fields: Vec<String>,
+    last: LastLine,
     genotype_slots: Option<usize>,
-    // Keep unphased alleles and selected extended FORMAT annotations.
-    // Header interpretation, value decoding and primary field validation
-    // follow the ordinary path even when the caller discards their results.
-    retained_format: Option<&'static [&'static str]>,
-    sample_names: Vec<Arc<str>>,
-    lookup: Option<SampleLookup>,
+    sample_names: Arc<Vec<Arc<str>>>,
+    lookup: Option<SharedLookup>,
+    format: FormatColumn,
+    contig: Option<Arc<str>>,
+    /// How many lazy genotypes were decoded since the last job.
+    decoded: usize,
+    /// How many records since the last job came with an INFO field that isn't split.
+    whole: usize,
 }
 
+#[derive(Clone)]
 pub struct AbstractVCFCodec {
     legacy: bool,
-    has_info_flags: bool,
-    keep_info: Option<fn(&str) -> bool>,
     header: Option<Arc<VCFHeader>>,
+    info: Arc<InfoTypes>,
     version: Option<Version>,
     state: Arc<Mutex<ParserState>>,
-    name: Option<String>,
+    name: Option<Arc<str>>,
     modify: bool,
     remap: Option<String>,
     optimistic: bool,
+    /// The INFO fields that records get. None stands for all.
+    keep_info: Option<fn(&str) -> bool>,
 }
 
 impl AbstractVCFCodec {
@@ -190,17 +208,19 @@ impl AbstractVCFCodec {
     pub(super) fn new(legacy: bool) -> Self {
         Self {
             legacy,
-            has_info_flags: true,
-            keep_info: None,
             header: None,
+            info: Arc::default(),
             version: None,
             state: Arc::default(),
             name: Some("Unknown".into()),
             modify: true,
             remap: None,
             optimistic: Defaults::OPTIMISTIC_VCF_4_4,
+            keep_info: None,
         }
     }
+    /// Read records with END, the INFO fields that `keep_info` accepts, and the extended
+    /// genotype fields in `keys`.
     pub(super) fn project(&mut self, keep_info: fn(&str) -> bool, keys: &'static [&'static str]) {
         self.keep_info = Some(keep_info);
         self.position().retained_format = Some(keys);
@@ -212,7 +232,7 @@ impl AbstractVCFCodec {
         self.name.as_deref()
     }
     pub fn setName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
-        self.name = name.into().map(str::to_owned);
+        self.name = name.into().map(Arc::from);
     }
     pub fn getHeader(&self) -> Option<&VCFHeader> {
         self.header.as_deref()
@@ -252,18 +272,14 @@ impl AbstractVCFCodec {
             header = Arc::new(VCFStandardHeaderLines::repairStandardHeaderLines(&header)?);
             self.validate_transition(&header, newVersion)?;
         }
-        // Only flag fields suppress an explicit zero. Cache this property
-        // of the final repaired header, after all fallible transition checks.
-        self.has_info_flags = header
-            .getInfoHeaderLines()
-            .iter()
-            .any(|line| line.getType() == VCFHeaderLineType::Flag);
+        self.info = Arc::new(InfoTypes::from(&*header));
         self.header = Some(header.clone());
         self.version = Some(newVersion);
         let mut state = self.position();
-        state.sample_names.clear();
+        state.sample_names = Arc::default();
         state.lookup = None;
         state.header = Some(header.clone());
+        state.headers += 1;
         state.version = self.version;
         Ok(header)
     }
@@ -362,24 +378,31 @@ impl AbstractVCFCodec {
                 self.parse_columns(line, &mut samples)?;
                 continue;
             }
-            // Java skips one UTF-16 unit after the recognized ASCII prefix,
-            // even if it is not '='. Keep ordinary lines allocation-free.
+            // HTSJDK skips one UTF-16 unit behind the prefix, whatever it is. The second half of a
+            // character of two units stays, and Java prints it as a question mark.
             let after = |prefix: &str| {
-                let begin = prefix.len() + 1;
-                if let Some(value) = line.get(begin..) {
-                    return Ok(Cow::Borrowed(value));
-                }
-                let mut suffix = line[prefix.len()..].chars();
-                match suffix.next() {
-                    None => Err(Error::new(
-                        "java.lang.StringIndexOutOfBoundsException",
-                        format!("begin {begin}, end {}, length {}", line.len(), line.len()),
-                    )),
-                    Some(c) if c.len_utf16() == 1 => Ok(Cow::Borrowed(suffix.as_str())),
-                    // Java leaves an unpaired low surrogate. Preserve its
-                    // position using the replacement byte emitted by the JVM.
-                    Some(_) => Ok(Cow::Owned(format!("?{}", suffix.as_str()))),
-                }
+                let mut rest = line[prefix.len()..].chars();
+                let skipped = rest.next();
+                let half = skipped.is_some_and(|c| c.len_utf16() == 2);
+                skipped
+                    .map(|_| {
+                        if half {
+                            Cow::from(format!("?{}", rest.as_str()))
+                        } else {
+                            rest.as_str().into()
+                        }
+                    })
+                    .ok_or_else(|| {
+                        Error::new(
+                            "java.lang.StringIndexOutOfBoundsException",
+                            format!(
+                                "begin {}, end {}, length {}",
+                                prefix.len() + 1,
+                                line.len(),
+                                line.len()
+                            ),
+                        )
+                    })
             };
             let declaration = if line.starts_with(C::INFO_HEADER_START) {
                 Line::Info(VCFInfoHeaderLine::parse(
@@ -501,17 +524,116 @@ impl AbstractVCFCodec {
     pub fn decodeLoc(&mut self, line: &str) -> Result<Option<VariantContext>, Error> {
         self.decode_line(line, false)
     }
+    // Equivalence: EQH-SITE-READER
+    /// The place and type of the record in a line, or None if only `decode` can tell.
+    ///
+    /// It returns a site only for lines that `decode` accepts for certain: every check that
+    /// `decode` makes is met by a simple form of the column. The record then ends with its
+    /// reference allele, since the text END does not occur in its INFO column. `decode` has
+    /// to have read a line before, because the first one fixes the size of the split buffer.
+    /// The columns of a line seen here are not kept for the messages of deferred genotypes:
+    /// no record leaves this function that could defer them.
+    pub(super) fn plain_site(&self, line: &str) -> Option<VariantSite> {
+        fn plain_bases(allele: &[u8]) -> bool {
+            !allele.is_empty()
+                && allele
+                    .iter()
+                    .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'N'))
+        }
+        fn plain_quality(text: &str) -> bool {
+            let mut points = 0;
+            text == C::MISSING_VALUE_v4
+                || (text.len() <= 18
+                    && text.starts_with(|c: char| c.is_ascii_digit())
+                    && text.ends_with(|c: char| c.is_ascii_digit())
+                    && text.bytes().all(|b| {
+                        points += i32::from(b == b'.');
+                        b.is_ascii_digit() || b == b'.'
+                    })
+                    && points <= 1)
+        }
+        if self.legacy {
+            return None;
+        }
+        let header = self.header.as_deref()?;
+        let expected = if header.hasGenotypingData() {
+            if !header.samplesWereAlreadySorted() {
+                return None;
+            }
+            9
+        } else {
+            8
+        };
+        let mut columns = line.splitn(expected, '\t');
+        let contig = columns
+            .next()
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))?;
+        let start = short_number(columns.next()?)?;
+        columns.next().filter(|id| !id.is_empty())?;
+        let reference = columns.next()?.as_bytes();
+        let alternates = columns.next()?.as_bytes();
+        columns
+            .next()
+            .filter(|s| !s.is_empty() && plain_quality(s))?;
+        columns
+            .next()
+            .filter(|s| matches!(*s, C::UNFILTERED | C::PASSES_FILTERS_v4))?;
+        let info = columns.next()?;
+        let info = if expected == 8 {
+            // The last column of a site may hold more tabs, which decode rejects.
+            info.as_bytes()
+        } else {
+            columns.next()?;
+            info.as_bytes()
+        };
+        if info.is_empty()
+            || memchr::memchr2(b'\t', b' ', info).is_some()
+            || memchr::memmem::find(info, C::END_KEY.as_bytes()).is_some()
+            || !plain_bases(reference)
+            || reference.len() > i32::MAX as usize / 4
+        {
+            return None;
+        }
+        let kind = if let ([_], [alternate]) = (reference, alternates) {
+            if !plain_bases(alternates) || *alternate == reference[0] {
+                return None;
+            }
+            VariantType::SNP
+        } else {
+            for (i, allele) in alternates.split(|b| *b == b',').enumerate() {
+                let mut before = alternates.split(|b| *b == b',').take(i);
+                if !plain_bases(allele) || allele == reference || before.any(|a| a == allele) {
+                    return None;
+                }
+            }
+            let lengths = alternates
+                .split(|b| *b == b',')
+                .map(|a| Some(a.len() as i32));
+            VariantContext::type_of(reference.len() as i32, lengths)
+        };
+        let mut state = self.position();
+        if state.fields.len() != expected {
+            return None;
+        }
+        let contig = Arc::clone(state.contig.as_ref().filter(|last| &***last == contig)?);
+        state.line = state.line.wrapping_add(1);
+        Some(VariantSite {
+            contig,
+            start,
+            end: start.wrapping_add(reference.len() as i32).wrapping_sub(1),
+            kind,
+        })
+    }
+    /// Count a line that another codec has read and checked.
     pub(super) fn advanceValidatedReference(&self) {
         let mut state = self.position();
         state.line = state.line.wrapping_add(1);
     }
-    // A text block used directly by an encoder still advances this parser.
-    // Deferred genotype diagnostics refer to the most recent split fields.
+    /// Count a line of ten columns that goes to an encoder as text, and keep it for the messages
+    /// of deferred genotypes. If the split buffer has another size, `decode` has to read the line.
     pub(super) fn observeEncodedBlock(&mut self, line: &str) -> bool {
-        // VCFStreamCodec has a fixed, sorted single-sample header. Only
-        // already-deferred genotypes can observe these fields. The next
-        // parsed record replaces all nine before creating a new lazy parser.
         if let Some(lock) = Arc::get_mut(&mut self.state) {
+            // Only deferred genotypes look at the last line, and there are none.
             let state = lock.get_mut().unwrap_or_else(|e| e.into_inner());
             if !state.fields.is_empty() && state.fields.len() != 9 {
                 return false;
@@ -526,10 +648,9 @@ impl AbstractVCFCodec {
         if state.fields.len() != 9 {
             return false;
         }
-        for (field, text) in state.fields.iter_mut().zip(line.splitn(9, '\t')) {
-            field.clear();
-            field.push_str(text);
-        }
+        state.last.batch = None;
+        state.last.text.clear();
+        state.last.text.push_str(line);
         state.line = state.line.wrapping_add(1);
         true
     }
@@ -545,7 +666,7 @@ impl AbstractVCFCodec {
             TribbleException::new("VCF Header cannot be null when decoding a record")
         })?;
         let mut parts = [""; 9];
-        let (n, line_no) = {
+        let (n, line_no, contig) = {
             let mut state = self.position();
             if state.fields.is_empty() {
                 state
@@ -555,20 +676,102 @@ impl AbstractVCFCodec {
             let length = state.fields.len();
             let n = ParsingUtils::splitIntoWithCondense(line, &mut parts[..length], '\t', true)
                 .map_err(Error::bounds)?;
-            for (field, text) in state.fields.iter_mut().zip(&parts[..n]) {
-                field.clear();
-                field.push_str(text);
+            if n == length {
+                // Only a diagnostic or an incomplete split needs the old
+                // columns. Save a whole line with one copy.
+                state.last.batch = None;
+                state.last.text.clear();
+                state.last.text.push_str(line);
+            } else {
+                let ParserState { last, fields, .. } = &mut *state;
+                last.split_into(fields);
+                for (field, text) in fields.iter_mut().zip(&parts[..n]) {
+                    field.clear();
+                    field.push_str(text);
+                }
             }
             let expected = if header.hasGenotypingData() { 9 } else { 8 };
             if n != expected {
                 return Err(TribbleException::new(format!("Line {}: there aren't enough columns for line {line} (we expected 9 tokens, and saw {n} )",state.line)).into());
             }
             state.line = state.line.wrapping_add(1);
-            (length, state.line)
+            // Records on one contig share its name.
+            let contig = match &state.contig {
+                Some(last) if &**last == parts[0] => Arc::clone(last),
+                _ => Arc::clone(state.contig.insert(parts[0].into())),
+            };
+            (length, state.line, contig)
         };
+        self.record(
+            header,
+            &parts,
+            line_no,
+            contig,
+            include_genotypes && n > Self::NUM_STANDARD_FIELDS,
+            None,
+        )
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    pub(super) fn can_decode_ahead(&self) -> bool {
+        self.header.as_ref().is_some_and(|header| {
+            // Bound the expansion of short genotype columns into calls.
+            header.getNGenotypeSamples() <= 8 && header.samplesWereAlreadySorted()
+        })
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    pub(super) fn records_ahead(
+        &self,
+        peeks: bool,
+    ) -> Option<Box<dyn RecordsAhead<VariantContext>>> {
+        if !self.can_decode_ahead() {
+            return None;
+        }
+        let header = self.header.as_deref()?;
+        let columns = if header.hasGenotypingData() { 9 } else { 8 };
+        let mut state = self.position();
+        // The first line has fixed the number of columns.
+        if state.fields.len() != columns {
+            return None;
+        }
+        let decoder = Ahead {
+            codec: self.clone(),
+            columns,
+            line: state.line,
+            genotypes: std::mem::take(&mut state.decoded) >= FIRST / 2,
+            info: self.info.take_splits() >= FIRST / 2,
+        };
+        Some(Box::new(LinesAhead::new(Box::new(decoder), peeks)))
+    }
+    pub(super) fn decode_record(&self, line: &str) -> io::Result<Option<VariantContext>> {
+        self.decode_line(line, true).map_err(|error| {
+            // Preserve the concrete error so the feature reader can
+            // add the input URI at both the first and later records.
+            match error.className() {
+                "htsjdk.tribble.TribbleException" => {
+                    io::Error::other(TribbleException::new(error.to_string()))
+                }
+                "htsjdk.tribble.TribbleException$InternalCodecException" => {
+                    io::Error::other(TribbleException::internalCodecException(error.to_string()))
+                }
+                _ => io::Error::other(error),
+            }
+        })
+    }
+    // Equivalence: EQH-VCF-AHEAD
+    fn record(
+        &self,
+        header: &VCFHeader,
+        parts: &[&str; 9],
+        line_no: i32,
+        contig: Arc<str>,
+        include_genotypes: bool,
+        own: Option<&mut Own>,
+    ) -> Result<Option<VariantContext>, Error> {
         let mut builder = VariantContextBuilder::new();
-        builder.source(self.getName()).chr(parts[0]);
-        let pos = parts[1].parse::<i32>().map_err(|_| {
+        builder.shared_names(self.name.clone(), Arc::clone(&contig));
+        let pos = parse_int(parts[1]).map_err(|_| {
             Error::malformed(
                 line_no,
                 format!(
@@ -588,33 +791,27 @@ impl AbstractVCFCodec {
             C::EMPTY_ID_FIELD => builder.noID(),
             id => builder.id(id),
         };
-        let uppercase;
-        let reference = match parts[3] {
-            "A" | "C" | "G" | "T" | "N" => parts[3],
-            other => {
-                uppercase = other.to_uppercase();
-                &uppercase
-            }
+        let reference = if parts[3].bytes().all(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(parts[3])
+        } else {
+            Cow::Owned(parts[3].to_uppercase())
         };
         builder.log10PError(Self::parseQual(parts[5])?);
         if let Some(mut filters) = parse_filters(parts[6], self.legacy, line_no)? {
-            // new HashSet<>(filters) exposes the order of its hash buckets.
-            let capacity = (filters.len().saturating_mul(4) / 3 + 1)
-                .next_power_of_two()
-                .max(16);
-            filters.sort_by_key(|s| {
-                let hash = s.javaHashCode() as u32;
-                ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
-            });
+            // `new HashSet<>(filters)`
+            if filters.len() > 1 {
+                filters = JavaHashSet::from_elements(filters).into_iter().collect();
+            }
             builder.filters(filters);
         }
-        let (attributes, info_keys) = self.parse_info(parts[7], line_no, header)?;
+        let attributes = self.parse_info(parts[7], line_no)?;
+        if own.as_ref().is_some_and(|own| own.info) {
+            attributes.split_ahead();
+        }
+        let ahead = own.is_some();
+        let own = own.and_then(|own| own.genotypes.as_mut());
         let stop = if let Some(value) = attributes.get(C::END_KEY) {
-            let parsed = match value {
-                Value::String(text) => text.parse::<i32>(),
-                other => other.to_string().parse::<i32>(),
-            };
-            parsed.map_err(|_| {
+            parse_int(&value.to_string()).map_err(|_| {
                 Error::malformed(line_no, "the END value in the INFO field is not valid")
             })?
         } else {
@@ -623,32 +820,39 @@ impl AbstractVCFCodec {
         };
         builder
             .stop(i64::from(stop))
-            .decoded_attributes(attributes, info_keys, 16);
-        let alleles = Self::parseAlleles(reference, parts[4], line_no)?;
-        if n > Self::NUM_STANDARD_FIELDS && include_genotypes {
+            .decoded_attributes(attributes, None);
+        let alleles: Arc<[Allele]> = Self::parseAlleles(&reference, parts[4], line_no)?.into();
+        if include_genotypes {
             if header.samplesWereAlreadySorted() {
                 let legacy = self.legacy;
                 let state = self.state.clone();
-                let contig = parts[0].to_owned();
-                let calls = alleles.clone();
-                let lazy = GenotypesContext::deferred_with_current_lookup(
-                    parts[8].to_owned(),
-                    header.getNGenotypeSamples(),
+                let ready = own.and_then(|own| {
+                    let calls = own.genotypes(legacy, parts[8], &alleles, &contig, pos);
+                    Some((own.headers, calls.ok()?))
+                });
+                let ready = Cell::new(ready);
+                let calls = Arc::clone(&alleles);
+                // Keep the public lazy state until first access. Decode holds
+                // the pending lock and a successful parser runs only once.
+                let lazy = LazyGenotypesContext::new(
                     move |raw: &String| {
                         let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
-                        // setVCFHeader may have replaced the header since the
-                        // record was read. Resolve both tables under this lock.
-                        let (_, items) =
-                            current.genotype_calls(legacy, raw, &calls, &contig, pos)?;
-                        let lookup = current.sample_lookup();
-                        Ok((
-                            items,
-                            Arc::clone(&lookup.offsets),
-                            Arc::clone(&lookup.ordered),
-                        ))
+                        current.decoded += 1;
+                        match ready.take() {
+                            Some((headers, data)) if headers == current.headers => Ok(data),
+                            _ => current
+                                .genotypes(legacy, raw, &calls, &contig, pos)
+                                .map_err(Into::into),
+                        }
                     },
+                    parts[8].to_owned(),
+                    header.getNGenotypeSamples(),
                 );
-                builder.genotypesNoValidation(lazy);
+                let mut context = lazy.intoContext();
+                if ahead {
+                    context.keep_batch_input();
+                }
+                builder.genotypesNoValidation(context);
             } else {
                 // Decode immediately for unsorted headers, including failures.
                 // The lookup belongs to the header, even when replacing a header
@@ -656,29 +860,26 @@ impl AbstractVCFCodec {
                 let mut state = self.position();
                 let (_, calls) =
                     state.genotype_calls(self.legacy, parts[8], &alleles, parts[0], pos)?;
-                let lookup = state.sample_lookup();
-                let context = GenotypesContext::with_shared_lookup(
-                    calls,
-                    Arc::clone(&lookup.offsets),
-                    Arc::clone(&lookup.ordered),
-                );
+                let (offsets, ordered) = state
+                    .lookup
+                    .get_or_insert_with(|| sample_lookup(header))
+                    .clone();
+                let context = GenotypesContext::with_shared_lookup(calls, offsets, ordered);
                 builder.genotypesNoValidation(context);
             }
         }
-        builder.alleles(alleles);
-        // The row builder is local to this decode. Transfer its INFO map
-        // and ordered keys without cloning all scalar and list values.
-        builder
-            .makeOwned()
+        builder.shared_alleles(Some(alleles));
+        let result = if ahead {
+            builder.make_ahead()
+        } else {
+            builder.make()
+        };
+        result
             .map(Some)
             .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))
     }
-    fn parse_info(
-        &self,
-        field: &str,
-        line_no: i32,
-        header: &VCFHeader,
-    ) -> Result<(VariantAttributes, Vec<String>), Error> {
+    // Equivalence: EQH-INFO-TEXT
+    fn parse_info(&self, field: &str, line_no: i32) -> Result<VariantAttributes, Error> {
         if field.is_empty() {
             return Err(Error::malformed(
                 line_no,
@@ -686,91 +887,35 @@ impl AbstractVCFCodec {
             ));
         }
         if field == C::EMPTY_INFO_FIELD {
-            return Ok((VariantAttributes::new(), Vec::new()));
+            return Ok(VariantAttributes::new());
         }
         if memchr::memchr2(b'\t', b' ', field.as_bytes()).is_some() {
             return Err(Error::malformed(line_no,format!("The VCF specification does not allow for whitespace in the INFO field. Offending field value was \"{field}\"")));
         }
-        // Count source tokens before decoding. Duplicate keys and omitted
-        // flags can overestimate the count, so bound only the reservation.
-        // Java bucket ordering still uses the final number of unique keys.
-        let capacity = if self.keep_info.is_some() {
-            16
-        } else {
-            (1 + memchr::memchr_iter(b';', field.as_bytes()).count()).min(256)
+        let escapes = self.version.is_some_and(|v| v >= Version::VCF4_3);
+        let Some(keep) = self.keep_info else {
+            return Ok(VariantAttributes::from_info(field, &self.info, escapes));
         };
-        let mut map = VariantAttributes::with_capacity(capacity);
-        let mut keys = Vec::with_capacity(capacity);
-        let mut spare = VariantContext::takeInfoTextBuffers(capacity);
-        let mut copy = |s: &str| {
-            let Some(mut buffer) = spare.pop() else {
-                return s.to_owned();
-            };
-            debug_assert!(buffer.is_empty());
-            buffer.push_str(s);
-            buffer
-        };
+        let mut kept = String::new();
         for token in field.split(';') {
-            let assignment = token.split_once('=');
-            if let Some(keep) = self.keep_info {
-                // Field-level syntax has been checked above. END affects
-                // both interval selection and stop-coordinate validation.
-                let key = assignment.map_or(token, |(key, _)| key);
-                if key != C::END_KEY && !keep(key) {
-                    continue;
+            let key = token.split_once('=').map_or(token, |(key, _)| key);
+            if key == C::END_KEY || keep(key) {
+                if !kept.is_empty() {
+                    kept.push(';');
                 }
-            }
-            let (key, value) = if let Some((key, raw)) = assignment {
-                let value = if raw.contains(',') {
-                    Value::List(
-                        raw.split(',')
-                            .map(|s| Value::String(decode_text(s, self.version).into_owned()))
-                            .collect(),
-                    )
-                } else {
-                    let text = match decode_text(raw, self.version) {
-                        Cow::Borrowed(s) => copy(s),
-                        Cow::Owned(s) => s,
-                    };
-                    if self.has_info_flags
-                        && text == "0"
-                        && header
-                            .getInfoHeaderLine(key)
-                            .is_some_and(|x| x.getType() == VCFHeaderLineType::Flag)
-                    {
-                        continue;
-                    }
-                    Value::String(if text.is_empty() {
-                        C::MISSING_VALUE_v4.into()
-                    } else {
-                        text
-                    })
-                };
-                (key, value)
-            } else {
-                let non_flag = header
-                    .getInfoHeaderLine(token)
-                    .is_some_and(|x| x.getType() != VCFHeaderLineType::Flag);
-                (
-                    token,
-                    if non_flag {
-                        Value::String(C::MISSING_VALUE_v4.into())
-                    } else {
-                        Value::Boolean(true)
-                    },
-                )
-            };
-            if map.insert(copy(key), value).is_none() {
-                keys.push(copy(key));
+                kept.push_str(token);
             }
         }
-        Ok((map, keys))
+        if kept.is_empty() {
+            return Ok(VariantAttributes::new());
+        }
+        Ok(VariantAttributes::from_info(&kept, &self.info, escapes))
     }
     pub fn oneAllele(index: &str, alleles: &[Allele]) -> Result<Allele, Error> {
         if index == C::EMPTY_ALLELE {
             return Ok(Allele::NO_CALL);
         }
-        let i = index.parse::<i32>().map_err(|_| {
+        let i = parse_int(index).map_err(|_| {
             TribbleException::internalCodecException(format!(
                 "The following invalid GT allele index was encountered in the file: {index}"
             ))
@@ -810,7 +955,10 @@ impl AbstractVCFCodec {
         if value == C::MISSING_VALUE_v4 {
             return Ok(VariantContext::NO_LOG10_PERROR);
         }
-        let q = VCFUtils::parseVcfDouble(value)?;
+        let q = match short_number(value) {
+            Some(n) => f64::from(n),
+            None => VCFUtils::parseVcfDouble(value)?,
+        };
         if q < 0.0 && (q - C::MISSING_QUALITY_v3_DOUBLE).abs() < C::VCF_ENCODING_EPSILON {
             return Ok(VariantContext::NO_LOG10_PERROR);
         }
@@ -818,8 +966,7 @@ impl AbstractVCFCodec {
     }
     pub fn parseAlleles(reference: &str, alts: &str, lineNo: i32) -> Result<Vec<Allele>, Error> {
         Self::check_allele(reference, true, lineNo)?;
-        let mut alleles = Vec::with_capacity(2);
-        alleles.push(Allele::create(reference, true)?);
+        let mut alleles = vec![Allele::create(reference, true)?];
         // String.split(",") discards trailing empty alternatives while the
         // no-comma fast path rejects a completely empty ALT.
         let text = alts.trim_end_matches(',');
@@ -828,11 +975,7 @@ impl AbstractVCFCodec {
         }
         for alt in text.split(',') {
             Self::check_allele(alt, false, lineNo)?;
-            let allele = if alt == Allele::NON_REF_STRING {
-                Allele::NON_REF_ALLELE
-            } else {
-                Allele::create(alt, false)?
-            };
+            let allele = Allele::create(alt, false)?;
             if !allele.isNoCall() {
                 alleles.push(allele);
             }
@@ -887,7 +1030,10 @@ impl AbstractVCFCodec {
         if File::open(&path).is_ok_and(|mut f| matches(&mut f)) {
             return true;
         }
-        if File::open(&path).is_ok_and(|f| matches(&mut flate2::read::MultiGzDecoder::new(f))) {
+        if File::open(&path).is_ok_and(|f| {
+            crate::htsjdk::samtools::util::GzipReader::from_read(f, None)
+                .is_ok_and(|mut input| matches(&mut input))
+        }) {
             return true;
         }
         File::open(&path).is_ok_and(|f| matches(&mut BlockCompressedInputStream::new(f)))
@@ -899,9 +1045,148 @@ impl AbstractVCFCodec {
         chr: &str,
         pos: i32,
     ) -> Result<LazyData, Error> {
-        self.position()
-            .genotypes(self.legacy, text, alleles, chr, pos)
+        let mut state = self.position();
+        let (header, calls) = state.genotype_calls(self.legacy, text, alleles, chr, pos)?;
+        Ok(LazyData::new(
+            calls,
+            header.getSampleNamesInOrder().unwrap_or_default().to_vec(),
+            header.getSampleNameToOffset().cloned().unwrap_or_default(),
+        ))
     }
+}
+// Equivalence: EQH-VCF-AHEAD
+/// The codec during a scan whose lines all have the same number of columns.
+struct Ahead {
+    codec: AbstractVCFCodec,
+    columns: usize,
+    /// The number of lines when `genotypes` was decided.
+    line: i32,
+    /// Most of the last records needed their genotypes.
+    genotypes: bool,
+    /// Most of the last records needed the entries of INFO. While that is so, the last
+    /// record of each job still comes without them, to see whether it goes on.
+    info: bool,
+}
+/// What a job has for itself.
+struct Own {
+    genotypes: Option<ParserState>,
+    info: bool,
+}
+impl LineDecoder<VariantContext> for Ahead {
+    // Equivalence: EQH-VCF-AHEAD
+    fn job(&mut self) -> Job<VariantContext> {
+        let mut state = self.codec.position();
+        let lines = state.line.wrapping_sub(self.line);
+        if lines > 0 {
+            self.genotypes = 2 * std::mem::take(&mut state.decoded) >= lines as usize;
+            self.line = state.line;
+        }
+        let whole = std::mem::take(&mut state.whole);
+        if whole > 0 {
+            self.info = 2 * self.codec.info.take_splits() >= whole;
+        }
+        let genotypes = self.genotypes.then(|| state.for_a_job()).flatten();
+        drop(state);
+        let codec = self.codec.clone();
+        let columns = self.columns;
+        let info = self.info;
+        let mut own = Own { genotypes, info };
+        Box::new(move |lines| {
+            let mut contig = Arc::<str>::from("");
+            let mut decode = |index: usize| {
+                let line = lines.get(index);
+                if line.starts_with('#') || line.len() > 8192 {
+                    return None;
+                }
+                let mut parts = [""; 9];
+                let columns = &mut parts[..columns];
+                let n = ParsingUtils::splitIntoWithCondense(line, columns, '\t', true).ok()?;
+                if n != columns.len() {
+                    return None;
+                }
+                // Avoid expanding a dense list of alleles, INFO keys or FORMAT
+                // keys into many allocations before the caller needs them.
+                if line.len() > 256
+                    && memchr::memchr3_iter(b',', b';', b':', line.as_bytes())
+                        .nth(128)
+                        .is_some()
+                {
+                    return None;
+                }
+                if *contig != *parts[0] {
+                    contig = parts[0].into();
+                }
+                own.info = info && index + 1 < lines.len();
+                let header = codec.header.as_deref()?;
+                let contig = Arc::clone(&contig);
+                // The number of the line is only for errors, which come from `decode`.
+                let record = codec.record(
+                    header,
+                    &parts,
+                    0,
+                    contig,
+                    n > AbstractVCFCodec::NUM_STANDARD_FIELDS,
+                    Some(&mut own),
+                );
+                record.ok()?
+            };
+            let records: Vec<_> = (0..lines.len()).map(&mut decode).collect();
+            let kept: Vec<_> = records.iter().flatten().map(VariantContext::keep).collect();
+            (records, Box::new(kept) as Kept)
+        })
+    }
+    // Equivalence: EQH-VCF-AHEAD
+    fn pass(&self, lines: &Arc<Lines>, index: usize, record: &mut VariantContext) {
+        record.accept_record();
+        let mut state = self.codec.position();
+        state.line = state.line.wrapping_add(1);
+        state.last.batch = Some((Arc::clone(lines), index));
+        state.contig = Some(record.shared_contig());
+        let attributes = record.getCommonInfo().stored_attributes();
+        state.whole += usize::from(!attributes.is_split());
+    }
+    fn decode(&self, line: &str) -> io::Result<Option<VariantContext>> {
+        self.codec.decode_record(line)
+    }
+}
+/// The last complete split, until the codec needs its individual fields.
+/// A line in a batch supersedes any text left in the reusable buffer.
+#[derive(Default)]
+struct LastLine {
+    text: String,
+    batch: Option<(Arc<Lines>, usize)>,
+}
+
+impl LastLine {
+    fn split_into(&mut self, fields: &mut [String]) {
+        let line = match &self.batch {
+            Some((lines, index)) => lines.get(*index),
+            None if self.text.is_empty() => return,
+            None => &self.text,
+        };
+        let mut parts = [""; 9];
+        let n = ParsingUtils::splitIntoWithCondense(line, &mut parts[..fields.len()], '\t', true)
+            .expect("previously split line");
+        for (field, text) in fields.iter_mut().zip(&parts[..n]) {
+            field.clear();
+            field.push_str(text);
+        }
+        self.batch = None;
+        self.text.clear();
+    }
+}
+
+/// `Integer.parseInt`, which takes the decimal digits of every script.
+fn parse_int(text: &str) -> Result<i32, String> {
+    FormatUtil::new().parseInt(text)
+}
+
+fn sample_lookup(header: &VCFHeader) -> SharedLookup {
+    let names = header.getSampleNamesInOrder().unwrap_or_default();
+    (
+        Arc::new(header.getSampleNameToOffset().cloned().unwrap_or_default()),
+        Arc::new(names.iter().cloned().map(Some).collect()),
+    )
 }
 fn decode_text(value: &str, version: Option<Version>) -> Cow<'_, str> {
     if version.is_some_and(|v| v >= Version::VCF4_3) {
@@ -939,29 +1224,21 @@ fn parse_filters(field: &str, legacy: bool, line: i32) -> Result<Option<Vec<Stri
 }
 
 impl ParserState {
-    // Called only after genotype_calls has validated this same header.
-    // setVCFHeader resets the cache without changing older decoded records.
-    fn sample_lookup(&mut self) -> &SampleLookup {
-        self.lookup.get_or_insert_with(|| {
-            let header = self
-                .header
-                .as_deref()
-                .expect("header checked by genotype_calls");
-            SampleLookup {
-                offsets: Arc::new(header.getSampleNameToOffset().cloned().unwrap_or_default()),
-                ordered: Arc::new(
-                    header
-                        .getSampleNamesInOrder()
-                        .unwrap_or_default()
-                        .iter()
-                        .cloned()
-                        .map(Some)
-                        .collect(),
-                ),
-            }
+    /// What a job needs to decode genotypes. The first ones fix the number of the columns
+    /// and the names, so that they change nothing here later.
+    fn for_a_job(&self) -> Option<Self> {
+        let known = !self.sample_names.is_empty() && self.lookup.is_some();
+        (known && self.genotype_slots.is_some()).then(|| Self {
+            retained_format: self.retained_format,
+            header: self.header.clone(),
+            headers: self.headers,
+            version: self.version,
+            genotype_slots: self.genotype_slots,
+            sample_names: Arc::clone(&self.sample_names),
+            lookup: self.lookup.clone(),
+            ..Self::default()
         })
     }
-
     fn genotypes(
         &mut self,
         legacy: bool,
@@ -971,11 +1248,9 @@ impl ParserState {
         pos: i32,
     ) -> Result<LazyData, Error> {
         let (header, calls) = self.genotype_calls(legacy, raw, alleles, chr, pos)?;
-        Ok(LazyData::new(
-            calls,
-            header.getSampleNamesInOrder().unwrap_or_default().to_vec(),
-            header.getSampleNameToOffset().cloned().unwrap_or_default(),
-        ))
+        let header = Arc::clone(header);
+        let lookup = self.lookup.get_or_insert_with(|| sample_lookup(&header));
+        Ok(LazyData::withSharedLookup(calls, lookup.clone()))
     }
     fn genotype_calls(
         &mut self,
@@ -984,8 +1259,8 @@ impl ParserState {
         alleles: &[Allele],
         chr: &str,
         pos: i32,
-    ) -> Result<(&VCFHeader, Vec<Arc<Genotype>>), Error> {
-        let header=self.header.as_deref().ok_or_else(||Error::new("java.lang.NullPointerException","Cannot invoke \"htsjdk.variant.vcf.VCFHeader.getColumnCount()\" because \"this.header\" is null"))?;
+    ) -> Result<(&Arc<VCFHeader>, Vec<Arc<Genotype>>), Error> {
+        let header=self.header.as_ref().ok_or_else(||Error::new("java.lang.NullPointerException","Cannot invoke \"htsjdk.variant.vcf.VCFHeader.getColumnCount()\" because \"this.header\" is null"))?;
         let n = *self
             .genotype_slots
             .get_or_insert_with(|| (header.getColumnCount() - 8) as usize);
@@ -994,43 +1269,41 @@ impl ParserState {
         if count != n {
             return Err(Error::malformed(self.line,format!("there are {} genotypes while the header requires that {} genotypes be present for all records at {chr}:{pos}",count as i32-1,n as i32-1)));
         }
-        let keys = ParsingUtils::split(
-            columns
-                .first()
-                .ok_or_else(|| Error::bounds("Index 0 out of bounds for length 0"))?,
-            ':',
-        );
+        let format = *columns
+            .first()
+            .ok_or_else(|| Error::bounds("Index 0 out of bounds for length 0"))?;
+        if self.format.keys.is_empty() || self.format.text != format {
+            self.format = FormatColumn {
+                text: format.to_owned(),
+                keys: ParsingUtils::split(format, ':')
+                    .into_iter()
+                    .map(Arc::from)
+                    .collect(),
+            };
+        }
+        let keys = &self.format.keys;
         let mut calls = Vec::with_capacity(n - 1);
         // Sample names belong to the current header. Calls are valid only for
         // this record's alleles, even when the next record has identical GTs.
         if self.sample_names.is_empty() {
-            self.sample_names.extend(
-                header
-                    .getGenotypeSamples()
-                    .iter()
-                    .map(|s| Arc::from(s.as_str())),
-            );
+            let names = header.getGenotypeSamples().iter();
+            self.sample_names = Arc::new(names.map(|s| Arc::from(s.as_str())).collect());
         }
-        // One exact GT is often shared by most samples. Keep this first
-        // entry outside the map without changing the per-record cache key.
-        let mut first_gt: Option<(String, Arc<[Allele]>)> = None;
-        let mut cache: HashMap<String, Arc<[Allele]>> = HashMap::new();
+        let mut cache: FastHashMap<Cow<str>, (Arc<[Allele]>, bool)> = FastHashMap::default();
         let mut template = GenotypeBuilder::new();
         template.maxAttributes(keys.len() as i32 - 1);
         let mut values = Vec::with_capacity(keys.len());
-        // AD and PL are copied to immutable storage. Reuse the temporary
-        // vector for every sample in this row, including multiallelic calls.
-        let mut integers = Vec::new();
         // The upstream PL override is scoped to the entire record.
         let mut pl_set = false;
         for (offset, raw_sample) in columns.iter().enumerate().skip(1) {
-            let sample = self.sample_names.get(offset - 1).ok_or_else(|| Error {
-                class: "java.util.NoSuchElementException".into(),
+            let sample = self.sample_names.get(offset - 1).ok_or(Error {
+                class: "java.util.NoSuchElementException",
                 message: None,
             })?;
             values.clear();
-            values.extend(raw_sample.split(':').map(|s| decode_text(s, self.version)));
+            values.extend(raw_sample.split(':'));
             if keys.len() < values.len() {
+                self.last.split_into(&mut self.fields);
                 if self.fields.is_empty() {
                     return Err(Error::new(
                         "java.lang.NullPointerException",
@@ -1056,14 +1329,16 @@ impl ParserState {
             }
             let mut gb = template.for_sample(Arc::clone(sample));
             let mut gt = None;
-            for (i, &key) in keys.iter().enumerate() {
+            for (i, name) in keys.iter().enumerate() {
+                let key = &**name;
                 if key == C::GENOTYPE_KEY {
                     gt = Some(i);
                     continue;
                 }
-                let Some(value) = values.get(i).map(Cow::as_ref) else {
+                let Some(value) = values.get(i) else {
                     continue;
                 };
+                let value = &*decode_text(value, self.version);
                 if key == C::GENOTYPE_FILTER_KEY {
                     if let Some(filters) = parse_filters(value, legacy, self.line)? {
                         gb.filters(filters);
@@ -1073,14 +1348,9 @@ impl ParserState {
                         C::GENOTYPE_QUALITY_KEY => {
                             if value == C::MISSING_GENOTYPE_QUALITY_v3 {
                                 gb.noGQ();
+                            } else if let Some(number) = short_number(value) {
+                                gb.GQ(number);
                             } else {
-                                // Unsigned decimal input up to 9 digits fits exactly
-                                // in i32 and f64. Preserve the Java rounding path for
-                                // signed, decimal-point, exponent and other tokens.
-                                if value.len() <= 9 && !value.is_empty() && value.as_bytes().iter().all(u8::is_ascii_digit) {
-                                    gb.GQ(value.parse::<i32>().expect("bounded unsigned GQ"));
-                                    continue;
-                                }
                                 let number = VCFUtils::parseVcfDouble(value)?;
                                 let floor = number.floor();
                                 let rounded = if number - floor >= 0.5 {
@@ -1092,15 +1362,15 @@ impl ParserState {
                             }
                         }
                         C::GENOTYPE_ALLELE_DEPTHS => {
-                            if let Some(v) = decode_ints(value, &mut integers) {
-                                gb.ADFromSlice(v);
+                            if let Some(v) = decode_ints(value) {
+                                gb.AD(v);
                             } else {
                                 gb.noAD();
                             }
                         }
                         C::GENOTYPE_PL_KEY => {
-                            if let Some(v) = decode_ints(value, &mut integers) {
-                                gb.PLFromSlice(v);
+                            if let Some(v) = decode_ints(value) {
+                                gb.PL(v);
                             } else {
                                 gb.noPL();
                             }
@@ -1118,17 +1388,14 @@ impl ParserState {
                             }
                         }
                         C::DEPTH_KEY => {
-                            let depth = value.parse::<i32>().map_err(|_| {
-                                Error::new(
-                                    "java.lang.NumberFormatException",
-                                    format!("For input string: \"{value}\""),
-                                )
-                            })?;
+                            let depth = parse_int(value)
+                                .map_err(|e| Error::new("java.lang.NumberFormatException", e))?;
                             gb.DP(depth);
                         }
                         _ => {
-                            if self.retained_format.is_none_or(|wanted| wanted.contains(&key)) {
-                                gb.attribute(key, value)?;
+                            let retained = self.retained_format;
+                            if retained.is_none_or(|wanted| wanted.contains(&key)) {
+                                gb.shared_attribute(name, value)?;
                             }
                         }
                     }
@@ -1142,33 +1409,23 @@ impl ParserState {
                     return Err(Error::malformed(self.line,format!("Saw GT field at position {i}, but it must be at the first position for genotypes when present")));
                 }
                 Some(_) => {
-                    let gt = values[0].as_ref();
-                    let first = first_gt.as_ref().filter(|(key, _)| key == gt);
-                    let call = if let Some((_, call)) = first {
-                        Arc::clone(call)
-                    } else if let Some(call) = cache.get(gt) {
-                        Arc::clone(call)
-                    } else {
-                        let call =
-                            Arc::<[Allele]>::from(AbstractVCFCodec::parse_call(gt, alleles)?);
-                        // No following sample can reuse a newly parsed last call.
-                        if offset + 1 < columns.len() {
-                            if first_gt.is_none() {
-                                first_gt = Some((gt.to_owned(), Arc::clone(&call)));
-                            } else {
-                                cache.insert(gt.to_owned(), Arc::clone(&call));
-                            }
+                    let gt = decode_text(values[0], self.version);
+                    let (call, phased) = match cache.get(&gt) {
+                        Some((call, phased)) => (Arc::clone(call), *phased),
+                        None => {
+                            let call = AbstractVCFCodec::parse_call(&gt, alleles)?;
+                            let call = Arc::<[Allele]>::from(call);
+                            let phased = gt.contains(C::PHASED);
+                            cache.insert(gt, (Arc::clone(&call), phased));
+                            (call, phased)
                         }
-                        call
                     };
                     gb.shared_alleles(call);
-                    gb.phased(gt.contains(C::PHASED));
+                    gb.phased(phased);
                 }
                 None => {}
             }
             if self.retained_format.is_some() {
-                // The reader requested only unphased alleles and selected
-                // extended fields. Preserve validation of every primary field.
                 gb.phased(false).noGQ().noDP().noAD().noPL().unfiltered();
             }
             calls.push(Arc::new(gb.into_genotype()));
@@ -1176,12 +1433,16 @@ impl ParserState {
         Ok((header, calls))
     }
 }
-fn decode_ints<'a>(value: &str, out: &'a mut Vec<i32>) -> Option<&'a [i32]> {
-    out.clear();
-    for part in value.split(',') {
-        out.push(part.parse::<i32>().ok()?);
-    }
-    Some(out.as_slice())
+/// The value of up to nine ASCII digits, which every number format reads alike.
+fn short_number(text: &str) -> Option<i32> {
+    let digits = (1..=9).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| text.bytes().fold(0, |n, b| n * 10 + i32::from(b - b'0')))
+}
+fn decode_ints(value: &str) -> Option<Vec<i32>> {
+    value
+        .split(',')
+        .map(|s| short_number(s).or_else(|| parse_int(s).ok()))
+        .collect()
 }
 
 /// The two upstream concrete codecs share source types and overloads.
@@ -1251,6 +1512,16 @@ macro_rules! codec_traits {
             fn canDecode(&self, path: &str) -> bool {
                 self.canDecode(path)
             }
+            fn canDecodeAhead(&self) -> bool {
+                self.0.can_decode_ahead()
+            }
+            fn recordsAhead(
+                &self,
+                peeks: bool,
+            ) -> Option<Box<dyn crate::htsjdk::tribble::lines_ahead::RecordsAhead<Self::Record>>>
+            {
+                self.0.records_ahead(peeks)
+            }
             fn getTabixFormat(
                 &self,
             ) -> Result<
@@ -1262,22 +1533,7 @@ macro_rules! codec_traits {
         }
         impl crate::htsjdk::tribble::AsciiFeatureCodec for $name {
             fn decodeLine(&mut self, line: &str) -> std::io::Result<Option<Self::Record>> {
-                self.0.decode(line).map_err(|error| {
-                    // Preserve the concrete error so the feature reader can
-                    // add the input URI at both the first and later records.
-                    use crate::htsjdk::tribble::TribbleException;
-                    match error.className() {
-                        "htsjdk.tribble.TribbleException" => {
-                            std::io::Error::other(TribbleException::new(error.to_string()))
-                        }
-                        "htsjdk.tribble.TribbleException$InternalCodecException" => {
-                            std::io::Error::other(TribbleException::internalCodecException(
-                                error.to_string(),
-                            ))
-                        }
-                        _ => std::io::Error::other(error),
-                    }
-                })
+                self.0.decode_record(line)
             }
             fn readActualHeader(
                 &mut self,

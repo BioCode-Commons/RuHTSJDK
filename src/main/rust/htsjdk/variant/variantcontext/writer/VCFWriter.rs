@@ -28,22 +28,28 @@
 //! returns text so BCF can encode its header separately using UTF-8.
 #![allow(non_snake_case)]
 use super::{
-    super::{VariantAttribute, VariantContext, VariantContextBuilder, VariantContextError},
+    super::{Allele, VariantAttribute, VariantContext, VariantContextBuilder, VariantContextError},
     IndexingVariantContextWriter as Base, VariantContextWriter,
 };
 use crate::htsjdk::{
-    samtools::{util::RuntimeIOException, SAMSequenceDictionary},
-    tribble::index::{DynamicIndexCreator, IndexCreator},
+    samtools::{
+        util::{Locatable, OrderedSpill, RuntimeIOException},
+        SAMSequenceDictionary,
+    },
+    tribble::{
+        index::{DynamicIndexCreator, IndexCreator},
+        Feature,
+    },
     variant::vcf::{
-        BCFCopyReader, VCFCallBlock, VCFEncoder, VCFHeader, VCFHeaderLineType, VCFHeaderVersion, VCFPlainSite,
-        VCFSiteInfo, VCFStreamRecord,
+        decode_text, describe_record, BCFCopyReader, VCFCallBlock, VCFEncoder, VCFHeader,
+        VCFHeaderLineType, VCFHeaderVersion, VCFPlainSite, VCFSiteInfo, VCFStreamRecord,
     },
 };
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     io::{self, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 pub struct VCFWriter<W, I = DynamicIndexCreator> {
@@ -55,8 +61,42 @@ pub struct VCFWriter<W, I = DynamicIndexCreator> {
     written: bool,
     closed: bool,
     pending: String,
+    /// The INFO declarations that agreed with the header, the last ones and those before them.
     checked_info: Option<Arc<VCFSiteInfo>>,
-    prior_info: Vec<std::sync::Weak<VCFSiteInfo>>,
+    prior_info: Vec<Weak<VCFSiteInfo>>,
+}
+/// The place of a record that exists only as text, and the record for the messages
+struct Place<'a, F> {
+    contig: &'a str,
+    start: i32,
+    end: i32,
+    record: F,
+}
+impl<'a, F> Place<'a, F> {
+    fn of(block: &'a dyn Feature, record: F) -> Self {
+        Self {
+            contig: block.getContig().unwrap_or_default(),
+            start: block.getStart(),
+            end: block.getEnd(),
+            record,
+        }
+    }
+}
+impl<F> Locatable for Place<'_, F> {
+    fn getContig(&self) -> Option<&str> {
+        Some(self.contig)
+    }
+    fn getStart(&self) -> i32 {
+        self.start
+    }
+    fn getEnd(&self) -> i32 {
+        self.end
+    }
+}
+impl<F: Fn() -> io::Result<VariantContext>> Feature for Place<'_, F> {
+    fn description(&self) -> String {
+        describe_record(self, (self.record)())
+    }
 }
 fn state(message: &str) -> io::Error {
     io::Error::other(VariantContextError::state(message))
@@ -143,18 +183,6 @@ impl<W: Write, I: IndexCreator> VCFWriter<W, I> {
     }
     pub fn getHeader(&self) -> Option<&VCFHeader> {
         self.encoder.as_ref().and_then(VCFEncoder::getVCFHeader)
-    }
-    fn finish_variant(&mut self) -> io::Result<()> {
-        self.pending.push('\n');
-        self.flush_line().map_err(|e| {
-            io::Error::other(RuntimeIOException::withMessageAndCause(
-                format!(
-                    "Unable to write the VCF object to {}",
-                    self.base.getStreamName()
-                ),
-                e,
-            ))
-        })
     }
     fn flush_line(&mut self) -> io::Result<()> {
         if self.closed {
@@ -247,12 +275,15 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             VCFWriter::getVersionLine(),
             self.base.getStreamName(),
         )?;
-        self.flush_line().map_err(|e| {
-            io::Error::other(RuntimeIOException::withMessageAndCause(
-                format!("Couldn't write file {}", self.base.getStreamName()),
-                e,
-            ))
-        })
+        // The header can be longer than the blocks that are written at once.
+        self.flush_line()
+            .and_then(|()| self.base.settle())
+            .map_err(|e| {
+                io::Error::other(RuntimeIOException::withMessageAndCause(
+                    format!("Couldn't write file {}", self.base.getStreamName()),
+                    e,
+                ))
+            })
     }
     fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
         reject_unsupported(header)?;
@@ -268,15 +299,16 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         } else {
             header.clone()
         };
-        self.checked_info = None;
-        self.prior_info.clear();
         self.encoder = Some(VCFEncoder::new(
             active,
             self.allow_missing,
             self.full_format,
         ));
+        self.checked_info = None;
+        self.prior_info.clear();
         Ok(())
     }
+    // Equivalence: EQH-VCF-COPY
     fn copyBCF(&mut self, input: BCFCopyReader) -> io::Result<()> {
         if self.written && !self.closed && !self.no_genotypes && self.pending.is_empty() {
             if let Some(header) = self.getHeader() {
@@ -284,33 +316,12 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             }
         }
         input.copy(self, None, |writer, record| {
-            writer.base.addFeature(&record)?;
+            writer.index(&record)?;
             writer.pending = record.rendered.expect("text plan installed");
             writer.finish_variant()
         })
     }
-    fn add(&mut self, vc: VariantContext) -> io::Result<()> {
-        self.base.add(&vc)?;
-        let encoder=self.encoder.as_ref().ok_or_else(||state("Unable to write the VCF: header is missing, try to call writeHeader or setHeader first."))?;
-        let site;
-        let context = if self.no_genotypes {
-            site = VariantContextBuilder::fromVariant(&vc)
-                .noGenotypes()
-                .make()
-                .map_err(io::Error::other)?;
-            &site
-        } else {
-            &vc
-        };
-        // A failed field validation leaves the prefix in the writer's
-        // private buffer. A later successful record flushes that prefix too.
-        encoder
-            .write_record(&mut self.pending, context)
-            .map_err(io::Error::other)?;
-        self.finish_variant()?;
-        vc.recycleInfoText();
-        Ok(())
-    }
+    // Equivalence: EQH-VCF-COPY
     fn tryWriteUnfilteredSnp(
         &mut self,
         contig: &str,
@@ -319,26 +330,20 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         alternate: u8,
         info: &[(&str, VariantAttribute)],
     ) -> io::Result<bool> {
-        use crate::htsjdk::{samtools::util::Locatable, tribble::Feature};
-        use std::fmt::Write as _;
-
-        struct Point<'a>(&'a str, i32);
-        impl Locatable for Point<'_> {
-            fn getContig(&self) -> Option<&str> { Some(self.0) }
-            fn getStart(&self) -> i32 { self.1 }
-            fn getEnd(&self) -> i32 { self.1 }
-        }
-        impl Feature for Point<'_> {}
-
         // Only scalar INFO in TreeMap order. Reject unsupported input
         // before touching the index, stream or an earlier pending line.
         let Some(header) = self.getHeader() else {
             return Ok(false);
         };
-        if !self.pending.is_empty() || self.full_format || position <= 0
-            || contig.is_empty() || !contig.bytes().all(|b| b.is_ascii_graphic())
-            || !b"ACGT".contains(&reference) || !b"ACGT".contains(&alternate)
-            || reference == alternate || info.is_empty()
+        if !self.pending.is_empty()
+            || self.full_format
+            || position <= 0
+            || contig.is_empty()
+            || !contig.bytes().all(|b| b.is_ascii_graphic())
+            || !b"ACGT".contains(&reference)
+            || !b"ACGT".contains(&alternate)
+            || reference == alternate
+            || info.is_empty()
         {
             return Ok(false);
         }
@@ -348,7 +353,8 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         }
         let mut previous = "";
         for &(key, ref value) in info {
-            if key <= previous || key == "END"
+            if key <= previous
+                || key == "END"
                 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
                 return Ok(false);
@@ -358,7 +364,9 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
                 VariantAttribute::Integer(_) => VCFHeaderLineType::Integer,
                 VariantAttribute::String(text)
                     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()) =>
-                    VCFHeaderLineType::String,
+                {
+                    VCFHeaderLineType::String
+                }
                 _ => return Ok(false),
             };
             if !header.getInfoHeaderLine(key).is_some_and(|line| {
@@ -367,12 +375,36 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
                 return Ok(false);
             }
         }
-        self.base.addFeature(&Point(contig, position))?;
+        let record = || {
+            let mut builder = VariantContextBuilder::new();
+            let place = i64::from(position);
+            builder.chr(contig).start(place).stop(place);
+            for (key, value) in info {
+                builder.attribute(*key, value.clone());
+            }
+            let allele = |base, reference| Allele::createByte(base, reference);
+            let alleles = [allele(reference, true), allele(alternate, false)];
+            builder.alleles(alleles.into_iter().flatten().collect::<Vec<_>>());
+            builder.make().map_err(io::Error::other)
+        };
+        self.index(&Place {
+            contig,
+            start: position,
+            end: position,
+            record,
+        })?;
         let line = &mut self.pending;
-        write!(line, "{contig}\t{position}\t.\t{}\t{}\t.\t.\t",
-            char::from(reference), char::from(alternate)).unwrap();
+        write!(
+            line,
+            "{contig}\t{position}\t.\t{}\t{}\t.\t.\t",
+            char::from(reference),
+            char::from(alternate)
+        )
+        .unwrap();
         for (i, (key, value)) in info.iter().enumerate() {
-            if i > 0 { line.push(';'); }
+            if i > 0 {
+                line.push(';');
+            }
             line.push_str(key);
             line.push('=');
             match value {
@@ -385,11 +417,14 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         // missing diploid genotype. Site-only headers have no samples.
         if samples != 0 {
             line.push_str("\tGT");
-            for _ in 0..samples { line.push_str("\t./."); }
+            for _ in 0..samples {
+                line.push_str("\t./.");
+            }
         }
         self.finish_variant()?;
         Ok(true)
     }
+    // Equivalence: EQH-VCF-COPY
     fn tryWriteFilteredCalls(
         &mut self,
         block: &VCFCallBlock,
@@ -420,15 +455,25 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             } else {
                 !(site == "PASS" || label(site) && header.hasFilterLine(site))
             }
+            // GenotypeBuilder.filter takes PASS for no filter.
+            || gt == "PASS"
             || (!gt.is_empty() && !gt.split(';').all(label))
         {
             return Ok(false);
         }
-        self.base.addFeature(block)?;
+        let active = self.shared_header();
+        self.index(&Place::of(block, || {
+            let mut line = String::new();
+            block.append_filtered(&mut line, site, gt);
+            let record = decode_text(&line, &active)?;
+            record.getGenotypes().decode().map_err(io::Error::other)?;
+            Ok(record)
+        }))?;
         block.append_filtered(&mut self.pending, site, gt);
         self.finish_variant()?;
         Ok(true)
     }
+    // Equivalence: EQH-VCF-COPY
     fn tryWritePlainSite(&mut self, site: &VCFPlainSite) -> io::Result<bool> {
         if self.no_genotypes
             || self.full_format
@@ -440,9 +485,11 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             self.checked_info
                 .as_ref()
                 .is_none_or(|plan| !Arc::ptr_eq(plan, keys) && !plan.same_declarations(keys))
-                && !(keys.canonical() && self.prior_info.iter().any(|known| {
-                    std::ptr::eq(known.as_ptr(), Arc::as_ptr(keys))
-                }))
+                && !(keys.canonical()
+                    && self
+                        .prior_info
+                        .iter()
+                        .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(keys))))
         }) {
             let header = self.getHeader().expect("checked header");
             if !keys.compatible(header) {
@@ -464,15 +511,16 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
                 }
             }
         }
-        self.base.addFeature(site)?;
+        self.index(site)?;
         self.pending.push_str(site.text());
         self.finish_variant()?;
         Ok(true)
     }
+    // Equivalence: EQH-VCF-COPY
     fn tryWriteOrderedRun(
         &mut self,
         header: &VCFHeader,
-        input: &mut crate::htsjdk::samtools::util::OrderedSpill<'_>,
+        input: &mut OrderedSpill<'_>,
         count: usize,
     ) -> io::Result<bool> {
         if self.no_genotypes
@@ -502,6 +550,7 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         }
         Ok(true)
     }
+    // Equivalence: EQH-VCF-COPY
     fn tryWriteReferenceBlock(
         &mut self,
         block: &VCFStreamRecord,
@@ -522,11 +571,12 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         }
         // VCFStreamCodec already checked the position, END, site columns
         // and the exact number of trailing fields. Keep the regular indexer.
-        self.base.addFeature(block)?;
+        self.index(block)?;
         self.pending.push_str(line);
         self.finish_variant()?;
         Ok(true)
     }
+    // Equivalence: EQH-VCF-COPY
     fn tryWriteReferenceBlockWithInfo(
         &mut self,
         block: &VCFStreamRecord,
@@ -562,7 +612,11 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         else {
             return Ok(false);
         };
-        self.base.addFeature(block)?;
+        let active = self.shared_header();
+        self.index(&Place::of(block, || {
+            let text = format!("{prefix};{key}={value}{}", &line[prefix.len()..]);
+            decode_text(&text, &active)
+        }))?;
         self.pending.push_str(prefix);
         self.pending.push(';');
         self.pending.push_str(key);
@@ -572,12 +626,73 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         self.finish_variant()?;
         Ok(true)
     }
+    fn add(&mut self, vc: VariantContext) -> io::Result<()> {
+        let result = self.write_record(&vc);
+        self.settled(result)
+    }
     fn checkError(&self) -> bool {
         self.base.checkError()
     }
     fn close(&mut self) -> io::Result<()> {
         self.closed = true;
         self.pending.clear();
+        self.settle()?;
         self.base.close()
+    }
+    fn settle(&mut self) -> io::Result<()> {
+        let result = self.base.settle();
+        result.map_err(|e| self.write_error(e))
+    }
+}
+impl<W: Write, I: IndexCreator> VCFWriter<W, I> {
+    fn write_error(&self, error: io::Error) -> io::Error {
+        io::Error::other(RuntimeIOException::withMessageAndCause(
+            format!(
+                "Unable to write the VCF object to {}",
+                self.base.getStreamName()
+            ),
+            error,
+        ))
+    }
+    /// The first failure of the output counts, see `settle`.
+    fn settled(&mut self, result: io::Result<()>) -> io::Result<()> {
+        if result.is_err() {
+            self.settle()?;
+        }
+        result
+    }
+    fn shared_header(&self) -> Arc<VCFHeader> {
+        let header = self.encoder.as_ref().and_then(VCFEncoder::shared_header);
+        Arc::clone(header.expect("checked header"))
+    }
+    fn index(&mut self, feature: &dyn Feature) -> io::Result<()> {
+        let result = self.base.addFeature(feature);
+        self.settled(result)
+    }
+    fn finish_variant(&mut self) -> io::Result<()> {
+        self.pending.push('\n');
+        let result = self.flush_line().map_err(|e| self.write_error(e));
+        self.settled(result)
+    }
+    fn write_record(&mut self, vc: &VariantContext) -> io::Result<()> {
+        self.base.add(vc)?;
+        let encoder=self.encoder.as_ref().ok_or_else(||state("Unable to write the VCF: header is missing, try to call writeHeader or setHeader first."))?;
+        let site;
+        let context = if self.no_genotypes {
+            site = VariantContextBuilder::fromVariant(vc)
+                .noGenotypes()
+                .make()
+                .map_err(io::Error::other)?;
+            &site
+        } else {
+            vc
+        };
+        // A failed field validation leaves the prefix in the writer's
+        // private buffer. A later successful record flushes that prefix too.
+        encoder
+            .write(&mut self.pending, context)
+            .map_err(io::Error::other)?;
+        self.pending.push('\n');
+        self.flush_line().map_err(|e| self.write_error(e))
     }
 }

@@ -66,7 +66,7 @@ impl ProfileIndexReading {
     }
 
     pub fn printUsage() -> i32 {
-        eprintln!("Usage: java -jar ReadIndices.jar iterations index.file...");
+        crate::err_println!("Usage: java -jar ReadIndices.jar iterations index.file...");
         1
     }
 }

@@ -6,12 +6,14 @@
 //! finishes pending work, but cannot return errors to the caller.
 #![allow(non_snake_case)]
 use super::{Writer, WriterError};
+use crate::htsjdk::samtools::util::parallelism::lock;
+use crate::htsjdk::samtools::util::parallelism::threads;
 use std::{
     collections::VecDeque,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicI32, Ordering},
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -19,9 +21,6 @@ use std::{
 
 type Result<T> = std::result::Result<T, WriterError>;
 type Task = Box<dyn FnOnce() + Send>;
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
 fn invalid(message: impl Into<String>) -> WriterError {
     WriterError::new("java.lang.IllegalArgumentException", message)
 }
@@ -356,8 +355,7 @@ impl Default for AsyncWriterPool {
 }
 impl AsyncWriterPool {
     pub fn new() -> Self {
-        let count = thread::available_parallelism().map_or(1, usize::from);
-        Self::configured(count)
+        Self::configured(threads())
     }
     pub fn withThreads(threads: i32) -> Result<Self> {
         if threads < 1 {

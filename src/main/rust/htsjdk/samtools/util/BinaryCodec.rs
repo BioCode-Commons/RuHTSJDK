@@ -29,10 +29,12 @@
 //! effects, including counting streams and seekable inputs.
 #![allow(non_snake_case)]
 
-use super::super::{FileTruncatedException, SAMFormatException};
-use super::{IOUtilOutput, RuntimeEOFException, RuntimeIOException, StringUtil};
+use super::{
+    heap_limit, IOUtil, IOUtilOutput, RuntimeEOFException, RuntimeIOException, StringUtil,
+};
 use crate::htsjdk::samtools::cram::io::CramInput;
 use crate::htsjdk::samtools::seekablestream::SeekableStream;
+use crate::throwable::{is_io_exception, throwable, Throwable};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -269,9 +271,24 @@ impl<'a> BinaryCodec<'a> {
     }
 
     pub(in crate::htsjdk::samtools) fn borrowed_write_error(error: io::Error) -> io::Error {
+        Self::write_error(None, error)
+    }
+    /// The error of a codec that writes to a stream with this file name.
+    pub(in crate::htsjdk::samtools) fn write_error(
+        name: Option<&str>,
+        error: io::Error,
+    ) -> io::Error {
         let mut dest = io::sink();
-        let codec = BinaryCodec::borrowed_writer(&mut dest);
+        let mut codec = BinaryCodec::borrowed_writer(&mut dest);
+        codec.setOutputFileName(name);
         io_failure(codec.diagnostic("Write error"), error)
+    }
+    /// What `close` makes of an `IOException`: its message alone stands in the new one.
+    pub(in crate::htsjdk::samtools) fn close_error(error: io::Error) -> io::Error {
+        if RuntimeIOException::is_checked(&error) {
+            return io_failure(IOUtil::osReason(&error), error);
+        }
+        error
     }
     fn diagnostic(&self, message: &str) -> String {
         let (mode, name) = if self.writing {
@@ -288,20 +305,19 @@ impl<'a> BinaryCodec<'a> {
 
     // A short header, a truncated BGZF body and logical EOF can all have
     // ErrorKind::UnexpectedEof. The typed error preserves the Java distinction.
+    // An IOException has none here: its caller wraps it.
+    pub(crate) fn read_exception(error: &io::Error) -> Option<&dyn Throwable> {
+        throwable(error).filter(|_| !is_io_exception(error))
+    }
+    /// `getMessage()` of the exception behind an error of a read. Some have none.
+    pub(crate) fn read_message(error: &io::Error) -> Option<String> {
+        match Self::read_exception(error) {
+            Some(thrown) => thrown.getMessage(),
+            None => Some(error.to_string()),
+        }
+    }
     pub(crate) fn read_exception_class(error: &io::Error) -> Option<&'static str> {
-        let cause = error.get_ref()?;
-        if let Some(e) = cause.downcast_ref::<FileTruncatedException>() {
-            return Some(e.getClassName());
-        }
-        if let Some(e) = cause.downcast_ref::<SAMFormatException>() {
-            return Some(e.getClassName());
-        }
-        if let Some(e) = cause.downcast_ref::<RuntimeIOException>() {
-            return Some(e.getClassName());
-        }
-        cause
-            .downcast_ref::<RuntimeEOFException>()
-            .map(|e| e.getClassName())
+        Self::read_exception(error).map(Throwable::className)
     }
 
     fn read_failure(&self, error: io::Error) -> io::Error {
@@ -530,6 +546,7 @@ impl<'a> BinaryCodec<'a> {
         if length < 0 {
             return Err(range_error(16, 0, length));
         }
+        heap_limit::check(length as usize)?;
         let mut scratch = [0; 4096];
         if length as usize <= scratch.len() {
             // Java uses a 16-byte scratch array or an array of the requested
@@ -627,14 +644,14 @@ impl<'a> BinaryCodec<'a> {
                     Output::Stream(stream) => stream.flush(),
                     Output::File(file) => file.close(),
                 }
-                .map_err(|e| io_failure(e.to_string(), e))?;
+                .map_err(|e| io_failure(IOUtil::osReason(&e), e))?;
                 self.output = None;
             }
         } else if let Some(Input::Cram(reader)) = self.input.as_mut() {
             reader
                 .0
                 .close_input()
-                .map_err(|e| io_failure(e.to_string(), e))?;
+                .map_err(|e| io_failure(IOUtil::osReason(&e), e))?;
         } else if matches!(self.input, Some(Input::Stream(_) | Input::Borrowed(_))) {
             self.input = None;
         }
@@ -693,6 +710,7 @@ fn io_failure(message: String, cause: io::Error) -> io::Error {
     )
 }
 
-fn closed() -> io::Error {
+/// The error of a writer after `close`.
+pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed")
 }

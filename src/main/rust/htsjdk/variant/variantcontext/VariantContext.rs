@@ -29,14 +29,16 @@
 //! narrows them to Java int values, including positions at telomeres.
 #![allow(non_snake_case, non_upper_case_globals)]
 use super::{
-    genotype::VariantLikelihoods, Allele, AlleleError, CommonInfo, CommonInfoError, Genotype,
-    GenotypeBuilder, GenotypeError, GenotypeLikelihoods, GenotypeLikelihoodsError, GenotypeType,
-    GenotypesContext, GenotypesContextError, StructuralVariantType, VariantAttribute as Value,
+    genotype::VariantLikelihoods,
+    info_order::{Copying, InfoOrder},
+    Allele, AlleleError, CommonInfo, CommonInfoError, Genotype, GenotypeBuilder, GenotypeError,
+    GenotypeLikelihoods, GenotypeLikelihoodsError, GenotypeType, GenotypesContext,
+    GenotypesContextError, Stored, StructuralVariantType, VariantAttribute as Value,
     VariantAttributes, VariantContextBuilder as Builder, VariantContextUtils,
 };
 use crate::htsjdk::{
     beta::plugin::HtsRecord,
-    samtools::util::{FormatUtil, JavaComparable, Locatable, TupleElement},
+    samtools::util::{java17_decimal::formatFixed, FormatUtil, JavaComparable, Locatable},
     tribble::{util::ParsingUtils, Feature, TribbleException},
     variant::vcf::{
         VCFCompoundHeaderLine, VCFConstants as C, VCFHeader, VCFHeaderLineCount as Count,
@@ -47,25 +49,25 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     ops::Deref,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, LazyLock, OnceLock, RwLock},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantContextError {
-    class: String,
+    class: &'static str,
     message: Option<String>,
 }
 use VariantContextError as Error;
 impl Error {
-    pub(super) fn new(class: &str, msg: impl Into<String>) -> Self {
+    pub(super) fn new(class: &'static str, msg: impl Into<String>) -> Self {
         Self {
-            class: class.to_owned(),
+            class,
             message: Some(msg.into()),
         }
     }
-    pub(super) fn without_message(class: &str) -> Self {
+    pub(super) fn without_message(class: &'static str) -> Self {
         Self {
-            class: class.to_owned(),
+            class,
             message: None,
         }
     }
@@ -87,8 +89,8 @@ impl Error {
     fn internal(message: String) -> Self {
         TribbleException::internalCodecException(message).into()
     }
-    pub fn className(&self) -> &str {
-        &self.class
+    pub fn className(&self) -> &'static str {
+        self.class
     }
     pub fn getMessage(&self) -> Option<&str> {
         self.message.as_deref()
@@ -103,7 +105,7 @@ impl std::error::Error for Error {}
 impl From<TribbleException> for Error {
     fn from(e: TribbleException) -> Self {
         Self {
-            class: e.getClassName().into(),
+            class: e.getClassName(),
             message: e.getMessageOption(),
         }
     }
@@ -111,7 +113,7 @@ impl From<TribbleException> for Error {
 impl From<GenotypesContextError> for Error {
     fn from(e: GenotypesContextError) -> Self {
         Self {
-            class: e.className().into(),
+            class: e.className(),
             message: e.getMessage().map(str::to_owned),
         }
     }
@@ -119,7 +121,7 @@ impl From<GenotypesContextError> for Error {
 impl From<GenotypeLikelihoodsError> for Error {
     fn from(e: GenotypeLikelihoodsError) -> Self {
         Self {
-            class: e.className().into(),
+            class: e.className(),
             message: e.getMessage(),
         }
     }
@@ -181,14 +183,14 @@ use VariantValidation as Check;
 #[derive(Debug, Clone)]
 pub struct VariantContext {
     common: CommonInfo,
-    contig: String,
+    pub(super) contig: Arc<str>,
     start: i64,
     stop: i64,
-    id: String,
-    alleles: Arc<[Allele]>,
+    pub(super) id: Arc<str>,
+    pub(super) alleles: Arc<[Allele]>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     pub(crate) filter_order: Vec<String>,
-    pub(super) info_order: Vec<String>,
+    pub(super) info_order: InfoOrder,
     fully_decoded: bool,
     types: [OnceLock<Type>; 2],
     genotype_counts: OnceLock<[i32; 6]>,
@@ -211,90 +213,33 @@ impl Locatable for VariantContext {
         self.stop as i32
     }
 }
-impl Feature for VariantContext {}
+impl Feature for VariantContext {
+    fn description(&self) -> String {
+        self.to_string()
+    }
+}
 impl HtsRecord for VariantContext {}
+impl VariantContext {
+    // Equivalence: EQH-VCF-AHEAD
+    pub(crate) fn accept_record(&mut self) {
+        self.common.assign_identity();
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    /// Another reference to the parts of a record that have their own memory.
+    pub(crate) fn keep(&self) -> impl Send + 'static {
+        let attributes = self.common.stored_attributes().clone();
+        let genotypes = self.genotypes.clone();
+        (
+            attributes,
+            genotypes,
+            Arc::clone(&self.alleles),
+            Arc::clone(&self.id),
+        )
+    }
+}
 fn list(alleles: &[Allele]) -> String {
     format!("[{}]", ParsingUtils::join(", ", alleles))
-}
-
-// A dense VCF record normally owns two copies of every INFO key and
-// one scalar per key. Reuse only cleared allocations from a record that
-// has finished writing. No decode state, map or ordering is shared.
-thread_local! {
-    static INFO_TEXT: std::cell::Cell<Option<Vec<String>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-impl VariantContext {
-    pub(crate) fn takeInfoTextBuffers(fields: usize) -> Vec<String> {
-        if fields < 32 {
-            return Vec::new();
-        }
-        Self::take_info_buffers()
-    }
-
-    pub(crate) fn takeInfoKeyBuffers(fields: usize) -> Vec<String> {
-        if !(16..=256).contains(&fields) {
-            return Vec::new();
-        }
-        Self::take_info_buffers()
-    }
-
-    fn take_info_buffers() -> Vec<String> {
-        INFO_TEXT
-            .try_with(|slot| slot.replace(Some(Vec::new())).unwrap_or_default())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn recycleInfoText(self) {
-        self.recycle_info_storage(true);
-    }
-
-    pub(crate) fn recycleInfoKeys(self) {
-        self.recycle_info_storage(false);
-    }
-
-    fn recycle_info_storage(mut self, include_values: bool) {
-        let n = self.info_order.len();
-        let minimum = if include_values { 32 } else { 16 };
-        if !(minimum..=256).contains(&n)
-            || self.info_order.capacity() > 768
-            || self.getAttributes().len() != n
-        {
-            return;
-        }
-        let _ = INFO_TEXT.try_with(|slot| {
-            // Only a decoder on this thread can request storage. A writer
-            // with no matching reader releases the site normally.
-            let Some(previous) = slot.take() else { return };
-            if !previous.is_empty() {
-                slot.set(Some(previous));
-                return;
-            }
-            let mut spare = std::mem::take(&mut self.info_order);
-            spare.retain_mut(|s| {
-                s.clear();
-                s.capacity() <= 64
-            });
-            spare.reserve_exact(if include_values { n * 2 } else { n });
-            for (mut key, value) in self.common.take_attributes() {
-                if key.capacity() <= 64 {
-                    key.clear();
-                    spare.push(key);
-                }
-                if !include_values {
-                    continue;
-                }
-                if let Value::String(mut text) = value {
-                    if text.capacity() <= 64 {
-                        text.clear();
-                        spare.push(text);
-                    }
-                }
-            }
-            slot.set(Some(spare));
-        });
-    }
 }
 
 impl VariantContext {
@@ -307,7 +252,8 @@ impl VariantContext {
     pub(super) fn build(
         b: &Builder,
         attributes: Option<VariantAttributes>,
-        info_order: Vec<String>,
+        info_order: InfoOrder,
+        ahead: bool,
     ) -> Result<Self, Error> {
         let contig = b
             .contig
@@ -327,15 +273,16 @@ impl VariantContext {
             .filters
             .as_ref()
             .map(|_| filter_order.iter().cloned().collect());
-        let common = CommonInfo::new(b.source.clone(), b.log_error, filters, attributes)?;
+        let mut common =
+            CommonInfo::with_shared(b.source.clone(), b.log_error, filters, attributes, ahead)?;
+        common.from_text = !b.fully_decoded;
         let input = b
             .alleles
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| Error::argument("Alleles cannot be null"))?;
-        let mut alleles = Vec::with_capacity(input.len());
         let mut has_ref = false;
-        for a in input {
-            if alleles
+        for (i, a) in input.iter().enumerate() {
+            if input[..i]
                 .iter()
                 .any(|prev| a.equalsWithReferenceState(prev, true))
             {
@@ -348,10 +295,7 @@ impl VariantContext {
                     return Err(Error::argument(format!(
                     "Alleles for a VariantContext must contain at most one reference allele: {}",list(input))));
                 }
-                alleles.insert(0, a.clone());
                 has_ref = true;
-            } else {
-                alleles.push(a.clone());
             }
         }
         if input.is_empty() {
@@ -365,6 +309,14 @@ impl VariantContext {
                 list(input)
             )));
         }
+        // The reference comes first, the others keep their order.
+        let alleles = if input[0].isReference() {
+            Arc::clone(input)
+        } else {
+            let (reference, others): (Vec<_>, Vec<_>) =
+                input.iter().cloned().partition(Allele::isReference);
+            reference.into_iter().chain(others).collect()
+        };
         // HTSJDK freezes the original context after checking the ID and
         // alleles, before validating the completed record.
         if let Some(genotypes) = &b.genotypes {
@@ -376,7 +328,7 @@ impl VariantContext {
             start: b.start,
             stop: b.stop,
             id,
-            alleles: Arc::from(alleles),
+            alleles,
             genotypes: b.genotypes.clone(),
             filter_order,
             info_order,
@@ -410,10 +362,9 @@ impl VariantContext {
     }
     fn validate_genotypes(&self) -> Result<(), Error> {
         for g in self.getGenotypes().iterator()? {
-            // UNAVAILABLE means zero alleles. Its loop is already empty,
-            // so there is no need to compute and cache a genotype type.
+            // A genotype that is not available has no alleles.
             for a in g.getAlleles() {
-                if a.isCalled() && !self.hasAllele(a) {
+                if !self.hasAllele(a) && a.isCalled() {
                     return Err(Error::state(format!(
                         "Allele in genotype {a} not in the variant context {}",
                         list(&self.alleles)
@@ -424,7 +375,7 @@ impl VariantContext {
         Ok(())
     }
     fn validate_filter(s: &str) -> Result<(), Error> {
-        if s.is_empty() || !s.bytes().all(|b| matches!(b,b'!'..=b':'|b'<'..=b'~')) {
+        if s.is_empty() || !s.bytes().all(|b| matches!(b, b'!'..=b':' | b'<'..=b'~')) {
             return Err(Error::state(format!(
                 "Filter '{s}' contains an illegal character. It must conform to the regex ;'{}",
                 Self::VALID_FILTER
@@ -433,62 +384,63 @@ impl VariantContext {
         Ok(())
     }
 
-    /// Consuming equivalent of fromVariant(...).genotypes(...).makeOwned().
-    /// The original constructor already checked and ordered these same
-    /// immutable alleles. No sample-dependent cache survives the replacement.
-    pub fn withGenotypesOwned(mut self, genotypes: GenotypesContext) -> Result<Self, Error> {
-        self.start = i64::from(self.getStart());
-        self.stop = i64::from(self.getEnd());
-        self.common = self.common.into_new_record()?;
-        Builder::order_copied_keys(&mut self.info_order);
-        genotypes.freeze();
-        self.genotypes = Some(Arc::new(genotypes));
-        self.genotype_counts = OnceLock::new();
-        self.monomorphic = OnceLock::new();
-        self.validateStop()?;
-        self.validate_genotypes()?;
-        if self.filtersWereApplied() {
-            for filter in &self.filter_order {
-                Self::validate_filter(filter)?;
-            }
-        }
-        Ok(self)
+    /// `fromVariant(self).genotypes(genotypes).makeOwned()` for a record that is not used again.
+    /// The first constructor has checked and ordered the alleles.
+    pub fn withGenotypesOwned(self, genotypes: GenotypesContext) -> Result<Self, Error> {
+        let validated = self.filtersWereApplied();
+        self.rebuilt(Some(genotypes), validated)
     }
-    /// Equivalent to a builder copying the current record, optionally
-    /// replacing genotypes and setting its filters. Keep the existing INFO
-    /// values and alleles without cloning those maps for every record.
-    /// None denotes an unapplied filter, Some(empty) denotes PASS.
+    /// The same with other filters and, if there are any here, other genotypes. None stands for
+    /// `unfiltered` and an empty list for `passFilters`.
     pub fn withFiltersOwned(
         mut self,
         filters: Option<Vec<String>>,
         genotypes: Option<GenotypesContext>,
     ) -> Result<Self, Error> {
-        let check = self.filtersWereApplied() || filters.is_some();
+        // The builder keeps the checks that the filters of the parent switch on.
+        let validated = self.filtersWereApplied() || filters.is_some();
         self.filter_order.clear();
         let applied = filters.map(|names| {
             let mut unique = HashSet::with_capacity(names.len());
             for name in names {
-                if unique.insert(name.clone()) { self.filter_order.push(name); }
+                if unique.insert(name.clone()) {
+                    self.filter_order.push(name);
+                }
             }
             unique
         });
         self.common.replace_filters(applied);
-        if let Some(genotypes) = genotypes {
-            return self.withGenotypesOwned(genotypes);
-        }
+        self.rebuilt(genotypes, validated)
+    }
+    fn rebuilt(
+        mut self,
+        genotypes: Option<GenotypesContext>,
+        check_filters: bool,
+    ) -> Result<Self, Error> {
         self.start = i64::from(self.getStart());
         self.stop = i64::from(self.getEnd());
         self.common = self.common.into_new_record()?;
-        Builder::order_copied_keys(&mut self.info_order);
-        if check {
+        self.info_order.copy(Copying::PutAll);
+        let check_genotypes = genotypes.is_some();
+        if let Some(genotypes) = genotypes {
+            genotypes.freeze();
+            self.genotypes = Some(Arc::new(genotypes));
+            self.genotype_counts = OnceLock::new();
+            self.monomorphic = OnceLock::new();
+        }
+        if check_genotypes || check_filters {
             self.validateStop()?;
+        }
+        if check_genotypes {
+            self.validate_genotypes()?;
+        }
+        if check_filters {
             for filter in &self.filter_order {
                 Self::validate_filter(filter)?;
             }
         }
         Ok(self)
     }
-
     fn validateStop(&self) -> Result<(), Error> {
         if self.hasAttribute(C::END_KEY) {
             let end = self.getAttributeAsInt(C::END_KEY, -1)?;
@@ -507,16 +459,27 @@ impl VariantContext {
         }
         Ok(())
     }
+    pub(crate) fn shared_contig(&self) -> Arc<str> {
+        Arc::clone(&self.contig)
+    }
+    /// The names of the attributes in the order of Java's getAttributes().
+    pub fn info_order(&self) -> &[String] {
+        self.info_order.list(Some(self.getAttributes()))
+    }
+    /// The filters in the order of Java's getFilters().
+    pub fn filter_order(&self) -> &[String] {
+        &self.filter_order
+    }
+    /// Another name of `info_order`.
+    pub fn attributeKeysInIterationOrder(&self) -> &[String] {
+        self.info_order()
+    }
+    /// Another name of `filter_order`.
+    pub fn filtersInIterationOrder(&self) -> &[String] {
+        self.filter_order()
+    }
     pub fn getCommonInfo(&self) -> &CommonInfo {
         &self.common
-    }
-    /// The order seen by HTSJDK callers iterating getAttributes().entrySet().
-    pub fn attributeKeysInIterationOrder(&self) -> &[String] {
-        &self.info_order
-    }
-    /// Applied filters in the reader's order, before VCFEncoder sorting.
-    pub fn filtersInIterationOrder(&self) -> &[String] {
-        &self.filter_order
     }
     // Only the shared builder adapter mutates a private snapshot.
     pub(super) fn mutable_common_info(&mut self) -> &mut CommonInfo {
@@ -526,7 +489,7 @@ impl VariantContext {
         self.common.getName()
     }
     pub fn hasID(&self) -> bool {
-        self.id != C::EMPTY_ID_FIELD
+        &*self.id != C::EMPTY_ID_FIELD
     }
     pub fn emptyID(&self) -> bool {
         !self.hasID()
@@ -629,28 +592,32 @@ impl VariantContext {
     }
     pub fn getTypeIgnoringNonRef(&self, ignoreNonRef: bool) -> Type {
         *self.types[usize::from(ignoreNonRef)].get_or_init(|| {
-            let ref_len = self.getReference().length();
-            let mut ty = None;
-            for a in self.getAlternateAlleles() {
-                if ignoreNonRef && a.isNonRefAllele() {
-                    continue;
-                }
-                let next = if a.isSymbolic() {
-                    Type::SYMBOLIC
-                } else if a.length() != ref_len {
-                    Type::INDEL
-                } else if ref_len == 1 {
-                    Type::SNP
-                } else {
-                    Type::MNP
-                };
-                if ty.is_some_and(|v| v != next) {
-                    return Type::MIXED;
-                }
-                ty = Some(next);
-            }
-            ty.unwrap_or(Type::NO_VARIATION)
+            let alternates = self.getAlternateAlleles().iter();
+            Self::type_of(
+                self.getReference().length(),
+                alternates
+                    .filter(|a| !(ignoreNonRef && a.isNonRefAllele()))
+                    .map(|a| (!a.isSymbolic()).then(|| a.length())),
+            )
         })
+    }
+    /// The type for the length of the reference and those of the alternate alleles, where
+    /// None stands for a symbolic allele.
+    pub(crate) fn type_of(ref_len: i32, alternates: impl Iterator<Item = Option<i32>>) -> Type {
+        let mut ty = None;
+        for length in alternates {
+            let next = match length {
+                None => Type::SYMBOLIC,
+                Some(n) if n != ref_len => Type::INDEL,
+                Some(1) => Type::SNP,
+                Some(_) => Type::MNP,
+            };
+            if ty.is_some_and(|v| v != next) {
+                return Type::MIXED;
+            }
+            ty = Some(next);
+        }
+        ty.unwrap_or(Type::NO_VARIATION)
     }
     pub fn isSNP(&self) -> bool {
         self.getType() == Type::SNP
@@ -740,12 +707,29 @@ impl VariantContext {
     pub fn getGenotypes(&self) -> &GenotypesContext {
         self.genotypes.as_deref().unwrap_or(Self::NO_GENOTYPES)
     }
-    /// Inspect the lazy payload only when no other record can observe
-    /// whether this genotype collection is decoded. Leave the parser and
-    /// its caches untouched, including when the caller declines the input.
+    /// The genotypes with a handle that outlives this record.
+    /// The undecoded genotypes, if no other record can see whether they get decoded. The parser
+    /// stays as it is. A record of a `streamingIterator` can give None as long as its batch
+    /// exists; then use the genotypes as usual.
     #[doc(hidden)]
     pub fn getUnsharedUnparsedGenotypeData<D: Send + Sync + 'static>(&mut self) -> Option<Arc<D>> {
         Arc::get_mut(self.genotypes.as_mut()?)?.getUnparsedGenotypeData::<D>()
+    }
+    /// Genotypes that a VCF writer writes as this text. When anything else needs them, `change` makes
+    /// each from the genotype of this record. It keeps the name of the sample.
+    pub fn genotypesWithText(
+        &self,
+        text: Arc<String>,
+        change: impl Fn(&Genotype) -> Genotype + Send + 'static,
+    ) -> GenotypesContext {
+        self.sharedGenotypes().with_text(text, change)
+    }
+    pub(super) fn sharedGenotypes(&self) -> Arc<GenotypesContext> {
+        self.genotypes.clone().unwrap_or_else(|| {
+            let mut empty = GenotypesContext::create();
+            empty.immutable();
+            Arc::new(empty)
+        })
     }
     pub fn getGenotypesOrderedByName(
         &self,
@@ -779,6 +763,14 @@ impl VariantContext {
     ) -> Result<Option<&Arc<Genotype>>, Error> {
         Ok(self.getGenotypes().getBySample(sample)?)
     }
+    /// The genotypes as a slice, if `getGenotype` finds one for each of these samples and
+    /// at the position of the sample.
+    pub(crate) fn genotypes_in_order_of(
+        &self,
+        samples: &[String],
+    ) -> Result<Option<&[Arc<Genotype>]>, Error> {
+        Ok(self.getGenotypes().in_order_of(samples)?)
+    }
     pub fn hasGenotype<'a>(&self, sample: impl Into<Option<&'a str>>) -> Result<bool, Error> {
         Ok(self.getGenotypes().containsSample(sample)?)
     }
@@ -792,42 +784,44 @@ impl VariantContext {
         Ok(self.getGenotypes().getMaxPloidy(defaultPloidy)?)
     }
     pub fn calcVCFGenotypeKeys(&self, header: &VCFHeader) -> Result<Vec<String>, Error> {
-        // Only key names are needed. Snapshotting every map also cloned
-        // all extended strings and arrays merely to discard their values.
-        let mut keys = HashSet::new();
-        let (mut saw_gt, mut gq, mut dp, mut ad, mut pl, mut ft) = (false, false, false, false, false, false);
+        let keys = self.genotype_keys(header)?;
+        Ok(keys.iter().map(|key| key.as_ref().to_owned()).collect())
+    }
+    /// `calcVCFGenotypeKeys` without a copy of each name.
+    pub(crate) fn genotype_keys(&self, header: &VCFHeader) -> Result<Vec<Arc<str>>, Error> {
+        // GT, then the others that a genotype keeps in fields of its own.
+        static STANDARD: LazyLock<[Arc<str>; 6]> = LazyLock::new(|| {
+            [
+                C::GENOTYPE_KEY,
+                C::GENOTYPE_QUALITY_KEY,
+                C::DEPTH_KEY,
+                C::GENOTYPE_ALLELE_DEPTHS,
+                C::GENOTYPE_PL_KEY,
+                C::GENOTYPE_FILTER_KEY,
+            ]
+            .map(Arc::from)
+        });
+        let mut keys = Vec::new();
+        let mut saw_gt = false;
+        let mut standard = [false; 5];
         for g in self.getGenotypes().iterator()? {
-            g.withExtendedAttributes(|fields| {
-                for key in fields.keys() {
-                    if !keys.contains(key) {
-                        keys.insert(key.clone());
-                    }
-                }
-            });
+            g.withExtendedAttributes(|attributes| attributes.add_new_keys(&mut keys));
             saw_gt |= g.isAvailable();
-            gq |= g.hasGQ();
-            dp |= g.hasDP();
-            ad |= g.hasAD();
-            pl |= g.hasPL();
-            ft |= g.isFiltered();
-        }
-        for (present, key) in [
-            (gq, C::GENOTYPE_QUALITY_KEY),
-            (dp, C::DEPTH_KEY),
-            (ad, C::GENOTYPE_ALLELE_DEPTHS),
-            (pl, C::GENOTYPE_PL_KEY),
-            (ft, C::GENOTYPE_FILTER_KEY),
-        ] {
-            if present {
-                keys.insert(key.to_owned());
+            let present = [g.hasGQ(), g.hasDP(), g.hasAD(), g.hasPL(), g.isFiltered()];
+            for (seen, present) in standard.iter_mut().zip(present) {
+                *seen |= present;
             }
         }
-        let mut sorted: Vec<_> = keys.into_iter().collect();
-        sorted.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
-        if saw_gt || (sorted.is_empty() && header.hasGenotypingData()) {
-            sorted.insert(0, C::GENOTYPE_KEY.to_owned());
+        for (seen, key) in standard.into_iter().zip(&STANDARD[1..]) {
+            if seen && !keys.contains(key) {
+                keys.push(Arc::clone(key));
+            }
         }
-        Ok(sorted)
+        keys.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        if saw_gt || (keys.is_empty() && header.hasGenotypingData()) {
+            keys.insert(0, Arc::clone(&STANDARD[0]));
+        }
+        Ok(keys)
     }
     pub fn subContextFromSample(&self, sample: &str) -> Result<Self, Error> {
         self.subContextFromSamples([sample])
@@ -846,30 +840,27 @@ impl VariantContext {
         rederiveAllelesFromGenotypes: bool,
     ) -> Result<Self, Error> {
         let names: Vec<_> = samples.into_iter().collect();
-        let selected: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
-        if !rederiveAllelesFromGenotypes
-            && self
-                .getSampleNames()?
+        if !rederiveAllelesFromGenotypes {
+            let selected: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
+            let present = self.getSampleNames()?;
+            if present
                 .iter()
                 .all(|name| name.is_some_and(|s| selected.contains(s)))
-        {
-            return Ok(self.clone());
+            {
+                return Ok(self.clone());
+            }
         }
         let subset = self.getGenotypesForSamples(names)?;
         let alleles = if rederiveAllelesFromGenotypes {
-            let mut observed = HashSet::new();
-            observed.insert(self.getReference().key());
-            for g in subset.iterator()? {
-                observed.extend(
-                    g.getAlleles()
-                        .iter()
-                        .filter(|a| a.isCalled())
-                        .map(Allele::key),
-                );
+            let mut observed = vec![self.getReference()];
+            for a in subset.iterator()?.flat_map(|g| g.getAlleles()) {
+                if a.isCalled() && !observed.contains(&a) {
+                    observed.push(a);
+                }
             }
             self.alleles
                 .iter()
-                .filter(|a| observed.contains(&a.key()))
+                .filter(|a| observed.contains(a))
                 .cloned()
                 .collect::<Vec<_>>()
         } else {
@@ -1100,33 +1091,25 @@ impl VariantContext {
         }
         let mut builder = Builder::fromVariant(self);
         let info = self.decode_attributes(self.getAttributes(), header, lenient, arrays)?;
-        let keys = self
-            .info_order
-            .iter()
-            .filter(|k| info.contains_key(*k))
-            .cloned()
-            .collect();
-        builder.decoded_attributes(info, keys, 10);
-        let calls = self.getGenotypes().iterator()?;
-        let mut genotypes = Vec::with_capacity(calls.len());
-        for g in calls {
-            // An absent map has no shared state and no extended fields to
-            // decode. For a present map keep both snapshots and merge order.
-            let call = if g.attributes.is_none() {
-                GenotypeBuilder::fromGenotypeWithAttributes(g, VariantAttributes::new())
-            } else {
-                let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
-                let mut call = GenotypeBuilder::fromGenotype(g);
-                call.attributes(&decoded)?;
-                call
-            };
-            genotypes.push(Arc::new(call.into_genotype()));
+        builder.decoded_attributes(info, Some(10));
+        let mut genotypes = GenotypesContext::create();
+        if self.getGenotypes().copied_alleles() {
+            genotypes.setCopiedAlleles();
+        }
+        for g in self.getGenotypes().iterator()? {
+            let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
+            genotypes.add(
+                GenotypeBuilder::fromGenotype(g)
+                    .attributes(&decoded)?
+                    .make(),
+            )?;
         }
         builder
-            .genotypesNoValidation(GenotypesContext::fromGenotypes(genotypes))
+            .genotypesNoValidation(genotypes)
             .fullyDecoded(true)
             .make()
     }
+    // Equivalence: EQH-INFO-BCF
     fn decode_attributes(
         &self,
         attributes: &VariantAttributes,
@@ -1134,36 +1117,53 @@ impl VariantContext {
         lenient: bool,
         arrays: Option<&HashMap<String, VariantBoxedArray>>,
     ) -> Result<VariantAttributes, Error> {
-        let mut result = VariantAttributes::with_capacity(attributes.len());
-        // INFO has a retained source order. Genotype maps without ordering
-        // metadata use a deterministic UTF-16 tie breaker within buckets.
-        let capacity = (attributes.len().saturating_mul(4) / 3 + 1)
-            .next_power_of_two()
-            .max(16);
-        let bucket = |s: &str| {
-            let hash = s.javaHashCode() as u32;
-            ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
-        };
-        let fields: Vec<_> = if std::ptr::eq(attributes, self.getAttributes()) {
-            self.info_order
-                .iter()
-                .map(|key| (key, &attributes[key]))
-                .collect()
+        if attributes.is_empty() {
+            return Ok(VariantAttributes::new());
+        }
+        let mut result = attributes.emptied();
+        // A codec sizes the map of a genotype from the FORMAT column, which is not known here.
+        // The order decides which of several errors is reported.
+        let genotype_order = InfoOrder::default();
+        let fields = if std::ptr::eq(attributes, self.getAttributes()) {
+            self.info_order()
         } else {
-            let mut fields: Vec<_> = attributes.iter().collect();
-            fields.sort_by(|(a, _), (b, _)| {
-                bucket(a)
-                    .cmp(&bucket(b))
-                    .then_with(|| a.javaCompareTo(b).cmp(&0))
-            });
-            fields
+            genotype_order.list(Some(attributes))
         };
-        for (field, value) in fields {
+        for field in fields {
+            let field = field.as_str();
             if field == C::GENOTYPE_FILTER_KEY {
                 continue;
             }
             let format = VariantContextUtils::getMetaDataForField(header, field)?;
             let array = arrays.and_then(|fields| fields.get(field));
+            let counted = !lenient
+                && format.getCountType() != Count::UNBOUNDED
+                && format.getType() != FieldType::Flag;
+            let check_count = |observed: usize| -> Result<(), Error> {
+                let expected = format.getCountForVariantContext(self)?;
+                if observed as i32 != expected {
+                    return Err(TribbleException::invalidHeader(&format!(
+                        "Discordant field size detected for field {field} at {}:{}.  Field had {observed} values but the header says this should have {expected} values based on header record {format}",
+                        self.contig,self.getStart())).into());
+                }
+                Ok(())
+            };
+            // The decoded form of a text without missing parts is its present value, unless
+            // it holds numbers or likelihoods.
+            if let (None, Some(Stored::Text(text)), FieldType::String | FieldType::Character) =
+                (array, attributes.get_stored(field), format.getType())
+            {
+                if field != C::GENOTYPE_PL_KEY
+                    && text.split(',').all(|part| part != C::MISSING_VALUE_v4)
+                {
+                    if counted {
+                        check_count(text.split(',').count())?;
+                    }
+                    result.put_from(attributes, field, None);
+                    continue;
+                }
+            }
+            let value = &attributes[field];
             // Object arrays pass through unchanged, including String[].
             // The separate view retains identity. Its private record keeps
             // only the element projection required by the ordinary builder.
@@ -1172,11 +1172,7 @@ impl VariantContext {
             } else {
                 self.decode_value(field, value, format)?
             };
-            if !matches!(decoded, Value::Null)
-                && !lenient
-                && format.getCountType() != Count::UNBOUNDED
-                && format.getType() != FieldType::Flag
-            {
+            if !matches!(decoded, Value::Null) && counted {
                 // HTSJDK only measures a decoded List. Primitive arrays remain
                 // one INFO value even though getAttributeAsList boxes their
                 // elements. Do this check before forcing any lazy genotypes.
@@ -1185,14 +1181,9 @@ impl VariantContext {
                     Value::Alleles(xs) => xs.len(),
                     _ => 1,
                 };
-                let expected = format.getCountForVariantContext(self)?;
-                if observed as i32 != expected {
-                    return Err(TribbleException::invalidHeader(&format!(
-                        "Discordant field size detected for field {field} at {}:{}.  Field had {observed} values but the header says this should have {expected} values based on header record {format}",
-                        self.contig,self.getStart())).into());
-                }
+                check_count(observed)?;
             }
-            result.insert(field.clone(), decoded);
+            result.put_from(attributes, field, Some(decoded));
         }
         Ok(result)
     }
@@ -1280,7 +1271,7 @@ impl VariantContext {
             format!("-{}", self.stop)
         };
         let quality = if self.hasLog10PError() {
-            Self::format_decimal(self.getPhredScaledQual(), 2)
+            formatFixed(self.getPhredScaledQual(), 2)
         } else {
             ".".to_owned()
         };
@@ -1300,7 +1291,7 @@ impl VariantContext {
     /// retains its class name and an opaque process-local identity as in Java
     /// Object.toString. Neither representation forces genotype decoding.
     pub fn toString(&self) -> Result<String, Error> {
-        if self.getGenotypes().isLazyWithData() {
+        if self.getGenotypes().isLazyWithData() && !self.getGenotypes().is_changed_text() {
             if let Some(raw) = self.getGenotypes().getUnparsedGenotypeData::<String>() {
                 return Ok(self.describe(Some(&raw)));
             }
@@ -1345,101 +1336,6 @@ impl fmt::Display for VariantContext {
             Ok(s) => f.write_str(&s),
             Err(e) => fmt::Display::fmt(&e, f),
         }
-    }
-}
-
-impl VariantContext {
-    // Java Formatter rounds the decimal digits half up. Rust's
-    // fixed-point formatting would round the binary value to nearest-even.
-    pub(crate) fn format_decimal(value: f64, precision: usize) -> String {
-        if !value.is_finite() {
-            return Value::Double(value).to_string();
-        }
-        // Decoded BCF FLOATs are exact widenings. In the integral range
-        // the shortest Rust decimal can differ from Java Formatter even
-        // before any of the requested fractional digits are considered.
-        if precision == 2 && value >= (1u64 << 53) as f64 && f64::from(value as f32) == value {
-            return format!("{}.00", Self::legacy_integer(value));
-        }
-        Self::format_decimal_digits(&value.to_string(), precision)
-    }
-
-    // HTSJDK on JDK 17 formats widening conversions of very large binary32
-    // values with its legacy integer-to-decimal digit choice. An equally
-    // round-trippable shortest decimal may change the visible integral suffix.
-    fn legacy_integer(value: f64) -> u128 {
-        // Exact positive binary32 integer in [2^53, 2^128). Even the
-        // largest value leaves room for a carry in this u128 accumulator.
-        let n = value as u128;
-        let exp = n.ilog2();
-        if exp < 63 {
-            // Up to signed-long range JDK 17 drops zero, one, or two
-            // insignificant digits according to the binary spacing.
-            let step = match exp {
-                0..=57 => 1,
-                58..=60 => 10,
-                _ => 100,
-            };
-            return (n + step / 2) / step * step;
-        }
-        // Start with fifteen significant digits. Try more until the
-        // platform's decimal rounding interval contains a candidate.
-        let half = 1u128 << (exp - 53 - u32::from(n.is_power_of_two()));
-        let places = n.ilog10();
-        let mut step = 10u128.pow(places - 14);
-        loop {
-            let lower = n / step;
-            let rem = n % step;
-            let mut low = rem < half;
-            let mut high = step - rem <= half;
-            // This is the range in which the JDK's signed-long digit loop
-            // can observe a carry overflow. Reduce by the shared binary power
-            // before comparing the scaled remainder and rounding margin.
-            if places <= 25 && (low || high) {
-                let unit = 10u128.pow(places);
-                let shift = places.min(half.ilog2());
-                let den = (unit >> shift) * 10;
-                let margin = (den * half / step) as i64;
-                let residual = (den * rem / step) as i64;
-                low = margin <= 0 || residual < margin;
-                high = margin <= 0 || residual.wrapping_add(margin) > den as i64;
-            }
-            if low || high {
-                let up = high && (!low || rem * 2 > step || (rem * 2 == step && lower % 2 == 1));
-                return (lower + u128::from(up)) * step;
-            }
-            step /= 10;
-        }
-    }
-
-    // Work on the original decimal digits. Converting a normalized
-    // coefficient back to f64 can round it across a decimal tie.
-    pub(crate) fn format_decimal_digits(text: &str, precision: usize) -> String {
-        let (sign, text) = match text.strip_prefix('-') {
-            Some(unsigned) => ("-", unsigned),
-            None => ("", text),
-        };
-        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-        let mut digits = whole.as_bytes().to_vec();
-        let mut fraction = fraction.bytes().chain(std::iter::repeat(b'0'));
-        digits.extend(fraction.by_ref().take(precision));
-        if fraction.next().is_some_and(|b| b >= b'5') {
-            let mut carry = true;
-            for digit in digits.iter_mut().rev() {
-                if *digit == b'9' {
-                    *digit = b'0';
-                } else {
-                    *digit += 1;
-                    carry = false;
-                    break;
-                }
-            }
-            if carry {
-                digits.insert(0, b'1');
-            }
-        }
-        digits.insert(digits.len() - precision, b'.');
-        format!("{sign}{}", String::from_utf8(digits).expect("ASCII digits"))
     }
 }
 
@@ -1641,7 +1537,7 @@ impl VariantContextWithBoxedArrays {
     }
     pub fn getAttributes(&self) -> impl Iterator<Item = (&str, VariantAttributeView<'_>)> {
         self.record
-            .info_order
+            .info_order()
             .iter()
             .filter_map(move |key| self.getAttribute(key).map(|v| (key.as_str(), v)))
     }
@@ -1666,10 +1562,9 @@ impl VariantContextWithBoxedArrays {
     }
 }
 
-
 #[cfg(test)]
 mod large_qual_tests {
-    use super::VariantContext;
+    use super::formatFixed;
 
     #[test]
     fn widened_bcf_qual_matches_java_17() {
@@ -1682,7 +1577,7 @@ mod large_qual_tests {
             (0x7c800000, "5316911983139663500000000000000000000.00"),
         ] {
             let quality = f64::from(f32::from_bits(bits));
-            assert_eq!(VariantContext::format_decimal(quality, 2), expected);
+            assert_eq!(formatFixed(quality, 2), expected);
         }
     }
 }

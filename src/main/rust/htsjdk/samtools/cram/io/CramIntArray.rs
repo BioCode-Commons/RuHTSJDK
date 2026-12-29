@@ -1,6 +1,7 @@
 //! Length-prefixed arrays and lists of ITF8 values from HTSJDK 5.0.0.
 #![allow(non_snake_case)]
 use super::{input_stream_utils::invalid, CramInput, ITF8};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, Write};
 
 #[derive(Default, Debug)]
@@ -13,11 +14,14 @@ impl CramIntArray {
     fn read(input: &mut (impl CramInput + ?Sized), list: bool) -> io::Result<Vec<i32>> {
         let size = ITF8::readUnsignedITF8(input)?;
         if size < 0 {
-            return Err(invalid(if list {
-                format!("Illegal Capacity: {size}")
-            } else {
-                size.to_string()
-            }));
+            return Err(thrown::argument(
+                std::io::ErrorKind::InvalidInput,
+                if list {
+                    format!("Illegal Capacity: {size}")
+                } else {
+                    size.to_string()
+                },
+            ));
         }
         // A short input with an invalid large length should fail on the
         // missing value before allocating the entire advertised array.

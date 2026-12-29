@@ -231,6 +231,10 @@ impl BAMIndexMetaData {
             self.last = chunk.getChunkEnd();
         }
     }
+    pub(super) fn relocate(&mut self, locate: impl Fn(i64) -> i64) {
+        self.first = locate(self.first);
+        self.last = locate(self.last);
+    }
     pub fn recordBAIEntry(&mut self, entry: &BAIEntry) {
         self.aligned = self.aligned.wrapping_add(entry.getMappedReadsCount());
         self.unplaced = self

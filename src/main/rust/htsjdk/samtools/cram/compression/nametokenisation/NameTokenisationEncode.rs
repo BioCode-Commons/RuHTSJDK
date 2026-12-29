@@ -5,15 +5,23 @@ use super::super::{
     rans::{RANSNx16Encode, RANSNx16Params as Params},
     CompressionUtils,
 };
-use super::{
-    tokens::{DupOrDiffToken, EncodeToken, EndToken},
-    TokenStreams as T,
-};
+use super::TokenStreams as T;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::CRAMException;
 use std::{
     collections::HashMap,
     io::{self, ErrorKind},
 };
+
+// Equivalence: EQH-CRAM-NAMES
+// Descriptors used only while distributing a block. The complete name owns
+// any replacement text produced by UTF-8 decoding. A token borrows its
+// original spelling, even for MATCH and DELTA comparisons with the next row.
+struct Token<'a> {
+    kind: u8,
+    text: &'a str,
+    number: i32,
+}
 
 type Column = [Vec<u8>; T::TOTAL_TOKEN_TYPES];
 
@@ -68,11 +76,10 @@ impl NameTokenisationEncode {
         separator: u8,
     ) -> io::Result<Vec<u8>> {
         let data = input.get(*position..).ok_or_else(|| {
-            invalid(format!(
-                "newPosition > limit: ({} > {})",
-                *position,
-                input.len()
-            ))
+            thrown::argument(
+                ErrorKind::InvalidInput,
+                format!("newPosition > limit: ({} > {})", *position, input.len()),
+            )
         })?;
         *position = input.len();
         let size =
@@ -80,36 +87,39 @@ impl NameTokenisationEncode {
         let mut names = data.split(|&b| b == separator);
         // split always has a final fragment, either empty or unterminated.
         names.next_back();
-        let mut rows = Vec::new();
-        let mut seen = HashMap::new();
+        let names: Vec<_> = names.map(String::from_utf8_lossy).collect();
+        if names.is_empty() {
+            return Err(cram(CRAMException::withMessage(
+                "Name tokenizer input format requires a separator-delimited name list. No delimited names found in input.")));
+        }
+        let mut rows = Vec::with_capacity(names.len());
+        let mut seen = HashMap::with_capacity(names.len());
         let mut frequencies = [0i32; 256];
         let mut width = 0;
-        for raw in names {
-            let name = String::from_utf8_lossy(raw);
-            let index = rows.len();
-            let tokens = if let Some(&first) = seen.get(name.as_ref()) {
+        for (index, name) in names.iter().enumerate() {
+            let name = name.as_ref();
+            let tokens = if let Some(&first) = seen.get(name) {
                 let distance: usize = index - first;
-                vec![
-                    DupOrDiffToken::new(T::TOKEN_DUP, Some(&distance.to_string()))
-                        .map_err(cram)?
-                        .into(),
-                ]
+                vec![Token {
+                    kind: T::TOKEN_DUP,
+                    text: "",
+                    number: distance as i32,
+                }]
             } else {
                 let previous = rows.last().map(Vec::as_slice).unwrap_or_default();
-                let tokens = tokenise(&name, index, previous, &mut frequencies)?;
+                let tokens = tokenise(name, index, previous, &mut frequencies)?;
                 seen.insert(name, index);
                 width = width.max(tokens.len());
                 tokens
             };
             rows.push(tokens);
         }
-        if rows.is_empty() {
-            return Err(cram(CRAMException::withMessage(
-                "Name tokenizer input format requires a separator-delimited name list. No delimited names found in input.")));
-        }
         let limit = size.wrapping_mul(2).wrapping_add(10000);
         if limit < 0 {
-            return Err(invalid(format!("capacity < 0: ({limit} < 0)")));
+            return Err(thrown::argument(
+                ErrorKind::InvalidInput,
+                format!("capacity < 0: ({limit} < 0)"),
+            ));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&size.to_le_bytes());
@@ -117,7 +127,7 @@ impl NameTokenisationEncode {
         out.push(u8::from(use_arith));
         let mut registry = HashMap::<Vec<u8>, (u8, u8)>::new();
         for pos in 0..width {
-            let column = distribute(&rows, pos)?;
+            let column = distribute(&rows, pos);
             let types = &column[0];
             let omit_type = types.len() > 1
                 && types[1..].iter().all(|&x| x == T::TOKEN_MATCH)
@@ -182,16 +192,19 @@ impl NameTokenisationEncode {
     }
 }
 
-fn tokenise(
-    name: &str,
+// Equivalence: EQH-CRAM-NAMES
+fn tokenise<'a>(
+    name: &'a str,
     index: usize,
-    previous: &[EncodeToken],
+    previous: &[Token<'_>],
     frequencies: &mut [i32; 256],
-) -> io::Result<Vec<EncodeToken>> {
-    let distance = if index == 0 { "0" } else { "1" };
-    let mut tokens = vec![EncodeToken::from(
-        DupOrDiffToken::new(T::TOKEN_DIFF, Some(distance)).map_err(cram)?,
-    )];
+) -> io::Result<Vec<Token<'a>>> {
+    let mut tokens = Vec::with_capacity(previous.len().max(4));
+    tokens.push(Token {
+        kind: T::TOKEN_DIFF,
+        text: "",
+        number: i32::from(index != 0),
+    });
     let bytes = name.as_bytes();
     let mut offset = 0;
     while offset < bytes.len() {
@@ -221,8 +234,8 @@ fn tokenise(
         let pos = tokens.len();
         if previous.len() > pos + 1 {
             let prior = &previous[pos];
-            let value = prior.getActualValue().map_err(cram)?.unwrap_or_default();
-            let prior_type = prior.getTokenType();
+            let value = prior.text;
+            let prior_type = prior.kind;
             if value == fragment {
                 kind = T::TOKEN_MATCH;
             } else if (kind == T::TOKEN_DIGITS
@@ -232,9 +245,12 @@ fn tokenise(
                     && matches!(prior_type, T::TOKEN_DIGITS0 | T::TOKEN_DELTA0))
             {
                 let delta = number(fragment)? - number(value)?;
-                let freq = frequencies
-                    .get_mut(pos)
-                    .ok_or_else(|| invalid(format!("Index {pos} out of bounds for length 256")))?;
+                let freq = frequencies.get_mut(pos).ok_or_else(|| {
+                    thrown::array_index(
+                        ErrorKind::InvalidInput,
+                        format!("Index {pos} out of bounds for length 256"),
+                    )
+                })?;
                 *freq += 1;
                 if (0..256).contains(&delta) && *freq > index as i32 / 2 {
                     let ty = if kind == T::TOKEN_DIGITS {
@@ -242,47 +258,68 @@ fn tokenise(
                     } else {
                         T::TOKEN_DELTA0
                     };
-                    tokens.push(EncodeToken::withRelativeInt(ty, Some(fragment), delta));
+                    tokens.push(Token {
+                        kind: ty,
+                        text: fragment,
+                        number: delta,
+                    });
                     continue;
                 }
             }
         }
-        let relative = (kind != T::TOKEN_MATCH).then_some(fragment);
-        tokens.push(EncodeToken::new(kind, Some(fragment), relative));
+        // Numeric fragments contain at most nine ASCII digits.
+        let value = if numeric && kind != T::TOKEN_MATCH {
+            number(fragment)?
+        } else {
+            0
+        };
+        tokens.push(Token {
+            kind,
+            text: fragment,
+            number: value,
+        });
     }
-    tokens.push(EndToken::new().into());
+    tokens.push(Token {
+        kind: T::TOKEN_END,
+        text: "",
+        number: 0,
+    });
     Ok(tokens)
 }
 
 fn number(value: &str) -> io::Result<i32> {
-    value
-        .parse()
-        .map_err(|_| invalid(format!("For input string: \"{value}\"")))
+    value.parse().map_err(|_| {
+        thrown::number(
+            ErrorKind::InvalidInput,
+            format!("For input string: \"{value}\""),
+        )
+    })
 }
 
-fn distribute(rows: &[Vec<EncodeToken>], pos: usize) -> io::Result<Column> {
+// Equivalence: EQH-CRAM-NAMES
+fn distribute(rows: &[Vec<Token<'_>>], pos: usize) -> Column {
     let mut column = Column::default();
     for row in rows {
         let Some(token) = row.get(pos) else {
             continue;
         };
-        let kind = token.getTokenType();
+        let kind = token.kind;
         column[0].push(kind);
         let slot = &mut column[kind as usize];
         match kind {
             T::TOKEN_DIFF | T::TOKEN_DUP | T::TOKEN_DIGITS | T::TOKEN_DIGITS0 => {
-                slot.extend_from_slice(&token.getRelativeValueAsInt()?.to_le_bytes());
+                slot.extend_from_slice(&token.number.to_le_bytes());
                 if kind == T::TOKEN_DIGITS0 {
-                    let digits = token.getRelativeValue().map_err(cram)?.unwrap_or_default();
+                    let digits = token.text;
                     column[T::TOKEN_DZLEN as usize].push(digits.len() as u8);
                 }
             }
             T::TOKEN_CHAR => {
-                let value = token.getRelativeValue().map_err(cram)?.unwrap_or_default();
+                let value = token.text;
                 slot.push(value.encode_utf16().next().unwrap_or_default() as u8);
             }
             T::TOKEN_STRING => {
-                let value = token.getRelativeValue().map_err(cram)?.unwrap_or_default();
+                let value = token.text;
                 slot.extend(
                     value
                         .chars()
@@ -290,17 +327,12 @@ fn distribute(rows: &[Vec<EncodeToken>], pos: usize) -> io::Result<Column> {
                 );
                 slot.push(0);
             }
-            T::TOKEN_DELTA | T::TOKEN_DELTA0 => slot.push(token.getRelativeValueAsInt()? as u8),
-            T::TOKEN_NOP | T::TOKEN_MATCH | T::TOKEN_END => {}
-            _ => {
-                return Err(cram(CRAMException::withMessage(format!(
-                    "Invalid token type: {}",
-                    kind as i8
-                ))))
-            }
+            T::TOKEN_DELTA | T::TOKEN_DELTA0 => slot.push(token.number as u8),
+            T::TOKEN_MATCH | T::TOKEN_END => {}
+            _ => unreachable!("only internally generated tokens are distributed"),
         }
     }
-    Ok(column)
+    column
 }
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
@@ -309,5 +341,5 @@ fn cram(error: CRAMException) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error)
 }
 fn overflow() -> io::Error {
-    io::Error::new(ErrorKind::WriteZero, "BufferOverflowException")
+    thrown::overflow(ErrorKind::WriteZero)
 }

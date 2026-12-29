@@ -123,7 +123,7 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
         let start = locatable.getStart().wrapping_add(self.rhs_buffer);
         let end = locatable.getEnd().wrapping_sub(self.rhs_buffer);
         // The only insertion path creates non-empty sets.
-        start <= end && tree.minOverlapper(start, end).is_some()
+        start <= end && tree.has_overlapper(start, end)
     }
 
     pub fn overlapsAnyNullable(
@@ -137,19 +137,25 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
 
     pub fn getOverlaps(&self, locatable: &dyn Locatable) -> HashSet<T> {
         let mut matches = HashSet::new();
+        self.for_each_overlap(locatable, |object| {
+            matches.insert(object.clone());
+        });
+        matches
+    }
+
+    // Equivalence: EQH-OVERLAP-DETECTOR
+    /// The elements of [`Self::getOverlaps`] without building the set. The stored ranges come in
+    /// the order of their coordinates. An object that was added with several ranges is passed once
+    /// for each that overlaps. The callback must not add to this detector.
+    pub fn for_each_overlap(&self, locatable: &dyn Locatable, mut visit: impl FnMut(&T)) {
         let Some(tree) = self.cache.debugGetTree(locatable.getContig()) else {
-            return matches;
+            return;
         };
         let start = locatable.getStart().wrapping_add(self.rhs_buffer);
         let end = locatable.getEnd().wrapping_sub(self.rhs_buffer);
         if start <= end {
-            for node in tree.overlappers(start, end) {
-                if let Some(set) = node.getValue() {
-                    matches.extend(set.borrow().iter().cloned());
-                }
-            }
+            tree.for_each_overlapper(start, end, |set| set.borrow().iter().for_each(&mut visit));
         }
-        matches
     }
 
     pub fn getOverlapsNullable(
@@ -159,5 +165,29 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
         locatable
             .map(|item| self.getOverlaps(item))
             .ok_or("null locatable")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::util::Interval;
+
+    #[test]
+    fn each_overlapping_range_passes_its_objects() {
+        let mut detector = OverlapDetector::new(-2, 1);
+        let ranges = [(20, 30), (1, 5), (20, 30), (8, 12)];
+        for (object, (start, end)) in ["b", "a", "c", "a"].into_iter().zip(ranges) {
+            let range = Interval::new("chr", start, end);
+            detector.addLhs(object, &range).unwrap();
+        }
+        let mut seen = Vec::new();
+        let query = Interval::new("chr", 6, 20);
+        detector.for_each_overlap(&query, |&object| seen.push(object));
+        // The ranges grow by two and the query shrinks to 7-19, so 1-5 just touches it.
+        seen[2..].sort_unstable();
+        assert_eq!(seen, ["a", "a", "b", "c"]);
+        assert_eq!(detector.getOverlaps(&query), HashSet::from(["a", "b", "c"]));
+        detector.for_each_overlap(&Interval::new("other", 1, 50), |_| panic!("no such contig"));
     }
 }

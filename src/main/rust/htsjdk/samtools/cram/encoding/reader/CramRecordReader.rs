@@ -22,6 +22,7 @@
 #![allow(non_snake_case)]
 
 use super::DataSeriesReader;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
         encoding::{readfeatures::*, FactoryValue},
@@ -35,10 +36,7 @@ use crate::htsjdk::samtools::{
     util::decode_utf8,
     SAMFlag, SAMRecord, ValidationStringency,
 };
-use std::{
-    collections::BTreeMap,
-    io::{self, ErrorKind},
-};
+use std::io::{self, ErrorKind};
 
 // Initialization order matters when more than one descriptor is malformed.
 // The field names also identify a missing reader when first used.
@@ -73,6 +71,14 @@ const SERIES: &[(DataSeries, &str)] = &[
     (QQ_scores, "qualityScoresCodec"),
 ];
 
+// Equivalence: EQH-CRAM-AHEAD
+// Resolve once per dictionary entry. A missing codec is still an error
+// only if the reader reaches this field.
+struct BoundTag {
+    key: TagKeyInfo,
+    slot: Option<usize>,
+}
+
 pub struct CramRecordReader<'a> {
     reference: ReferenceContext,
     delta: bool,
@@ -80,8 +86,11 @@ pub struct CramRecordReader<'a> {
     stringency: ValidationStringency,
     fixed: [Option<DataSeriesReader<'a>>; DataSeries::values().len()],
     scores: DataSeriesReader<'a>,
-    tags: BTreeMap<i32, DataSeriesReader<'a>>,
-    keys: Vec<Vec<Option<TagKeyInfo>>>,
+    tags: Vec<DataSeriesReader<'a>>,
+    keys: Vec<Vec<Option<BoundTag>>>,
+    // See EQH-CRAM-SERIES
+    /// Storage for the bytes of a tag.
+    buffer: Vec<u8>,
 }
 impl<'a> CramRecordReader<'a> {
     /// Pass the slice's compression header, reference context and read
@@ -105,18 +114,24 @@ impl<'a> CramRecordReader<'a> {
         let scores = DataSeriesReader::new(
             DataSeriesType::BYTE_ARRAY,
             &*map.getEncodingDescriptorForDataSeries(QS_QualityScore)
-                .ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.cram.structure.EncodingDescriptor.getEncodingID()\" because \"encodingDescriptor\" is null"))?,
+                .ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"htsjdk.samtools.cram.structure.EncodingDescriptor.getEncodingID()\" because \"encodingDescriptor\" is null"))?,
             inputs.clone(),
         )?;
-        let mut tags = BTreeMap::new();
+        let mut tags = Vec::new();
+        let mut ids = Vec::new();
         for (&id, descriptor) in header.getTagEncodingMap() {
-            tags.insert(
-                id,
-                DataSeriesReader::new(DataSeriesType::BYTE_ARRAY, descriptor, inputs.clone())?,
-            );
+            ids.push(id);
+            tags.push(DataSeriesReader::new(
+                DataSeriesType::BYTE_ARRAY,
+                descriptor,
+                inputs.clone(),
+            )?);
         }
         let dictionary = header.getTagIDDictionary().ok_or_else(|| {
-            invalid("Cannot read the array length because \"dictionary\" is null")
+            thrown::null_pointer(
+                ErrorKind::InvalidData,
+                "Cannot read the array length because \"dictionary\" is null",
+            )
         })?;
         let mut keys = Vec::with_capacity(dictionary.len());
         for row in dictionary {
@@ -127,7 +142,11 @@ impl<'a> CramRecordReader<'a> {
                     header
                         .getTagKeyCache()
                         .and_then(|cache| cache.get(key))
-                        .cloned(),
+                        .cloned()
+                        .map(|key| BoundTag {
+                            slot: ids.binary_search(&key.keyType3BytesAsInt).ok(),
+                            key,
+                        }),
                 );
             }
             keys.push(resolved);
@@ -141,6 +160,7 @@ impl<'a> CramRecordReader<'a> {
             scores,
             tags,
             keys,
+            buffer: Vec::new(),
         })
     }
 
@@ -150,6 +170,18 @@ impl<'a> CramRecordReader<'a> {
         &mut self,
         sequential_index: i64,
         previous_start: i32,
+    ) -> io::Result<Record> {
+        self.read_record::<false>(sequential_index, previous_start, &mut Vec::new())
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    /// The packed caller admits only warning-free placements and checked
+    /// tag dictionaries. A refusal abandons the whole prediction before any lookup.
+    pub(crate) fn read_record<const PACK: bool>(
+        &mut self,
+        sequential_index: i64,
+        previous_start: i32,
+        fields: &mut Vec<u8>,
     ) -> io::Result<Record> {
         let mut bam_flags = self.integer(BF_BitFlags)?;
         let cram_flags = self.integer(CF_CompressionBitFlags)?;
@@ -165,9 +197,23 @@ impl<'a> CramRecordReader<'a> {
         } else {
             value
         };
+        if PACK {
+            // Record::new calls isPlaced, which logs on inconsistent placement.
+            // Refuse these before constructing the record, even on the reader.
+            let unmapped = Record::isSegmentUnmappedFlags(bam_flags);
+            if !(1..=1_048_576).contains(&length)
+                || !((start > 0 && reference >= 0) || (unmapped && start == 0 && reference >= -1))
+            {
+                return Err(ErrorKind::Unsupported.into());
+            }
+        }
         let group = self.integer(RG_ReadGroup)?;
         let mut name = if self.preserve_names {
-            Some(decode_utf8(self.bytes(RN_ReadName)?))
+            let bytes = self.bytes(RN_ReadName)?;
+            if PACK && bytes.len() > 4096 {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            Some(decode_utf8(bytes))
         } else {
             None
         };
@@ -196,27 +242,40 @@ impl<'a> CramRecordReader<'a> {
 
         let list = self.integer(TL_TagIdList)?;
         let keys = self.keys.get(list as usize).ok_or_else(|| {
-            invalid(format!(
-                "Index {list} out of bounds for length {}",
-                self.keys.len()
-            ))
+            thrown::array_index(
+                ErrorKind::InvalidData,
+                format!("Index {list} out of bounds for length {}", self.keys.len()),
+            )
         })?;
         // A mapped record may gain MD and NM in restoreBasesAndTags. Leave
         // room without allocating a temporary list for tagless reads.
         let unmapped = Record::isSegmentUnmappedFlags(bam_flags);
-        let extra = if keys.is_empty() || unmapped { 0 } else { 2 };
-        let mut tags = Vec::with_capacity(keys.len() + extra);
+        let mut tags = if PACK {
+            Vec::new()
+        } else {
+            let extra = if keys.is_empty() || unmapped { 0 } else { 2 };
+            Vec::with_capacity(keys.len() + extra)
+        };
         for key in keys {
             let key = key.as_ref().ok_or_else(|| {
-                invalid("Cannot read field \"keyType3BytesAsInt\" because \"cached\" is null")
+                thrown::null_pointer(
+                    ErrorKind::InvalidData,
+                    "Cannot read field \"keyType3BytesAsInt\" because \"cached\" is null",
+                )
             })?;
-            let reader=self.tags.get_mut(&key.keyType3BytesAsInt).ok_or_else(||invalid(
-                "Cannot invoke \"htsjdk.samtools.cram.encoding.reader.DataSeriesReader.readData()\" because \"dataSeriesReader\" is null"))?;
-            let data = as_bytes(reader.readData()?)?;
-            tags.push(
-                ReadTag::fromCached(key, &data, self.stringency)
-                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?,
-            );
+            let slot=key.slot.ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"htsjdk.samtools.cram.encoding.reader.DataSeriesReader.readData()\" because \"dataSeriesReader\" is null"))?;
+            let reader = &mut self.tags[slot];
+            let key = &key.key;
+            let data = as_bytes(reader.readDataReusing(std::mem::take(&mut self.buffer))?)?;
+            if PACK {
+                pack_tag(fields, key, &data)?;
+            } else {
+                tags.push(
+                    ReadTag::fromCached(key, &data, self.stringency)
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?,
+                );
+            }
+            self.buffer = data;
         }
 
         let mut mapping_quality = 0;
@@ -226,6 +285,9 @@ impl<'a> CramRecordReader<'a> {
         let unknown = Record::isUnknownBasesFlags(cram_flags);
         if !unmapped {
             let count = self.integer(FN_NumberOfReadFeatures)?;
+            if PACK && count > 256 {
+                return Err(ErrorKind::Unsupported.into());
+            }
             if count > 0 {
                 features.reserve_exact(count.min(16) as usize);
             }
@@ -237,7 +299,8 @@ impl<'a> CramRecordReader<'a> {
             }
             mapping_quality = self.integer(MQ_MappingQualityScore)?;
         } else if !unknown {
-            let size = usize::try_from(length).map_err(|_| invalid(length))?;
+            let size = usize::try_from(length)
+                .map_err(|_| thrown::negative_size(ErrorKind::InvalidData, length.to_string()))?;
             bases
                 .try_reserve_exact(size)
                 .map_err(|e| io::Error::new(ErrorKind::OutOfMemory, e))?;
@@ -294,13 +357,18 @@ impl<'a> CramRecordReader<'a> {
             }
             Bases::operator => Bases::new(pos, self.bytes(BB_Bases)?).into(),
             Scores::operator => Scores::new(pos, self.bytes(QQ_scores)?).into(),
-            _ => return Err(invalid(format!("Unknown read feature operator: {op}"))),
+            _ => {
+                return Err(thrown::runtime(
+                    ErrorKind::InvalidData,
+                    format!("Unknown read feature operator: {op}"),
+                ))
+            }
         })
     }
     fn data(&mut self, series: DataSeries) -> io::Result<FactoryValue> {
         let reader=self.fixed[series as usize].as_mut().ok_or_else(||{
             let field=SERIES.iter().find(|(key,_)|*key==series).map_or(series.name(),|&(_,field)|field);
-            invalid(format!("Cannot invoke \"htsjdk.samtools.cram.encoding.reader.DataSeriesReader.readData()\" because \"this.{field}\" is null"))
+            thrown::null_pointer(ErrorKind::InvalidData, format!("Cannot invoke \"htsjdk.samtools.cram.encoding.reader.DataSeriesReader.readData()\" because \"this.{field}\" is null"))
         })?;
         reader.readData()
     }
@@ -321,6 +389,40 @@ impl<'a> CramRecordReader<'a> {
     }
 }
 
+// Equivalence: EQH-CRAM-AHEAD
+/// Exactly the payloads for which ReadTag::readSingleValue and
+/// BinaryTagCodec agree. Require complete fields, even for a string.
+fn pack_tag(out: &mut Vec<u8>, key: &TagKeyInfo, data: &[u8]) -> io::Result<()> {
+    if out.len() + 3 + data.len() > out.capacity() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let kind = key.r#type as u8;
+    let valid = match kind {
+        b'A' => data.len() == 1 && data.is_ascii(),
+        b'c' | b'C' => data.len() == 1,
+        b's' | b'S' => data.len() == 2,
+        b'i' | b'I' | b'f' => data.len() == 4,
+        b'B' | b'H' => {
+            // The packed stream has no field lengths. Require the ordinary
+            // decoder to consume this entire array or hexadecimal string.
+            let mut input = data;
+            ReadTag::readSingleValue(kind, &mut input, ValidationStringency::SILENT).is_ok()
+                && input.is_empty()
+        }
+        b'Z' => data
+            .strip_suffix(&[0])
+            .is_some_and(|v| v.is_ascii() && !v.contains(&0)),
+        _ => false,
+    };
+    if !valid {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    out.extend_from_slice(&key.code.to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(data);
+    Ok(())
+}
+
 fn as_bytes(value: FactoryValue) -> io::Result<Vec<u8>> {
     match value {
         FactoryValue::ByteArray(data) => Ok(data),
@@ -334,8 +436,8 @@ fn cast_error(value: FactoryValue, target: &str) -> io::Error {
         FactoryValue::Long(_) => "java.lang.Long",
         FactoryValue::ByteArray(_) => "[B",
     };
-    invalid(format!("class {source} cannot be cast to class {target} ({source} and {target} are in module java.base of loader 'bootstrap')"))
+    thrown::cast(ErrorKind::InvalidData, format!("class {source} cannot be cast to class {target} ({source} and {target} are in module java.base of loader 'bootstrap')"))
 }
-fn invalid(message: impl ToString) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message.to_string())
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, error)
 }

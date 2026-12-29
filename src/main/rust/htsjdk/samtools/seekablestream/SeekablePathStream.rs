@@ -120,8 +120,7 @@ impl SeekablePathStream {
         Self::open(path, Input::Wrapped(Box::new(reader)))
     }
     fn open(path: &Path, input: Input) -> io::Result<Self> {
-        let source = std::env::current_dir()?
-            .join(path)
+        let source = crate::htsjdk::samtools::util::IOUtil::displayPath(path)
             .to_string_lossy()
             .into_owned();
         Ok(Self {

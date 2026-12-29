@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 use super::super::{CRAMEncoding, EncodingStream};
 use super::{ByteArrayStopCodec, ExternalEncoding};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::{
     io::{CRAMByteReader, CRAMByteWriter, ITF8},
     structure::EncodingID,
@@ -42,9 +43,9 @@ impl ByteArrayStopEncoding {
         self.external.getExternalBlockContentId()
     }
     pub fn fromSerializedEncodingParams(data: &[u8]) -> io::Result<Self> {
-        let (&stop, data) = data.split_first().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "BufferUnderflowException")
-        })?;
+        let (&stop, data) = data
+            .split_first()
+            .ok_or_else(|| thrown::underflow(io::ErrorKind::UnexpectedEof))?;
         Ok(Self::new(stop as i8, ITF8::readUnsignedITF8Bytes(data)?))
     }
     pub fn toString(&self) -> String {

@@ -10,11 +10,13 @@ use super::super::{
 };
 use super::{HtsgetClass, HtsgetFormat, HtsgetMalformedResponseException as Malformed};
 use crate::htsjdk::io::{HtsPath, IOPath};
+use crate::htsjdk::samtools::util::java_trim;
 use base64::{
     alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
     Engine,
 };
+use java_behavior::hash_map::JavaHashMap;
 use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
@@ -269,7 +271,7 @@ impl Tokener<'_> {
                 {
                     self.next();
                 }
-                let raw = self.text[start..self.cursor].trim_matches(|c: char| c <= ' ');
+                let raw = java_trim(&self.text[start..self.cursor]);
                 if raw.is_empty() {
                     return Err(self.error("Missing value"));
                 }
@@ -359,21 +361,13 @@ impl Tokener<'_> {
     }
 }
 
-// The compact JSONObject diagnostic uses hash-bucket traversal rather
-// than lexical key sorting. Colliding keys have no specified order.
+/// The members in the iteration order of a `JSONObject`, which keeps them in a `HashMap`.
 fn entries(object: &Object) -> Vec<(&String, &Value)> {
-    let mut list = object.iter().collect::<Vec<_>>();
-    let mut capacity = 16usize;
-    while list.len() > capacity / 4 * 3 {
-        capacity = capacity.saturating_mul(2);
+    let mut map = JavaHashMap::<&str, _>::new();
+    for member in object {
+        map.put(member.0.as_str(), member);
     }
-    list.sort_by_key(|(key, _)| {
-        let h = key
-            .encode_utf16()
-            .fold(0u32, |v, c| v.wrapping_mul(31).wrapping_add(u32::from(c)));
-        ((h ^ (h >> 16)) as usize) & (capacity - 1)
-    });
-    list
+    map.into_iter().map(|(_, member)| member).collect()
 }
 pub(super) fn json_text(v: &Value) -> String {
     match v {

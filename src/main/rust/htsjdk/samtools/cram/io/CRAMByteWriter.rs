@@ -1,6 +1,6 @@
 //! HTSJDK 5.0.0 growable in-memory byte output.
 #![allow(non_snake_case)]
-use super::input_stream_utils::invalid;
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, Write};
 
 pub struct CRAMByteWriter {
@@ -19,7 +19,10 @@ impl CRAMByteWriter {
     }
     pub fn withCapacity(capacity: i32) -> io::Result<Self> {
         if capacity < 0 {
-            return Err(invalid(capacity.to_string()));
+            return Err(thrown::negative_size(
+                std::io::ErrorKind::InvalidInput,
+                capacity.to_string(),
+            ));
         }
         let mut bytes = Vec::new();
         bytes
@@ -37,9 +40,15 @@ impl CRAMByteWriter {
         let data = bytes
             .get(offset as usize..)
             .and_then(|x| x.get(..length as usize))
-            .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
+            .ok_or_else(|| thrown::index(std::io::ErrorKind::InvalidInput))?;
         self.writeBuffer(data);
         Ok(())
+    }
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes
     }
     pub fn toByteArray(&self) -> Vec<u8> {
         self.bytes.clone()

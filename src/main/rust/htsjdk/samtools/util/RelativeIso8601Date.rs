@@ -8,7 +8,7 @@ use std::{cmp::Ordering, fmt, sync::OnceLock};
 #[derive(Debug)]
 pub struct RelativeIso8601Date {
     millis: OnceLock<i64>,
-    zone_minutes: i32,
+    zone_minutes: Option<i32>,
 }
 
 impl RelativeIso8601Date {
@@ -17,7 +17,7 @@ impl RelativeIso8601Date {
     pub fn generateLazyNowInstance() -> Self {
         Self {
             millis: OnceLock::new(),
-            zone_minutes: 0,
+            zone_minutes: None,
         }
     }
     pub fn new(input: &str) -> Result<Self, InvalidDateException> {
@@ -31,11 +31,11 @@ impl RelativeIso8601Date {
         let millis = Iso8601Date::fromDate(milliseconds).getTime();
         Self {
             millis: OnceLock::from(millis),
-            zone_minutes: 0,
+            zone_minutes: None,
         }
     }
     pub fn withTimezoneOffset(mut self, minutes_east: i32) -> Self {
-        self.zone_minutes = minutes_east;
+        self.zone_minutes = Some(minutes_east);
         self
     }
     pub fn getTime(&self) -> i64 {
@@ -61,9 +61,11 @@ impl RelativeIso8601Date {
         self.to_string()
     }
 
+    fn offset(&self) -> i64 {
+        Iso8601Date::offsetAt(self.zone_minutes, self.getTime())
+    }
     fn local_millis(&self) -> i64 {
-        self.getTime()
-            .wrapping_add(i64::from(self.zone_minutes) * 60_000)
+        self.getTime().wrapping_add(self.offset())
     }
     pub fn getDate(&self) -> i32 {
         date_parts(self.local_millis())[2] as i32
@@ -84,8 +86,7 @@ impl RelativeIso8601Date {
         date_parts(self.local_millis())[5] as i32
     }
     pub fn getTimezoneOffset(&self) -> i32 {
-        self.getTime();
-        self.zone_minutes.wrapping_neg()
+        (-self.offset() / 60_000) as i32
     }
     pub fn getYear(&self) -> i32 {
         date_parts(self.local_millis())[0] as i32 - 1900
@@ -129,7 +130,10 @@ impl Clone for RelativeIso8601Date {
 impl fmt::Display for RelativeIso8601Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(&millis) = self.millis.get() {
-            let mut date = Iso8601Date::fromDate(millis).withTimezoneOffset(self.zone_minutes);
+            let mut date = Iso8601Date::fromDate(millis);
+            if let Some(minutes) = self.zone_minutes {
+                date = date.withTimezoneOffset(minutes);
+            }
             date.setTime(millis);
             fmt::Display::fmt(&date, f)
         } else {

@@ -28,14 +28,13 @@
 #![allow(non_snake_case)]
 
 use super::{
-    file_uri, SortingCollectionCodec, TempInputStream, TempOutputStream, TempStreamFactory,
+    SortingCollectionCodec, TempFile, TempInputStream, TempOutputStream, TempStreamFactory,
 };
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 const BUFFER_SIZE: i32 = 128 * 1024;
@@ -44,54 +43,30 @@ const DISK_WRITE: &str =
     "Problem writing temporary file. Try setting TMP_DIR to a file system with lots of space.";
 const DISK_READ: &str = "DiskBackedQueue encountered an error reading from a file";
 
-struct SpillPath(PathBuf);
-impl Drop for SpillPath {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 struct Spill {
     // Drop open file handles before removing the path, including on errors.
     output: TempOutputStream<File>,
     input: Option<TempInputStream<File>>,
-    path: SpillPath,
+    path: TempFile,
 }
 
 impl Spill {
     fn create(dirs: &[PathBuf]) -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let pid = std::process::id();
         let mut last = io::Error::other(DISK_WRITE);
         // The standard library has no portable five-GiB free-space query.
         // Try the configured directories in order, falling back on open errors.
         for dir in dirs {
-            loop {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let path = dir.join(format!("diskbackedqueue.{pid}.{id}.tmp"));
-                match options.open(&path) {
-                    Ok(file) => {
-                        return Ok(Self {
-                            output: TempStreamFactory
-                                .tryWrapTempOutputStream(file, BUFFER_SIZE)
-                                .map_err(io::Error::other)?,
-                            input: None,
-                            path: SpillPath(path),
-                        })
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        last = e;
-                        break;
-                    }
+            match TempFile::create(dir, |pid, id| format!("diskbackedqueue.{pid}.{id}.tmp")) {
+                Ok((path, file)) => {
+                    return Ok(Self {
+                        output: TempStreamFactory
+                            .tryWrapTempOutputStream(file, BUFFER_SIZE)
+                            .map_err(io::Error::other)?,
+                        input: None,
+                        path,
+                    })
                 }
+                Err((_, e)) => last = e,
             }
         }
         Err(last)
@@ -142,7 +117,10 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
             if !dir.exists() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("Directory does not exist: {}", file_uri(dir)?),
+                    format!(
+                        "Directory does not exist: {}",
+                        super::IOUtil::displayUri(dir)
+                    ),
                 ));
             }
             let metadata = fs::metadata(dir)?;
@@ -151,14 +129,17 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
                     io::ErrorKind::NotADirectory,
                     format!(
                         "Cannot write to directory because it is not a directory: {}",
-                        file_uri(dir)?
+                        super::IOUtil::displayUri(dir)
                     ),
                 ));
             }
             if metadata.permissions().readonly() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("Directory exists but is not writable: {}", file_uri(dir)?),
+                    format!(
+                        "Directory exists but is not writable: {}",
+                        super::IOUtil::displayUri(dir)
+                    ),
                 ));
             }
         }
@@ -233,7 +214,7 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
         } else if let Some(spill) = self.spill.as_mut() {
             self.can_add = false;
             if spill.input.is_none() {
-                let file = File::open(&spill.path.0).map_err(read_error)?;
+                let file = File::open(spill.path.path()).map_err(read_error)?;
                 let mut reader = TempStreamFactory
                     .tryWrapTempInputStream(file, BUFFER_SIZE)
                     .map_err(io::Error::other)

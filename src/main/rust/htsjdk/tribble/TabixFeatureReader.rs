@@ -28,6 +28,7 @@
 #![allow(non_snake_case)]
 
 use super::{
+    lines_ahead::{RecordsAhead, Start},
     readers::{
         LineReader, PositionalBufferedStream, SynchronousLineReader, TabixIteratorLineReader,
         TabixReader,
@@ -37,9 +38,24 @@ use super::{
     FeatureCodecHeader, FeatureReader,
 };
 use crate::htsjdk::samtools::util::{
-    BlockCompressedInputStream, CloseableIterator, IteratorError, Locatable, TupleElement,
+    BlockCompressedInputStream, CloseableIterator, IteratorError, Locatable,
 };
-use std::{fs::File, io};
+use java_behavior::hash_map::JavaHashSet;
+use std::{
+    fs::File,
+    io::{self, Read},
+};
+
+/// The stream of a header or a whole scan. It fills a request over several members. If a later
+/// one is damaged, all of the request fails, and the reader of lines gets no part of it.
+struct Input(PositionalBufferedStream<BlockCompressedInputStream<'static>>);
+
+impl Read for Input {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let len = dst.len().min(i32::MAX as usize);
+        Ok(self.0.readRange(dst, 0, len)?.max(0) as usize)
+    }
+}
 
 pub struct TabixFeatureReader<C: AsciiFeatureCodec> {
     path: String,
@@ -80,46 +96,49 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
         })
     }
 
-    fn open(path: &str) -> io::Result<PositionalBufferedStream<impl io::Read>> {
-        // The positional text reader refills via Java's bulk read. It can
-        // receive a short prefix before an empty BGZF member, then refill
-        // again. Indexed queries use the separate TabixReader.
-        struct Bulk(BlockCompressedInputStream<'static>);
-        impl io::Read for Bulk {
-            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-                self.0.readBuffer(dst).map(|n| n.max(0) as usize)
-            }
+    fn open(path: &str, scan: bool) -> io::Result<Input> {
+        let blocks = BlockCompressedInputStream::fromFile(local_path(path)?)?;
+        let mut blocks = blocks.forLines().failingWhole();
+        if scan {
+            blocks.start_inflate();
         }
-        Ok(PositionalBufferedStream::new(Bulk(
-            BlockCompressedInputStream::fromFile(local_path(path)?)?,
-        )))
+        Ok(Input(PositionalBufferedStream::new(blocks)))
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    fn scan(
+        &mut self,
+        start: Option<Start>,
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        let lines = SynchronousLineReader::new(Self::open(&self.path, start.is_some())?);
+        Ok(Box::new(TabixFeatureIterator::new(
+            &self.path,
+            &mut self.codec,
+            lines,
+            0,
+            i32::MAX,
+            start,
+        )?))
     }
 
     fn readHeader(path: &str, codec: &mut C) -> io::Result<FeatureCodecHeader<C::Header>> {
-        let mut source = codec.makeSourceFromStream(Self::open(path)?)?;
+        let mut source = codec.makeSourceFromStream(Self::open(path, false)?)?;
         let result = codec.readHeader(&mut source);
         codec.close(&mut source);
         result
     }
 }
 
+/// The names in the order of `TabixReader.mChr2tid`, a `new HashMap<>(n)` for `n` sequences.
 fn sequence_names(reader: &TabixReader<'_>) -> Vec<String> {
-    // TabixReader uses a HashMap initialized to the number of references.
-    // Reconstruct bucket order for ordinary Java string keys and break ties
-    // by the original dictionary order, independent of Rust's hash seed.
     let mut names: Vec<_> = reader.getChromosomes().into_iter().collect();
-    let mut capacity = names.len().next_power_of_two();
-    if names.len() > (capacity * 3) / 4 {
-        capacity *= 2;
+    names.sort_by_cached_key(|name| reader.chr2tid(name));
+    let capacity = names.len() as i32;
+    let mut order = JavaHashSet::with_initial_capacity(capacity).expect("not negative");
+    for name in names {
+        order.add(name);
     }
-    names.sort_by_cached_key(|name| {
-        let hash = name.javaHashCode() as u32;
-        (
-            (hash ^ (hash >> 16)) as usize & (capacity - 1),
-            reader.chr2tid(name),
-        )
-    });
-    names.into_iter().map(str::to_owned).collect()
+    order.into_iter().map(str::to_owned).collect()
 }
 
 impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
@@ -154,18 +173,22 @@ impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
             lines,
             begin,
             end,
+            None,
         )?))
     }
 
     fn iterator(&mut self) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
-        let lines = SynchronousLineReader::new(Self::open(&self.path)?);
-        Ok(Box::new(TabixFeatureIterator::new(
-            &self.path,
-            &mut self.codec,
-            lines,
-            0,
-            i32::MAX,
-        )?))
+        self.scan(None)
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    fn streamingIterator(
+        &mut self,
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        if !self.codec.canDecodeAhead() {
+            return self.iterator();
+        }
+        self.scan(Start::for_file(&self.path))
     }
 
     fn close(&mut self) -> io::Result<()> {
@@ -183,6 +206,9 @@ pub struct TabixFeatureIterator<'a, C: AsciiFeatureCodec> {
     begin: i32,
     end: i32,
     current: Option<C::Record>,
+    /// None for a query, which must not use the pool.
+    start: Option<Start>,
+    ahead: Option<Box<dyn RecordsAhead<C::Record>>>,
 }
 
 impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
@@ -192,6 +218,7 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
         lines: impl LineReader + 'a,
         begin: i32,
         end: i32,
+        start: Option<Start>,
     ) -> io::Result<Self> {
         let mut cursor = Self {
             path,
@@ -200,19 +227,21 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
             begin,
             end,
             current: None,
+            start,
+            ahead: None,
         };
         cursor.readNextRecord()?;
         Ok(cursor)
     }
 
+    // Equivalence: EQH-VCF-AHEAD
     fn readNextRecord(&mut self) -> io::Result<()> {
+        if self.start.is_some() && self.readAhead()? {
+            return Ok(());
+        }
         while let Some(mut line) = self.lines.readLine()? {
-            let Some(feature) = self.codec.decodeLineBuffer(&mut line).map_err(|e| {
-                AbstractFeatureReader::decodeError(self.path, e, || {
-                    format!("Error parsing line: {line}")
-                })
-            })?
-            else {
+            let feature = self.codec.decodeLineBuffer(&mut line);
+            let Some(feature) = feature.map_err(|e| Self::failed(self.path, e, &line))? else {
                 continue;
             };
             if feature.getStart() > self.end {
@@ -225,6 +254,34 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
             break;
         }
         Ok(())
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    /// The next record of a whole scan that goes on ahead. False if it doesn't, or not yet.
+    fn readAhead(&mut self) -> io::Result<bool> {
+        if self.start.as_mut().is_some_and(Start::is_due) {
+            self.ahead = self.codec.recordsAhead(false);
+        }
+        let Some(ahead) = &mut self.ahead else {
+            return Ok(false);
+        };
+        let failed = |e, line: &str| Self::failed(self.path, e, line);
+        loop {
+            match ahead.next(&mut |bytes| self.lines.readMore(bytes), &failed)? {
+                // A line without a record
+                Some(None) => {}
+                Some(Some(feature)) if feature.getEnd() <= self.begin => {}
+                next => {
+                    self.current = next.flatten();
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn failed(path: &str, error: io::Error, line: &str) -> io::Error {
+        AbstractFeatureReader::decodeError(path, error, || format!("Error parsing line: {line}"))
     }
 }
 
@@ -243,11 +300,60 @@ impl<C: AsciiFeatureCodec> CloseableIterator for TabixFeatureIterator<'_, C> {
         self.current.is_some()
     }
     fn close(&mut self) {
+        self.ahead = None;
+        self.start = None;
         self.lines.close();
     }
     fn remove(&mut self) -> Result<(), IteratorError> {
         Err(IteratorError::UnsupportedOperationException(Some(
             "Remove is not supported in Iterators",
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::{
+        samtools::util::BlockCompressedOutputStream,
+        tribble::{
+            bed::BEDCodec,
+            index::{Index, IndexFactory},
+        },
+    };
+    use std::{fs, io::Write};
+
+    fn compress(text: &str) -> Vec<u8> {
+        let mut packed = Vec::new();
+        let mut out = BlockCompressedOutputStream::new(&mut packed, None).unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+        out.close().unwrap();
+        drop(out);
+        packed
+    }
+
+    // The empty member ends the first read, which has complete lines. The reader of lines asks
+    // for more than those, and HTSJDK then gives it nothing.
+    #[test]
+    fn lines_before_a_cut_member_are_lost_with_the_request() {
+        let path = std::env::temp_dir().join(format!("tabix-scan-{}.bed.gz", std::process::id()));
+        let index_path = path.with_extension("gz.tbi");
+        let mut packed = compress("c1\t10\t20\ta\nc1\t30\t40\tb\n");
+        let first = packed.len();
+        packed.extend(compress("c1\t50\t60\tc\n"));
+        fs::write(&path, &packed).unwrap();
+        let index = IndexFactory::createTabixIndex(&path, &mut BEDCodec::new(), None).unwrap();
+        index.writeBasedOnFeaturePath(&path).unwrap();
+        let open = || TabixFeatureReader::new(path.to_str().unwrap(), BEDCodec::new());
+        let scanned = open().unwrap().iterator().unwrap().count();
+        fs::write(&path, &packed[..first + 30]).unwrap();
+        let error = open().err().map(|e| e.to_string()).unwrap_or_default();
+        fs::remove_file(index_path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(scanned, 3);
+        assert!(
+            error.contains("Unable to parse header with error: Premature end of file"),
+            "{error}"
+        );
     }
 }

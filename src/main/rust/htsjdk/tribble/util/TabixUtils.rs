@@ -27,16 +27,12 @@
 
 use crate::htsjdk::{
     samtools::{
-        util::{decode_utf8, BlockCompressedInputStream, FileExtensions},
+        util::{BlockCompressedInputStream, FileExtensions},
         SAMSequenceDictionary, SAMSequenceRecord,
     },
-    tribble::{readers::TabixReader, TribbleException},
+    tribble::{readers::TabixFields, TribbleException},
 };
-use std::{
-    collections::HashMap,
-    io::{self, Read},
-    path::Path,
-};
+use std::{collections::HashMap, io, path::Path};
 
 /// A chunk's starting and ending virtual offsets. Java compares only the
 /// starting offset, interpreting the signed long's bits as unsigned.
@@ -105,7 +101,10 @@ impl TabixUtils {
             let mut input = BlockCompressedInputStream::fromFile(path)?;
             input.readBuffer(&mut [0; 32])?;
             let mut sequences = Vec::new();
-            for (name, len) in TabixUtils::read_names(&mut input)? {
+            let (mut names, empty) = TabixFields::new(&mut input).names()?;
+            // The second empty name is one too many.
+            names.extend(vec![(String::new(), 0); empty.min(2)]);
+            for (name, len) in names {
                 sequences.push(SAMSequenceRecord::new(&name, len).map_err(io::Error::other)?);
             }
             input.close()?;
@@ -114,33 +113,5 @@ impl TabixUtils {
 
         read(tabix_index.as_ref())
             .map_err(|err| TribbleException::new(format!("Unable to read tabix index: {err}")))
-    }
-
-    pub(crate) fn read_names(
-        input: &mut BlockCompressedInputStream<'_>,
-    ) -> io::Result<Vec<(String, i32)>> {
-        let length = TabixReader::readInt(input)?;
-        if length < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                length.to_string(),
-            ));
-        }
-        // Grow only for bytes actually present in the compressed input.
-        let mut bytes = Vec::new();
-        input.take(length as u64).read_to_end(&mut bytes)?;
-        if bytes.len() != length as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Truncated Tabix sequence dictionary",
-            ));
-        }
-        let mut names = Vec::new();
-        for field in bytes.split_inclusive(|&b| b == 0) {
-            if let Some(name) = field.strip_suffix(&[0]) {
-                names.push((decode_utf8(name.to_vec()), name.len() as i32));
-            }
-        }
-        Ok(names)
     }
 }

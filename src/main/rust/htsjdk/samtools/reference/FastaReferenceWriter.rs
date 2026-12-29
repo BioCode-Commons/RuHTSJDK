@@ -62,7 +62,9 @@ impl fmt::Display for OpenFailure {
         self.path.display().fmt(f)?;
         if self.class_name() == "java.nio.file.FileSystemException" {
             let text = self.cause.to_string();
-            let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
+            let reason = text
+                .split_once(" (os error ")
+                .map_or(text.as_str(), |(s, _)| s);
             write!(f, ": {reason}")?;
         }
         Ok(())
@@ -110,7 +112,10 @@ impl Failure {
         Self::IllegalArgument(message.into())
     }
     pub(super) fn open(path: &Path, cause: io::Error) -> Self {
-        let error = OpenFailure { path: path.to_owned(), cause };
+        let error = OpenFailure {
+            path: path.to_owned(),
+            cause,
+        };
         Self::Io(io::Error::new(error.cause.kind(), error))
     }
     fn state(message: impl Into<String>) -> Self {

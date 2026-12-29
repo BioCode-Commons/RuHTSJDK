@@ -16,7 +16,7 @@ use std::{
 #[derive(Default)]
 pub struct NameTokeniserExternalCompressor {
     encoder: RefCell<NameTokenisationEncode>,
-    decoder: RefCell<NameTokenisationDecode>,
+    pub(crate) decoder: RefCell<NameTokenisationDecode>,
 }
 impl NameTokeniserExternalCompressor {
     pub fn new(encoder: NameTokenisationEncode, decoder: NameTokenisationDecode) -> Self {
@@ -47,6 +47,12 @@ impl ExternalCompressor for NameTokeniserExternalCompressor {
     }
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::NAME_TOKENISER)
+    }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((
+            Method::NAME_TOKENISER,
+            <dyn ExternalCompressor>::NO_COMPRESSION_ARG,
+        ))
     }
 }
 impl fmt::Display for NameTokeniserExternalCompressor {

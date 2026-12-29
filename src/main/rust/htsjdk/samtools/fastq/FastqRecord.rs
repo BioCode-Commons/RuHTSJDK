@@ -129,6 +129,8 @@ impl FastqRecord {
         let mut scores = Vec::with_capacity(text.len());
         for ch in text.chars() {
             if !('!'..='~').contains(&ch) {
+                // Java reports a UTF-16 code unit, and prints half of a pair as a question mark.
+                let ch = if ch.len_utf16() == 1 { ch } else { '?' };
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Invalid fastq character: {ch}"),

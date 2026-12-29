@@ -3,11 +3,12 @@
 //! code to its caller without terminating the process.
 #![allow(non_snake_case)]
 
+use crate::htsjdk::samtools::util::java_trim;
 use crate::htsjdk::{
     beta::plugin::HtsVersion,
     samtools::{
         cram::{
-            r#ref::{CRAMReferenceSource, ReferenceSource},
+            r#ref::{CRAMReferenceSource, ReferenceBases, ReferenceSource},
             structure::CramHeader,
         },
         util::StringUtil,
@@ -19,7 +20,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, BufWriter, Read, Write},
+    io::{BufWriter, Read, Write},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -67,7 +68,7 @@ impl<'a> Arguments<'a> {
                 "--max-diffs" => config.max_diffs = integer(value(i)?)?,
                 "--ignore-tags" => {
                     for name in value(i)?.split(',') {
-                        config.ignore.insert(name.trim_matches(|c| c <= '\u{20}'));
+                        config.ignore.insert(java_trim(name));
                     }
                 }
                 _ => {
@@ -346,7 +347,7 @@ impl CramComparison {
     /// Native form of the library entry point. An invalid option value
     /// returns its Java parse diagnostic, as run lets that exception escape.
     pub fn run(args: &[&str]) -> Result<i32> {
-        Self::runWithWriter(args, &mut io::stderr().lock())
+        Self::runWithWriter(args, &mut crate::system_err::SystemErr)
     }
     pub fn runWithWriter(args: &[&str], err: &mut dyn Write) -> Result<i32> {
         let Some(config) = Arguments::parse(args, err)? else {
@@ -402,7 +403,7 @@ impl CramComparison {
             return if args.len() < 2 { 2 } else { 0 };
         }
         Self::run(args).unwrap_or_else(|e| {
-            eprintln!("ERROR: {e}");
+            crate::err_println!("ERROR: {e}");
             2
         })
     }
@@ -454,6 +455,15 @@ impl Drop for Reader<'_> {
 }
 struct SharedSource<'a>(&'a RefCell<Box<dyn CRAMReferenceSource>>);
 impl CRAMReferenceSource for SharedSource<'_> {
+    fn regionError(&self, message: String) -> std::io::Error {
+        self.0.borrow().regionError(message)
+    }
+    fn getReferenceSnapshot(
+        &mut self,
+        record: &SAMSequenceRecord,
+    ) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
+        self.0.borrow_mut().getReferenceSnapshot(record)
+    }
     fn getReferenceBases(
         &mut self,
         record: &SAMSequenceRecord,
@@ -470,5 +480,13 @@ impl CRAMReferenceSource for SharedSource<'_> {
         self.0
             .borrow_mut()
             .getReferenceBasesByRegion(record, start, length)
+    }
+    fn regionBases(
+        &mut self,
+        record: &SAMSequenceRecord,
+        start: i32,
+        length: i32,
+    ) -> Result<Option<ReferenceBases>> {
+        self.0.borrow_mut().regionBases(record, start, length)
     }
 }

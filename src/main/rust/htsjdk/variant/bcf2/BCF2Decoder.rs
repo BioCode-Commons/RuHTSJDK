@@ -29,7 +29,8 @@
 #![allow(non_snake_case)]
 use super::{BCF2Error as Error, BCF2Type as Type, BCF2Utils as Utils};
 use crate::htsjdk::{
-    samtools::util::decode_utf8, variant::variantcontext::VariantAttribute as Value,
+    samtools::util::{decode_utf8, heap_limit},
+    variant::variantcontext::VariantAttribute as Value,
 };
 use std::io::{self, Cursor, Read};
 
@@ -62,7 +63,10 @@ impl BCF2Decoder {
                 "Invalid block size {blockSizeInBytes}"
             )));
         }
-        let mut bytes = Vec::new();
+        heap_limit::check(blockSizeInBytes as usize)
+            .map_err(|e| Error::new("java.lang.OutOfMemoryError", e.to_string()))?;
+        // A damaged length must not reserve a huge buffer before data arrive.
+        let mut bytes = Vec::with_capacity((blockSizeInBytes as usize).min(8192));
         let mut limited = Read::take(stream, blockSizeInBytes as u64);
         limited
             .read_to_end(&mut bytes)
@@ -87,13 +91,16 @@ impl BCF2Decoder {
     pub fn getRecordBytes(&self) -> Option<&[u8]> {
         self.record.as_ref().map(|r| r.get_ref().as_slice())
     }
-    /// Transfer the completed block to the lazy genotype record. This
-    /// decoder reads a fresh block before looking at the next site.
-    pub(super) fn takeRecordBytes(&mut self) -> Vec<u8> {
-        self.record
-            .take()
-            .map(Cursor::into_inner)
-            .unwrap_or_default()
+    pub(super) fn take_bytes(&mut self) -> Vec<u8> {
+        self.record.take().expect("block just read").into_inner()
+    }
+    pub(super) fn remaining(&self) -> &[u8] {
+        let Some(r) = &self.record else { return &[] };
+        &r.get_ref()[r.position() as usize..]
+    }
+    pub(super) fn advance(&mut self, count: usize) {
+        let r = self.record.as_mut().expect("block just read");
+        r.set_position(r.position() + count as u64);
     }
     pub fn getBlockSize(&self) -> Result<i32, Error> {
         self.getRecordBytes()
@@ -114,72 +121,13 @@ impl BCF2Decoder {
             Error::null("Cannot invoke \"java.io.InputStream.read()\" because \"stream\" is null")
         })
     }
-    // A one-byte CHAR containing a canonical base cannot be a missing
-    // value, a string list or a partial UTF-8 code unit. Do not advance
-    // on other payloads, including a descriptor truncated before its base.
-    pub(super) fn take_literal_base(&mut self) -> Option<u8> {
-        let record = self.record.as_mut()?;
-        let start = usize::try_from(record.position()).ok()?;
-        let &[0x17, base, ..] = record.get_ref().get(start..)? else {
-            return None;
-        };
-        if !matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N') {
-            return None;
-        }
-        record.set_position((start + 2) as u64);
-        Some(base)
-    }
-    // Only consume valid keys with complete inline numeric payloads.
-    // For all other pairs the ordinary decoder keeps the original bad-key
-    // precedence, missing values, and partial-read cursor positions.
-    pub(super) fn take_inline_info(&mut self, dictionary_len: usize) -> Option<(i32, Value)> {
-        let record = self.record.as_mut()?;
-        let pos = usize::try_from(record.position()).ok()?;
-        let data = record.get_ref().get(pos..)?;
-        let (key, rest) = match data {
-            [0x11, a, rest @ ..] => (i32::from(*a as i8), rest),
-            [0x12, a, b, rest @ ..] => (i32::from(i16::from_le_bytes([*a, *b])), rest),
-            [0x13, a, b, c, d, rest @ ..] => (i32::from_le_bytes([*a, *b, *c, *d]), rest),
-            _ => return None,
-        };
-        if key as usize >= dictionary_len {
-            return None;
-        }
-        let (value, ty) = match rest {
-            [0x11, a, ..] => (i32::from(*a as i8), Type::INT8),
-            [0x12, a, b, ..] => (i32::from(i16::from_le_bytes([*a, *b])), Type::INT16),
-            [0x13, a, b, c, d, ..] => (i32::from_le_bytes([*a, *b, *c, *d]), Type::INT32),
-            [0x15, a, b, c, d, ..] => (i32::from_le_bytes([*a, *b, *c, *d]), Type::FLOAT),
-            _ => return None,
-        };
-        let value = if value == ty.getMissingBytes() {
-            Value::Null
-        } else if ty == Type::FLOAT {
-            Value::Double(f64::from(f32::from_bits(value as u32)))
-        } else {
-            Value::Integer(value)
-        };
-        let consumed = data.len() - rest.len() + 1 + ty.getSizeInBytes() as usize;
-        record.set_position((pos + consumed) as u64);
-        Some((key, value))
-    }
     pub fn decodeTypedValue(&mut self) -> Result<Value, Error> {
         let descriptor = self.readTypeDescriptor()?;
         self.decodeTypedValueWithDescriptor(descriptor)
     }
     pub fn decodeTypedValueWithDescriptor(&mut self, descriptor: u8) -> Result<Value, Error> {
-        // A single inline number needs neither extended-size decoding nor
-        // collection dispatch. Strings and unusual descriptors stay general.
-        match descriptor {
-            0x11 => self.decodeSingleValue(Type::INT8),
-            0x12 => self.decodeSingleValue(Type::INT16),
-            0x13 => self.decodeSingleValue(Type::INT32),
-            0x15 => self.decodeSingleValue(Type::FLOAT),
-            _ => {
-                let size = self.decodeNumberOfElements(descriptor)?;
-                self.decodeTypedValueWithSize(descriptor, size)
-            }
-        }
+        let size = self.decodeNumberOfElements(descriptor)?;
+        self.decodeTypedValueWithSize(descriptor, size)
     }
     fn value_type(descriptor: u8) -> Result<Type, Error> {
         Utils::decodeType(descriptor)?.ok_or_else(||Error::null("Cannot invoke \"htsjdk.variant.bcf2.BCF2Type.read(java.io.InputStream)\" because \"type\" is null"))
@@ -277,25 +225,25 @@ impl BCF2Decoder {
             value
         })
     }
+    #[inline]
     pub fn decodeInt(&mut self, ty: Type) -> Result<i32, Error> {
         if ty.isMissingType() {
             return Err(Error::argument("Cannot read MISSING type"));
         }
-        let record = self.input()?;
-        let position = record.position();
-        // These bytes already reside in memory. A complete primitive can be
-        // read in one step. A short record must keep the existing EOF and
-        // cursor behavior for subsequent reads.
-        let bytes = &record.get_ref()[position as usize..];
-        let value = match (ty, bytes) {
-            (Type::INT8 | Type::CHAR, [a, ..]) => i32::from(*a as i8),
-            (Type::INT16, [a, b, ..]) => i32::from(i16::from_le_bytes([*a, *b])),
-            (Type::INT32 | Type::FLOAT, [a, b, c, d, ..]) => {
-                i32::from_le_bytes([*a, *b, *c, *d])
-            }
-            _ => return ty.read(record),
+        // Leave incomplete values to the byte reader, including its 0xff at EOF.
+        let input = self.input()?;
+        let start = input.position() as usize;
+        let size = ty.getSizeInBytes() as usize;
+        let Some(bytes) = input.get_ref().get(start..start + size) else {
+            return ty.read(input);
         };
-        record.set_position(position + ty.getSizeInBytes() as u64);
+        let value = match bytes {
+            [a] => i32::from(*a as i8),
+            [a, b] => i32::from(i16::from_le_bytes([*a, *b])),
+            [a, b, c, d] => i32::from_le_bytes([*a, *b, *c, *d]),
+            _ => unreachable!(),
+        };
+        input.set_position((start + size) as u64);
         Ok(value)
     }
 
@@ -363,6 +311,12 @@ impl BCF2Decoder {
         Type::INT32.read(stream)
     }
     pub fn readTypeDescriptor(&mut self) -> Result<u8, Error> {
-        Ok(Utils::readByte(self.input()?)? as u8)
+        let input = self.input()?;
+        let start = input.position() as usize;
+        let Some(&byte) = input.get_ref().get(start) else {
+            return Ok(0xff);
+        };
+        input.set_position((start + 1) as u64);
+        Ok(byte)
     }
 }

@@ -26,7 +26,7 @@
 #![allow(non_snake_case)]
 
 use crate::htsjdk::tribble::index::{IndexFactory, LoadedIndex};
-use std::{env, fs::File, io};
+use std::{fs::File, io};
 
 pub struct IndexToTable;
 impl IndexToTable {
@@ -34,7 +34,7 @@ impl IndexToTable {
         let [input, output] = args else {
             return Ok(Self::printUsage());
         };
-        let path = env::current_dir()?.join(input);
+        let path = crate::htsjdk::samtools::util::IOUtil::absolutePath(input)?;
         let LoadedIndex::Linear(index) = IndexFactory::loadIndex(&path.to_string_lossy())? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -44,7 +44,7 @@ impl IndexToTable {
         let file = match File::create(output) {
             Ok(file) => file,
             Err(e) => {
-                eprintln!("{output}: {e}");
+                crate::err_println!("{output}: {e}");
                 return Ok(1);
             }
         };
@@ -53,7 +53,7 @@ impl IndexToTable {
     }
 
     pub fn printUsage() -> i32 {
-        eprintln!("Usage: java -jar IndexToTable.jar index.file output.table");
+        crate::err_println!("Usage: java -jar IndexToTable.jar index.file output.table");
         1
     }
 }

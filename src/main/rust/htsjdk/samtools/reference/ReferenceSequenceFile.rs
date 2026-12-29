@@ -26,13 +26,14 @@
 #![allow(non_snake_case)]
 
 use super::super::{util::Locatable, SAMException, SAMSequenceDictionary};
-use super::ReferenceSequence;
+use super::{ContigIdentity, ReferenceSequence};
 use std::io;
 
 /// The caller owns the reference source. Absence of a dictionary or sequence
 /// is represented by `None`. Subsequence coordinates are one-based and inclusive.
 pub trait ReferenceSequenceFile {
-    fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary>;
+    /// The dictionary beside the file is read by the first call, which can fail.
+    fn getSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException>;
     fn nextSequence(&mut self) -> Result<Option<ReferenceSequence>, SAMException>;
     fn reset(&mut self) -> Result<(), SAMException>;
     fn isIndexed(&self) -> bool;
@@ -69,6 +70,12 @@ pub trait ReferenceSequenceFile {
             i64::from(location.getStart()),
             i64::from(location.getEnd()),
         )
+    }
+    /// Where the bases of a contig come from, if two files that give the same answer have the
+    /// same bases, and the file showed no damage so far. None for a small contig.
+    #[doc(hidden)]
+    fn contig_identity(&self, _contig: &str) -> Option<ContigIdentity> {
+        None
     }
     fn toString(&self) -> String;
     fn close(&mut self) -> io::Result<()>;

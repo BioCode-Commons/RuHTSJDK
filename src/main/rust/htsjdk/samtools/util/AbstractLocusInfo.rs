@@ -28,6 +28,9 @@
 use super::{super::SAMSequenceRecord, AbstractRecordAndOffset, Locatable, Locus};
 use std::{fmt, sync::Arc};
 
+/// Room for this many reads is made when the first one is added.
+const FIRST_CAPACITY: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct AbstractLocusInfo<E = AbstractRecordAndOffset> {
     sequence: Arc<SAMSequenceRecord>,
@@ -39,10 +42,22 @@ impl<E> AbstractLocusInfo<E> {
         Self {
             sequence: sequence.into(),
             position,
-            records: Vec::with_capacity(100),
+            records: Vec::new(),
         }
     }
+    pub(super) fn clear(&mut self) {
+        self.records.clear();
+    }
+    pub(super) fn move_to(&mut self, sequence: &Arc<SAMSequenceRecord>, position: i32) {
+        if !Arc::ptr_eq(&self.sequence, sequence) {
+            self.sequence = Arc::clone(sequence);
+        }
+        self.position = position;
+    }
     pub fn add(&mut self, record: E) {
+        if self.records.capacity() == 0 {
+            self.records.reserve(FIRST_CAPACITY);
+        }
         self.records.push(record);
     }
     pub fn getSequenceIndex(&self) -> i32 {

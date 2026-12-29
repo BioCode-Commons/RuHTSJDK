@@ -1,6 +1,7 @@
 //! Cache metadata for unique packed three-byte tag identifiers in dictionary order.
 #![allow(non_snake_case)]
-use crate::htsjdk::samtools::SAMTag;
+use crate::htsjdk::samtools::{cram::thrown, SAMTag};
+use std::io::{self, ErrorKind};
 
 #[derive(Clone, Debug)]
 pub struct TagKeyInfo {
@@ -12,10 +13,11 @@ pub struct TagKeyInfo {
 }
 
 impl TagKeyInfo {
-    fn new(id: i32) -> Result<Self, String> {
+    fn new(id: i32) -> io::Result<Self> {
         let [_, first, second, kind] = id.to_be_bytes();
         let key = String::from_iter([char::from(first), char::from(second)]);
-        let code = SAMTag::makeBinaryTag(&key)?;
+        let code = SAMTag::makeBinaryTag(&key)
+            .map_err(|text| thrown::argument(ErrorKind::InvalidInput, text))?;
         let r#type = char::from(kind);
         Ok(Self {
             keyType3Bytes: format!("{key}{}", r#type),
@@ -36,7 +38,7 @@ pub struct TagKeyCache {
 impl TagKeyCache {
     /// Each dictionary row contains a series of three-byte tag identifiers.
     /// Longer inputs are interpreted using just the first three bytes.
-    pub fn new<T: AsRef<[u8]>>(dictionary: &[impl AsRef<[T]>]) -> Result<Self, String> {
+    pub fn new<T: AsRef<[u8]>>(dictionary: &[impl AsRef<[T]>]) -> io::Result<Self> {
         let capacity = dictionary.iter().map(|row| row.as_ref().len()).sum();
         let mut ids = Vec::with_capacity(capacity);
         let mut infos = Vec::with_capacity(capacity);
@@ -45,7 +47,8 @@ impl TagKeyCache {
                 let bytes = tag.as_ref();
                 let [a, b, c, ..] = bytes else {
                     let n = bytes.len();
-                    return Err(format!("Index {n} out of bounds for length {n}"));
+                    let text = format!("Index {n} out of bounds for length {n}");
+                    return Err(thrown::array_index(ErrorKind::InvalidInput, text));
                 };
                 // ReadTag.name3BytesToInt packs the tag and type big-endian.
                 let id = i32::from_be_bytes([0, *a, *b, *c]);

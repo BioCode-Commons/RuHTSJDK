@@ -31,7 +31,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU32, Ordering},
-        LazyLock,
+        Arc, LazyLock,
     },
 };
 
@@ -77,11 +77,13 @@ impl std::error::Error for CommonInfoError {
 
 #[derive(Debug)]
 pub struct CommonInfo {
-    name: Option<String>,
+    name: Option<Arc<str>>,
     log10_p_error: f64,
     filters: Option<HashSet<String>>,
     attributes: VariantAttributes,
     identity: u32,
+    /// The values are the pieces of a line of text. Its lists are ArrayLists.
+    pub(super) from_text: bool,
 }
 
 // Object.toString() appears in several Java diagnostics. Give each Rust
@@ -98,6 +100,7 @@ impl Clone for CommonInfo {
             filters: self.filters.clone(),
             attributes: self.attributes.clone(),
             identity: identity(),
+            from_text: self.from_text,
         }
     }
 }
@@ -112,6 +115,15 @@ impl fmt::Display for CommonInfo {
 }
 
 impl CommonInfo {
+    pub(crate) fn stored_attributes(&self) -> &VariantAttributes {
+        &self.attributes
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    pub(super) fn assign_identity(&mut self) {
+        self.identity = identity();
+    }
+
     pub const serialVersionUID: i64 = 1;
     pub const NO_LOG10_PERROR: f64 = 1.0;
     pub fn new(
@@ -120,34 +132,63 @@ impl CommonInfo {
         filters: Option<HashSet<String>>,
         attributes: Option<VariantAttributes>,
     ) -> Result<Self, CommonInfoError> {
+        Self::with_shared(name.map(Arc::from), log10PError, filters, attributes, false)
+    }
+    pub(super) fn with_shared(
+        name: Option<Arc<str>>,
+        log10PError: f64,
+        filters: Option<HashSet<String>>,
+        attributes: Option<VariantAttributes>,
+        ahead: bool,
+    ) -> Result<Self, CommonInfoError> {
         let mut info = Self {
             name,
             log10_p_error: Self::NO_LOG10_PERROR,
             filters,
             attributes: attributes.unwrap_or_default(),
-            identity: identity(),
+            identity: if ahead { 0 } else { identity() },
+            from_text: false,
         };
         info.setLog10PError(log10PError)?;
         Ok(info)
     }
-    pub fn getName(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-    /// Transfer immutable site metadata to the next record, retaining the
-    /// constructor's quality check and distinct diagnostic identity.
+    /// The metadata of a site for the next record: with the constructor's check of the quality
+    /// and an identity of its own.
     pub(super) fn into_new_record(self) -> Result<Self, CommonInfoError> {
-        Self::new(
+        let attributes = Some(self.attributes);
+        let mut info = Self::with_shared(
             self.name,
             self.log10_p_error,
             self.filters,
-            Some(self.attributes),
-        )
+            attributes,
+            false,
+        )?;
+        info.from_text = self.from_text;
+        Ok(info)
+    }
+    fn cast_error(&self, error: GenotypeError) -> CommonInfoError {
+        CommonInfoError::Conversion(match error {
+            GenotypeError::ClassCast(text) if self.from_text => {
+                GenotypeError::ClassCast(text.replace(Value::SPLIT_STRINGS, Value::ARRAY_LIST))
+            }
+            error => error,
+        })
+    }
+    /// The attributes of a site that nobody looks at again.
+    pub(super) fn take_attributes(&mut self) -> VariantAttributes {
+        std::mem::take(&mut self.attributes)
+    }
+    pub(super) fn shared_name(&self) -> Option<Arc<str>> {
+        self.name.clone()
+    }
+    pub fn getName(&self) -> Option<&str> {
+        self.name.as_deref()
     }
     pub fn setName<'a>(&mut self, name: impl Into<Option<&'a str>>) -> Result<(), CommonInfoError> {
         let name = name.into().ok_or_else(|| {
             CommonInfoError::IllegalArgument(format!("Name cannot be null {self}"))
         })?;
-        self.name = Some(name.to_owned());
+        self.name = Some(name.into());
         Ok(())
     }
 
@@ -246,18 +287,11 @@ impl CommonInfo {
     pub fn clearAttributes(&mut self) {
         self.attributes.clear();
     }
-    /// Detach the map from a private snapshot that will not be observed again.
-    pub(super) fn take_attributes(&mut self) -> VariantAttributes {
-        std::mem::take(&mut self.attributes)
-    }
     pub fn getAttributes(&self) -> &VariantAttributes {
         &self.attributes
     }
     pub fn setAttributes(&mut self, map: Option<&VariantAttributes>) {
-        self.clearAttributes();
-        if let Some(map) = map {
-            self.attributes.clone_from(map);
-        }
+        self.attributes = map.cloned().unwrap_or_default();
     }
     pub fn putAttribute(
         &mut self,
@@ -292,7 +326,7 @@ impl CommonInfo {
             return Ok(());
         };
         if self.attributes.is_empty() {
-            self.attributes.clone_from(map);
+            self.attributes = map.clone();
         } else {
             for (key, value) in map {
                 self.putAttribute(key, value.clone())?;
@@ -389,10 +423,8 @@ impl CommonInfo {
         }
     }
     pub fn getAttributeAsInt(&self, key: &str, defaultValue: i32) -> Result<i32, CommonInfoError> {
-        Ok(self
-            .getAttribute(key)
-            .unwrap_or(&Value::Null)
-            .as_int(defaultValue)?)
+        let value = self.getAttribute(key).unwrap_or(&Value::Null);
+        value.as_int(defaultValue).map_err(|e| self.cast_error(e))
     }
     pub fn getAttributeAsDouble(
         &self,
@@ -401,7 +433,7 @@ impl CommonInfo {
     ) -> Result<f64, CommonInfoError> {
         match self.getAttribute(key) {
             Some(Value::Integer(n)) => Ok(f64::from(*n)),
-            Some(v) => Ok(v.as_double(defaultValue)?),
+            Some(v) => v.as_double(defaultValue).map_err(|e| self.cast_error(e)),
             None => Ok(defaultValue),
         }
     }
@@ -413,7 +445,10 @@ impl CommonInfo {
         match self.getAttribute(key) {
             None | Some(Value::Null) => Ok(defaultValue),
             Some(Value::Boolean(b)) => Ok(*b),
-            Some(v) => Ok(v.string_cast()?.eq_ignore_ascii_case("true")),
+            Some(v) => {
+                let text = v.string_cast().map_err(|e| self.cast_error(e))?;
+                Ok(text.eq_ignore_ascii_case("true"))
+            }
         }
     }
 }

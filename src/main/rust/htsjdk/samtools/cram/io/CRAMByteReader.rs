@@ -1,9 +1,7 @@
 //! HTSJDK 5.0.0 byte reader. A slice can be used directly without copying.
 #![allow(non_snake_case)]
-use super::{
-    input_stream_utils::{invalid, range},
-    CramInput,
-};
+use super::{input_stream_utils::range, CramInput};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind, Read};
 
 pub struct CRAMByteReader<T = Vec<u8>> {
@@ -41,20 +39,33 @@ impl<T: AsRef<[u8]>> CRAMByteReader<T> {
     }
     /// Underflow is checked before consuming any bytes.
     pub fn readFully(&mut self, length: i32) -> io::Result<Vec<u8>> {
+        self.readFullyReusing(length, Vec::new())
+    }
+    // Equivalence: EQH-CRAM-SERIES
+    /// `readFully`, which uses the storage of `spare` for the bytes.
+    pub(crate) fn readFullyReusing(
+        &mut self,
+        length: i32,
+        mut spare: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
         let remaining = self.available();
         if remaining < length {
-            return Err(io::Error::new(
+            return Err(thrown::state(
                 ErrorKind::UnexpectedEof,
                 format!("Attempted to read {length} bytes but only {remaining} remain"),
             ));
         }
         if length < 0 {
-            return Err(invalid(length.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                length.to_string(),
+            ));
         }
         let end = self.position + length as usize;
-        let result = self.buffer.as_ref()[self.position..end].to_vec();
+        spare.clear();
+        spare.extend_from_slice(&self.buffer.as_ref()[self.position..end]);
         self.position = end;
-        Ok(result)
+        Ok(spare)
     }
     pub fn available(&self) -> i32 {
         (self.buffer.as_ref().len() - self.position).min(i32::MAX as usize) as i32

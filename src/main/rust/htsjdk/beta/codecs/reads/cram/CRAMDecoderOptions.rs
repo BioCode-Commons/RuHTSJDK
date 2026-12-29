@@ -4,7 +4,10 @@
 
 use crate::htsjdk::{
     io::IOPath,
-    samtools::{cram::r#ref::CRAMReferenceSource, SAMSequenceRecord},
+    samtools::{
+        cram::r#ref::{CRAMReferenceSource, ReferenceBases},
+        SAMSequenceRecord,
+    },
 };
 use std::{cell::RefCell, fmt, rc::Rc, sync::Arc};
 
@@ -54,6 +57,21 @@ impl fmt::Display for PluginReferenceSource {
     }
 }
 impl CRAMReferenceSource for PluginReferenceSource {
+    fn regionError(&self, message: String) -> std::io::Error {
+        match self.source.try_borrow() {
+            Ok(source) => source.regionError(message),
+            Err(_) => std::io::Error::new(std::io::ErrorKind::InvalidData, message),
+        }
+    }
+    fn getReferenceSnapshot(
+        &mut self,
+        sequence: &SAMSequenceRecord,
+    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+        self.source
+            .try_borrow_mut()
+            .map_err(|e| e.to_string())?
+            .getReferenceSnapshot(sequence)
+    }
     fn getReferenceBases(
         &mut self,
         sequence: &SAMSequenceRecord,
@@ -74,6 +92,17 @@ impl CRAMReferenceSource for PluginReferenceSource {
             .try_borrow_mut()
             .map_err(|e| e.to_string())?
             .getReferenceBasesByRegion(sequence, start, length)
+    }
+    fn regionBases(
+        &mut self,
+        sequence: &SAMSequenceRecord,
+        start: i32,
+        length: i32,
+    ) -> Result<Option<ReferenceBases>, String> {
+        self.source
+            .try_borrow_mut()
+            .map_err(|e| e.to_string())?
+            .regionBases(sequence, start, length)
     }
 }
 

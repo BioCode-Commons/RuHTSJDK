@@ -29,13 +29,14 @@
 #![allow(non_snake_case)]
 
 use super::{
-    coordinate_sorted_pair_info_map::BucketMap,
+    coordinate_sorted_pair_info_map::{ordered, Ordered},
     cram::io::CRAMByteReader,
     metrics::{MetricBase, MetricsFile},
     reference::{ReferenceSequenceFile, ReferenceSequenceFileWalker},
     util::{
-        BlockCompressedInputStream, FastqQualityFormat, FileContext, FileTermination, Histogram,
-        HistogramKey, QualityEncodingDetector, SamQualityRecord, SequenceUtil, SequenceUtilError,
+        input_warnings, BlockCompressedInputStream, FastqQualityFormat, FileContext,
+        FileTermination, Histogram, HistogramKey, Log, ProgressLogger, QualityEncodingDetector,
+        SamQualityRecord, SequenceUtil, SequenceUtilError,
     },
     BamIndexValidator, CoordinateSortedPairInfoMap, GenomicIndexUtil, IndexValidationStringency,
     PairInfoCodec, PairInfoMapError, PairInfoOrder, PlatformValue, SAMAttributeError, SAMException,
@@ -44,6 +45,10 @@ use super::{
     SAMValidationErrorType as Kind, SamInputResource, SamReader, SamReaderError, SortOrder,
     ValidationStringency,
 };
+#[path = "ValidationBatch.rs"]
+mod validation_batch;
+use crate::throwable::is_error;
+use java_behavior::hash_map::JavaHashMap;
 use std::{
     collections::HashSet,
     fmt,
@@ -51,6 +56,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
+use validation_batch::{Batches, Checked, Nm, Row};
 
 #[derive(Debug)]
 pub enum SamFileValidationFailure {
@@ -168,11 +174,17 @@ impl std::ops::Deref for ValidationMetrics {
     }
 }
 
-/// Optional host services for a validation pass. Each mate map gets a fresh
-/// order. Text overrides apply only to diagnostics that are actually emitted.
+/// Optional host services for a validation pass. Text overrides apply only to diagnostics that are actually emitted.
 pub trait SamValidationHooks {
+    /// Use `()` for the built-in Java map order.
     type Order: PairInfoOrder<String>;
+    /// Supply a fresh traversal order per mate map.
     fn pairOrder(&mut self) -> Self::Order;
+    /// Opt into read-ahead on regular BAM files. The progress hook must
+    /// have no effect: checked frames need no SAMRecord on the reader.
+    fn allow_batches(&self) -> bool {
+        false
+    }
     fn startRecords(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -189,6 +201,9 @@ pub trait SamValidationHooks {
 impl SamValidationHooks for () {
     type Order = ();
     fn pairOrder(&mut self) {}
+    fn allow_batches(&self) -> bool {
+        true
+    }
 }
 
 pub struct SamFileValidator<W, H = ()> {
@@ -207,13 +222,10 @@ pub struct SamFileValidator<W, H = ()> {
     errors: i32,
     missing_dictionary: bool,
     quality_count: i32,
-    builtin_order: bool,
 }
 impl<W: Write> SamFileValidator<W> {
     pub fn new(out: W, maxTempFiles: i32) -> Self {
-        let mut validator = Self::newWithHooks(out, maxTempFiles, ());
-        validator.builtin_order = true;
-        validator
+        Self::newWithHooks(out, maxTempFiles, ())
     }
 }
 impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
@@ -235,7 +247,6 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             errors: 0,
             missing_dictionary: false,
             quality_count: 0,
-            builtin_order: false,
         }
     }
     pub fn intoInner(self) -> W {
@@ -337,6 +348,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             ),
             _ => return Ok(()),
         };
+        input_warnings::silence(path);
         let uri = SamInputResource::ofPath(path)
             .data()
             .asUrl()
@@ -380,18 +392,6 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         }
         Ok(self.histogram.take().ok_or_else(finished)?.isEmpty())
     }
-    fn mate_order(&mut self) -> MateOrder<H::Order> {
-        // Summary-only accumulation never emits a read name or enforces a
-        // verbose limit. Preserve the ordinary traversal in that case. Names
-        // are unique per resident map, so reordering distinct names cannot
-        // change which matching ends are paired across reference partitions.
-        if self.builtin_order && self.verbose {
-            MateOrder::Names(Default::default())
-        } else {
-            MateOrder::Hook(self.hooks.pairOrder())
-        }
-    }
-
     fn run<'a>(
         &mut self,
         reader: &mut (impl SamReader<'a> + ?Sized),
@@ -415,26 +415,24 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             Pairs::Disk(Box::new(CoordinateSortedPairInfoMap::newWithOrder(
                 self.max_temp_files,
                 Codec,
-                self.mate_order(),
+                self.hooks.pairOrder(),
             )?))
         } else {
-            Pairs::Memory(BucketMap::new(), self.mate_order())
+            Pairs::Memory(JavaHashMap::new(), self.hooks.pairOrder())
         };
-        if self.builtin_order && !self.verbose {
-            match &mut pairs {
-                Pairs::Disk(disk) => disk.cache_name_order(),
-                Pairs::Memory(map, _) => map.cache_name_order(),
-            }
-        }
         let mut walker = reference.map(ReferenceSequenceFileWalker::new);
-        let groups = self.validate_header(
-            header,
-            walker.as_ref().and_then(|w| w.getSequenceDictionary()),
-        )?;
+        let dictionary = match &walker {
+            Some(walker) => walker.getSequenceDictionary()?,
+            None => None,
+        };
+        let groups = self.validate_header(header, dictionary)?;
         {
             let mut iter = reader.iterator()?;
             self.hooks.startRecords()?;
-            let mut progress = 0;
+            let log = Log::getInstance("SamFileValidator");
+            let mut progress = ProgressLogger::withVerb(log, 10_000_000, "Validated Read")
+                .expect("positive frequency")
+                .withoutLog();
             let result = self.records(
                 &mut iter,
                 &mut progress,
@@ -448,7 +446,8 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                 match error.className() {
                     "htsjdk.samtools.SAMFormatException" => {
                         // The original expression appends the digit 1 after the count.
-                        let message = format!("SAMFormatException on record {progress}1");
+                        let count = progress.getCount();
+                        let message = format!("SAMFormatException on record {count}1");
                         writeln!(self.out, "{message}")?;
                         return Err(Failure::Format(message, Box::new(error)));
                     }
@@ -470,6 +469,9 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             }
         };
         if let Err(error) = index {
+            if is_error(error.className()) {
+                return Err(error.into());
+            }
             self.add(Diagnostic::new(
                 Kind::INVALID_INDEX_FILE_POINTER,
                 error.getMessage().as_deref(),
@@ -565,11 +567,12 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         }
         Ok(groups)
     }
+    // Equivalence: EQH-VALIDATION-BATCHES
     fn records(
         &mut self,
         iter: &mut super::SamReadIterator<'_>,
-        progress: &mut i64,
-        pairs: &mut Pairs<MateOrder<H::Order>>,
+        progress: &mut ProgressLogger,
+        pairs: &mut Pairs<impl PairInfoOrder<String>>,
         mut walker: Option<&mut ReferenceSequenceFileWalker<'_>>,
         order: SortOrder,
         groups: &HashSet<String>,
@@ -577,8 +580,49 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         let mut detector = QualityEncodingDetector::new();
         let comparator = order.getComparatorInstance();
         let mut previous: Option<SAMRecord> = None;
-        for result in iter {
-            let mut record = result?;
+        let mut batches = if self.hooks.allow_batches()
+            && !self.missing_dictionary
+            && order != SortOrder::duplicate
+        {
+            iter.start_validation()
+                .map(|h| Batches::new(h, self.bisulfite))
+        } else {
+            None
+        };
+        let mut position = None;
+        loop {
+            let mut record = if let Some(stream) = &mut batches {
+                let Some(next) = stream.next(iter, walker.as_deref()) else {
+                    break;
+                };
+                match next? {
+                    Row::Full(record) => *record,
+                    Row::Checked(name, checked, chrom) => {
+                        detector.observe_valid_phred(&checked.qualities);
+                        let number = progress.getCount().wrapping_add(1);
+                        if checked.flags & 1 != 0 && !self.skip_mates {
+                            self.match_mate(name.to_owned(), checked.index, pairs, || {
+                                Ok(checked.pair(number))
+                            })?;
+                        }
+                        let sorted = self.check_position(
+                            order,
+                            &mut position,
+                            name,
+                            (checked.index, checked.start),
+                            number,
+                        )?;
+                        let nm = self.report_nm(&checked.nm, Some(name), number);
+                        Self::check_nm_result(nm, sorted)?;
+                        self.quality_count = self.quality_count.wrapping_add(1);
+                        progress.recordNamed(chrom, checked.start, Some(name));
+                        continue;
+                    }
+                }
+            } else {
+                let Some(result) = iter.next() else { break };
+                result?
+            };
             let quality_missing = match record.tryGetBaseQualities()? {
                 // One actual Phred 9 also encodes as "*" in the Java check.
                 Some(scores) if detector.observe_valid_phred(scores) => scores == [b'*' - 33],
@@ -588,7 +632,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                     text == "*"
                 }
             };
-            let number = progress.wrapping_add(1);
+            let number = progress.getCount().wrapping_add(1);
             if let Some(errors) = record.isValid()? {
                 for mut error in errors {
                     error.setRecordNumber(number);
@@ -602,13 +646,21 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                 }
             }
             let mut sorted = true;
-            let name = record.getReadName();
-            if let (Some(cmp), Some(prev)) = (&comparator, &previous) {
+            let name = record.tryGetReadName()?;
+            if batches.is_some() {
+                sorted = self.check_position(
+                    order,
+                    &mut position,
+                    name.unwrap_or_default(),
+                    (record.getReferenceIndex()?, record.getAlignmentStart()),
+                    number,
+                )?;
+            } else if let (Some(cmp), Some(prev)) = (&comparator, &previous) {
                 sorted = cmp.fileOrderCompare(prev, &record)? <= 0;
                 if !sorted {
                     self.add(Diagnostic::withRecordNumber(Kind::RECORD_OUT_OF_ORDER,Some(&format!(
                         "The record is out of [{order}] order, prior read name [{}], prior coodinates [{}:{}]",
-                        prev.getReadName().unwrap_or("null"),prev.getReferenceIndex()?,prev.getAlignmentStart())),name,number))?;
+                        prev.tryGetReadName()?.unwrap_or("null"),prev.getReferenceIndex()?,prev.getAlignmentStart())),name,number))?;
                 }
             }
             match record.getReadGroup()? {
@@ -631,21 +683,8 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                 _ => {}
             }
             if !record.getReadUnmappedFlag() && self.cigar(&mut record, number, true)? {
-                if let Err(e) = self.nm(&record, number, walker.as_deref_mut()) {
-                    // The Java catch covers SAMException from the walker or
-                    // mismatch calculation, and its output-limit subclass.
-                    // A tag coercion error is still a plain RuntimeException.
-                    let sam_exception = match &e {
-                        Failure::Sam(_) | Failure::MaxOutputExceeded => true,
-                        Failure::Sequence(cause) => {
-                            matches!(cause.as_ref(), SequenceUtilError::Sam(_))
-                        }
-                        _ => false,
-                    };
-                    if sorted || !sam_exception {
-                        return Err(e);
-                    }
-                }
+                let result = self.nm(&record, number, walker.as_deref_mut());
+                Self::check_nm_result(result, sorted)?;
             }
             self.secondary(&record, number)?;
             self.tags(&record, number)?;
@@ -660,15 +699,16 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             let count = self.quality_count;
             self.quality_count = self.quality_count.wrapping_add(1);
             if count < Self::MAX_QUALITY_NOT_STORED_ERRORS && quality_missing {
-                self.add(Diagnostic::withRecordNumber(Kind::QUALITY_NOT_STORED,Some("QUAL field is set to * (unspecified quality scores), this is allowed by the SAM specification but many tools expect reads to include qualities "),record.getReadName(),number))?;
+                self.add(Diagnostic::withRecordNumber(Kind::QUALITY_NOT_STORED,Some("QUAL field is set to * (unspecified quality scores), this is allowed by the SAM specification but many tools expect reads to include qualities "),record.tryGetReadName()?,number))?;
             }
-            *progress = number;
+            // `name` above is this record's, so it can be read.
+            progress.recordReadable(&record);
             self.hooks.progress(&record)?;
-            if comparator.is_some() {
+            if batches.is_none() && comparator.is_some() {
                 previous = Some(record);
             }
         }
-        if *progress > 0 {
+        if progress.getCount() > 0 {
             match detector.generateBestGuess(FileContext::SAM, Some(FastqQualityFormat::Standard)) {
                 Ok(FastqQualityFormat::Standard) => {}
                 Ok(format) => self.report(
@@ -696,6 +736,83 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         }
         Ok(valid)
     }
+    fn check_nm_result(result: Result<()>, sorted: bool) -> Result<()> {
+        if let Err(e) = result {
+            // The Java catch covers SAMException from the walker or
+            // mismatch calculation, and its output-limit subclass.
+            // A tag coercion error is still a plain RuntimeException.
+            let sam_exception = match &e {
+                Failure::Sam(_) | Failure::MaxOutputExceeded => true,
+                Failure::Sequence(cause) => {
+                    matches!(cause.as_ref(), SequenceUtilError::Sam(_))
+                }
+                _ => false,
+            };
+            if sorted || !sam_exception {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    // Equivalence: EQH-VALIDATION-BATCHES
+    fn check_position(
+        &mut self,
+        order: SortOrder,
+        previous: &mut Option<Position>,
+        name: &str,
+        current: (i32, i32),
+        number: i64,
+    ) -> Result<bool> {
+        let mut sorted = true;
+        if let Some(prev) = previous {
+            sorted = match order {
+                SortOrder::coordinate => {
+                    super::SAMRecordCoordinateComparator::compare_positions(prev.at, current) <= 0
+                }
+                SortOrder::queryname => {
+                    super::SAMRecordQueryNameComparator::compareReadNames(&prev.name, name) <= 0
+                }
+                _ => return Ok(true),
+            };
+            if !sorted {
+                self.add(Diagnostic::withRecordNumber(Kind::RECORD_OUT_OF_ORDER,Some(&format!(
+                    "The record is out of [{order}] order, prior read name [{}], prior coodinates [{}:{}]",
+                    prev.name,prev.at.0,prev.at.1)),Some(name),number))?;
+            }
+            name.clone_into(&mut prev.name);
+            prev.at = current;
+        } else if matches!(order, SortOrder::coordinate | SortOrder::queryname) {
+            *previous = Some(Position {
+                name: name.to_owned(),
+                at: current,
+            });
+        }
+        Ok(sorted)
+    }
+
+    fn report_nm(&mut self, nm: &Nm, name: Option<&str>, number: i64) -> Result<()> {
+        match nm {
+            Nm::Valid => Ok(()),
+            Nm::Missing => self.add(Diagnostic::withRecordNumber(
+                Kind::MISSING_TAG_NM,
+                Some("NM tag (nucleotide differences) is missing"),
+                name,
+                number,
+            )),
+            Nm::Mismatch(stored, actual) => {
+                let message = format!(
+                    "NM tag (nucleotide differences) in file [{stored}] does not match reality [{actual}]"
+                );
+                self.add(Diagnostic::withRecordNumber(
+                    Kind::INVALID_TAG_NM,
+                    Some(&message),
+                    name,
+                    number,
+                ))
+            }
+        }
+    }
     fn nm(
         &mut self,
         record: &SAMRecord,
@@ -703,12 +820,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         walker: Option<&mut ReferenceSequenceFileWalker<'_>>,
     ) -> Result<()> {
         let Some(stored) = record.getIntegerAttribute(SAMTag::NM)? else {
-            return self.add(Diagnostic::withRecordNumber(
-                Kind::MISSING_TAG_NM,
-                Some("NM tag (nucleotide differences) is missing"),
-                record.getReadName(),
-                number,
-            ));
+            return self.report_nm(&Nm::Missing, record.tryGetReadName()?, number);
         };
         if let Some(walker) = walker {
             let sequence = walker.get(record.getReferenceIndex()?)?;
@@ -719,13 +831,17 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                 self.bisulfite,
             )?;
             if stored != actual {
-                self.add(Diagnostic::withRecordNumber(Kind::INVALID_TAG_NM,Some(&format!("NM tag (nucleotide differences) in file [{stored}] does not match reality [{actual}]")),record.getReadName(),number))?;
+                self.report_nm(
+                    &Nm::Mismatch(stored, actual),
+                    record.tryGetReadName()?,
+                    number,
+                )?;
             }
         }
         Ok(())
     }
     fn secondary(&mut self, record: &SAMRecord, number: i64) -> Result<()> {
-        let name = record.getReadName();
+        let name = record.tryGetReadName()?;
         let length = record.getReadLength();
         if let Some(e2) = string_tag(record, SAMTag::E2)? {
             let len = e2.encode_utf16().count() as i32;
@@ -738,7 +854,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                 ))?;
             }
             for (&primary, secondary) in record
-                .getReadBases()
+                .tryGetReadBases()?
                 .unwrap_or_default()
                 .iter()
                 .zip(e2.encode_utf16().map(|v| v as u8))
@@ -775,7 +891,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         Ok(())
     }
     fn tags(&mut self, record: &SAMRecord, number: i64) -> Result<()> {
-        let name = record.getReadName();
+        let name = record.tryGetReadName()?;
         // A strictly increasing list of valid binary keys has no duplicates.
         // Avoid allocating a tag vector, cloning every value and building a
         // set on the normal path. Keep the full checked conversion before
@@ -855,10 +971,20 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         &mut self,
         record: &SAMRecord,
         number: i64,
-        pairs: &mut Pairs<MateOrder<H::Order>>,
+        pairs: &mut Pairs<impl PairInfoOrder<String>>,
     ) -> Result<()> {
-        let name = record.getReadName().unwrap_or_default().to_owned();
+        let name = record.tryGetReadName()?.unwrap_or_default().to_owned();
         let index = record.getReferenceIndex()?;
+        self.match_mate(name, index, pairs, || PairEndInfo::new(record, number))
+    }
+
+    fn match_mate(
+        &mut self,
+        name: String,
+        index: i32,
+        pairs: &mut Pairs<impl PairInfoOrder<String>>,
+        build: impl FnOnce() -> Result<PairEndInfo>,
+    ) -> Result<()> {
         let prior = match pairs {
             Pairs::Memory(map, order) => {
                 order.update(&name, false)?;
@@ -866,33 +992,27 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             }
             Pairs::Disk(map) => map.remove(index, &name)?,
         };
+        let current = build()?;
         if let Some(first) = prior {
-            // The second end is consumed before advancing the reader. Only an
-            // unmatched end can escape this call into the map or its spill file.
-            let current = PairEndInfo::<&str>::new(record, number)?;
             self.validate_pair(&name, &first, &current)?;
         } else {
-            let current = PairEndInfo::<String>::new(record, number)?;
             match pairs {
                 Pairs::Memory(map, order) => {
                     order.update(&name, true)?;
-                    map.insert(name, current)
+                    map.put(name, current);
                 }
                 Pairs::Disk(map) => map.put(current.mate.index, name, current)?,
             }
         }
         Ok(())
     }
-    fn unmatched(&mut self, pairs: Pairs<MateOrder<H::Order>>) -> Result<()> {
-        let (mut unmatched, mut order) = match pairs {
-            Pairs::Memory(map, order) => (map, order),
+    fn unmatched(&mut self, pairs: Pairs<impl PairInfoOrder<String>>) -> Result<()> {
+        match pairs {
+            Pairs::Memory(map, order) => self.report_unmatched(map, order),
             Pairs::Disk(mut disk) => {
                 // A bad mate reference can place two ends into different partitions.
-                let mut pending = BucketMap::new();
-                if self.builtin_order && !self.verbose {
-                    pending.cache_name_order();
-                }
-                let mut order = self.mate_order();
+                let mut pending = JavaHashMap::new();
+                let mut order = self.hooks.pairOrder();
                 let mut iter = disk.iterator()?;
                 for item in &mut iter {
                     let (name, end) = item?;
@@ -901,13 +1021,19 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                         self.validate_pair(&name, &prior, &end)?;
                     } else {
                         order.update(&name, true)?;
-                        pending.insert(name, end);
+                        pending.put(name, end);
                     }
                 }
                 iter.close();
-                (pending, order)
+                self.report_unmatched(pending, order)
             }
-        };
+        }
+    }
+    fn report_unmatched(
+        &mut self,
+        mut unmatched: JavaHashMap<String, PairEndInfo>,
+        mut order: impl PairInfoOrder<String>,
+    ) -> Result<()> {
         visit_unmatched(&mut unmatched, &mut order, |it| {
             while it.hasNext() {
                 let (name, _) = it.next()?;
@@ -920,62 +1046,52 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             Ok(())
         })
     }
-    fn validate_end<L: AsRef<str>, R: AsRef<str>>(
-        &mut self,
-        name: &str,
-        left: &PairEndInfo<L>,
-        right: &PairEndInfo<R>,
-    ) -> Result<()> {
-        let a = &left.mate;
-        let b = &right.read;
-        for (mismatch, kind, message) in [
-            (
-                a.start != b.start,
-                Kind::MISMATCH_MATE_ALIGNMENT_START,
-                "Mate alignment does not match alignment start of mate",
-            ),
-            (
-                a.reverse != b.reverse,
-                Kind::MISMATCH_FLAG_MATE_NEG_STRAND,
-                "Mate negative strand flag does not match read negative strand flag of mate",
-            ),
-            (
-                a.index != b.index,
-                Kind::MISMATCH_MATE_REF_INDEX,
-                "Mate reference index (MRNM) does not match reference index of mate",
-            ),
-            (
-                a.unmapped != b.unmapped,
-                Kind::MISMATCH_FLAG_MATE_UNMAPPED,
-                "Mate unmapped flag does not match read unmapped flag of mate",
-            ),
-            (
-                a.cigar.is_some()
-                    && a.cigar.as_ref().map(AsRef::as_ref) != b.cigar.as_ref().map(AsRef::as_ref),
-                Kind::MISMATCH_MATE_CIGAR_STRING,
-                "Mate CIGAR string does not match CIGAR string of mate",
-            ),
-        ] {
-            if mismatch {
-                self.add(Diagnostic::withRecordNumber(
-                    kind,
-                    Some(message),
-                    Some(name),
-                    left.number,
-                ))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_pair<S: AsRef<str>>(
+    fn validate_pair(
         &mut self,
         name: &str,
         first: &PairEndInfo,
-        second: &PairEndInfo<S>,
+        second: &PairEndInfo,
     ) -> Result<()> {
-        self.validate_end(name, first, second)?;
-        self.validate_end(name, second, first)?;
+        for (left, right) in [(first, second), (second, first)] {
+            let a = &left.mate;
+            let b = &right.read;
+            for (mismatch, kind, message) in [
+                (
+                    a.start != b.start,
+                    Kind::MISMATCH_MATE_ALIGNMENT_START,
+                    "Mate alignment does not match alignment start of mate",
+                ),
+                (
+                    a.reverse != b.reverse,
+                    Kind::MISMATCH_FLAG_MATE_NEG_STRAND,
+                    "Mate negative strand flag does not match read negative strand flag of mate",
+                ),
+                (
+                    a.index != b.index,
+                    Kind::MISMATCH_MATE_REF_INDEX,
+                    "Mate reference index (MRNM) does not match reference index of mate",
+                ),
+                (
+                    a.unmapped != b.unmapped,
+                    Kind::MISMATCH_FLAG_MATE_UNMAPPED,
+                    "Mate unmapped flag does not match read unmapped flag of mate",
+                ),
+                (
+                    a.cigar.is_some() && a.cigar != b.cigar,
+                    Kind::MISMATCH_MATE_CIGAR_STRING,
+                    "Mate CIGAR string does not match CIGAR string of mate",
+                ),
+            ] {
+                if mismatch {
+                    self.add(Diagnostic::withRecordNumber(
+                        kind,
+                        Some(message),
+                        Some(name),
+                        left.number,
+                    ))?;
+                }
+            }
+        }
         if first.first == second.first {
             let end = if first.first { "first" } else { "second" };
             self.add(Diagnostic::withRecordNumber(
@@ -1010,44 +1126,70 @@ impl SamQualityRecord for Quality<'_> {
     }
 }
 
+struct Position {
+    name: String,
+    at: (i32, i32),
+}
+
+impl Checked {
+    // Equivalence: EQH-VALIDATION-BATCHES
+    fn pair(&self, number: i64) -> PairEndInfo {
+        PairEndInfo {
+            read: End {
+                start: self.start,
+                index: self.index,
+                reverse: self.flags & 16 != 0,
+                unmapped: false,
+                cigar: Some(format!("{}M", self.length)),
+            },
+            mate: End {
+                start: self.mate_start,
+                index: self.mate,
+                reverse: self.flags & 32 != 0,
+                unmapped: false,
+                cigar: self.mate_length.map(|n| format!("{n}M")),
+            },
+            first: self.flags & 64 != 0,
+            number,
+        }
+    }
+}
+
 enum Pairs<O> {
-    Memory(BucketMap<String, PairEndInfo>, O),
+    Memory(JavaHashMap<String, PairEndInfo>, O),
     Disk(Box<CoordinateSortedPairInfoMap<String, PairEndInfo, Codec, O>>),
 }
 #[derive(Clone)]
-struct PairEndInfo<S = String> {
-    read: End<S>,
-    mate: End<S>,
+struct PairEndInfo {
+    read: End,
+    mate: End,
     first: bool,
     number: i64,
 }
 #[derive(Clone)]
-struct End<S = String> {
+struct End {
     start: i32,
     index: i32,
     reverse: bool,
     unmapped: bool,
-    cigar: Option<S>,
+    cigar: Option<String>,
 }
-impl<S> PairEndInfo<S> {
-    fn new<'a>(record: &'a SAMRecord, number: i64) -> Result<Self>
-    where
-        S: From<&'a str>,
-    {
+impl PairEndInfo {
+    fn new(record: &SAMRecord, number: i64) -> Result<Self> {
         Ok(Self {
             read: End {
                 start: record.getAlignmentStart(),
                 reverse: record.getReadNegativeStrandFlag(),
                 index: record.getReferenceIndex()?,
                 unmapped: record.getReadUnmappedFlag(),
-                cigar: record.tryGetCigarString()?.map(S::from),
+                cigar: record.tryGetCigarString()?.map(str::to_owned),
             },
             mate: End {
                 start: record.getMateAlignmentStart(),
                 reverse: record.getMateNegativeStrandFlag()?,
                 index: record.getMateReferenceIndex()?,
                 unmapped: record.getMateUnmappedFlag()?,
-                cigar: string_tag(record, SAMTag::MC)?.map(S::from),
+                cigar: string_tag(record, SAMTag::MC)?.map(str::to_owned),
             },
             first: record.getFirstOfPairFlag()?,
             number,
@@ -1167,16 +1309,16 @@ impl PairInfoCodec<String, PairEndInfo> for Codec {
 }
 
 // InMemoryPairEndInfoMap.iterator() returns an anonymous closeable iterator.
-// Borrow the existing sorted snapshot. Only explicit removal copies a name.
+// Only explicit removal copies a name. A failed next leaves the last entry available.
 struct MemoryPairIterator<'a, V> {
-    entries: std::vec::IntoIter<(&'a String, &'a V)>,
+    entries: std::iter::Peekable<Ordered<'a, String, V>>,
     current: Option<&'a String>,
     removed: Vec<String>,
 }
 
 impl<'a, V> MemoryPairIterator<'a, V> {
-    fn hasNext(&self) -> bool {
-        self.entries.len() != 0
+    fn hasNext(&mut self) -> bool {
+        self.entries.peek().is_some()
     }
     fn next(&mut self) -> std::result::Result<(&'a String, &'a V), PairInfoMapError> {
         let entry = self.entries.next().ok_or(PairInfoMapError::NoSuchElement)?;
@@ -1200,445 +1342,29 @@ impl<'a, V> MemoryPairIterator<'a, V> {
 // The caller lends both maps exclusively. Apply all removals before returning
 // either a value or an error, once the snapshot no longer borrows their entries.
 fn visit_unmatched<V, O: PairInfoOrder<String>>(
-    map: &mut BucketMap<String, V>,
-    order: &mut MateOrder<O>,
+    map: &mut JavaHashMap<String, V>,
+    order: &mut O,
     visit: impl FnOnce(&mut MemoryPairIterator<'_, V>) -> Result<()>,
 ) -> Result<()> {
     let keys = order.keys(false)?;
-    let mut it = MemoryPairIterator {
-        entries: map.ordered(keys.as_deref())?.into_iter(),
-        current: None,
-        removed: Vec::new(),
+    let (result, removed) = {
+        let mut it = MemoryPairIterator {
+            entries: ordered(map, keys.as_deref())?.peekable(),
+            current: None,
+            removed: Vec::new(),
+        };
+        let result = visit(&mut it);
+        it.close();
+        (result, it.removed)
     };
-    let result = visit(&mut it);
-    it.close();
-    let removed = it.removed;
-    drop(it.entries);
-    for key in removed {
-        match order {
-            MateOrder::Names(table) => table.remove_from_iterator(&key),
-            MateOrder::Hook(hook) => hook.update(&key, false)?,
+    if !removed.is_empty() {
+        for name in &removed {
+            order.update(name, false)?;
         }
-        map.remove(&key);
+        // Iterator removal preserves the iteration chain of a colliding bucket.
+        map.retain(|name, _| !removed.contains(name));
     }
     result
-}
-
-// A report may stop on its first unmatched read. For the default validator,
-// HashMap traversal is therefore observable even when all diagnostics have
-// identical kinds. Keep explicit hook implementations as the sole authority
-// over their own name and reference ordering.
-enum MateOrder<O> {
-    Names(Box<mate_names::Table>),
-    Hook(O),
-}
-
-impl<O: PairInfoOrder<String>> PairInfoOrder<String> for MateOrder<O> {
-    fn update(&mut self, key: &String, put: bool) -> io::Result<()> {
-        match self {
-            Self::Names(table) => {
-                table.update(key, put);
-                Ok(())
-            }
-            Self::Hook(order) => order.update(key, put),
-        }
-    }
-    fn keys(&mut self, clear: bool) -> io::Result<Option<Vec<String>>> {
-        match self {
-            Self::Names(table) => Ok(table.keys(clear)),
-            Self::Hook(order) => order.keys(clear),
-        }
-    }
-    fn updateReference(&mut self, index: i32, put: bool) -> io::Result<()> {
-        match self {
-            Self::Names(_) => Ok(()),
-            Self::Hook(order) => order.updateReference(index, put),
-        }
-    }
-    fn references(&mut self, active: Option<i32>) -> io::Result<Option<Vec<i32>>> {
-        match self {
-            Self::Names(_) => Ok(None),
-            Self::Hook(order) => order.references(active),
-        }
-    }
-}
-
-// Copyright (c) 2026 BioCode-Commons contributors. MIT license as above.
-// Rotation and deletion logic adapted from RuPicard's LabelMap. This table
-// retains only the live names, reusing vacant slots as mates are consumed.
-// The iteration chain is distinct from the red-black search tree. A new
-// node follows its parent and the balanced root becomes the first entry.
-mod mate_names {
-    const NIL: usize = usize::MAX;
-    struct Node {
-        key: String,
-        hash: i32,
-        parent: usize,
-        child: [usize; 2],
-        red: bool,
-    }
-    #[derive(Default)]
-    struct Bin {
-        order: Vec<usize>,
-        tree: bool,
-    }
-    #[derive(Default)]
-    pub(super) struct Table {
-        nodes: Vec<Node>,
-        bins: Vec<Bin>,
-        free: Vec<usize>,
-        single: String,
-        occupied: bool,
-    }
-    impl Table {
-        pub(super) fn update(&mut self, key: &str, put: bool) {
-            if self.nodes.len() == self.free.len() {
-                // Adjacent mates require no table and no per-read allocations.
-                if !self.occupied {
-                    if put {
-                        self.single.clear();
-                        self.single.push_str(key);
-                        self.occupied = true;
-                    }
-                    return;
-                }
-                if key == self.single {
-                    self.occupied = put;
-                    return;
-                }
-                if !put {
-                    return;
-                }
-                self.occupied = false;
-                if self.bins.is_empty() {
-                    self.bins.resize_with(16, Bin::default);
-                }
-                let first = std::mem::take(&mut self.single);
-                self.insert(&first);
-                self.single = first;
-            }
-            if put {
-                self.insert(key);
-            } else {
-                self.remove(key, true);
-            }
-        }
-
-        pub(super) fn keys(&mut self, clear: bool) -> Option<Vec<String>> {
-            // A single key already has the right order in the storage map.
-            if self.nodes.len() == self.free.len() {
-                if clear {
-                    self.occupied = false;
-                }
-                return None;
-            }
-            let keys = self
-                .bins
-                .iter()
-                .flat_map(|bin| &bin.order)
-                .map(|&id| self.nodes[id].key.clone())
-                .collect();
-            if clear {
-                // HashMap.clear() retains the expanded bucket count.
-                self.nodes.clear();
-                self.free.clear();
-                for bin in &mut self.bins {
-                    bin.order.clear();
-                    bin.tree = false;
-                }
-            }
-            Some(keys)
-        }
-        fn spread(name: &str) -> i32 {
-            let h = name
-                .encode_utf16()
-                .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
-            (h ^ (h >> 16)) as i32
-        }
-        fn find(&self, b: usize, key: &str) -> Option<usize> {
-            self.bins[b]
-                .order
-                .iter()
-                .copied()
-                .find(|&id| self.nodes[id].key == key)
-        }
-        fn insert(&mut self, key: &str) {
-            let hash = Self::spread(key);
-            let b = hash as usize & (self.bins.len() - 1);
-            if self.find(b, key).is_some() {
-                return;
-            }
-            let x = if let Some(x) = self.free.pop() {
-                let slot = &mut self.nodes[x];
-                slot.key.clear();
-                slot.key.push_str(key);
-                slot.hash = hash;
-                x
-            } else {
-                self.nodes.push(Node {
-                    key: key.to_owned(),
-                    hash,
-                    parent: NIL,
-                    child: [NIL; 2],
-                    red: false,
-                });
-                self.nodes.len() - 1
-            };
-            if self.bins[b].tree {
-                let mut root = self.root(b);
-                let parent = self.attach(&mut root, x);
-                let order = &mut self.bins[b].order;
-                let pos = order.iter().position(|&id| id == parent).unwrap();
-                order.insert(pos + 1, x);
-                self.front(b, root);
-            } else {
-                self.bins[b].order.push(x);
-                if self.bins[b].order.len() > 8 {
-                    if self.bins.len() < 64 {
-                        self.grow();
-                    } else {
-                        self.treeify(b);
-                    }
-                }
-            }
-            if self.nodes.len() - self.free.len() > self.bins.len() / 4 * 3
-                && self.bins.len() < (1 << 30)
-            {
-                self.grow();
-            }
-        }
-        fn grow(&mut self) {
-            let old = std::mem::take(&mut self.bins);
-            let n = old.len();
-            self.bins.resize_with(2 * n, Bin::default);
-            for (i, bin) in old.into_iter().enumerate() {
-                for x in bin.order {
-                    let b = self.nodes[x].hash as usize & (2 * n - 1);
-                    self.bins[b].order.push(x);
-                }
-                if bin.tree {
-                    let split =
-                        !self.bins[i].order.is_empty() && !self.bins[i + n].order.is_empty();
-                    for b in [i, i + n] {
-                        if self.bins[b].order.len() > 6 {
-                            if split {
-                                self.treeify(b);
-                            } else {
-                                self.bins[b].tree = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        fn front(&mut self, b: usize, root: usize) {
-            let order = &mut self.bins[b].order;
-            let pos = order.iter().position(|&x| x == root).unwrap();
-            order[..=pos].rotate_right(1);
-        }
-        fn treeify(&mut self, b: usize) {
-            let mut root = NIL;
-            for i in 0..self.bins[b].order.len() {
-                let x = self.bins[b].order[i];
-                self.attach(&mut root, x);
-            }
-            self.bins[b].tree = true;
-            self.front(b, root);
-        }
-        fn red(&self, x: usize) -> bool {
-            x != NIL && self.nodes[x].red
-        }
-        fn side(&self, parent: usize, x: usize) -> usize {
-            usize::from(self.nodes[parent].child[1] == x)
-        }
-        fn replace(&mut self, root: &mut usize, x: usize, y: usize) {
-            let p = self.nodes[x].parent;
-            if p == NIL {
-                *root = y;
-                if y != NIL {
-                    self.nodes[y].red = false;
-                }
-            } else {
-                let d = self.side(p, x);
-                self.nodes[p].child[d] = y;
-            }
-            if y != NIL {
-                self.nodes[y].parent = p;
-            }
-        }
-        // Promote the child on side d. Side 0 is left and side 1 is right.
-        fn rotate(&mut self, root: &mut usize, x: usize, d: usize) {
-            let y = self.nodes[x].child[d];
-            let middle = self.nodes[y].child[1 - d];
-            self.replace(root, x, y);
-            self.nodes[x].child[d] = middle;
-            if middle != NIL {
-                self.nodes[middle].parent = x;
-            }
-            self.nodes[y].child[1 - d] = x;
-            self.nodes[x].parent = y;
-        }
-        fn attach(&mut self, root: &mut usize, mut x: usize) -> usize {
-            self.nodes[x].child = [NIL; 2];
-            self.nodes[x].parent = NIL;
-            self.nodes[x].red = *root != NIL;
-            if *root == NIL {
-                *root = x;
-                return NIL;
-            }
-            let mut parent = *root;
-            loop {
-                let a = &self.nodes[x];
-                let b = &self.nodes[parent];
-                let cmp = a
-                    .hash
-                    .cmp(&b.hash)
-                    .then_with(|| a.key.encode_utf16().cmp(b.key.encode_utf16()));
-                let d = usize::from(cmp.is_gt());
-                let next = self.nodes[parent].child[d];
-                if next == NIL {
-                    self.nodes[parent].child[d] = x;
-                    self.nodes[x].parent = parent;
-                    break;
-                }
-                parent = next;
-            }
-            while self.red(self.nodes[x].parent) {
-                let p = self.nodes[x].parent;
-                let g = self.nodes[p].parent;
-                let d = self.side(g, p);
-                let u = self.nodes[g].child[1 - d];
-                if self.red(u) {
-                    self.nodes[p].red = false;
-                    self.nodes[u].red = false;
-                    self.nodes[g].red = true;
-                    x = g;
-                } else {
-                    let top = if self.nodes[p].child[1 - d] == x {
-                        self.rotate(root, p, 1 - d);
-                        x
-                    } else {
-                        p
-                    };
-                    self.nodes[top].red = false;
-                    self.nodes[g].red = true;
-                    self.rotate(root, g, d);
-                    break;
-                }
-            }
-            self.nodes[*root].red = false;
-            parent
-        }
-        pub(super) fn remove_from_iterator(&mut self, label: &str) {
-            if self.nodes.len() == self.free.len() {
-                self.update(label, false);
-            } else {
-                self.remove(label, false);
-            }
-        }
-        fn root(&self, b: usize) -> usize {
-            // Iterator.remove does not move the new root to the list head.
-            let mut x = self.bins[b].order[0];
-            while self.nodes[x].parent != NIL {
-                x = self.nodes[x].parent;
-            }
-            x
-        }
-        fn remove(&mut self, label: &str, movable: bool) {
-            let b = Self::spread(label) as usize & (self.bins.len() - 1);
-            let Some(mut x) = self.find(b, label) else {
-                return;
-            };
-            self.bins[b].order.retain(|&id| id != x);
-            if !self.bins[b].tree || self.bins[b].order.is_empty() {
-                self.bins[b].tree = false;
-                self.free.push(x);
-                return;
-            }
-            let mut root = self.root(b);
-            // Only ordinary key removal can untreeify based on tree shape.
-            let [left, right] = self.nodes[root].child;
-            if movable && (right == NIL || left == NIL || self.nodes[left].child[0] == NIL) {
-                self.bins[b].tree = false;
-                self.free.push(x);
-                return;
-            }
-            let [l, r] = self.nodes[x].child;
-            if l != NIL && r != NIL {
-                let mut s = r;
-                while self.nodes[s].child[0] != NIL {
-                    s = self.nodes[s].child[0];
-                }
-                // Preserve the successor's iteration position while moving its payload.
-                self.nodes[x].key = std::mem::take(&mut self.nodes[s].key);
-                self.nodes[x].hash = self.nodes[s].hash;
-                let pos = self.bins[b].order.iter().position(|&id| id == s).unwrap();
-                self.bins[b].order[pos] = x;
-                x = s;
-            }
-            let [l, r] = self.nodes[x].child;
-            let replacement = if l != NIL {
-                l
-            } else if r != NIL {
-                r
-            } else {
-                x
-            };
-            if replacement != x {
-                self.replace(&mut root, x, replacement);
-            }
-            if !self.nodes[x].red {
-                self.balance_delete(&mut root, replacement);
-            }
-            if replacement == x {
-                self.replace(&mut root, x, NIL);
-            }
-            if movable {
-                self.front(b, root);
-            }
-            self.free.push(x);
-        }
-        fn balance_delete(&mut self, root: &mut usize, mut x: usize) {
-            while x != *root && !self.red(x) {
-                let p = self.nodes[x].parent;
-                let d = self.side(p, x);
-                let other = 1 - d;
-                let mut s = self.nodes[p].child[other];
-                if self.red(s) {
-                    self.nodes[s].red = false;
-                    self.nodes[p].red = true;
-                    self.rotate(root, p, other);
-                    s = self.nodes[p].child[other];
-                }
-                if s == NIL {
-                    x = p;
-                    continue;
-                }
-                let near = self.nodes[s].child[d];
-                let far = self.nodes[s].child[other];
-                if !self.red(near) && !self.red(far) {
-                    self.nodes[s].red = true;
-                    x = p;
-                    continue;
-                }
-                if !self.red(far) {
-                    self.nodes[near].red = false;
-                    self.nodes[s].red = true;
-                    self.rotate(root, s, d);
-                    s = self.nodes[p].child[other];
-                }
-                self.nodes[s].red = self.nodes[p].red;
-                self.nodes[p].red = false;
-                let far = self.nodes[s].child[other];
-                if far != NIL {
-                    self.nodes[far].red = false;
-                }
-                self.rotate(root, p, other);
-                x = *root;
-            }
-            self.nodes[x].red = false;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1647,8 +1373,8 @@ mod memory_pair_iterator_tests {
 
     #[test]
     fn empty_has_no_last_entry() {
-        let mut map = BucketMap::<String, u32>::new();
-        let mut order = MateOrder::<()>::Names(Default::default());
+        let mut map = JavaHashMap::<String, u32>::new();
+        let mut order = ();
         visit_unmatched(&mut map, &mut order, |it| {
             assert!(!it.hasNext());
             assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
@@ -1661,11 +1387,11 @@ mod memory_pair_iterator_tests {
 
     #[test]
     fn failed_next_retains_the_last_returned_entry() {
-        let mut map = BucketMap::new();
-        let mut order = MateOrder::<()>::Names(Default::default());
+        let mut map = JavaHashMap::new();
+        let mut order = ();
         let key = String::from("one");
         order.update(&key, true).unwrap();
-        map.insert(key, 17_u32);
+        map.put(key, 17_u32);
         let result = visit_unmatched(&mut map, &mut order, |it| {
             assert_eq!(*it.next()?.1, 17);
             it.close();
@@ -1675,20 +1401,20 @@ mod memory_pair_iterator_tests {
             Err(Failure::MaxOutputExceeded)
         });
         assert!(matches!(result, Err(Failure::MaxOutputExceeded)));
-        assert!(map.entries().is_empty());
+        assert!(map.is_empty());
     }
 
     #[test]
     fn tree_removal_keeps_the_remaining_iteration_chain() {
-        let mut map = BucketMap::new();
-        let mut order = MateOrder::<()>::Names(Default::default());
+        let mut map = JavaHashMap::new();
+        let mut order = ();
         for i in 0..11_u32 {
             let key = (0..8)
                 .rev()
                 .map(|j| if i & (1 << j) == 0 { "Aa" } else { "BB" })
                 .collect::<String>();
             order.update(&key, true).unwrap();
-            map.insert(key, i);
+            map.put(key, i);
         }
         visit_unmatched(&mut map, &mut order, |it| {
             assert_eq!(it.remove(), Err("java.lang.IllegalStateException"));
@@ -1704,13 +1430,11 @@ mod memory_pair_iterator_tests {
         })
         .unwrap();
         let keys = order.keys(false).unwrap();
-        let values: Vec<_> = map
-            .ordered(keys.as_deref())
+        let values: Vec<_> = ordered(&map, keys.as_deref())
             .unwrap()
-            .into_iter()
             .map(|(_, v)| *v)
             .collect();
         assert_eq!(values, [0, 1, 2, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(map.entries().len(), 9);
+        assert_eq!(map.len(), 9);
     }
 }

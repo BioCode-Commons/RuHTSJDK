@@ -32,6 +32,7 @@ use super::{
     AbstractLocusInfo, AbstractLocusIterator, EdgingRecordAndOffset, Interval,
     IntervalCoordinateComparator, Locatable, LocusIteratorError,
 };
+use java_behavior::hash_map::JavaHashSet;
 use std::sync::Arc;
 
 type EdgeInfo = AbstractLocusInfo<EdgingRecordAndOffset>;
@@ -82,8 +83,16 @@ fn add_edges(
 impl LocusModel for EdgeInfo {
     const NAME: &'static str = "EdgeReadIterator";
     const EDGE: bool = true;
+    const INDELS: bool = false;
+    type Shared = ();
     fn new_locus(sequence: Arc<SAMSequenceRecord>, position: i32) -> Self {
         Self::new(sequence, position)
+    }
+    fn clear(&mut self) {
+        Self::clear(self);
+    }
+    fn move_to(&mut self, sequence: &Arc<SAMSequenceRecord>, position: i32) {
+        Self::move_to(self, sequence, position);
     }
     fn matching_depth(&self) -> i32 {
         self.size()
@@ -91,7 +100,8 @@ impl LocusModel for EdgeInfo {
     fn accumulate(
         span: &mut Accumulation<Self>,
         targets: &mut Targets,
-        reference: Arc<SAMSequenceRecord>,
+        (): &mut (),
+        reference: &Arc<SAMSequenceRecord>,
         record: &Arc<SAMRecord>,
         _: i32,
         _: bool,
@@ -101,12 +111,17 @@ impl LocusModel for EdgeInfo {
             let offset = block.getReadStart().wrapping_sub(1);
             let start = block.getReferenceStart();
             let end = start.wrapping_add(block.getLength());
-            span.extend(reference.clone(), record.getAlignmentStart(), end, false);
+            span.extend_to(reference, record.getAlignmentStart(), end)?;
             if let Some(detector) = targets.detector.as_ref().filter(|_| clip) {
                 // The query includes the exclusive end to preserve the zero-length
                 // event at a target beginning immediately after this block.
                 let query = Interval::new(record.getContig(), start, end);
-                for interval in detector.getOverlaps(&query) {
+                // The set of Java's OverlapDetector. Its order decides which event fails first.
+                let mut overlaps = JavaHashSet::new();
+                detector.for_each_overlap(&query, |interval| {
+                    overlaps.add(interval.clone());
+                });
+                for interval in overlaps.iter() {
                     let left = start.max(interval.getStart());
                     let right = if end > interval.getEnd() {
                         interval.getEnd().wrapping_add(1)

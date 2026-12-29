@@ -132,6 +132,11 @@ impl<R: Read> PositionalBufferedStream<R> {
         Ok(Some(text))
     }
 
+    /// Bytes already read from the input. No refill, even at a block boundary.
+    pub(crate) fn buffered_bytes(&self) -> &[u8] {
+        &self.buffer[self.next..self.end]
+    }
+
     // Consume a complete buffered request without refilling. A larger
     // request leaves the cursor untouched for the regular Read path.
     pub(crate) fn take_buffered(&mut self, length: usize) -> Option<&[u8]> {

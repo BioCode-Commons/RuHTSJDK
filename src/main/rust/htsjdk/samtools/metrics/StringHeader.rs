@@ -25,6 +25,7 @@
 //! A single descriptive string in a metrics-file header.
 #![allow(non_snake_case)]
 use super::Header;
+use crate::htsjdk::samtools::util::java_trim;
 use crate::htsjdk::samtools::util::{StringUtil, TupleElement};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -44,7 +45,7 @@ impl StringHeader {
     /// String.trim removes UTF-16 values through U+0020. Unlike setValue,
     /// parsing accepts internal newlines and leaves them intact.
     pub fn parse(&mut self, input: &str) -> Result<(), String> {
-        self.value = Some(input.trim_matches(|c| c <= ' ').to_owned());
+        self.value = Some(java_trim(input).to_owned());
         Ok(())
     }
     pub fn getValue(&self) -> Option<&str> {

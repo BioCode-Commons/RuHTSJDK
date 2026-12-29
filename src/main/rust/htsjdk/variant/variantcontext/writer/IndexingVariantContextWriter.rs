@@ -32,15 +32,29 @@
 use super::super::VariantContext;
 use crate::htsjdk::{
     samtools::{
-        util::{file_uri, BlockCompressedOutputStream, LocationAware, RuntimeIOException},
+        util::{BlockCompressedOutputStream, LocationAware, RuntimeIOException},
         SAMSequenceDictionary,
     },
-    tribble::index::{DynamicIndexCreator, Index, IndexBalanceApproach, IndexCreator},
+    tribble::{
+        index::{DynamicIndexCreator, Index, IndexBalanceApproach, IndexCreator},
+        Feature,
+    },
 };
+use crate::throwable::is_io_exception;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
+
+/// How to ask a sink with blocks for positions. The pool can still be compressing the last
+/// blocks, see [`BlockCompressedOutputStream`]. An index creator therefore gets marks, and
+/// file pointers in their place when the sink is complete.
+struct Blocks<W> {
+    position: fn(&W) -> i64,
+    mark: fn(&W) -> i64,
+    resolve: fn(&W, i64) -> i64,
+    settle: fn(&mut W) -> io::Result<()>,
+}
 
 pub struct IndexingVariantContextWriter<W, I = DynamicIndexCreator> {
     name: String,
@@ -48,7 +62,7 @@ pub struct IndexingVariantContextWriter<W, I = DynamicIndexCreator> {
     dictionary: Option<SAMSequenceDictionary>,
     output: Option<W>,
     position: i64,
-    offset: Option<fn(&W) -> i64>,
+    blocks: Option<Blocks<W>>,
     finish: fn(&mut W) -> io::Result<()>,
     error: Option<fn(&W) -> bool>,
     index: Option<I>,
@@ -96,7 +110,7 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
             dictionary: refDict,
             output: Some(output),
             position: 0,
-            offset: None,
+            blocks: None,
             finish: W::flush,
             error: None,
             index,
@@ -107,7 +121,7 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
         streamDescription: Option<&str>,
     ) -> io::Result<String> {
         match location {
-            Some(path) => file_uri(path),
+            Some(path) => Ok(crate::htsjdk::samtools::util::IOUtil::displayUri(path)),
             None => Ok(streamDescription
                 .unwrap_or(Self::DEFAULT_READER_NAME)
                 .to_owned()),
@@ -136,29 +150,42 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
         self.dictionary.as_ref()
     }
     pub fn getPosition(&self) -> i64 {
-        match (&self.output, self.offset) {
-            (Some(output), Some(position)) => position(output),
+        match (&self.output, &self.blocks) {
+            (Some(output), Some(blocks)) => (blocks.position)(output),
             _ => self.position,
         }
-    }
-    pub fn add(&mut self, vc: &VariantContext) -> io::Result<()> {
-        self.addFeature(vc)
     }
     pub(super) fn has_index(&self) -> bool {
         self.index.is_some()
     }
-    pub(super) fn addFeature(
-        &mut self,
-        feature: &dyn crate::htsjdk::tribble::Feature,
-    ) -> io::Result<()> {
-        let position = self.getPosition();
-        if let Some(index) = &mut self.index {
-            index.addFeature(feature, position)?;
+    pub fn add(&mut self, vc: &VariantContext) -> io::Result<()> {
+        self.addFeature(vc)
+    }
+    /// `add` for a record in another form.
+    pub(super) fn addFeature(&mut self, feature: &dyn Feature) -> io::Result<()> {
+        let Some(index) = &mut self.index else {
+            return Ok(());
+        };
+        match (&self.output, &self.blocks) {
+            (Some(output), Some(blocks)) => {
+                let locate = |mark| (blocks.resolve)(output, mark);
+                index.addFeatureAt(feature, (blocks.mark)(output), &locate)
+            }
+            _ => index.addFeature(feature, self.position),
         }
-        Ok(())
+    }
+    /// Report a failed write of a block that HTSJDK would have reported by now.
+    pub(super) fn settle(&mut self) -> io::Result<()> {
+        match (&mut self.output, &self.blocks) {
+            (Some(output), Some(blocks)) => (blocks.settle)(output),
+            _ => Ok(()),
+        }
     }
     pub fn close(&mut self) -> io::Result<()> {
         self.finish_stream().map_err(|e| {
+            if !is_io_exception(&e) {
+                return e;
+            }
             io::Error::other(RuntimeIOException::withMessageAndCause(
                 format!("Unable to close index for {}", self.name),
                 e,
@@ -168,8 +195,11 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
     fn finish_stream(&mut self) -> io::Result<()> {
         if let Some(output) = self.output.as_mut() {
             (self.finish)(output)?;
-            if let Some(offset) = self.offset {
-                self.position = offset(output);
+            if let Some(blocks) = &self.blocks {
+                self.position = (blocks.position)(output);
+                if let Some(index) = &mut self.index {
+                    index.relocate(&|mark| (blocks.resolve)(output, mark));
+                }
             }
             self.output = None;
         }
@@ -198,7 +228,15 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
 }
 impl<W: Write + LocationAware, I: IndexCreator> IndexingVariantContextWriter<W, I> {
     pub fn withLocationAwareOutput(mut self) -> Self {
-        self.offset = Some(W::getPosition);
+        self.blocks = Some(Blocks {
+            position: W::getPosition,
+            mark: W::mark,
+            resolve: W::resolve,
+            settle: W::settle,
+        });
+        if let Some(output) = self.output.as_mut().filter(|_| self.index.is_some()) {
+            output.count_marks();
+        }
         self
     }
 }

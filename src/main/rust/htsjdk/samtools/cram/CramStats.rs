@@ -9,7 +9,9 @@ use super::{
         DataSeries,
     },
 };
-use crate::htsjdk::samtools::seekablestream::SeekableFileStream;
+use crate::htsjdk::samtools::{
+    seekablestream::SeekableFileStream, util::java17_decimal::formatFixed,
+};
 use std::{
     collections::BTreeMap,
     io::{self, Write},
@@ -64,24 +66,18 @@ pub(crate) fn ratio(compressed: i64, uncompressed: i64) -> String {
         return "0.0".into();
     }
     let number = 100.0 * compressed as f64 / uncompressed as f64;
-    // Formatter rounds the decimal representation half up, including at
-    // exact 0.05 boundaries where Rust's default formatting rounds to even.
-    let text = number.abs().to_string();
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let mut digits = fraction.bytes();
-    let first = digits.next().unwrap_or(b'0') - b'0';
-    let up = digits.next().is_some_and(|c| c >= b'5');
-    let tenths =
-        whole.parse::<u128>().expect("finite decimal") * 10 + u128::from(first) + u128::from(up);
-    let sign = if number.is_sign_negative() { "-" } else { "" };
-    format!("{sign}{}.{}", tenths / 10, tenths % 10)
+    formatFixed(number, 1)
 }
 
 pub struct CramStats;
 impl CramStats {
     /// Return the status to the caller instead of exiting the host process.
     pub fn main(args: &[&str]) -> io::Result<i32> {
-        Self::run(args, &mut io::stdout().lock(), &mut io::stderr().lock())
+        Self::run(
+            args,
+            &mut io::stdout().lock(),
+            &mut crate::system_err::SystemErr,
+        )
     }
     pub fn run(args: &[&str], out: &mut dyn Write, err: &mut dyn Write) -> io::Result<i32> {
         if args.is_empty() {

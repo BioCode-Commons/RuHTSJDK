@@ -26,6 +26,7 @@
 //! Reciprocal division coefficients and backward renormalization for
 //! one symbol in either rANS codec.
 #![allow(non_snake_case)]
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -62,12 +63,14 @@ impl RANSEncodingSymbol {
             self.bias = start;
         }
     }
+    #[inline]
     pub fn putSymbolNx16(&self, r: i64, out: &mut [u8], pos: &mut i32) -> io::Result<i64> {
         self.put::<2>(r, out, pos)
     }
     pub fn putSymbol4x8(&self, r: i64, out: &mut [u8], pos: &mut i32) -> io::Result<i64> {
         self.put::<1>(r, out, pos)
     }
+    #[inline]
     fn put<const WIDTH: usize>(
         &self,
         mut r: i64,
@@ -85,7 +88,7 @@ impl RANSEncodingSymbol {
             for index in (0..WIDTH).rev() {
                 pos = pos.wrapping_sub(1);
                 let slot = out.get_mut(pos as usize).ok_or_else(|| {
-                    io::Error::new(
+                    thrown::array_index(
                         ErrorKind::WriteZero,
                         format!("Index {pos} out of bounds for length {size}"),
                     )

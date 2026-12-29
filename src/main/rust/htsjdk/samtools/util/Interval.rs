@@ -26,7 +26,9 @@
 #![allow(non_snake_case)]
 use super::{CoordMath, Locatable};
 use crate::htsjdk::tribble::{annotation::Strand, Feature, NamedFeature};
+use java_behavior::hash_map::JavaKey;
 use std::{
+    cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
     sync::Arc,
@@ -253,6 +255,18 @@ impl PartialEq for Interval {
     }
 }
 impl Eq for Interval {}
+impl JavaKey for Interval {
+    fn hash_code(&self) -> i32 {
+        // An interval without a contig has no hash code in Java.
+        self.hashCode().unwrap_or_default()
+    }
+    fn equals(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn compare_to(&self, other: &Self) -> Option<Ordering> {
+        self.compareTo(other).ok().map(|order| order.cmp(&0))
+    }
+}
 impl Hash for Interval {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (&self.contig, self.start, self.end).hash(state)

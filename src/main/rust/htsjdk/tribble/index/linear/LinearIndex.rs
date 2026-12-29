@@ -21,7 +21,7 @@
 #![allow(non_snake_case)]
 
 use crate::htsjdk::{
-    samtools::util::TupleElement,
+    samtools::util::{java17_decimal::formatFixed, IOUtilError, TupleElement},
     tribble::{
         index::{AbstractIndex, Block, ChrIndex, IndexType},
         util::{LittleEndianInputStream, LittleEndianOutputStream},
@@ -77,7 +77,7 @@ impl AbstractIndex<LinearChrIndex> {
         )?;
         for chr in self.getChrIndices() {
             let average = chr.getAverageFeatureSize();
-            let formatted = Self::two_decimals(average);
+            let formatted = formatFixed(average, 2);
             for (i, block) in chr.blocks.iter().enumerate() {
                 writeln!(
                     output,
@@ -280,7 +280,10 @@ impl ChrIndex for LinearChrIndex {
             return Ok(Vec::new());
         }
         if self.bin_width == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "/ by zero"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                IOUtilError::new("java.lang.ArithmeticException", "/ by zero"),
+            ));
         }
         let adjusted = start.wrapping_sub(self.longest_feature).max(0);
         let first = adjusted.wrapping_div(self.bin_width);
@@ -295,7 +298,10 @@ impl ChrIndex for LinearChrIndex {
             self.blocks.get(i as usize).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Index {i} out of bounds for length {}", self.blocks.len()),
+                    IOUtilError::new(
+                        "java.lang.IndexOutOfBoundsException",
+                        format!("Index {i} out of bounds for length {}", self.blocks.len()),
+                    ),
                 )
             })
         };

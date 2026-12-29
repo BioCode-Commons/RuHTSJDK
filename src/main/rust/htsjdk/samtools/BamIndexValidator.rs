@@ -27,6 +27,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use super::{BAMFileSpan, Chunk, SAMRecordError, SamReader, SamReaderError as Error};
+use crate::throwable::is_error;
 use std::fmt;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -132,6 +133,9 @@ impl BamIndexValidator {
                 let first = it.validate_next();
                 it.close();
                 if let Err(e) = first {
+                    if is_error(e.className()) {
+                        return Err(e);
+                    }
                     let message = if ends {
                         format!("Exception querying chunk {i} from reference index {reference}")
                     } else {
@@ -163,6 +167,9 @@ impl BamIndexValidator {
                     record
                 });
                 if let Err(e) = result {
+                    if is_error(e.className()) {
+                        return Err(e);
+                    }
                     return Err(Error::Validation(format!("Exception in BamIndexValidator. Linear index access failure {offset} indexCount={index_count}"),Box::new(e)));
                 }
                 if !ends {

@@ -26,9 +26,10 @@
 #![allow(non_snake_case)]
 
 use super::{
-    bin_list::unsupported_remove, util::IteratorError, Bin, BinIteratorError, Chunk,
+    bin_list::unsupported_remove, util::IteratorError, BAMIndexError, Bin, BinIteratorError, Chunk,
     GenomicIndexUtil, LinearIndex,
 };
+use crate::htsjdk::samtools::util::hash_step;
 
 /// HTSJDK's nested `BinningIndexContent.BinList`. The separate top-level
 /// `BinList` describes candidate bins, including those absent from the index.
@@ -143,10 +144,6 @@ impl<'a> IntoIterator for &'a BinningIndexContentBinList {
     }
 }
 
-fn hash_step(previous: i32, value: i32) -> i32 {
-    previous.wrapping_mul(31).wrapping_add(value)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct BinningIndexContent {
     reference_sequence: i32,
@@ -155,6 +152,16 @@ pub struct BinningIndexContent {
 }
 
 impl BinningIndexContent {
+    /// Replace the stored file pointers. `locate` keeps their order and the value -1.
+    pub(crate) fn relocate(&mut self, locate: &dyn Fn(i64) -> i64) {
+        for bin in self.bins.bins.iter_mut().flatten() {
+            bin.relocate(locate);
+        }
+        for offset in self.linear_index.getIndexEntriesMut() {
+            *offset = locate(*offset);
+        }
+    }
+
     pub fn new(
         reference_sequence: i32,
         bins: BinningIndexContentBinList,
@@ -204,21 +211,22 @@ impl BinningIndexContent {
         &self,
         start_pos: i32,
         end_pos: i32,
-    ) -> Result<Option<Vec<Chunk>>, String> {
+    ) -> Result<Option<Vec<Chunk>>, BAMIndexError> {
         let Some(candidates) = GenomicIndexUtil::regionToBins(start_pos, end_pos) else {
             return Ok(None);
         };
         let mut chunks = Vec::new();
         for number in candidates.iter() {
-            if let Some(bin) = self.bins.getBin(number)? {
+            if let Some(bin) = self.bins.getBin(number).map_err(BAMIndexError::Index)? {
                 chunks.extend_from_slice(bin.getChunkList());
             }
         }
         if chunks.is_empty() {
             return Ok(None);
         }
-        let minimum = self.linear_index.getMinimumOffset(start_pos)?;
-        Ok(Some(Chunk::optimizeChunkList(&mut chunks, minimum)))
+        let minimum = self.linear_index.getMinimumOffset(start_pos);
+        let minimum = minimum.map_err(BAMIndexError::Index)?;
+        Chunk::optimizeChunkList(&mut chunks, minimum).map(Some)
     }
 
     pub fn equals(&self, other: &Self) -> bool {

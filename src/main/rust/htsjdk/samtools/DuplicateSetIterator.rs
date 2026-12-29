@@ -28,13 +28,18 @@
 
 use super::{
     util::{
-        CloseableIterator, IteratorError, Log, ProgressLogger, SortingCollection, SortingError,
+        CloseableIterator, IteratorError, Log, ProgressLogger, SortingCollection,
+        SortingCollectionCodec, SortingError,
     },
     BAMRecordCodec, DuplicateSet, SAMException, SAMFileHeader, SAMFileWriterImpl, SAMRecord,
     SAMRecordComparator, SAMRecordDuplicateComparator, SAMRecordError, SamReaderError,
     ScoringStrategy,
 };
-use std::{cell::OnceCell, error::Error, fmt, rc::Rc, sync::Arc};
+use std::{
+    error::Error,
+    fmt, io,
+    sync::{Arc, OnceLock},
+};
 
 type Result<T> = std::result::Result<T, DuplicateSetIteratorError>;
 type Source<'a> = Box<dyn CloseableIterator<Item = Result<SAMRecord>> + 'a>;
@@ -132,11 +137,27 @@ where
     }
 }
 
+// Equivalence: EQH-DUPLICATE-SORT
+/// A private sort run always has a header and borrows its streams.
+#[derive(Clone)]
+struct DuplicateCodec {
+    header: Arc<SAMFileHeader>,
+    warned: bool,
+}
+impl SortingCollectionCodec<SAMRecord> for DuplicateCodec {
+    fn encode(&mut self, value: &SAMRecord, out: &mut dyn io::Write) -> io::Result<()> {
+        BAMRecordCodec::encode_mate_spill(value, out, &mut self.warned)
+    }
+    fn decode(&mut self, input: &mut dyn io::Read) -> io::Result<Option<SAMRecord>> {
+        BAMRecordCodec::decode_spill(input, &self.header)
+    }
+}
+
 pub struct DuplicateSetIterator<'a> {
     source: Source<'a>,
     current: DuplicateSet,
     comparator: Comparator,
-    comparison_error: Rc<OnceCell<SAMRecordError>>,
+    comparison_error: Arc<OnceLock<SAMRecordError>>,
 }
 impl<'a> DuplicateSetIterator<'a> {
     pub fn new<I>(iterator: I, header: impl Into<Arc<SAMFileHeader>>) -> Result<Self>
@@ -169,6 +190,7 @@ impl<'a> DuplicateSetIterator<'a> {
     {
         Self::withOptions(iterator, header, preSorted, comparator, None)
     }
+    // Equivalence: EQH-DUPLICATE-SORT
     pub fn withOptions<I>(
         iterator: I,
         header: impl Into<Arc<SAMFileHeader>>,
@@ -183,44 +205,56 @@ impl<'a> DuplicateSetIterator<'a> {
         let header = header.into();
         let comparator = comparator
             .unwrap_or_else(|| Arc::new(SAMRecordDuplicateComparator::withHeader(&header)));
-        let comparison_error = Rc::new(OnceCell::new());
+        let comparison_error = Arc::new(OnceLock::new());
         let mut input = Records(iterator);
         let source: Source<'a> = if preSorted {
             Box::new(input)
         } else {
             let mut progress = log.map(|logger| {
                 let progress = ProgressLogger::withFrequency(logger.clone(), 100_000)
-                    .expect("positive frequency");
+                    .expect("positive frequency")
+                    .withoutLog();
                 logger.info(["Duplicate set iterator initializing."]);
                 progress
             });
             let cmp = comparator.clone();
-            let failure = comparison_error.clone();
-            let mut sorter = SortingCollection::newInstance(
-                BAMRecordCodec::new(header),
-                move |a: &SAMRecord, b: &SAMRecord| {
-                    if failure.get().is_some() {
-                        return 0;
-                    }
-                    cmp.compare(a, b).unwrap_or_else(|e| {
-                        let _ = failure.set(e);
-                        0
-                    })
+            // Differences of coordinates can overflow, and a comparison can fail.
+            let mut sorter = SortingCollection::newFallible(
+                DuplicateCodec {
+                    header,
+                    warned: false,
                 },
+                move |a: &SAMRecord, b: &SAMRecord| cmp.compare(a, b),
+                comparison_error.clone(),
                 SAMFileWriterImpl::getDefaultMaxRecordsInRam(),
+                [std::env::temp_dir()],
             )?;
+            // Only encode records whose CIGAR the comparator has already
+            // read. A first decode can print a warning or fail just once.
+            sorter.encode_in_pool(|record, bytes| {
+                if !record.has_decoded_cigar() {
+                    return Ok(false);
+                }
+                BAMRecordCodec::encode_ahead(record, bytes)
+            });
             while input.hasNext() {
                 let Some(row) = input.next() else {
                     break;
                 };
                 let row = row?;
-                let position = progress.as_ref().map(|_| {
-                    let name = row.getReferenceName();
-                    let named = name != SAMRecord::NO_ALIGNMENT_REFERENCE_NAME;
+                let position = progress.as_ref().map(|logger| {
+                    let name = row.shared_reference_name();
+                    let named = name.as_ref() != SAMRecord::NO_ALIGNMENT_REFERENCE_NAME;
+                    // Preserve the lazy lookup and its failure. Only a reporting
+                    // row can need a copy after ownership passes to the sorter.
+                    let read = row.tryGetReadName();
                     (
-                        named.then(|| name.to_owned()),
+                        named.then(|| name.clone()),
                         if named { row.getAlignmentStart() } else { 0 },
-                        row.getReadName().map(str::to_owned),
+                        read.map(|name| {
+                            name.filter(|_| logger.untilReport() == 1)
+                                .map(str::to_owned)
+                        }),
                     )
                 });
                 let result = sorter.add(row);
@@ -229,7 +263,7 @@ impl<'a> DuplicateSetIterator<'a> {
                 }
                 result?;
                 if let (Some(logger), Some((name, start, read))) = (&mut progress, position) {
-                    logger.recordNamed(name.as_deref(), start, read.as_deref());
+                    logger.recordNamed(name.as_deref(), start, read?.as_deref());
                 }
             }
             input.close();

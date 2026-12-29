@@ -32,6 +32,7 @@ use std::{
     io,
     ops::{Deref, DerefMut},
     path::Path,
+    sync::Arc,
 };
 
 enum Source<'a> {
@@ -72,7 +73,7 @@ impl ReferenceSequenceFileWalker<'static> {
 
 pub struct ReferenceSequenceFileWalker<'a> {
     source: Source<'a>,
-    current: Option<ReferenceSequence>,
+    current: Option<Arc<ReferenceSequence>>,
 }
 
 impl<'a> ReferenceSequenceFileWalker<'a> {
@@ -119,19 +120,19 @@ impl<'a> ReferenceSequenceFileWalker<'a> {
             .is_none_or(|sequence| sequence.getContigIndex() != index)
         {
             self.current = None;
-            if self.source.isIndexed() && self.source.getSequenceDictionary().is_some() {
+            if self.source.isIndexed() && self.source.getSequenceDictionary()?.is_some() {
                 let name = self
                     .source
-                    .getSequenceDictionary()
+                    .getSequenceDictionary()?
                     .and_then(|dictionary| dictionary.getSequenceByIndex(index))
                     .and_then(|record| record.getSequenceName())
                     .map(str::to_owned);
                 if let Some(name) = name {
-                    self.current = self.source.getSequence(&name)?;
+                    self.current = self.source.getSequence(&name)?.map(Arc::new);
                 }
             } else {
                 loop {
-                    self.current = self.source.nextSequence()?;
+                    self.current = self.source.nextSequence()?.map(Arc::new);
                     if self
                         .current
                         .as_ref()
@@ -143,7 +144,7 @@ impl<'a> ReferenceSequenceFileWalker<'a> {
             }
         }
         self.current
-            .as_ref()
+            .as_deref()
             .filter(|sequence| sequence.getContigIndex() == index)
             .ok_or_else(|| {
                 SAMException::withMessage(format!(
@@ -152,7 +153,29 @@ impl<'a> ReferenceSequenceFileWalker<'a> {
                 ))
             })
     }
-    pub fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
+    // Equivalence: EQH-BAM-METRIC-BATCH
+    /// Retain a read-only view for a batch without copying an entire chromosome.
+    pub fn shared(&mut self, index: i32) -> Result<Arc<ReferenceSequence>, SAMException> {
+        self.get(index)?;
+        Ok(self.current.as_ref().expect("found by get").clone())
+    }
+    /// `get` for a caller that keeps the sequence. The walker has no current sequence then, so
+    /// it must not be asked for this index or an earlier one again: HTSJDK, which has no such
+    /// method, would return the current sequence or refuse the earlier one. Here an unindexed
+    /// file would be read on, and an indexed one would return the earlier sequence.
+    pub fn takeSequence(&mut self, index: i32) -> Result<ReferenceSequence, SAMException> {
+        self.get(index)?;
+        Ok(
+            Arc::try_unwrap(self.current.take().expect("found by get")).unwrap_or_else(|s| {
+                ReferenceSequence::new(s.getName(), s.getContigIndex(), s.getBases())
+            }),
+        )
+    }
+    // Equivalence: EQH-VALIDATION-BATCHES
+    pub(in crate::htsjdk::samtools) fn cached(&self) -> Option<&Arc<ReferenceSequence>> {
+        self.current.as_ref()
+    }
+    pub fn getSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
         self.source.getSequenceDictionary()
     }
     pub fn close(&mut self) -> io::Result<()> {

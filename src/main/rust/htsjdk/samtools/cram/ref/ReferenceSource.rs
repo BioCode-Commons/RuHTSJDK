@@ -21,10 +21,13 @@
 //! Construction never contacts the checksum service. Indexed local
 //! references and live cache entries take precedence over downloads.
 #![allow(non_snake_case)]
-use super::{CRAMLazyReferenceSource, CRAMReferenceSource, GaveUpException};
+use super::{
+    shared_contigs::{lock, Bases, Contigs, Key},
+    CRAMLazyReferenceSource, CRAMReferenceSource, GaveUpException, ReferenceBases,
+};
 use crate::htsjdk::samtools::{
     cram::io::InputStreamUtils,
-    reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory},
+    reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory, SMALL_CONTIG},
     util::{
         HttpError, HttpMethod, HttpRequest, HttpTransport, Log, NativeHttpTransport, SequenceUtil,
         StringUtil,
@@ -36,12 +39,58 @@ use std::{
     collections::HashMap,
     io,
     path::Path,
-    rc::{Rc, Weak},
+    rc::{self, Rc},
+    sync::{Arc, Weak},
 };
 
 type FileSource<'a> = Box<dyn ReferenceSequenceFile + 'a>;
 type Fetch<'a> = Box<dyn FnMut(&str) -> io::Result<Option<Vec<u8>>> + 'a>;
 type SharedBases = Rc<RefCell<Box<[u8]>>>;
+
+/// The bases of a whole contig. In HTSJDK this is one array, which any caller can change.
+#[derive(Clone)]
+enum Contig {
+    Fixed(Bases),
+    /// A caller has asked for access to the array.
+    Open(SharedBases),
+}
+
+impl Contig {
+    fn with<T>(&self, use_bases: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
+        match self {
+            Self::Fixed(bases) => Ok(use_bases(bases)),
+            Self::Open(bases) => {
+                let bases = bases.try_borrow().map_err(|e| e.to_string())?;
+                Ok(use_bases(&bases))
+            }
+        }
+    }
+    fn is(&self, other: &Bases) -> bool {
+        matches!(self, Self::Fixed(bases) if Arc::ptr_eq(bases, other))
+    }
+}
+
+// Equivalence: EQH-CRAM-CONTIGS
+/// An entry of the cache, which does not keep its contig alive.
+enum Cached {
+    Fixed(Weak<Vec<u8>>, Option<Place>),
+    Open(rc::Weak<RefCell<Box<[u8]>>>),
+}
+
+impl Cached {
+    fn get(&self) -> Option<Contig> {
+        match self {
+            Self::Fixed(bases, place) => {
+                let bases = bases.upgrade()?;
+                if let Some((contigs, key)) = place {
+                    contigs.touch(key);
+                }
+                Some(Contig::Fixed(bases))
+            }
+            Self::Open(bases) => bases.upgrade().map(Contig::Open),
+        }
+    }
+}
 
 // Java's URL.openStream wraps an opening IOException in RuntimeException.
 // Retain its class and message as well as the underlying transport error.
@@ -84,11 +133,20 @@ pub struct ReferenceSource<'a> {
     fetch: Option<Fetch<'a>>,
     mask: String,
     tries: i32,
-    cache: HashMap<String, Weak<RefCell<Box<[u8]>>>>,
-    backing: Option<(i32, SharedBases)>,
-    // The native trait returns an owned Vec. Hold one whole-sequence result
-    // so the weak lookup remains useful after that copy has been returned.
-    last: Option<SharedBases>,
+    cache: HashMap<String, Cached>,
+    backing: Option<(i32, Contig)>,
+    // The contig of the last whole request. HTSJDK's region keeps the array itself, but a caller
+    // of the native trait can get a copy.
+    last: Option<Contig>,
+    /// Like a live entry by its requested name when the writer used a name
+    /// variant. The digest lookup that follows does not try variants itself.
+    last_variant: Option<String>,
+    /// The text, the class and the message of the last exception that a request has ended with
+    failure: Option<(String, &'static str, Option<String>)>,
+    /// What the sources of the same file have in common
+    shared: Option<Arc<Contigs>>,
+    /// For contigs that cannot be shared
+    own: Arc<Contigs>,
 }
 impl<'a> ReferenceSource<'a> {
     pub fn fromPath(path: impl AsRef<Path>) -> Result<Self, SAMException> {
@@ -114,6 +172,10 @@ impl<'a> ReferenceSource<'a> {
             cache: HashMap::new(),
             backing: None,
             last: None,
+            last_variant: None,
+            failure: None,
+            shared: None,
+            own: Contigs::private(),
         }
     }
     pub fn fromReferenceSequenceFile(file: impl ReferenceSequenceFile + 'a) -> Self {
@@ -197,7 +259,8 @@ impl<'a> ReferenceSource<'a> {
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
             }
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            let absolute = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)
+                .unwrap_or_else(|_| path.to_owned());
             logger.info([format!(
                 "Default reference file {} exists, so going to use that.",
                 absolute.display()
@@ -218,15 +281,14 @@ impl<'a> ReferenceSource<'a> {
         }
         Ok(Box::new(source))
     }
-    fn findInCache(&self, name: &str) -> Option<SharedBases> {
-        self.cache.get(name)?.upgrade()
+    fn findInCache(&self, name: &str) -> Option<Contig> {
+        self.cache.get(name)?.get()
     }
-    fn addToCache(&mut self, name: &str, mut bytes: Vec<u8>) -> SharedBases {
-        StringUtil::toUpperCaseInPlace(&mut bytes);
-        let data = Rc::new(RefCell::new(bytes.into_boxed_slice()));
-        self.cache.insert(name.to_owned(), Rc::downgrade(&data));
-        data
+    fn addToCache(&mut self, name: &str, bases: &Bases, place: Option<Place>) {
+        let entry = Cached::Fixed(Arc::downgrade(bases), place);
+        self.cache.insert(name.to_owned(), entry);
     }
+    // Equivalence: EQH-CRAM-REFERENCE
     /// Access the same fixed-size array held in the weak cache. Retaining
     /// the handle keeps that entry alive, including any caller mutations.
     pub fn getSharedReferenceBases(
@@ -234,6 +296,32 @@ impl<'a> ReferenceSource<'a> {
         record: &SAMSequenceRecord,
         try_variants: bool,
     ) -> io::Result<Option<SharedBases>> {
+        let fixed = match self.find(record, try_variants)? {
+            None => return Ok(None),
+            Some(Contig::Open(bases)) => return Ok(Some(bases)),
+            Some(Contig::Fixed(bases)) => bases,
+        };
+        // Others can use these bases. From here on this source has an array of its own.
+        let bases = Rc::new(RefCell::new(fixed.to_vec().into_boxed_slice()));
+        for entry in self.cache.values_mut() {
+            if matches!(entry, Cached::Fixed(old, ..) if old.as_ptr() == Arc::as_ptr(&fixed)) {
+                *entry = Cached::Open(Rc::downgrade(&bases));
+            }
+        }
+        let backing = self.backing.as_mut().map(|(_, contig)| contig);
+        for contig in backing.into_iter().chain(&mut self.last) {
+            if contig.is(&fixed) {
+                *contig = Contig::Open(Rc::clone(&bases));
+            }
+        }
+        Ok(Some(bases))
+    }
+    // Equivalence: EQH-CRAM-REFERENCE
+    fn find(
+        &mut self,
+        record: &SAMSequenceRecord,
+        try_variants: bool,
+    ) -> io::Result<Option<Contig>> {
         let Some(name) = record.getSequenceName() else {
             return Ok(None);
         };
@@ -249,38 +337,199 @@ impl<'a> ReferenceSource<'a> {
                 return Ok(Some(hit));
             }
         }
-        if let Some(bytes) = self.findBasesByName(name, try_variants) {
-            return Ok(Some(self.addToCache(name, bytes)));
+        if let Some((bases, place)) = self.findBasesByName(name, try_variants)? {
+            self.addToCache(name, &bases, place);
+            return Ok(Some(Contig::Fixed(bases)));
         }
         if let Some(md5) = record.getMd5() {
             if self.fetch.is_some() {
-                if let Some(bytes) = self.findBasesByMD5(&md5.to_lowercase())? {
-                    return Ok(Some(self.addToCache(md5, bytes)));
+                if let Some(mut bases) = self.findBasesByMD5(&md5.to_lowercase())? {
+                    StringUtil::toUpperCaseInPlace(&mut bases);
+                    let (bases, place) = self.keep_own(md5, bases);
+                    self.addToCache(md5, &bases, place);
+                    return Ok(Some(Contig::Fixed(bases)));
                 }
             }
         }
         Ok(None)
     }
-    fn findBasesByName(&mut self, name: &str, try_variants: bool) -> Option<Vec<u8>> {
-        let file = self.file.as_deref_mut()?;
-        if !file.isIndexed() {
-            return None;
+    /// A `SAMException` says that the file does not have the sequence. Any other failure ends the
+    /// search, for example that of a damaged block or a wrong index.
+    fn findBasesByName(&mut self, name: &str, try_variants: bool) -> io::Result<Option<Found>> {
+        if !self.file.as_deref().is_some_and(|file| file.isIndexed()) {
+            return Ok(None);
         }
-        if let Ok(Some(seq)) = file.getSequence(name) {
-            return Some(seq.getBases().to_vec());
+        match self.load(name) {
+            Ok(None) => (),
+            Ok(found) => return Ok(found),
+            Err(e) if e.is_sam_exception() => (),
+            Err(e) => return Err(io::Error::other(e)),
         }
         if try_variants {
             for alias in variants(name) {
-                match file.getSequence(&alias) {
-                    Ok(Some(seq)) => return Some(seq.getBases().to_vec()),
+                match self.load(&alias) {
                     Ok(None) => (),
-                    Err(_) => Log::getInstance("ReferenceSource")
+                    Ok(found) => return Ok(found),
+                    Err(e) if e.is_sam_exception() => Log::getInstance("ReferenceSource")
                         .warn([format!("Sequence not found: {alias}")]),
+                    Err(e) => return Err(io::Error::other(e)),
                 }
             }
         }
-        None
+        Ok(None)
     }
+    fn keep_own(&self, name: &str, bases: Vec<u8>) -> Found {
+        let bases = Arc::new(bases);
+        if bases.len() < SMALL_CONTIG {
+            return (bases, None);
+        }
+        let key = Key::Name(name.to_owned());
+        let slot = self.own.slot(&key);
+        self.own.put(&key, &mut lock(&slot), &bases);
+        (bases, Some((Arc::clone(&self.own), key)))
+    }
+    // Equivalence: EQH-CRAM-CONTIGS
+    /// The bases of a contig of the file in upper case. If another source of the same file has
+    /// them, they are not read again.
+    fn load(&mut self, name: &str) -> Result<Option<Found>, SAMException> {
+        let Some(file) = self.file.as_deref_mut() else {
+            return Ok(None);
+        };
+        let Some(identity) = file.contig_identity(name) else {
+            let bases = read(file, name)?;
+            return Ok(bases.map(|bases| self.keep_own(name, bases)));
+        };
+        let known = self.shared.take();
+        let known = known.filter(|contigs| contigs.file.as_ref() == Some(&identity.file));
+        let contigs = known.unwrap_or_else(|| Contigs::of(&identity.file));
+        self.shared = Some(Arc::clone(&contigs));
+
+        let key = Key::Place(identity.place);
+        let slot = contigs.slot(&key);
+        // Nobody else reads this contig meanwhile. Another one can be read.
+        let mut loaded = lock(&slot);
+        if let Some(bases) = loaded.bases.upgrade() {
+            if begins_with(file, name, identity.length(), &bases) {
+                contigs.touch(&key);
+                return Ok(Some((bases, Some((Arc::clone(&contigs), key)))));
+            }
+        }
+        let Some(bases) = read(file, name)? else {
+            return Ok(None);
+        };
+        // The file can have changed while it was read, or it has turned out to be damaged.
+        if file.contig_identity(name).as_ref() != Some(&identity) {
+            return Ok(Some(self.keep_own(name, bases)));
+        }
+        let bases = Arc::new(bases);
+        contigs.put(&key, &mut loaded, &bases);
+        drop(loaded);
+        Ok(Some((bases, Some((contigs, key)))))
+    }
+    // Equivalence: EQH-CRAM-PIECES
+    /// A source can join others after their whole contig has already gone.
+    /// As for a shared whole read, first check the beginning with its own reader.
+    fn join_pieces(&mut self, name: &str) -> Option<()> {
+        let file = self.file.as_deref_mut()?;
+        let identity = file.contig_identity(name)?;
+        if !identity.can_slice() {
+            return None;
+        }
+        let contigs = self
+            .shared
+            .as_ref()
+            .filter(|c| c.file.as_ref() == Some(&identity.file))
+            .cloned()
+            .unwrap_or_else(|| Contigs::of(&identity.file));
+        let key = Key::Place(identity.place);
+        if !contigs.use_pieces(&key) {
+            return None;
+        }
+        file.getSubsequenceAt(name, 1, identity.length().min(60_000))
+            .ok()??;
+        if file.contig_identity(name).as_ref() != Some(&identity) {
+            return None;
+        }
+        self.shared = Some(contigs.clone());
+        self.cache.insert(
+            name.to_owned(),
+            Cached::Fixed(Weak::new(), Some((contigs, key))),
+        );
+        Some(())
+    }
+
+    // Equivalence: EQH-CRAM-PIECES
+    /// Live entries (including mutable handles and digest aliases) take precedence.
+    fn pieces(&mut self, seq: &SAMSequenceRecord) -> Option<()> {
+        if !Contigs::scarce() {
+            return None;
+        }
+        let name = seq.getSequenceName()?;
+        match self.cache.get(name) {
+            Some(Cached::Fixed(old, Some((contigs, key @ Key::Place(_))))) => {
+                if old.strong_count() != 0 || !contigs.use_pieces(key) {
+                    return None;
+                }
+            }
+            None => self.join_pieces(name)?,
+            _ => return None,
+        }
+        if let Some(md5) = seq.getMd5() {
+            if self
+                .findInCache(md5)
+                .or_else(|| self.findInCache(&md5.to_lowercase()))
+                .or_else(|| self.findInCache(&md5.to_uppercase()))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    // Equivalence: EQH-CRAM-PIECES
+    fn read_piece_range(
+        &mut self,
+        seq: &SAMSequenceRecord,
+        start: i32,
+        length: i32,
+        writing: bool,
+    ) -> Option<Vec<u8>> {
+        let name = seq.getSequenceName()?;
+        let Cached::Fixed(_, Some((contigs, key))) = self.cache.get(name)? else {
+            return None;
+        };
+        let file = self.file.as_deref_mut()?;
+        let requested = name;
+        let alias;
+        let (name, identity) = match file.contig_identity(name) {
+            Some(identity) => (name, identity),
+            None if writing || self.last_variant.as_deref() == Some(name) => {
+                // Further variants can have warnings from an earlier miss.
+                alias = variants(name).into_iter().next()?;
+                (alias.as_str(), file.contig_identity(&alias)?)
+            }
+            None => return None,
+        };
+        if !identity.can_slice()
+            || contigs.file.as_ref() != Some(&identity.file)
+            || *key != Key::Place(identity.place)
+        {
+            return None;
+        }
+        let size = identity.length() as i32;
+        if start < 0 || length < 0 || (!writing && start >= size) {
+            return None;
+        }
+        let end = start.checked_add(length)?.min(size);
+        let range = start.min(size) as usize..end as usize;
+        let result = contigs.read_range(file, name, &identity, range)?;
+        if writing {
+            self.last_variant = (name != requested).then(|| requested.to_owned());
+        }
+        Some(result)
+    }
+
     fn findBasesByMD5(&mut self, md5: &str) -> io::Result<Option<Vec<u8>>> {
         let Some(fetch) = self.fetch.as_mut() else {
             return Ok(None);
@@ -311,26 +560,104 @@ impl<'a> ReferenceSource<'a> {
     pub fn setDownloadTriesBeforeFailing(&mut self, tries: i32) {
         self.tries = tries;
     }
+    // Equivalence: EQH-CRAM-REFERENCE
+    fn load_contig(&mut self, seq: &SAMSequenceRecord, variants: bool) -> Result<(), String> {
+        self.last = self.find(seq, variants).map_err(|e| self.keep_failure(e))?;
+        self.last_variant = None;
+        Ok(())
+    }
+    /// The text of a failure. `regionError` finds the class again.
+    fn keep_failure(&mut self, error: io::Error) -> String {
+        let text = error.to_string();
+        let thrown = error.get_ref().and_then(|e| e.downcast_ref());
+        self.failure = thrown.map(|e: &SAMException| {
+            let message = e.getMessage().map(str::to_owned);
+            (text.clone(), e.getClassName(), message)
+        });
+        text
+    }
+}
+
+/// Where a contig is remembered, and what it is called there
+type Place = (Arc<Contigs>, Key);
+/// Nobody remembers a small contig.
+type Found = (Bases, Option<Place>);
+
+fn read(file: &mut dyn ReferenceSequenceFile, name: &str) -> Result<Option<Vec<u8>>, SAMException> {
+    let sequence = file.getSequence(name)?;
+    Ok(sequence.map(|sequence| {
+        let mut bases = sequence.into_bases();
+        StringUtil::toUpperCaseInPlace(&mut bases);
+        bases
+    }))
+}
+
+// Equivalence: EQH-CRAM-CONTIGS
+/// Read the first bases of a contig, and compare them. So this source notices like in HTSJDK if it
+/// cannot read its file. A block-compressed file gets the state that it has after a complete read.
+fn begins_with(
+    file: &mut dyn ReferenceSequenceFile,
+    name: &str,
+    length: i64,
+    bases: &[u8],
+) -> bool {
+    match file.getSubsequenceAt(name, 1, length.min(60_000)) {
+        Ok(Some(start)) => {
+            bases.len() as i64 == length
+                && bases[..start.getBases().len()].eq_ignore_ascii_case(start.getBases())
+        }
+        _ => false,
+    }
 }
 impl CRAMReferenceSource for ReferenceSource<'_> {
+    fn regionError(&self, message: String) -> io::Error {
+        let kept = self.failure.as_ref();
+        match kept.filter(|(text, ..)| *text == message) {
+            Some((_, class, message)) => {
+                let thrown = SAMException::withOptionalMessageAndCause(message.as_deref(), None);
+                io::Error::new(io::ErrorKind::InvalidData, thrown.ofClass(class))
+            }
+            None => io::Error::new(io::ErrorKind::InvalidData, message),
+        }
+    }
     fn getReferenceBases(
         &mut self,
         seq: &SAMSequenceRecord,
         try_variants: bool,
     ) -> Result<Option<Vec<u8>>, String> {
-        let data = self
-            .getSharedReferenceBases(seq, try_variants)
-            .map_err(|e| e.to_string())?;
-        self.last = data;
-        self.last
-            .as_ref()
-            .map(|bases| {
-                bases
-                    .try_borrow()
-                    .map(|b| b.to_vec())
-                    .map_err(|e| e.to_string())
-            })
-            .transpose()
+        self.load_contig(seq, try_variants)?;
+        let bases = self.last.as_ref();
+        bases.map(|bases| bases.with(<[u8]>::to_vec)).transpose()
+    }
+    // Equivalence: EQH-CRAM-REFERENCE
+    fn getReferenceSnapshot(
+        &mut self,
+        seq: &SAMSequenceRecord,
+    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+        self.load_contig(seq, true)?;
+        Ok(match &self.last {
+            None => None,
+            Some(Contig::Fixed(bases)) => Some(Arc::clone(bases)),
+            Some(open) => Some(Arc::new(open.with(<[u8]>::to_vec)?)),
+        })
+    }
+    fn prefersPieces(&mut self, seq: &SAMSequenceRecord) -> bool {
+        self.pieces(seq).is_some()
+    }
+    // Equivalence: EQH-CRAM-PIECES
+    fn recordBases(
+        &mut self,
+        seq: &SAMSequenceRecord,
+        record: &crate::htsjdk::samtools::SAMRecord,
+    ) -> Option<Vec<u8>> {
+        if !self.prefersPieces(seq) {
+            return None;
+        }
+        let start = record.getAlignmentStart().checked_sub(1)?;
+        let span = record.reference_span()?;
+        let bases = self.read_piece_range(seq, start, span, true)?;
+        self.last = None;
+        Some(bases)
     }
     fn getReferenceBasesByRegion(
         &mut self,
@@ -338,6 +665,16 @@ impl CRAMReferenceSource for ReferenceSource<'_> {
         start: i32,
         length: i32,
     ) -> Result<Option<Vec<u8>>, String> {
+        let bases = self.regionBases(seq, start, length)?;
+        Ok(bases.map(ReferenceBases::into_vec))
+    }
+    // Equivalence: EQH-CRAM-PIECES, EQH-CRAM-VIEW
+    fn regionBases(
+        &mut self,
+        seq: &SAMSequenceRecord,
+        start: i32,
+        length: i32,
+    ) -> Result<Option<ReferenceBases>, String> {
         if start < 0 {
             return Err("start must be >= 0".into());
         }
@@ -345,27 +682,37 @@ impl CRAMReferenceSource for ReferenceSource<'_> {
         let data = if let Some((_, data)) = self.backing.as_ref().filter(|(id, _)| *id == index) {
             data.clone()
         } else {
-            let Some(data) = self
-                .getSharedReferenceBases(seq, false)
-                .map_err(|e| e.to_string())?
-            else {
+            if self.prefersPieces(seq) {
+                if let Some(bases) = self.read_piece_range(seq, start, length, false) {
+                    self.backing = None;
+                    return Ok(Some(bases.into()));
+                }
+            }
+            let Some(data) = self.find(seq, false).map_err(|e| self.keep_failure(e))? else {
                 return Ok(None);
             };
             self.backing = Some((index, data.clone()));
             data
         };
-        let bytes = data.try_borrow().map_err(|e| e.to_string())?;
-        if start as usize >= bytes.len() {
-            return Err(format!(
-                "Requested start {start} is beyond the sequence length {}",
-                seq.getSequenceName().unwrap_or("null")
-            ));
-        }
-        let end = start.wrapping_add(length).min(bytes.len() as i32);
-        if end < start {
-            return Err(format!("{start} > {end}"));
-        }
-        Ok(Some(bytes[start as usize..end as usize].to_vec()))
+        let range = |bytes: &[u8]| {
+            if start as usize >= bytes.len() {
+                return Err(format!(
+                    "Requested start {start} is beyond the sequence length {}",
+                    seq.getSequenceName().unwrap_or("null")
+                ));
+            }
+            let end = start.wrapping_add(length).min(bytes.len() as i32);
+            if end < start {
+                return Err(format!("{start} > {end}"));
+            }
+            Ok(start as usize..end as usize)
+        };
+        let bases = match &data {
+            Contig::Fixed(contig) => ReferenceBases::lend(contig, range(contig)?),
+            // Its holder can change it at any time.
+            open => open.with(|bytes| range(bytes).map(|range| bytes[range].to_vec().into()))??,
+        };
+        Ok(Some(bases))
     }
 }
 
@@ -389,4 +736,12 @@ fn variants(name: &str) -> Vec<String> {
         values.push("MT".to_owned());
     }
     values
+}
+
+#[cfg(test)]
+impl ReferenceSource<'_> {
+    /// Exercise the eviction path without changing the process-wide heap.
+    pub(crate) fn simulate_pressure(&self) {
+        self.shared.as_ref().unwrap().simulate_pressure();
+    }
 }

@@ -94,6 +94,9 @@ impl<C: AsciiFeatureCodec, R: Read> CodecSource<C> for LineIteratorImpl<Synchron
     fn sourceDone(&mut self) -> io::Result<bool> {
         Ok(!self.hasNext()?)
     }
+    fn readMore(&mut self, bytes: &mut Vec<u8>) -> io::Result<bool> {
+        LineIteratorImpl::readMore(self, bytes)
+    }
     fn closeSource(&mut self) {
         self.close();
     }

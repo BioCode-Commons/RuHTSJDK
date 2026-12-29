@@ -6,8 +6,12 @@
 use super::bundle::BundleResourceError as Error;
 use crate::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::util::{HttpError, IOUtil},
+    samtools::{
+        seekablestream::SeekableStream,
+        util::{HttpError, IOUtil},
+    },
 };
+use java_behavior::stream_buffering::{read_lines, Available, LinesError, NoneAvailable};
 use std::{
     error::Error as _,
     fs,
@@ -15,6 +19,27 @@ use std::{
     path::Path,
 };
 type Result<T> = std::result::Result<T, Error>;
+
+/// `Files.newInputStream` of a file system provider.
+struct ProviderStream<'a>(&'a mut dyn SeekableStream);
+impl Read for ProviderStream<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self.0.readChannel(out)? {
+            -1 => Ok(0),
+            n if n > 0 && n as usize <= out.len() => Ok(n as usize),
+            n if n > 0 => Err(io::Error::other("Read count exceeds buffer capacity")),
+            _ => Err(io::Error::other(
+                "Underlying input stream returned zero bytes",
+            )),
+        }
+    }
+}
+impl Available for ProviderStream<'_> {
+    fn available(&mut self) -> io::Result<usize> {
+        let left = self.0.length()?.saturating_sub(self.0.position()?);
+        Ok(left.clamp(0, i32::MAX.into()) as usize)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IOPathUtils;
@@ -44,7 +69,7 @@ impl IOPathUtils {
                     "No temporary directory available",
                 )
             })?;
-        let absolute = std::path::absolute(file)
+        let absolute = IOUtil::absolutePath(file)
             .map_err(|e| Error::io("Could not resolve temporary path", e))?;
         Ok(HtsPath::new(&absolute.to_string_lossy())?)
     }
@@ -57,33 +82,18 @@ impl IOPathUtils {
         // never be interpreted as a filename relative to the local process.
         let location = path.toPath()?;
         let failure = |e| Error::io(format!("{message}: {}", path.getRawInputString()), e);
-        let raw = if path.getScheme().eq_ignore_ascii_case("file") {
-            let mut file = fs::File::open(location).map_err(failure)?;
-            Self::read_utf8(&mut file, Read::read, |_| false)?
+        let text = if path.getScheme().eq_ignore_ascii_case("file") {
+            let file = fs::File::open(location).map_err(failure)?;
+            Self::lines(NoneAvailable(file))?
         } else if let Some(provider) = path.openProviderStream() {
             let mut channel = provider.map_err(failure)?;
-            let result = Self::read_utf8(
-                &mut channel,
-                |stream, dest| match stream.readChannel(dest)? {
-                    -1 => Ok(0),
-                    n if n > 0 => Ok(n as usize),
-                    _ => Err(io::Error::other(
-                        "Underlying input stream returned zero bytes",
-                    )),
-                },
-                |stream| {
-                    // StreamDecoder treats an IOException in available() as
-                    // "not ready". Successful provider metadata is cached.
-                    let length = stream.length().unwrap_or(0);
-                    length > 0 && stream.position().is_ok_and(|pos| pos < length)
-                },
-            );
+            let result = Self::lines(ProviderStream(&mut *channel));
             let close = channel.close();
             let text = result?;
             close.map_err(failure)?;
             text
         } else {
-            let mut input = path.getInputStream().map_err(|e| {
+            let input = path.getInputStream().map_err(|e| {
                 // Files.lines wraps failure to open the provider directly
                 // as an HtsjdkIOException. Preserve provider-specific
                 // unchecked errors such as unsupported read operations.
@@ -93,95 +103,33 @@ impl IOPathUtils {
                     Error::from(e)
                 }
             })?;
-            Self::read_utf8(&mut input, Read::read, |_| false)?
+            Self::lines(NoneAvailable(input))?
         };
-        let mut text = raw.replace("\r\n", "\n").replace('\r', "\n");
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
         Ok(text)
+    }
+    /// The lines of `Files.lines`, each with one LF.
+    fn lines(mut source: impl Available) -> Result<String> {
+        let mut text = String::new();
+        let result = read_lines(&mut source, |line| {
+            text.push_str(line);
+            text.push('\n');
+        });
+        match result {
+            Ok(()) => Ok(text),
+            Err(LinesError::Io(cause)) => Err(Self::read_failure(cause)),
+            Err(LinesError::Malformed { length }) => {
+                let cause = Error::new(
+                    "java.nio.charset.MalformedInputException",
+                    format!("Input length = {length}"),
+                );
+                Err(Error::unchecked_io(cause.className(), cause))
+            }
+        }
     }
     fn read_failure(error: io::Error) -> Error {
         match error.downcast::<HttpError>() {
             Ok(cause) => Error::unchecked_io(cause.className(), cause),
             Err(cause) => Error::unchecked_io("java.io.IOException", cause),
-        }
-    }
-
-    /// Return the decoded prefix, leaving an unfinished sequence for the next
-    /// refill. The JDK reports an encoded UTF-16 surrogate as one malformed
-    /// sequence. Rust rejects it as soon as it sees the second byte.
-    fn utf8_prefix(input: &[u8], eof: bool) -> Result<&str> {
-        match std::str::from_utf8(input) {
-            Ok(text) => Ok(text),
-            Err(error) => {
-                let (prefix, tail) = input.split_at(error.valid_up_to());
-                let length = match tail {
-                    [0xed, 0xa0..=0xbf] => None,
-                    [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => Some(3),
-                    [0xed, 0xa0..=0xbf, _, ..] => Some(2),
-                    _ => error.error_len(),
-                };
-                if let Some(n) = length.or_else(|| eof.then_some(tail.len())) {
-                    let cause = Error::new(
-                        "java.nio.charset.MalformedInputException",
-                        format!("Input length = {n}"),
-                    );
-                    return Err(Error::unchecked_io(cause.className(), cause));
-                }
-                Ok(std::str::from_utf8(prefix).expect("prefix ends at Utf8Error::valid_up_to"))
-            }
-        }
-    }
-
-    /// Match the 8 KiB byte buffer and 8192 UTF-16 code units used by
-    /// Files.lines. A malformed sequence aborts the read before any further
-    /// readiness check or retry of a truncated response.
-    fn read_utf8<R>(
-        source: &mut R,
-        mut read: impl FnMut(&mut R, &mut [u8]) -> io::Result<usize>,
-        mut ready: impl FnMut(&mut R) -> bool,
-    ) -> Result<String> {
-        const CAPACITY: usize = 8192;
-        let mut block = [0u8; CAPACITY];
-        let mut carry = 0;
-        let mut units = 0;
-        let mut text = String::new();
-        loop {
-            let count = match read(source, &mut block[carry..]) {
-                Ok(n) if n <= CAPACITY - carry => n,
-                Ok(_) => {
-                    return Err(Self::read_failure(io::Error::other(
-                        "Read count exceeds buffer capacity",
-                    )))
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Self::read_failure(e)),
-            };
-            let end = carry + count;
-            let prefix = Self::utf8_prefix(&block[..end], count == 0)?;
-            if count == 0 {
-                return Ok(text);
-            }
-            text.push_str(prefix);
-            if prefix.is_ascii() {
-                units = (units + prefix.len()) % CAPACITY;
-            } else {
-                for ch in prefix.chars() {
-                    let width = ch.len_utf16();
-                    // Decoder overflow never splits a supplementary character.
-                    if units + width > CAPACITY {
-                        units = 0;
-                    }
-                    units = (units + width) % CAPACITY;
-                }
-            }
-            if units != 0 && !ready(source) {
-                units = 0;
-            }
-            let consumed = prefix.len();
-            carry = end - consumed;
-            block.copy_within(consumed..end, 0);
         }
     }
 
@@ -319,7 +267,7 @@ impl IOPathUtils {
     }
     fn sibling(path: &Path, new_name: &str) -> Result<String> {
         let next = path.with_file_name(new_name);
-        let absolute = std::path::absolute(next)
+        let absolute = IOUtil::absolutePath(next)
             .map_err(|e| Error::io("Could not resolve sibling path", e))?;
         Ok(HtsPath::new(&absolute.to_string_lossy())?
             .getURIString()

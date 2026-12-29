@@ -1,7 +1,10 @@
 //! Report SAM processing progress at INFO level.
 #![allow(non_snake_case)]
 
-use super::{super::SAMRecord, AbstractProgressLogger, Log, ProgressLoggerInterface};
+use super::{
+    super::{SAMRecord, SAMRecordError},
+    AbstractProgressLogger, Log, ProgressLoggerInterface,
+};
 use std::ops::{Deref, DerefMut};
 
 pub struct ProgressLogger {
@@ -27,6 +30,12 @@ impl ProgressLogger {
             progress: AbstractProgressLogger::new(noun, verb, n, move |parts| log.info(parts))?,
         })
     }
+    /// For a caller that never calls `log`, as in [`AbstractProgressLogger::withoutLog`].
+    pub fn withoutLog(self) -> Self {
+        Self {
+            progress: self.progress.withoutLog(),
+        }
+    }
 }
 impl Deref for ProgressLogger {
     type Target = AbstractProgressLogger<'static>;
@@ -43,7 +52,7 @@ impl ProgressLoggerInterface for ProgressLogger {
     fn recordPosition(&mut self, chrom: Option<&str>, position: i32) -> bool {
         self.progress.recordPosition(chrom, position)
     }
-    fn record(&mut self, record: &SAMRecord) -> bool {
+    fn record(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
         self.progress.record(record)
     }
     fn reset(&mut self) {

@@ -28,7 +28,7 @@
 use super::{BAMFileSpan, SAMFileSource, SAMFileSpan};
 use super::{
     BAMIndexContent, BAMIndexMetaData, BinaryBAMIndexWriter, BinningIndexBuilder, Chunk,
-    FeatureToBeIndexed, SAMException, SAMFileHeader, SAMRecord, SortOrder,
+    FeatureToBeIndexed, SAMException, SAMFileHeader, SAMRecord, SAMRecordError, SortOrder,
 };
 use std::{
     borrow::Borrow,
@@ -37,6 +37,17 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+
+/// The exception of a getter of the record, which HTSJDK does not wrap.
+fn record_failure(error: SAMRecordError) -> SAMException {
+    SAMException::withOptionalMessageAndCause(error.getMessageOrNull(), None)
+        .ofClass(error.className())
+}
+
+/// HTSJDK indexes its arrays of bins and windows without a check.
+fn index_failure(message: String) -> SAMException {
+    SAMException::withClassName("java.lang.ArrayIndexOutOfBoundsException", message)
+}
 
 /// A single-record BAM span with Java-style shared chunk identity.
 ///
@@ -109,9 +120,9 @@ impl SAMFileSpan for SharedBAMFileSpan {
     }
 }
 
-/// Input for a paired offset and BAI scan. Full records carry all normal
-/// validation and exception behavior. A compact row describes a mapped
-/// alignment wholly contained within one already decompressed BGZF block.
+// Equivalence: EQH-INDEX-PROJECTION
+/// What an index needs of a record, with its place in the file. Mapped records that lie in one
+/// inflated block can come without the rest of the record.
 pub struct BAMIndexInput(IndexInput);
 enum IndexInput {
     Full(Box<SAMRecord>),
@@ -134,6 +145,10 @@ impl BAMIndexInput {
             end,
             chunk,
         })
+    }
+    #[cfg(test)]
+    pub(super) fn is_mapped(&self) -> bool {
+        matches!(self.0, IndexInput::Mapped { .. })
     }
     pub(super) fn reference(&self) -> Option<i32> {
         match &self.0 {
@@ -212,7 +227,7 @@ impl<'a> BAMIndexer<'a> {
     ) -> Result<Self, SAMException> {
         match header.getSortOrder(){
             SortOrder::coordinate=>{},
-            SortOrder::unsorted=>eprintln!("For indexing, the BAM file is required to be coordinate sorted. Attempting to index \"unsorted\" BAM file."),
+            SortOrder::unsorted=>super::util::Log::getInstance("BAMIndexer").warn(["For indexing, the BAM file is required to be coordinate sorted. Attempting to index \"unsorted\" BAM file."]),
             _=>return Err(SAMException::withMessage("Indexing requires a coordinate-sorted input BAM.")),
         }
         let dictionary = header.getSequenceDictionary();
@@ -231,7 +246,20 @@ impl<'a> BAMIndexer<'a> {
             fill,
         })
     }
-    /// Consume these scan results in order with the input header.
+    /// Whether the references before that of `record` are written when it is processed.
+    pub(super) fn completes(&self, record: &SAMRecord) -> bool {
+        record.getReferenceIndex().is_ok_and(|r| r > self.current)
+    }
+    /// Replace the stored file pointers. The new ones must have the same order.
+    pub(super) fn relocate(&mut self, locate: impl Fn(i64) -> i64) {
+        self.stats.relocate(&locate);
+        if let Some(builder) = &mut self.builder {
+            builder.relocate(&locate);
+        }
+    }
+    // Equivalence: EQH-INDEX-PROJECTION
+    /// `processAlignment` for the rows of `FactorySamReader::index_records`, in their order. The
+    /// indexer needs the header of that reader.
     pub fn processInput(&mut self, row: &BAMIndexInput) -> Result<(), SAMException> {
         let (reference, start, end, chunk) = match &row.0 {
             IndexInput::Full(record) => return self.processAlignment(record),
@@ -242,10 +270,15 @@ impl<'a> BAMIndexer<'a> {
                 chunk,
             } => (*reference, *start, *end, *chunk),
         };
-        // Reference changes use the full path. Also allow a client that
-        // chooses to skip preceding records to start a new reference here.
+        // The reader gives the first record of a reference in full, but a caller can skip it.
         if reference != self.current {
             self.advanceToReference(reference)?;
+        }
+        if reference != self.current {
+            return Err(SAMException::withMessage(format!(
+                "Unexpected reference {reference} when constructing index for {}",
+                self.current
+            )));
         }
         let length = *self.lengths.get(reference as usize).ok_or_else(|| {
             SAMException::withMessage(format!(
@@ -265,20 +298,18 @@ impl<'a> BAMIndexer<'a> {
         record: &SAMRecord,
         direct: Option<Chunk>,
     ) -> Result<(), SAMException> {
-        self.process(record, direct).map_err(|e| {
-            SAMException::withMessageAndCause(
-                format!(
-                    "Exception creating BAM index for record {}",
-                    record.toString().unwrap_or_default()
+        self.process(record, direct)
+            .map_err(|e| match record.toString() {
+                Ok(text) => SAMException::withMessageAndCause(
+                    format!("Exception creating BAM index for record {text}"),
+                    e,
                 ),
-                e,
-            )
-        })
+                // The exception of the message takes the place of the first one.
+                Err(e) => record_failure(e),
+            })
     }
     fn process(&mut self, record: &SAMRecord, direct: Option<Chunk>) -> Result<(), SAMException> {
-        let reference = record
-            .getReferenceIndex()
-            .map_err(SAMException::withCause)?;
+        let reference = record.getReferenceIndex().map_err(record_failure)?;
         if reference != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX && reference != self.current {
             self.advanceToReference(reference)?;
         }
@@ -321,7 +352,7 @@ impl<'a> BAMIndexer<'a> {
                 .map_err(SAMException::withMessage)?;
             (shared, chunk)
         };
-        let end = record.getAlignmentEnd().map_err(SAMException::withCause)?;
+        let end = record.getAlignmentEnd().map_err(record_failure)?;
         self.addAlignment(reference, length, start, end, chunk, shared)
     }
     fn addAlignment(
@@ -336,7 +367,7 @@ impl<'a> BAMIndexer<'a> {
         let feature = Alignment {
             start,
             end,
-            bin: SAMRecord::alignmentBin(start, end).map_err(SAMException::withCause)?,
+            bin: SAMRecord::alignmentBin(start, end).map_err(record_failure)?,
             chunk,
         };
         let builder = self
@@ -345,9 +376,7 @@ impl<'a> BAMIndexer<'a> {
         let number = feature.bin;
         // The common value path needs no alias bookkeeping.
         if shared.is_none() && !self.aliases.contains_key(&number) {
-            return builder
-                .processFeature(&feature)
-                .map_err(SAMException::withMessage);
+            return builder.processFeature(&feature).map_err(index_failure);
         }
         // Other builders can have extended our tail since the last call.
         // Refresh it before testing adjacency, and propagate a coalescence
@@ -382,7 +411,7 @@ impl<'a> BAMIndexer<'a> {
                 handle.extendTo(tail.getChunkEnd());
             }
         }
-        result.map_err(SAMException::withMessage)
+        result.map_err(index_failure)
     }
     fn refreshSharedChunks(&mut self) -> Result<(), SAMException> {
         let Some(builder) = &mut self.builder else {

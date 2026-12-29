@@ -103,17 +103,10 @@ impl Md5Digest {
                 } else {
                     message
                 };
-                // Keep the attempted path and original OS error in the cause chain.
                 let cause = if opening {
-                    e
+                    super::IOUtil::unopened(path)(e)
                 } else {
-                    io::Error::new(
-                        kind,
-                        super::RuntimeIOException::withMessageAndCause(
-                            format!("{}: {e}", path.display()),
-                            e,
-                        ),
-                    )
+                    e
                 };
                 io::Error::new(
                     kind,

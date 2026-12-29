@@ -37,7 +37,7 @@ impl SolexaNoiseFilter {
 }
 impl SamRecordFilter for SolexaNoiseFilter {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
-        let bases = record.getReadBases().ok_or_else(|| {
+        let bases = record.tryGetReadBases()?.ok_or_else(|| {
             SAMRecordError::NullPointer(
                 "Cannot read the array length because \"<local3>\" is null".into(),
             )

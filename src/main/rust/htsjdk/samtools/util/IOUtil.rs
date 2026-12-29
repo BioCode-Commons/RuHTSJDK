@@ -30,9 +30,10 @@
 //! URL recognition is syntactic and installs no transport or remote provider.
 #![allow(non_snake_case)]
 use super::{
-    nio::DeleteOnExitPathHook, BlockCompressedInputStream, BlockCompressedStreamConstants,
-    BufferedLineReader, CloseableIterator, CustomGzipOutputStream, DelegatingIterator,
-    FileExtensions as Ext, IterableOnceIterator, Md5CalculatingOutputStream,
+    java_trim, nio::DeleteOnExitPathHook, BlockCompressedInputStream,
+    BlockCompressedStreamConstants, BufferedLineReader, CloseableIterator, CustomGzipOutputStream,
+    DelegatingIterator, FileExtensions as Ext, GzipPieces, GzipQueue, GzipReader,
+    IterableOnceIterator, Md5CalculatingOutputStream, Whole,
 };
 use crate::htsjdk::{
     io::{HtsPath, IOPath},
@@ -42,11 +43,11 @@ use crate::htsjdk::{
         Defaults,
     },
 };
-use flate2::read::MultiGzDecoder;
 use std::{
     env, fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
+    net::Ipv6Addr,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicI32, AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -62,8 +63,27 @@ pub struct IOUtilError {
     message: String,
     cause: Option<io::Error>,
 }
+/// Java reads the lines of a file with a decoder that rejects text that is not UTF-8. The length it
+/// reports was observed for all sequences of up to four bytes out of 25 that cover every kind: that of
+/// Rust, but the beginning of an encoded surrogate counts as two bytes and a whole one as three.
+fn malformed_text(error: std::string::FromUtf8Error) -> IOUtilError {
+    let place = error.utf8_error();
+    let rest = &error.as_bytes()[place.valid_up_to()..];
+    let length = match rest {
+        [0xED, 0xA0..=0xBF, 0x80..=0xBF, ..] => 3,
+        [0xED, 0xA0..=0xBF, ..] => 2,
+        _ => place.error_len().unwrap_or(rest.len()),
+    };
+    let cause = IOUtilError::new(
+        "java.nio.charset.MalformedInputException",
+        format!("Input length = {length}"),
+    );
+    let message = format!("{}: {}", cause.class, cause.message);
+    IOUtilError::new("java.io.UncheckedIOException", message).caused(io::Error::other(cause))
+}
+
 impl IOUtilError {
-    fn new(class: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(class: &'static str, message: impl Into<String>) -> Self {
         Self {
             class,
             message: message.into(),
@@ -115,20 +135,32 @@ impl From<io::Error> for IOUtilError {
 enum Output {
     File(File),
     Gzip(Box<CustomGzipOutputStream<File>>),
+    Pieces(Box<GzipPieces<File>>),
 }
 /// An explicitly closable output stream. Closing a gzip stream writes its trailer.
 pub struct IOUtilOutput(Option<Output>);
 impl IOUtilOutput {
     /// Release the output without completing a partial gzip member.
     pub fn abort(&mut self) {
-        if let Some(Output::Gzip(mut gzip)) = self.0.take() {
-            gzip.abort();
+        match self.0.take() {
+            Some(Output::Gzip(mut gzip)) => gzip.abort(),
+            Some(Output::Pieces(pieces)) => pieces.abort(),
+            Some(Output::File(_)) | None => {}
+        }
+    }
+    /// Report a failed write that the caller could not yet see, because the
+    /// data are still being compressed. Other streams report it at once.
+    pub fn check(&self) -> io::Result<()> {
+        match &self.0 {
+            Some(Output::Pieces(pieces)) => pieces.check(),
+            _ => Ok(()),
         }
     }
     fn writer(&mut self) -> io::Result<&mut dyn Write> {
         match self.0.as_mut() {
             Some(Output::File(f)) => Ok(f),
             Some(Output::Gzip(g)) => Ok(g.as_mut()),
+            Some(Output::Pieces(g)) => Ok(g.as_mut()),
             None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed")),
         }
     }
@@ -136,7 +168,16 @@ impl IOUtilOutput {
         match self.0.take() {
             Some(Output::File(mut f)) => f.flush(),
             Some(Output::Gzip(mut g)) => g.close(),
+            Some(Output::Pieces(g)) => g.close(),
             None => Ok(()),
+        }
+    }
+}
+impl Drop for IOUtilOutput {
+    fn drop(&mut self) {
+        // Match GzEncoder on implicit close. Explicit abort has taken the stream.
+        if let Some(Output::Pieces(g)) = self.0.take() {
+            let _ = g.close();
         }
     }
 }
@@ -151,7 +192,7 @@ impl Write for IOUtilOutput {
 
 /// One line of lookahead, released on exhaustion or explicit close.
 pub struct IOUtilLines {
-    reader: BufferedLineReader<Box<dyn Read>>,
+    reader: BufferedLineReader<BufReader<Box<dyn Read>>>,
     next: Option<String>,
 }
 impl Iterator for IOUtilLines {
@@ -179,8 +220,61 @@ impl CloseableIterator for IOUtilLines {
     }
 }
 
+/// `new BufferedReader(new InputStreamReader(openFileForReading(path)), size)`,
+/// before the bytes are decoded.
+pub(crate) fn open_text(path: &Path, size: usize) -> Result<BufReader<Box<dyn Read>>> {
+    let input: Box<dyn Read> = if IOUtil::hasGzipFileExtension(path) {
+        Box::new(open_gzip(path)?.text(size))
+    } else {
+        IOUtil::openFileForReading(path)?
+    };
+    Ok(BufReader::with_capacity(size, input))
+}
+fn open_gzip(path: &Path) -> Result<GzipReader<Whole<File>>> {
+    let file = File::open(path)
+        .map_err(IOUtil::unopened(path))
+        .map_err(read_failure(path))?;
+    GzipReader::from_read(file, Some(path)).map_err(read_failure(path))
+}
+
 pub struct IOUtil;
 impl IOUtil {
+    /// The path of `new File(String)`: Java joins repeated separators and drops
+    /// the last one, but keeps `.` and `..`.
+    pub fn filePath(path: impl Into<PathBuf>) -> PathBuf {
+        let path = path.into();
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = path.into_os_string().into_vec();
+            name.dedup_by(|next, last| *next == b'/' && *last == b'/');
+            if name.len() > 1 && name.ends_with(b"/") {
+                name.pop();
+            }
+            PathBuf::from(std::ffi::OsString::from_vec(name))
+        };
+        path
+    }
+    /// The path of `File.getAbsolutePath()`, which keeps `.` and `..`, unlike
+    /// `std::path::absolute`. The empty path is the working directory.
+    pub fn absolutePath(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+        let path = path.as_ref();
+        let full = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            env::current_dir()?.join(path)
+        };
+        Ok(Self::filePath(full))
+    }
+    /// A diagnostic must not fail if the working directory has disappeared.
+    pub(crate) fn displayPath(path: impl AsRef<Path>) -> PathBuf {
+        absolute(path.as_ref())
+    }
+
+    pub(crate) fn displayUri(path: &Path) -> String {
+        super::file_uri(path).unwrap_or_else(|_| path.display().to_string())
+    }
+
     pub const STANDARD_BUFFER_SIZE: i32 = Defaults::NON_ZERO_BUFFER_SIZE;
     pub const ONE_GB: i64 = 1 << 30;
     pub const TWO_GBS: i64 = 2 * Self::ONE_GB;
@@ -330,7 +424,7 @@ impl IOUtil {
         if Self::isUrl(input) {
             Ok(())
         } else {
-            Self::assertFileIsReadable(input)
+            Self::assertFileIsReadable(Self::filePath(input))
         }
     }
     pub fn assertInputsAreValid(inputs: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
@@ -343,7 +437,8 @@ impl IOUtil {
         Self::assertFileIsReadableNullable(Some(path.as_ref()))
     }
     pub fn assertFileIsReadableNullable(path: Option<&Path>) -> Result<()> {
-        let p = nonnull(path)?;
+        let path = nonnull(path)?;
+        let p = nio(path);
         let reason = if !p.exists() {
             "Cannot read non-existent file: "
         } else if p.is_dir() {
@@ -353,7 +448,7 @@ impl IOUtil {
         } else {
             return Ok(());
         };
-        Err(IOUtilError::sam(format!("{reason}{}", uri(p))))
+        Err(IOUtilError::sam(format!("{reason}{}", uri(path))))
     }
     pub fn assertFilesAreReadable(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<()> {
         for p in paths {
@@ -410,7 +505,8 @@ impl IOUtil {
         Self::assertDirectoryIsWritableNullable(Some(path.as_ref()))
     }
     pub fn assertDirectoryIsWritableNullable(path: Option<&Path>) -> Result<()> {
-        let p = nonnull(path)?;
+        let path = nonnull(path)?;
+        let p = nio(path);
         let reason = if !p.exists() {
             "Directory does not exist: "
         } else if !p.is_dir() {
@@ -420,7 +516,7 @@ impl IOUtil {
         } else {
             return Ok(());
         };
-        Err(IOUtilError::sam(format!("{reason}{}", uri(p))))
+        Err(IOUtilError::sam(format!("{reason}{}", uri(path))))
     }
     pub fn assertDirectoryIsReadable(path: impl AsRef<Path>) -> Result<()> {
         Self::assertDirectoryIsReadableNullable(Some(path.as_ref()))
@@ -513,7 +609,32 @@ impl IOUtil {
         )
     }
 
-    fn osReason(error: &io::Error) -> String {
+    /// The exception of `java.nio.file.Files` for a file that cannot be opened.
+    pub(crate) fn nioOpenFailure(
+        path: &Path,
+        error: &io::Error,
+    ) -> crate::htsjdk::samtools::SAMException {
+        let path = path.display();
+        let (class, message) = match error.kind() {
+            io::ErrorKind::NotFound => ("java.nio.file.NoSuchFileException", path.to_string()),
+            io::ErrorKind::PermissionDenied => {
+                ("java.nio.file.AccessDeniedException", path.to_string())
+            }
+            _ => (
+                "java.nio.file.FileSystemException",
+                format!("{path}: {}", Self::osReason(error)),
+            ),
+        };
+        crate::htsjdk::samtools::SAMException::withClassName(class, message)
+    }
+
+    /// The same with the kind of the error, as the cause of another one.
+    pub(crate) fn unopened(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
+        move |e| io::Error::new(e.kind(), Self::nioOpenFailure(path, &e))
+    }
+
+    /// The text of an error without the number that Rust adds.
+    pub(crate) fn osReason(error: &io::Error) -> String {
         let text = error.to_string();
         match error.raw_os_error() {
             Some(n) => text
@@ -527,14 +648,38 @@ impl IOUtil {
     // FileInputStream and FileOutputStream use FileNotFoundException even for
     // permission failures. The map's outer exception describes the operation.
     pub(crate) fn fileStreamOpenFailure(path: &Path, error: io::Error) -> io::Error {
-        let message = format!(
-            "java.io.FileNotFoundException: {} ({})",
-            path.display(),
-            Self::osReason(&error)
+        Self::runtimeIO(error.kind(), Self::fileNotFound(path, &error))
+    }
+    pub(crate) fn fileNotFound(
+        path: &Path,
+        error: &io::Error,
+    ) -> crate::htsjdk::samtools::SAMException {
+        crate::htsjdk::samtools::SAMException::withClassName(
+            "java.io.FileNotFoundException",
+            format!("{} ({})", path.display(), Self::osReason(error)),
+        )
+    }
+    /// The same for `java.nio.file.Files`.
+    pub(crate) fn pathOpenFailure(path: &Path, error: io::Error) -> io::Error {
+        Self::runtimeIO(error.kind(), Self::nioOpenFailure(path, &error))
+    }
+    /// A wrapped exception of the system while a file is read.
+    pub(crate) fn unreadable(error: &io::Error) -> io::Error {
+        let cause = crate::htsjdk::samtools::SAMException::withClassName(
+            "java.io.IOException",
+            Self::osReason(error),
         );
+        Self::runtimeIO(error.kind(), cause)
+    }
+    /// `new RuntimeIOException(cause)`.
+    pub(crate) fn runtimeIO(
+        kind: io::ErrorKind,
+        cause: crate::htsjdk::samtools::SAMException,
+    ) -> io::Error {
+        let message = format!("{}: {cause}", cause.getClassName());
         io::Error::new(
-            error.kind(),
-            super::RuntimeIOException::withMessageAndCause(message, error),
+            kind,
+            super::RuntimeIOException::withMessageAndCause(message, cause),
         )
     }
 
@@ -547,18 +692,12 @@ impl IOUtil {
         if Self::hasGzipFileExtension(path) {
             Self::openGzipFileForReading(path)
         } else {
-            Ok(Box::new(File::open(path).map_err(read_failure(path))?))
+            let file = File::open(path).map_err(IOUtil::unopened(path));
+            Ok(Box::new(file.map_err(read_failure(path))?))
         }
     }
     pub fn openGzipFileForReading(path: impl AsRef<Path>) -> Result<Box<dyn Read>> {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(read_failure(path))?;
-        let mut reader = MultiGzDecoder::new(file);
-        if reader.header().is_none() {
-            // GZIPInputStream checks the first member header in its constructor.
-            reader.read(&mut [0]).map_err(read_failure(path))?;
-        }
-        Ok(Box::new(reader))
+        Ok(Box::new(open_gzip(path.as_ref())?))
     }
     pub fn openFileForWriting(path: impl AsRef<Path>) -> Result<IOUtilOutput> {
         Self::openFileForWritingAppend(path, false)
@@ -575,7 +714,10 @@ impl IOUtil {
             Self::openGzipFileForWritingWithOptions(path, options)
         } else {
             Ok(IOUtilOutput(Some(Output::File(
-                options.open(path).map_err(write_failure(path))?,
+                options
+                    .open(path)
+                    .map_err(IOUtil::unopened(path))
+                    .map_err(write_failure(path))?,
             ))))
         }
     }
@@ -586,8 +728,32 @@ impl IOUtil {
         path: impl AsRef<Path>,
         options: &OpenOptions,
     ) -> Result<IOUtilOutput> {
+        Self::gzip_output(path.as_ref(), options, false)
+    }
+
+    /// Fresh, bulk text output. Pipes, devices and append streams keep the
+    /// continuous writer and never wait for a compression job.
+    // Equivalence: EQH-GZIP-OUTPUT
+    pub fn openFileForBulkWriting(path: impl AsRef<Path>) -> Result<BufWriter<IOUtilOutput>> {
         let path = path.as_ref();
-        let file = options.open(path).map_err(write_failure(path))?;
+        if !Self::hasGzipFileExtension(path) {
+            return Self::openFileForBufferedWriting(path);
+        }
+        let stream = Self::gzip_output(path, &options(false), true)?;
+        Ok(BufWriter::with_capacity(BUFFER, stream))
+    }
+
+    fn gzip_output(path: &Path, options: &OpenOptions, bulk: bool) -> Result<IOUtilOutput> {
+        let file = options
+            .open(path)
+            .map_err(IOUtil::unopened(path))
+            .map_err(write_failure(path))?;
+        if bulk && file.metadata().is_ok_and(|m| m.is_file()) {
+            let stream = GzipQueue::new(Self::getCompressionLevel())
+                .and_then(|q| q.open(file))
+                .map_err(write_failure(path))?;
+            return Ok(IOUtilOutput(Some(Output::Pieces(Box::new(stream)))));
+        }
         let gzip = if Defaults::BUFFER_SIZE > 0 {
             CustomGzipOutputStream::withBufferSize(
                 file,
@@ -601,15 +767,12 @@ impl IOUtil {
         Ok(IOUtilOutput(Some(Output::Gzip(Box::new(gzip)))))
     }
     pub fn openFileForBufferedReading(path: impl AsRef<Path>) -> Result<BufReader<Box<dyn Read>>> {
-        Ok(Self::toBufferedStream(Self::openFileForReading(path)?))
+        open_text(path.as_ref(), Defaults::NON_ZERO_BUFFER_SIZE as usize)
     }
     pub fn openFileForBufferedUtf8Reading(
         path: impl AsRef<Path>,
     ) -> Result<BufReader<Box<dyn Read>>> {
-        Ok(BufReader::with_capacity(
-            8192,
-            Self::openFileForReading(path)?,
-        ))
+        open_text(path.as_ref(), 8192)
     }
     pub fn openFileForBufferedWriting(path: impl AsRef<Path>) -> Result<BufWriter<IOUtilOutput>> {
         Self::openFileForBufferedWritingAppend(path, false)
@@ -666,7 +829,7 @@ impl IOUtil {
     pub fn deletePath(path: impl AsRef<Path>) {
         let path = path.as_ref();
         if !remove_one(path) {
-            eprintln!("Could not delete file {}", path.display());
+            crate::err_println!("Could not delete file {}", path.display());
         }
     }
     /// A native caller supplies a compiled pattern's whole-filename match
@@ -972,7 +1135,7 @@ impl IOUtil {
         Ok(text)
     }
     pub fn readLines(path: impl AsRef<Path>) -> Result<IterableOnceIterator<IOUtilLines>> {
-        let mut reader = BufferedLineReader::new(Self::openFileForReading(path)?);
+        let mut reader = BufferedLineReader::new(Self::openFileForBufferedReading(path)?);
         let next = reader
             .readLine()
             .map_err(|e| IOUtilError::runtime(e.to_string()).caused(e))?;
@@ -1043,9 +1206,17 @@ impl IOUtil {
                 output.push(p);
                 continue;
             }
-            let content = fs::read_to_string(&p).map_err(|e| {
-                IOUtilError::argument(format!("had trouble reading from {}", uri(&p))).caused(e)
+            let mut file = File::open(&p).map_err(|e| {
+                IOUtilError::argument(format!("had trouble reading from {}", uri(&p)))
+                    .caused(Self::unopened(&p)(e))
             })?;
+            // The stream of the lines throws unchecked exceptions.
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).map_err(|e| {
+                let message = format!("java.io.IOException: {}", Self::osReason(&e));
+                IOUtilError::new("java.io.UncheckedIOException", message).caused(e)
+            })?;
+            let content = String::from_utf8(content).map_err(malformed_text)?;
             for line in content
                 .split(['\r', '\n'])
                 .map(java_trim)
@@ -1117,58 +1288,79 @@ impl IOUtil {
     }
     pub fn getPath(value: &str) -> Result<PathBuf> {
         // URI.create precedes even the plain local Paths.get overload.
-        let mut section = "path";
+        let fail = |issue: &str, i: usize| {
+            let index = value[..i].encode_utf16().count();
+            let message = format!("{issue} at index {index}: {value}");
+            let cause = IOUtilError::new("java.net.URISyntaxException", message.as_str());
+            Err(IOUtilError::argument(message).caused(io::Error::other(cause)))
+        };
+        let scheme = value
+            .split_once(':')
+            .filter(|(s, _)| !s.contains(['/', '?', '#']));
+        let start = scheme.map_or(0, |(scheme, _)| scheme.len() + 1);
+        if let Some((scheme, rest)) = scheme {
+            if scheme.is_empty() {
+                return fail("Expected scheme name", 0);
+            }
+            if let Some((i, _)) = scheme.char_indices().find(|&(i, c)| {
+                !(c.is_ascii_alphabetic() || i > 0 && (c.is_ascii_digit() || "+-.".contains(c)))
+            }) {
+                return fail("Illegal character in scheme name", i);
+            }
+            if rest.is_empty() || rest.starts_with('#') {
+                return fail("Expected scheme-specific part", start);
+            }
+        }
+        let rest = &value[start..];
+        // Brackets may stand in a query, a fragment and an opaque part, and around the host.
+        let mut path = match rest.strip_prefix("//") {
+            Some("") => return fail("Expected authority", value.len()),
+            Some(rest) => {
+                let from = start + 2;
+                let to = from + rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let authority = &value[from..to];
+                let host = authority
+                    .rsplit_once('@')
+                    .map_or(authority, |(_, host)| host);
+                let address = host.strip_prefix('[').and_then(|h| h.split_once(']'));
+                // A zone may follow the address.
+                let address = address.map(|(ip, _)| ip.split_once('%').map_or(ip, |(ip, _)| ip));
+                if let Some(i) = authority.find(['[', ']']) {
+                    if address.is_none_or(|ip| ip.parse::<Ipv6Addr>().is_err()) {
+                        return fail("Illegal character in hostname", from + i);
+                    }
+                }
+                to..value.len()
+            }
+            None if scheme.is_none() || rest.starts_with('/') => start..value.len(),
+            None => 0..0,
+        };
+        let opaque = scheme.is_some() && !rest.starts_with('/');
+        let mut section = if opaque { "opaque part" } else { "path" };
         for (i, c) in value.char_indices() {
-            let issue = if c == '%'
+            if c == '%'
                 && !value
                     .as_bytes()
                     .get(i + 1..i + 3)
                     .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
             {
-                Some("Malformed escape pair".to_string())
-            } else if c.is_whitespace()
+                return fail("Malformed escape pair", i);
+            }
+            match (c, section) {
+                ('#', "path" | "query" | "opaque part") => section = "fragment",
+                ('?', "path") => section = "query",
+                _ => {}
+            }
+            if section != "path" {
+                path.end = path.end.min(i);
+            }
+            if c.is_whitespace()
                 || c.is_control()
                 || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '\u{60}')
-                || c == '#' && section == "fragment"
+                || matches!(c, '[' | ']') && path.contains(&i)
+                || c == '#' && value[..i].contains('#')
             {
-                Some(format!("Illegal character in {section}"))
-            } else {
-                None
-            };
-            if let Some(issue) = issue {
-                return Err(IOUtilError::argument(format!(
-                    "{issue} at index {}: {value}",
-                    value[..i].encode_utf16().count()
-                )));
-            }
-            if c == '#' {
-                section = "fragment";
-            }
-            if c == '?' && section == "path" {
-                section = "query";
-            }
-        }
-        if let Some((scheme, rest)) = value
-            .split_once(':')
-            .filter(|(s, _)| !s.contains(['/', '?', '#']))
-        {
-            if scheme.is_empty() {
-                return Err(IOUtilError::argument(format!(
-                    "Expected scheme name at index 0: {value}"
-                )));
-            }
-            if let Some((i, _)) = scheme.char_indices().find(|&(i, c)| {
-                !(c.is_ascii_alphabetic() || i > 0 && (c.is_ascii_digit() || "+-.".contains(c)))
-            }) {
-                return Err(IOUtilError::argument(format!(
-                    "Illegal character in scheme name at index {i}: {value}"
-                )));
-            }
-            if rest.is_empty() {
-                return Err(IOUtilError::argument(format!(
-                    "Expected scheme-specific part at index {}: {value}",
-                    value.len()
-                )));
+                return fail(&format!("Illegal character in {section}"), i);
             }
         }
         let path =
@@ -1183,7 +1375,8 @@ impl IOUtil {
                 IOUtilError::new(e.className(), e.getMessage())
             }
         })?;
-        Ok(local.to_owned())
+        // Paths.get has the same rule for separators as java.io.File.
+        Ok(Self::filePath(local))
     }
     pub fn getPaths(inputs: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Vec<PathBuf>> {
         inputs
@@ -1242,9 +1435,7 @@ impl IOUtil {
             ));
         }
         input.mark_input(Self::GZIP_HEADER_READ_LENGTH)?;
-        let valid = MultiGzDecoder::new(Input(&mut *input))
-            .read(&mut [0u8])
-            .is_ok();
+        let valid = super::is_gzip(BufReader::new(Input(&mut *input)));
         input.reset_input().map_err(|e| {
             IOUtilError::state("isGZIPInputStream(): Could not reset stream.").caused(e)
         })?;
@@ -1260,6 +1451,41 @@ impl<T: CramInput + ?Sized> Read for Input<'_, T> {
         Ok(self.0.read_bytes(dst)?.max(0) as usize)
     }
 }
+/// `BufferedOutputStream` over a file: what it holds back is lost unless somebody flushes or closes
+/// it (rule O1 of java-behavior/docs/stream_buffering.md).
+pub(crate) struct BufferedFile(Option<BufWriter<File>>);
+
+impl BufferedFile {
+    pub(crate) fn new(file: File, buffer: usize) -> Self {
+        Self(Some(BufWriter::with_capacity(buffer, file)))
+    }
+    pub(crate) fn writer(&mut self) -> &mut BufWriter<File> {
+        self.0.as_mut().expect("open file")
+    }
+}
+
+impl Write for BufferedFile {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.writer().write(data)
+    }
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.writer().write_all(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer().flush()
+    }
+}
+
+impl Drop for BufferedFile {
+    fn drop(&mut self) {
+        // Dropping a BufWriter normally flushes it, publishing an extra
+        // prefix if a caller abandoned the writer after a failure.
+        if let Some(out) = self.0.take() {
+            drop(out.into_parts());
+        }
+    }
+}
+
 fn read_failure(path: &Path) -> impl FnOnce(io::Error) -> IOUtilError + '_ {
     move |e| IOUtilError::sam(format!("Error opening file: {}", path.display())).caused(e)
 }
@@ -1283,24 +1509,22 @@ fn filename(path: &Path) -> String {
         .unwrap_or_default()
         .to_string()
 }
-fn java_trim(input: &str) -> &str {
-    input.trim_matches(|c: char| c <= ' ')
-}
 fn file_size(path: &Path) -> i64 {
     path.metadata().map_or(0, |m| m.len() as i64)
 }
 fn nonnull(path: Option<&Path>) -> Result<&Path> {
     path.ok_or_else(|| IOUtilError::argument("Cannot check readability of null file."))
 }
+/// An empty `java.nio.file.Path` is the working directory. An empty `java.io.File` does not exist.
+fn nio(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
 fn absolute(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_owned();
-    }
-    let mut cwd = env::current_dir().unwrap_or_default();
-    if !path.as_os_str().is_empty() {
-        cwd.push(path);
-    }
-    cwd
+    IOUtil::absolutePath(path).unwrap_or_else(|_| path.to_owned())
 }
 fn uri(path: &Path) -> String {
     let path = absolute(path);
@@ -1343,7 +1567,7 @@ fn user_name() -> std::ffi::OsString {
     use nix::unistd::{Uid, User};
     use std::{ffi::OsString, sync::OnceLock};
 
-    // OpenJDK initializes user.name from the real uid, not the environment.
+    // The JVM takes user.name from the real uid, not from the environment.
     static NAME: OnceLock<OsString> = OnceLock::new();
     NAME.get_or_init(|| {
         User::from_uid(Uid::current())
@@ -1460,4 +1684,65 @@ fn temp_entry(
         "Failed to create unique temporary path",
     )
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_is_no_uri_has_no_path() {
+        for (name, issue) in [
+            ("a[1].bam", "Illegal character in path at index 1"),
+            ("file:/x]", "Illegal character in path at index 7"),
+            ("//", "Expected authority at index 2"),
+            ("//a[b", "Illegal character in hostname at index 3"),
+            (":a b", "Expected scheme name at index 0"),
+            ("a:#b", "Expected scheme-specific part at index 2"),
+            ("a?b c", "Illegal character in query at index 3"),
+            ("ab:c?d e", "Illegal character in opaque part at index 6"),
+            ("ab:c#d e", "Illegal character in fragment at index 6"),
+        ] {
+            let error = IOUtil::getPath(name).unwrap_err();
+            assert_eq!(error.className(), "java.lang.IllegalArgumentException");
+            assert_eq!(error.getMessage(), format!("{issue}: {name}"));
+            // URI.create gives the exception of the constructor as the cause.
+            let cause = error.getCause().unwrap().get_ref().unwrap();
+            let cause = cause.downcast_ref::<IOUtilError>().unwrap();
+            assert_eq!(cause.className(), "java.net.URISyntaxException");
+            assert_eq!(cause.getMessage(), error.getMessage());
+        }
+        // Brackets may stand in a query and around an address.
+        for name in ["a?b[1]", "a#[1]", "//[::1]/a", "a%5B1%5D.bam"] {
+            assert!(IOUtil::getPath(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn bulk_output_takes_pieces_only_for_a_file() {
+        let name = format!("ruhtsjdk-bulk-{}.txt.gz", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let device = IOUtil::openFileForBulkWriting(&path).unwrap();
+        assert!(matches!(device.get_ref().0, Some(Output::Gzip(_))));
+        drop(device);
+        std::fs::remove_file(&path).unwrap();
+        // A writer that is given up leaves an incomplete member, a dropped one completes it.
+        for (abort, length) in [(true, 3 << 18), (false, (3 << 18) + 99)] {
+            let mut out = IOUtil::openFileForBulkWriting(&path).unwrap();
+            assert!(matches!(out.get_ref().0, Some(Output::Pieces(_))));
+            out.write_all(&vec![b'a'; (3 << 18) + 99]).unwrap();
+            out.flush().unwrap();
+            if abort {
+                out.get_mut().abort();
+            }
+            drop(out);
+            let mut text = Vec::new();
+            let result = IOUtil::openFileForReading(&path)
+                .unwrap()
+                .read_to_end(&mut text);
+            assert_eq!((result.is_err(), text.len()), (abort, length));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }

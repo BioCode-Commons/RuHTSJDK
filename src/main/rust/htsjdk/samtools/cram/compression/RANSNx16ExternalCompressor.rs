@@ -58,6 +58,9 @@ impl ExternalCompressor for RANSNx16ExternalCompressor {
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::RANSNx16)
     }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((Method::RANSNx16, self.flags))
+    }
     fn comparison_arg(&self) -> Option<i32> {
         Some(self.flags)
     }

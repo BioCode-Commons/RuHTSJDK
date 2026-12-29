@@ -2,6 +2,7 @@
 //! bytes with its source and has an independent read cursor.
 #![allow(non_snake_case)]
 use super::super::{range::RangeDecode, rans::RANSNx16Decode, CompressionUtils as U};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::cram::CRAMException;
 use std::{
     io::{self, Cursor, ErrorKind},
@@ -38,6 +39,7 @@ impl TokenStreams {
         Self::withSharedRansDecoder(input, use_arith, num_names, &mut RANSNx16Decode::new())
     }
 
+    // Equivalence: EQH-CRAM-AHEAD
     pub fn withSharedRansDecoder(
         input: &mut &[u8],
         use_arith: i32,
@@ -47,6 +49,8 @@ impl TokenStreams {
         let mut streams = Self {
             columns: vec![Column::default(); 30],
         };
+        // See EQH-CRAM-AHEAD
+        let mut left = 2 * 1024 * 1024usize;
         let mut position = -1;
         while !input.is_empty() {
             let flags = byte(input)?;
@@ -58,6 +62,9 @@ impl TokenStreams {
             }
             if flags & Self::NEW_POSITION_FLAG_MASK != 0 {
                 position += 1;
+                if rans.tables.speculative() && position >= 25 {
+                    return Err(ErrorKind::Unsupported.into());
+                }
                 if position as usize == streams.columns.len() {
                     streams
                         .columns
@@ -69,7 +76,7 @@ impl TokenStreams {
                     let mut types = U::allocateByteBuffer(num_names)?;
                     let (first, rest) = types
                         .split_first_mut()
-                        .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
+                        .ok_or_else(|| thrown::index(ErrorKind::InvalidData))?;
                     *first = kind;
                     rest.fill(Self::TOKEN_MATCH);
                     streams.columns[position as usize][0] = Some(Cursor::new(Rc::from(types)));
@@ -80,22 +87,37 @@ impl TokenStreams {
                 let source_type = i32::from(byte(input)?);
                 streams
                     .getStream(source, source_type)?
-                    .ok_or_else(|| invalid("NullPointerException"))?
+                    .ok_or_else(|| {
+                        let message = "Cannot invoke \"java.nio.ByteBuffer.duplicate()\" because \"this.tokenStreams[dupPosition][dupType]\" is null";
+                        thrown::null_pointer(ErrorKind::InvalidData, message)
+                    })?
                     .clone()
             } else {
                 let size = U::readUint7(input)?;
                 if size < 0 {
-                    return Err(invalid(size.to_string()));
+                    return Err(thrown::negative_size(
+                        ErrorKind::InvalidData,
+                        size.to_string(),
+                    ));
                 }
                 let (payload, rest) = input
                     .split_at_checked(size as usize)
                     .ok_or_else(underflow)?;
                 *input = rest;
                 let bytes = if use_arith != 0 {
-                    RangeDecode::new().uncompress(payload)?
+                    if rans.tables.speculative() {
+                        RangeDecode::predict(payload)?
+                    } else {
+                        RangeDecode::new().uncompress(payload)?
+                    }
                 } else {
                     rans.uncompress(payload)?
                 };
+                if rans.tables.speculative() {
+                    left = left
+                        .checked_sub(bytes.len())
+                        .ok_or(ErrorKind::Unsupported)?;
+                }
                 Cursor::new(Rc::from(bytes))
             };
             streams.getStreamsForPosMut(position)?[kind as usize] = Some(stream);
@@ -132,15 +154,15 @@ fn byte(input: &mut &[u8]) -> io::Result<u8> {
     *input = rest;
     Ok(b)
 }
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message.into())
-}
 fn cram(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, CRAMException::withMessage(message))
 }
 fn underflow() -> io::Error {
-    io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException")
+    thrown::underflow(ErrorKind::UnexpectedEof)
 }
 fn bounds(index: i32, length: usize) -> io::Error {
-    invalid(format!("Index {index} out of bounds for length {length}"))
+    thrown::array_index(
+        ErrorKind::InvalidData,
+        format!("Index {index} out of bounds for length {length}"),
+    )
 }

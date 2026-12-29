@@ -27,8 +27,9 @@
 #![allow(non_snake_case)]
 
 use super::{BEDFeature, FullBEDFeature};
+use crate::htsjdk::samtools::util::java_trim;
 use crate::htsjdk::{
-    samtools::util::{FileExtensions, FormatUtil},
+    samtools::util::{FileExtensions, FormatUtil, IOUtilError},
     tribble::{
         annotation::Strand,
         index::tabix::TabixFormat,
@@ -122,7 +123,7 @@ impl BEDCodec {
     /// String overload. The Java regular expression separates individual tabs
     /// and runs of spaces, retaining empty and trailing fields.
     pub fn decode(&self, line: &str) -> io::Result<Option<FullBEDFeature>> {
-        if line.trim_matches(|c| c <= ' ').is_empty() {
+        if java_trim(line).is_empty() {
             return Ok(None);
         }
         if Self::header(line) {
@@ -192,7 +193,14 @@ impl BEDCodec {
             feature.setStrand(Strand::decodeChar(first));
         }
         if let Some(color) = tokens.get(8) {
-            feature.setColor(ParsingUtils::parseColor(color.as_ref()).map_err(invalid)?);
+            let color = ParsingUtils::parseColor(color.as_ref()).map_err(|text| {
+                if text.starts_with("Index ") {
+                    out_of_bounds(text)
+                } else {
+                    java_error("java.lang.IllegalArgumentException", text)
+                }
+            })?;
+            feature.setColor(color);
         }
         if tokens.len() >= 12 {
             self.create_exons(start, tokens, &mut feature)?;
@@ -210,7 +218,10 @@ impl BEDCodec {
         let cd_end = integer(tokens[7].as_ref())?;
         let n = integer(tokens[9].as_ref())?;
         if n < 0 {
-            return Err(invalid(n.to_string()));
+            return Err(java_error(
+                "java.lang.NegativeArraySizeException",
+                n.to_string(),
+            ));
         }
         let count = n as usize;
         let sizes = exon_fields(tokens[10].as_ref(), count)?;
@@ -219,11 +230,11 @@ impl BEDCodec {
         for i in 0..count {
             let offset = offsets
                 .get(i)
-                .ok_or_else(|| invalid("Cannot parse null string"))?;
+                .ok_or_else(|| number_format("Cannot parse null string"))?;
             let exon_start = start.wrapping_add(integer(offset)?);
             let size = sizes
                 .get(i)
-                .ok_or_else(|| invalid("Cannot parse null string"))?;
+                .ok_or_else(|| number_format("Cannot parse null string"))?;
             let exon_end = exon_start.wrapping_add(integer(size)?).wrapping_sub(1);
             let number = if reverse { n - i as i32 } else { i as i32 + 1 };
             feature
@@ -237,14 +248,24 @@ impl BEDCodec {
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
+/// An exception of Java's own classes, which the readers of features pass on or look at.
+fn java_error(class: &'static str, message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, IOUtilError::new(class, message))
+}
+fn number_format(message: impl Into<String>) -> io::Error {
+    java_error("java.lang.NumberFormatException", message)
+}
+fn out_of_bounds(message: String) -> io::Error {
+    java_error("java.lang.ArrayIndexOutOfBoundsException", message)
+}
 fn integer(value: &str) -> io::Result<i32> {
-    FormatUtil::new().parseInt(value).map_err(invalid)
+    FormatUtil::new().parseInt(value).map_err(number_format)
 }
 
 fn exon_fields(input: &str, count: usize) -> io::Result<Vec<&str>> {
     // A corrupt count must not force an allocation larger than its input.
     let mut fields = vec![""; count.min(input.len() + 1)];
-    let used = ParsingUtils::splitInto(input, &mut fields, ',').map_err(invalid)?;
+    let used = ParsingUtils::splitInto(input, &mut fields, ',').map_err(out_of_bounds)?;
     fields.truncate(used);
     Ok(fields)
 }
@@ -294,5 +315,47 @@ impl AsciiFeatureCodec for BEDCodec {
             self.readHeaderLine(&source.nextLine()?);
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::throwable::throwable;
+
+    #[test]
+    fn failures_have_the_classes_of_java() {
+        let number = "java.lang.NumberFormatException";
+        let bounds = "java.lang.ArrayIndexOutOfBoundsException";
+        for (color, exons, class, text) in [
+            ("0,0,0", "x\t9\t0", number, "For input string: \"x\""),
+            ("0,0,0", "2\t9,\t0,5", number, "For input string: \"\""),
+            ("0,0,0", "3\t9,9\t0,5", number, "Cannot parse null string"),
+            (
+                "0,0,0",
+                "0\t9\t0",
+                bounds,
+                "Index 0 out of bounds for length 0",
+            ),
+            (
+                "0,0,0",
+                "-1\t9\t0",
+                "java.lang.NegativeArraySizeException",
+                "-1",
+            ),
+            ("1,2", "0\t\t", bounds, "Index 2 out of bounds for length 2"),
+            (
+                "256,0,0",
+                "0\t\t",
+                "java.lang.IllegalArgumentException",
+                "Color parameter outside of expected range: Red",
+            ),
+        ] {
+            let line = format!("c\t1\t90\tn\t5\t+\t2\t80\t{color}\t{exons}");
+            let error = BEDCodec::new().decode(&line).unwrap_err();
+            let error = throwable(&error).expect(&line);
+            assert_eq!(error.className(), class, "{line}");
+            assert_eq!(error.getMessage().as_deref(), Some(text), "{line}");
+        }
     }
 }

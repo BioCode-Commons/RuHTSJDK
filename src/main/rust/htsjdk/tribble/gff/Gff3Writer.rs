@@ -2,16 +2,33 @@
 //! Use close to finish the last block of a compressed output file.
 #![allow(non_snake_case)]
 
-use super::{Gff3Directive, Gff3Feature, SequenceRegion};
+use super::{Gff3BaseData, Gff3Directive, Gff3Feature, SequenceRegion};
 use crate::htsjdk::{
     samtools::util::{BlockCompressedOutputStream, FileExtensions, HistogramKey, Locatable},
     tribble::TribbleException,
 };
 use std::{
+    borrow::Cow,
     fs::File,
     io::{self, BufWriter, Write},
     path::Path,
 };
+
+/// Where the parts of a line go: to the stream of a writer, or to memory.
+trait Parts {
+    fn text(&mut self, text: &str) -> io::Result<()>;
+    fn mark(&mut self, mark: u8) -> io::Result<()>;
+}
+impl Parts for Vec<u8> {
+    fn text(&mut self, text: &str) -> io::Result<()> {
+        self.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+    fn mark(&mut self, mark: u8) -> io::Result<()> {
+        self.push(mark);
+        Ok(())
+    }
+}
 
 enum Output<'a> {
     Plain(Box<dyn Write + 'a>),
@@ -42,6 +59,22 @@ impl Gff3Writer<'static> {
         }
     }
 }
+impl Parts for Gff3Writer<'_> {
+    fn text(&mut self, text: &str) -> io::Result<()> {
+        self.output()?.write_all(text.as_bytes()).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                TribbleException::withMessageAndCause(
+                    format!("Error writing out string {text}"),
+                    e,
+                ),
+            )
+        })
+    }
+    fn mark(&mut self, mark: u8) -> io::Result<()> {
+        self.output()?.write_all(&[mark])
+    }
+}
 impl<'a> Gff3Writer<'a> {
     pub fn new(stream: impl Write + 'a) -> io::Result<Self> {
         Self::initialize(Output::Plain(Box::new(stream)))
@@ -68,100 +101,32 @@ impl<'a> Gff3Writer<'a> {
         self.output()?.write_all(line.as_bytes())?;
         self.output()?.write_all(b"\n")
     }
-    fn text(&mut self, text: &str) -> io::Result<()> {
-        self.output()?.write_all(text.as_bytes()).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                TribbleException::withMessageAndCause(
-                    format!("Error writing out string {text}"),
-                    e,
-                ),
-            )
-        })
-    }
-
     /// Java URLEncoder escapes all UTF-8 bytes outside its form-safe set.
     /// GFF3 leaves spaces intact and escapes a literal plus as %2B.
     pub fn encodeString(value: &str) -> String {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let mut encoded = String::with_capacity(value.len());
-        for b in value.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_' | b'*') {
-                encoded.push(char::from(b));
-            } else {
-                encoded.push('%');
-                encoded.push(char::from(HEX[(b >> 4) as usize]));
-                encoded.push(char::from(HEX[(b & 15) as usize]));
-            }
-        }
-        encoded
+        encode(value).into_owned()
     }
     pub fn escapeString(&self, value: &str) -> String {
         Self::encodeString(value)
     }
     pub fn writeAttributes(&mut self, attributes: &[(String, Vec<String>)]) -> io::Result<()> {
-        if attributes.is_empty() {
-            return self.output()?.write_all(b".");
-        }
-        for (i, (key, values)) in attributes.iter().enumerate() {
-            if i != 0 {
-                self.output()?.write_all(b";")?;
-            }
-            self.writeKeyValuePair(key, values)?;
-        }
-        Ok(())
+        write_attributes(self, attributes)
     }
     pub fn writeKeyValuePair(&mut self, key: &str, values: &[String]) -> io::Result<()> {
-        self.text(key)?;
-        let delimiter_error = |e: io::Error| {
-            io::Error::new(
-                e.kind(),
-                TribbleException::new(format!(
-                    "error writing out key value pair {key} [{}]",
-                    values.join(", ")
-                )),
-            )
-        };
-        self.output()?.write_all(b"=").map_err(&delimiter_error)?;
-        for (i, value) in values.iter().enumerate() {
-            if i != 0 {
-                self.output()?.write_all(b",").map_err(&delimiter_error)?;
-            }
-            self.text(&self.escapeString(value))?;
-        }
-        Ok(())
+        write_key_value_pair(self, key, values)
     }
 
     pub fn addFeature<F: Gff3Feature + ?Sized>(&mut self, feature: &F) -> io::Result<()> {
-        let contig = feature
-            .getContig()
-            .ok_or_else(|| problem("Feature has no contig"))?;
-        let score = if feature.getScore() < 0.0 {
-            ".".to_owned()
-        } else {
-            feature.getScore().histogramText()
-        };
-        let phase = if feature.getPhase() < 0 {
-            ".".to_owned()
-        } else {
-            feature.getPhase().to_string()
-        };
-        let fields = [
-            self.escapeString(contig),
-            self.escapeString(feature.getSource()),
-            self.escapeString(feature.getType()),
-            feature.getStart().to_string(),
-            feature.getEnd().to_string(),
-            score,
-            feature.getStrand().to_string(),
-            phase,
-        ];
-        for field in fields {
-            self.text(&field)?;
-            self.output()?.write_all(b"\t")?;
-        }
-        self.writeAttributes(feature.getAttributes())?;
-        self.output()?.write_all(b"\n")
+        write_feature(self, feature.getBaseData(), |score| score.histogramText())
+    }
+    /// Append the line that [`Self::addFeature`] writes. `score` gives the text of a score that is
+    /// not negative.
+    pub fn encodeFeature(
+        feature: &Gff3BaseData,
+        score: impl Fn(f64) -> String,
+        line: &mut Vec<u8>,
+    ) {
+        write_feature(line, feature, score).expect("memory takes every line")
     }
 
     pub fn addDirective(&mut self, directive: Gff3Directive) -> io::Result<()> {
@@ -210,4 +175,99 @@ impl<'a> Gff3Writer<'a> {
         }
         Ok(())
     }
+}
+
+fn encode(value: &str) -> Cow<'_, str> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_' | b'*');
+    if value.as_bytes().iter().all(plain) {
+        return Cow::Borrowed(value);
+    }
+    let mut encoded = String::with_capacity(3 * value.len());
+    for b in value.bytes() {
+        if plain(&b) {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[(b >> 4) as usize]));
+            encoded.push(char::from(HEX[(b & 15) as usize]));
+        }
+    }
+    Cow::Owned(encoded)
+}
+
+fn write_first_eight_fields(
+    out: &mut impl Parts,
+    feature: &Gff3BaseData,
+    score: impl Fn(f64) -> String,
+) -> io::Result<()> {
+    let contig = feature
+        .getContig()
+        .ok_or_else(|| problem("Feature has no contig"))?;
+    for name in [contig, feature.getSource(), feature.getType()] {
+        out.text(&encode(name))?;
+        out.mark(b'\t')?;
+    }
+    for place in [feature.getStart(), feature.getEnd()] {
+        out.text(&place.to_string())?;
+        out.mark(b'\t')?;
+    }
+    if feature.getScore() < 0.0 {
+        out.text(".")?;
+    } else {
+        out.text(&score(feature.getScore()))?;
+    }
+    out.mark(b'\t')?;
+    out.text(feature.getStrand().encode())?;
+    out.mark(b'\t')?;
+    if feature.getPhase() < 0 {
+        out.text(".")?;
+    } else {
+        out.text(&feature.getPhase().to_string())?;
+    }
+    out.mark(b'\t')
+}
+
+fn write_attributes(out: &mut impl Parts, attributes: &[(String, Vec<String>)]) -> io::Result<()> {
+    if attributes.is_empty() {
+        return out.mark(b'.');
+    }
+    for (i, (key, values)) in attributes.iter().enumerate() {
+        if i != 0 {
+            out.mark(b';')?;
+        }
+        write_key_value_pair(out, key, values)?;
+    }
+    Ok(())
+}
+
+fn write_key_value_pair(out: &mut impl Parts, key: &str, values: &[String]) -> io::Result<()> {
+    out.text(key)?;
+    let delimiter_error = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            TribbleException::new(format!(
+                "error writing out key value pair {key} [{}]",
+                values.join(", ")
+            )),
+        )
+    };
+    out.mark(b'=').map_err(delimiter_error)?;
+    for (i, value) in values.iter().enumerate() {
+        if i != 0 {
+            out.mark(b',').map_err(delimiter_error)?;
+        }
+        out.text(&encode(value))?;
+    }
+    Ok(())
+}
+
+fn write_feature(
+    out: &mut impl Parts,
+    feature: &Gff3BaseData,
+    score: impl Fn(f64) -> String,
+) -> io::Result<()> {
+    write_first_eight_fields(out, feature, score)?;
+    write_attributes(out, feature.getAttributes())?;
+    out.mark(b'\n')
 }

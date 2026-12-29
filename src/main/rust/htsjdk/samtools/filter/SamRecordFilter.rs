@@ -33,6 +33,11 @@ use super::super::{SAMRecord, SAMRecordError};
 /// sorted interval list while scanning a stream of records.
 pub trait SamRecordFilter {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError>;
+    /// Test a record that the filter may change. In HTSJDK every filter can
+    /// change the record. Only the script filter makes use of that.
+    fn filterOutMut(&mut self, record: &mut SAMRecord) -> Result<bool, SAMRecordError> {
+        self.filterOut(record)
+    }
     fn filterOutPair(
         &mut self,
         first: &SAMRecord,
@@ -43,6 +48,9 @@ pub trait SamRecordFilter {
 impl<F: SamRecordFilter + ?Sized> SamRecordFilter for &mut F {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
         (**self).filterOut(record)
+    }
+    fn filterOutMut(&mut self, record: &mut SAMRecord) -> Result<bool, SAMRecordError> {
+        (**self).filterOutMut(record)
     }
     fn filterOutPair(
         &mut self,
@@ -56,6 +64,9 @@ impl<F: SamRecordFilter + ?Sized> SamRecordFilter for &mut F {
 impl<F: SamRecordFilter + ?Sized> SamRecordFilter for Box<F> {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
         (**self).filterOut(record)
+    }
+    fn filterOutMut(&mut self, record: &mut SAMRecord) -> Result<bool, SAMRecordError> {
+        (**self).filterOutMut(record)
     }
     fn filterOutPair(
         &mut self,

@@ -49,7 +49,7 @@ super::abstract_vcf_codec::codec_traits!(VCFCodec, false, VCF4_MAGIC_HEADER);
 
 use super::{VCFHeader, VCFHeaderLineType};
 use crate::htsjdk::{
-    samtools::util::Locatable,
+    samtools::util::{java17_decimal::formatFixed, Locatable},
     tribble::{
         index::tabix::TabixFormat, readers::LineIterator, AsciiFeatureCodec, Feature, FeatureCodec,
         TribbleException,
@@ -98,6 +98,37 @@ impl VCFReferenceBlock {
     pub(crate) fn matches_header(&self, header: &VCFHeader) -> bool {
         Self::sample_name(header) == Some(&*self.sample)
     }
+    fn materialize(&self) -> io::Result<VariantContext> {
+        let samples = vec![self.sample.to_string()];
+        let header = VCFHeader::fromMetaDataAndSamples([], samples).map_err(io::Error::other)?;
+        decode_text(&self.text, &Arc::new(header))
+    }
+}
+
+/// The record in a line that a codec has checked.
+pub(crate) fn decode_text(line: &str, header: &Arc<VCFHeader>) -> io::Result<VariantContext> {
+    let mut codec = VCFCodec::new();
+    codec.disableOnTheFlyModifications();
+    let version = header
+        .getVCFHeaderVersion()
+        .unwrap_or(super::VCFHeaderVersion::VCF4_2);
+    codec
+        .setVCFHeader(Arc::clone(header), version)
+        .map_err(io::Error::other)?;
+    codec
+        .decodeLine(line)?
+        .ok_or_else(|| io::Error::other("Missing VCF record"))
+}
+
+/// The text of the record that a compact form stands for, or else its place.
+pub(crate) fn describe_record(place: &dyn Locatable, record: io::Result<VariantContext>) -> String {
+    match record {
+        Ok(record) => record.to_string(),
+        Err(_) => {
+            let contig = place.getContig().unwrap_or("null");
+            format!("{contig}:{}-{}", place.getStart(), place.getEnd())
+        }
+    }
 }
 
 impl Locatable for VCFStreamRecord {
@@ -120,7 +151,14 @@ impl Locatable for VCFStreamRecord {
         }
     }
 }
-impl Feature for VCFStreamRecord {}
+impl Feature for VCFStreamRecord {
+    fn description(&self) -> String {
+        match self {
+            Self::Parsed(record) => record.description(),
+            Self::ReferenceBlock { line } => describe_record(self, line.materialize()),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct VCFStreamCodec {
@@ -150,6 +188,7 @@ impl VCFStreamCodec {
         stream.codec.0.project(keep_info, keys);
         stream
     }
+    // Equivalence: EQH-VCF-COPY
     fn block(&mut self, line: &str) -> Option<(usize, i32, i32, Arc<str>)> {
         fn coordinate(text: &str) -> Option<i32> {
             if !matches!(text.as_bytes().first(), Some(b'1'..=b'9')) {
@@ -264,6 +303,7 @@ impl VCFSiteInfo {
         let zero = line.isFixedCount() && line.getCount().ok()? == 0;
         (flag == zero).then_some(flag)
     }
+    // Equivalence: EQH-VCF-COPY
     pub(crate) fn compatible(&self, header: &VCFHeader) -> bool {
         match &self.canonical {
             Some(source) if self.binary.is_some() => {
@@ -315,6 +355,7 @@ impl VCFSiteInfo {
     }
 }
 
+// Equivalence: EQH-VCF-COPY
 /// A site whose standard VCF text is unchanged by a parse/encode round trip.
 /// Keep validation and interval metadata inside the same immutable value.
 #[derive(Clone)]
@@ -518,7 +559,11 @@ impl Locatable for VCFPlainSite {
         self.end
     }
 }
-impl Feature for VCFPlainSite {}
+impl Feature for VCFPlainSite {
+    fn description(&self) -> String {
+        describe_record(self, self.materialize())
+    }
+}
 
 /// Sort on the original interval without retaining an expanded record for
 /// sites that can be written exactly in their original representation.
@@ -531,7 +576,7 @@ impl VCFSiteRecord {
     pub fn parsed(record: VariantContext) -> Self {
         Self::Parsed(Box::new(record))
     }
-    fn location(&self) -> &dyn Locatable {
+    fn location(&self) -> &dyn Feature {
         match self {
             Self::Parsed(v) => v.as_ref(),
             Self::Plain(v) => v,
@@ -549,7 +594,11 @@ impl Locatable for VCFSiteRecord {
         self.location().getEnd()
     }
 }
-impl Feature for VCFSiteRecord {}
+impl Feature for VCFSiteRecord {
+    fn description(&self) -> String {
+        self.location().description()
+    }
+}
 
 impl VCFCodec {
     /// Only for a fixed-header reader that always discards genotypes.
@@ -661,6 +710,7 @@ impl<const COPY: bool, const PROJECT: bool> AsciiFeatureCodec for VCFSiteCodec<C
     }
 }
 
+// Equivalence: EQH-VCF-COPY
 /// One bounded key permutation for a fixed, sorted sample header. No values
 /// or slices into an earlier input line are retained between records.
 #[doc(hidden)]
@@ -934,7 +984,7 @@ impl VCFProjectedInfo {
             if !error.is_finite() || error > 0.0 || error == VariantContext::NO_LOG10_PERROR {
                 return None;
             }
-            let encoded = VariantContext::format_decimal(error * -10.0 + 0.0, 2);
+            let encoded = formatFixed(error * -10.0 + 0.0, 2);
             if qual != encoded.strip_suffix(".00").unwrap_or(&encoded) {
                 return None;
             }
@@ -1056,6 +1106,7 @@ impl VCFProjectedInfo {
     }
 }
 
+// Equivalence: EQH-VCF-COPY
 /// Column offsets for a fixed, sorted header and a requested output sample
 /// order. Only blocks validated as complete, diploid GT-only records qualify.
 #[doc(hidden)]
@@ -1156,18 +1207,7 @@ impl VCFCallBlock {
     }
 
     pub fn materialize(&self) -> io::Result<VariantContext> {
-        let mut codec = VCFCodec::new();
-        codec.disableOnTheFlyModifications();
-        let version = self
-            .source
-            .getVCFHeaderVersion()
-            .unwrap_or(super::VCFHeaderVersion::VCF4_2);
-        codec
-            .setVCFHeader(Arc::clone(&self.source), version)
-            .map_err(io::Error::other)?;
-        codec
-            .decodeLine(&self.line)?
-            .ok_or_else(|| io::Error::other("Missing VCF calls"))
+        decode_text(&self.line, &self.source)
     }
 
     pub fn projectedSiteFilter(&self) -> Option<&'static str> {
@@ -1229,7 +1269,11 @@ impl Locatable for VCFCallBlock {
         self.end
     }
 }
-impl Feature for VCFCallBlock {}
+impl Feature for VCFCallBlock {
+    fn description(&self) -> String {
+        describe_record(self, self.materialize())
+    }
+}
 
 #[derive(Clone)]
 pub enum VCFCallRecord {
@@ -1237,7 +1281,7 @@ pub enum VCFCallRecord {
     Calls(Box<VCFCallBlock>),
 }
 impl VCFCallRecord {
-    fn location(&self) -> &dyn Locatable {
+    fn location(&self) -> &dyn Feature {
         match self {
             Self::Parsed(v) => v.as_ref(),
             Self::Calls(v) => v.as_ref(),
@@ -1261,7 +1305,11 @@ impl Locatable for VCFCallRecord {
         self.location().getEnd()
     }
 }
-impl Feature for VCFCallRecord {}
+impl Feature for VCFCallRecord {
+    fn description(&self) -> String {
+        self.location().description()
+    }
+}
 
 type CallProjection = Box<dyn FnMut(&VCFHeader, &str) -> Option<(String, &'static str, bool)>>;
 
@@ -1280,6 +1328,7 @@ impl VCFCallsCodec {
         }
     }
 
+    // Equivalence: EQH-VCF-COPY
     fn calls(&mut self, line: &mut String) -> Option<VCFCallBlock> {
         let source = self.source.as_ref()?;
         let width = source.getGenotypeSamples().len().checked_mul(4)?;
@@ -1425,6 +1474,7 @@ enum CheckedCallData {
 // A fixed-header cache of one validated sequence. FS and QD have to be
 // evaluated by the ordinary filters. END and flag fields also need the
 // complete decoder, including its exception and iteration order.
+// Equivalence: EQH-VCF-COPY
 #[derive(Default)]
 struct ScalarInfoPlan<const FILTER: bool> {
     keys: Arc<VCFSiteInfo>,

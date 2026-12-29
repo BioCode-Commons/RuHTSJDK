@@ -27,7 +27,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    util::{FormatUtil, LineReader},
+    util::{BinaryCodec, FormatUtil, IOUtilError, LineReader, Log},
     AbstractSAMHeaderRecord, GroupOrder, SAMException, SAMFileHeader, SAMFormatException,
     SAMProgramRecord, SAMReadGroupRecord, SAMSequenceDictionary, SAMSequenceRecord,
     SAMValidationError, SAMValidationErrorType as Kind, SortOrder, TextTagCodec,
@@ -53,7 +53,8 @@ impl SAMHeaderError {
             Self::Sequence(e) => e.getClassName(),
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
             Self::NumberFormat(_) => "java.lang.NumberFormatException",
-            Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
+            Self::Io(e) => BinaryCodec::read_exception_class(e)
+                .unwrap_or("htsjdk.samtools.util.RuntimeIOException"),
         }
     }
     pub fn getMessage(&self) -> String {
@@ -89,7 +90,7 @@ impl From<io::Error> for SAMHeaderError {
 #[derive(Clone, Debug)]
 pub struct SAMTextHeaderCodec {
     stringency: ValidationStringency,
-    zone_minutes: i32,
+    zone_minutes: Option<i32>,
 }
 impl Default for SAMTextHeaderCodec {
     fn default() -> Self {
@@ -101,13 +102,13 @@ impl SAMTextHeaderCodec {
     pub fn new() -> Self {
         Self {
             stringency: ValidationStringency::SILENT,
-            zone_minutes: 0,
+            zone_minutes: None,
         }
     }
-    /// Use a fixed local offset for normalizing ISO-8601 DT fields.
+    /// Use a fixed local offset for normalizing ISO-8601 DT fields, not the default time zone.
     /// Legacy English date forms are accepted by the same codec as text tags.
     pub fn withTimezoneOffset(mut self, minutes_east: i32) -> Self {
-        self.zone_minutes = minutes_east;
+        self.zone_minutes = Some(minutes_east);
         self
     }
     pub fn setValidationStringency(
@@ -124,8 +125,9 @@ impl SAMTextHeaderCodec {
         reader: &mut impl LineReader,
         source: Option<&str>,
     ) -> Result<SAMFileHeader, SAMHeaderError> {
-        self.decodeWithWarnings(reader, source, |s| eprintln!("{s}"))
+        self.decodeWithWarnings(reader, source, |s| crate::err_println!("{s}"))
     }
+    /// `warn` gets the messages about ignored errors, which HTSJDK does not log.
     pub fn decodeWithWarnings(
         &self,
         reader: &mut impl LineReader,
@@ -207,7 +209,7 @@ impl SAMTextHeaderCodec {
                     match self.stringency {
                         ValidationStringency::STRICT=>return Err(SAMHeaderError::Format(SAMFormatException::withMessage(
                             format!("Found non-conforming header SO tag: {value}, exiting because VALIDATION_STRINGENCY=STRICT")))),
-                        ValidationStringency::LENIENT=>warn(&format!("Found non-conforming header SO tag: {value}. Treating as 'unknown'.")),
+                        ValidationStringency::LENIENT=>Log::getInstance("SAMTextHeaderCodec").warn([format!("Found non-conforming header SO tag: {value}. Treating as 'unknown'.")]),
                         ValidationStringency::SILENT=>{}
                     }
                     value = SortOrder::unknown.name();
@@ -273,21 +275,24 @@ impl SAMTextHeaderCodec {
                     require("SM")?;
                     let mut record = SAMReadGroupRecord::new(id);
                     transfer(&mut record, &pairs, &["ID"]);
-                    if record.getPredictedMedianInsertSize().is_err() {
+                    if let Err(e) = record.getPredictedMedianInsertSize() {
                         let value = get("PI").unwrap_or_default();
-                        context.report(
+                        context.reportCaused(
                             Kind::INVALID_PREDICTED_MEDIAN_INSERT_SIZE,
                             &format!("PI is not numeric: {value}"),
+                            IOUtilError::new("java.lang.NumberFormatException", e),
                         )?;
                     }
                     if let Some(value) = get("DT") {
                         match TextTagCodec::new().decodeDate(value) {
-                            Ok(date) => {
-                                record.setRunDate(Some(date.withTimezoneOffset(self.zone_minutes)))
-                            }
-                            Err(_) => context.report(
+                            Ok(date) => record.setRunDate(Some(match self.zone_minutes {
+                                Some(minutes) => date.withTimezoneOffset(minutes),
+                                None => date,
+                            })),
+                            Err(e) => context.reportCaused(
                                 Kind::INVALID_DATE_STRING,
                                 &format!("DT tag value '{value}' is not parseable as a date"),
+                                e,
                             )?,
                         }
                     }
@@ -412,6 +417,19 @@ struct LineContext<'a> {
     errors: &'a mut Vec<SAMValidationError>,
 }
 impl LineContext<'_> {
+    fn reportCaused(
+        &mut self,
+        kind: Kind,
+        reason: &str,
+        cause: impl std::error::Error + Send + Sync + 'static,
+    ) -> Result<(), SAMHeaderError> {
+        self.report(kind, reason).map_err(|e| match e {
+            SAMHeaderError::Format(e) => SAMHeaderError::Format(
+                SAMFormatException::withMessageAndCause(e.to_string(), cause),
+            ),
+            e => e,
+        })
+    }
     fn report(&mut self, kind: Kind, reason: &str) -> Result<(), SAMHeaderError> {
         let message = format!("Error parsing SAM header. {reason}. Line:\n{}", self.line);
         if self.policy == ValidationStringency::STRICT {

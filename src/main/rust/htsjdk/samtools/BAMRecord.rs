@@ -29,13 +29,13 @@
 #![allow(non_snake_case)]
 
 use super::{
-    sam_record::TagProof,
+    binary_tag_codec::ScalarTags,
     util::{BinaryCodec, StringUtil},
-    BinaryCigarCodec, BinaryTagCodec, Cigar, CigarOperator, SAMAttributeError, SAMAttributeKey,
-    SAMBinaryTagAndValue, SAMFileHeader, SAMRecord, SAMRecordError, SAMTag, SAMTagAndValue,
-    SAMTagCodecError, SAMTagValue, ValidationStringency,
+    BinaryCigarCodec, BinaryTagCodec, Cigar, CigarElement, CigarOperator, SAMAttributeError,
+    SAMAttributeKey, SAMBinaryTagAndValue, SAMFileHeader, SAMRecord, SAMRecordError, SAMTag,
+    SAMTagAndValue, SAMTagCodecError, SAMTagValue, ValidationStringency,
 };
-use std::{fmt, io, sync::Arc};
+use std::{borrow::Cow, fmt, io, sync::Arc};
 
 #[derive(Debug)]
 pub enum BAMRecordError {
@@ -59,7 +59,9 @@ impl BAMRecordError {
                 match e.kind() {
                     io::ErrorKind::InvalidInput => "java.lang.IllegalArgumentException",
                     io::ErrorKind::Unsupported => "java.lang.IllegalStateException",
-                    io::ErrorKind::UnexpectedEof => "htsjdk.samtools.util.RuntimeEOFException",
+                    io::ErrorKind::UnexpectedEof if e.get_ref().is_none() => {
+                        "htsjdk.samtools.util.RuntimeEOFException"
+                    }
                     _ => "htsjdk.samtools.util.RuntimeIOException",
                 }
             }
@@ -72,7 +74,7 @@ impl BAMRecordError {
         match self {
             Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
             Self::Tag(e) => e.getMessage(),
-            Self::Io(e) => Some(e.to_string()),
+            Self::Io(e) => BinaryCodec::read_message(e),
             Self::Runtime(s) | Self::StringIndex(s) => Some(s.clone()),
             Self::NegativeArraySize(n) => Some(n.to_string()),
         }
@@ -123,7 +125,9 @@ type Result<T> = std::result::Result<T, BAMRecordError>;
 
 #[derive(Clone, Debug)]
 pub struct BAMRecord {
-    record: SAMRecord,
+    // The factory and lookahead exchange only a frame descriptor. The
+    // alignment stays in one allocation through validation and handoff.
+    record: Box<SAMRecord>,
     original: Option<Vec<u8>>,
     name_size: i16,
     cigar_count: i32,
@@ -133,7 +137,7 @@ pub struct BAMRecord {
     read_length_valid: bool,
     cigar_decoded: bool,
     attributes_decoded: bool,
-    tag_proof: Option<TagProof>,
+    scalars: Option<Box<ScalarTags>>,
     stale: bool,
 }
 
@@ -170,13 +174,42 @@ impl BAMRecord {
         insertSize: i32,
         restOfData: Vec<u8>,
     ) -> Result<Self> {
-        let mut record = SAMRecord::for_bam(header.into(), referenceID, mateReferenceID)?;
+        let record = SAMRecord::for_bam(header.into(), referenceID, mateReferenceID)?;
+        Ok(Self::with_fields(
+            record,
+            coordinate,
+            readNameLength,
+            mappingQuality,
+            cigarLen,
+            flags,
+            readLen,
+            mateCoordinate,
+            insertSize,
+            restOfData,
+        ))
+    }
+
+    // In line for the loop of the iterator, see `BAMRecordCodec::decode_fields`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_fields(
+        mut record: Box<SAMRecord>,
+        coordinate: i32,
+        readNameLength: i16,
+        mappingQuality: i16,
+        cigarLen: i32,
+        flags: i32,
+        readLen: i32,
+        mateCoordinate: i32,
+        insertSize: i32,
+        restOfData: Vec<u8>,
+    ) -> Self {
         record.setAlignmentStart(coordinate);
         record.setMappingQuality(i32::from(mappingQuality));
         record.setFlags(flags);
         record.setMateAlignmentStart(mateCoordinate);
         record.setInferredInsertSize(insertSize);
-        Ok(Self {
+        Self {
             record,
             original: Some(restOfData),
             name_size: readNameLength,
@@ -187,9 +220,9 @@ impl BAMRecord {
             read_length_valid: true,
             cigar_decoded: false,
             attributes_decoded: false,
-            tag_proof: None,
+            scalars: None,
             stale: false,
-        })
+        }
     }
 
     fixed! {
@@ -276,28 +309,33 @@ impl BAMRecord {
     pub fn getReadName(&mut self) -> Result<Option<&str>> {
         if self.record.getReadName().is_none() {
             if let Some(data) = &self.original {
-                let n = i32::from(self.name_size) - 1;
-                let bytes = data.get(..n as usize).ok_or_else(|| {
-                    BAMRecordError::StringIndex(format!(
-                        "offset 0, count {n}, length {}",
-                        data.len()
-                    ))
-                })?;
-                if let Some(s) = std::str::from_utf8(bytes).ok().filter(|s| s.is_ascii()) {
-                    self.record.setReadName(s);
-                } else {
-                    self.record
-                        .setReadName(StringUtil::bytesToString(bytes).as_str());
-                }
+                self.record
+                    .setReadName(&*Self::decode_name(data, self.name_size)?);
             }
         }
         Ok(self.record.getReadName())
+    }
+    fn decode_name(data: &[u8], name_size: i16) -> Result<Cow<'_, str>> {
+        let n = i32::from(name_size) - 1;
+        let bytes = data.get(..n as usize).ok_or_else(|| {
+            BAMRecordError::StringIndex(format!("offset 0, count {n}, length {}", data.len()))
+        })?;
+        let ascii = std::str::from_utf8(bytes).ok().filter(|s| s.is_ascii());
+        Ok(ascii.map_or_else(|| StringUtil::bytesToString(bytes).into(), Cow::Borrowed))
     }
     pub fn setReadName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
         self.record.setReadName(name);
         self.name_length_valid = false;
         self.stale = true;
     }
+    pub(super) fn has_batch_bases(&self) -> bool {
+        (1..=4096).contains(&self.read_length)
+            && self
+                .original
+                .as_ref()
+                .is_none_or(|b| b.len() <= 65536 && self.qualsOffset() as usize <= b.len())
+    }
+
     pub fn getReadLength(&self) -> i32 {
         if self.read_length_valid
             || (self.record.getReadBases().is_none() && self.original.is_some())
@@ -316,16 +354,16 @@ impl BAMRecord {
                     Vec::new()
                 } else {
                     let offset = self.basesOffset() as usize;
-                    let bytes = data
-                        .get(offset..)
-                        .and_then(|d| d.get(..n.div_ceil(2)))
-                        .ok_or_else(|| {
-                            let bad = offset.max(data.len());
-                            SAMRecordError::Index(format!(
-                                "Index {bad} out of bounds for length {}",
-                                data.len()
-                            ))
-                        })?;
+                    let Some(bytes) = data.get(offset..).and_then(|d| d.get(..n.div_ceil(2)))
+                    else {
+                        SAMRecordError::check_array(self.read_length)?;
+                        let bad = offset.max(data.len());
+                        return Err(SAMRecordError::Index(format!(
+                            "Index {bad} out of bounds for length {}",
+                            data.len()
+                        ))
+                        .into());
+                    };
                     super::SAMUtils::unpackBases(bytes, n)
                 };
                 self.record.setReadBases(bases);
@@ -360,16 +398,15 @@ impl BAMRecord {
                     Vec::new()
                 } else {
                     let offset = self.qualsOffset();
-                    let bytes = data
-                        .get(offset as usize..)
-                        .and_then(|d| d.get(..n))
-                        .ok_or_else(|| {
-                            SAMRecordError::Index(format!(
-                                "arraycopy: last source index {} out of bounds for byte[{}]",
-                                self.tagOffset(),
-                                data.len()
-                            ))
-                        })?;
+                    let Some(bytes) = data.get(offset as usize..).and_then(|d| d.get(..n)) else {
+                        SAMRecordError::check_array(self.read_length)?;
+                        return Err(SAMRecordError::Index(format!(
+                            "arraycopy: last source index {} out of bounds for byte[{}]",
+                            self.tagOffset(),
+                            data.len()
+                        ))
+                        .into());
+                    };
                     if bytes[0] == 0xff {
                         Vec::new()
                     } else {
@@ -410,6 +447,7 @@ impl BAMRecord {
         if self.cigar_length_valid {
             Ok(self.cigar_count)
         } else {
+            self.validate_new_cigar()?;
             Ok(self.record.getCigarLength()?)
         }
     }
@@ -483,27 +521,30 @@ impl BAMRecord {
                 && !self.getReadUnmappedFlag()
             {
                 self.getReadName()?;
-                if let Some(errors) = self.record.validateCigar(-1)? {
-                    for error in errors {
-                        if self.getValidationStringency() == ValidationStringency::STRICT {
-                            return Err(SAMRecordError::Format(format!(
-                                "SAM validation error: {error}"
-                            ))
-                            .into());
-                        }
-                        eprintln!("Ignoring SAM validation error: {error}");
-                    }
-                }
+                self.record.report_cigar(self.record.getReadName())?;
+            }
+        }
+        Ok(())
+    }
+    /// A CIGAR that was set as a text is validated when it is first asked for. That reads the
+    /// name, which the inner record does not have before it is decoded.
+    fn validate_new_cigar(&self) -> Result<()> {
+        if let (None, Some(data)) = (self.record.getReadName(), &self.original) {
+            if self.record.decode_new_cigar()? {
+                let name = Self::decode_name(data, self.name_size)?;
+                self.record.report_cigar(Some(&name))?;
             }
         }
         Ok(())
     }
     pub fn getCigar(&mut self) -> Result<&Cigar> {
         self.decodeCigar()?;
+        self.validate_new_cigar()?;
         Ok(self.record.getCigar()?)
     }
     pub fn getCigarOrNull(&mut self) -> Result<Option<&Cigar>> {
         self.decodeCigar()?;
+        self.validate_new_cigar()?;
         Ok(self.record.getCigarOrNull()?)
     }
     pub fn getCigarString(&mut self) -> Result<Option<&str>> {
@@ -512,20 +553,37 @@ impl BAMRecord {
     }
     pub fn getAlignmentEnd(&mut self) -> Result<i32> {
         if !self.getReadUnmappedFlag() {
-            self.decodeCigar()?;
+            self.getCigarOrNull()?;
         }
         Ok(self.record.getAlignmentEnd()?)
     }
     pub fn computeIndexingBin(&mut self) -> Result<i32> {
         if !self.getReadUnmappedFlag() {
-            self.decodeCigar()?;
+            self.getCigarOrNull()?;
         }
         Ok(self.record.computeIndexingBin()?)
     }
+    // Skim only the original attribute range. With distinct keys, the
+    // decode order cannot affect lookup. The whole, untouched BAM payload
+    // retains its wire order and integer widths even after a full decode.
+    // Any edit still uses the ordinary list and writeTag.
+    fn checkScalars(&mut self) -> Option<usize> {
+        if self.attributes_decoded {
+            return None;
+        }
+        let data = self.original.as_deref()?;
+        let offset = usize::try_from(self.tagOffset()).ok()?;
+        if self.scalars.is_none() {
+            self.scalars = Some(Box::new(ScalarTags::skim(data.get(offset..)?)?));
+        }
+        Some(offset)
+    }
+
     fn decodeAttributes(&mut self) -> Result<()> {
         if self.attributes_decoded {
             return Ok(());
         }
+        self.scalars = None;
         self.attributes_decoded = true;
         if let Some(data) = &self.original {
             let offset = self.tagOffset();
@@ -547,7 +605,23 @@ impl BAMRecord {
         self.decodeAttributes()?;
         Ok(self.record.getAttributes()?)
     }
+    // Equivalence: EQH-PACKED-TAGS
     pub fn getAttribute(&mut self, key: impl SAMAttributeKey) -> Result<Option<&SAMTagValue>> {
+        if let Some(offset) = self.checkScalars() {
+            let tag = key.binaryTag()?;
+            if self
+                .scalars
+                .as_ref()
+                .is_some_and(|index| index.can_lookup(tag))
+            {
+                let index = self.scalars.as_ref().expect("checked tag block");
+                let bytes = &self.original.as_ref().expect("checked tag block")[offset..];
+                let hit = index.find(bytes, tag).expect("exclusive lookup");
+                return Ok(hit.map(SAMBinaryTagAndValue::value));
+            }
+            self.decodeAttributes()?;
+            return Ok(self.record.getAttribute(tag)?);
+        }
         self.decodeAttributes()?;
         Ok(self.record.getAttribute(key)?)
     }
@@ -583,19 +657,24 @@ impl BAMRecord {
         Ok(())
     }
     pub fn clearAttributes(&mut self) -> Result<()> {
-        if !self.attributes_decoded {
+        if !self.attributes_decoded && self.scalars.is_none() {
             self.getCigarOrNull()?;
         }
+        self.scalars = None;
         self.attributes_decoded = true;
         self.stale = true;
         self.record.clearAttributes();
         Ok(())
     }
-    fn decodeAll(&mut self) -> Result<()> {
+    fn decode_through_qualities(&mut self) -> Result<()> {
         self.getReadName()?;
         self.getCigarOrNull()?;
         self.getReadBases()?;
         self.getBaseQualities()?;
+        Ok(())
+    }
+    fn decodeAll(&mut self) -> Result<()> {
+        self.decode_through_qualities()?;
         self.decodeAttributes()
     }
     // An eager query must report malformed records before filtering. Read the
@@ -605,20 +684,9 @@ impl BAMRecord {
         self.can_defer_fields(false)
     }
 
+    // Equivalence: EQH-DEFERRED-FIELDS
     pub(super) fn can_defer_fields(&mut self, arrays: bool) -> Result<bool> {
-        self.can_defer_spill_fields(arrays, false)
-    }
-
-    pub(super) fn can_defer_spill_fields(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
-        self.defer_checked::<false>(arrays, opaque_tags)
-    }
-
-    pub(super) fn can_defer_read_end_fields(&mut self) -> Result<bool> {
-        self.defer_checked::<true>(true, false)
-    }
-
-    fn defer_checked<const READ_END: bool>(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
-        if self.stale || self.cigar_decoded || self.attributes_decoded || self.read_length < 0 {
+        if self.stale || self.attributes_decoded || self.read_length < 0 {
             return Ok(false);
         }
         self.getReadName()?;
@@ -636,30 +704,42 @@ impl BAMRecord {
         if data.len() > i32::MAX as usize || end > data.len() as i64 {
             return Ok(false);
         }
-        // Only this opt-in, unfiltered iterator needs the group. A successful
-        // full walk already checked every field accepted by complete_tags.
-        // Leave other cases to the ordinary eager reader and its diagnostics.
-        if READ_END && self.tag_proof.is_none() && end == i64::from(self.tagOffset()) {
-            let bytes = &data[end as usize..];
-            if bytes.len() > 256 {
-                if let Some(group) = Self::checked_read_end_group(bytes, self.read_length) {
-                    self.tag_proof = Some(group);
-                    return Ok(true);
-                }
+        Ok(BinaryTagCodec::complete_tags(&data[end as usize..], arrays))
+    }
+    // Equivalence: EQH-EAGER-SCALARS
+    pub(super) fn eager_decode_with_scalar_tags(&mut self) -> Result<()> {
+        self.decode_through_qualities()?;
+        // At the very point of decodeAttributes, try the checked index. A CG,
+        // duplicate key, array or incomplete field still takes the usual path.
+        if let Some(offset) = self.checkScalars() {
+            let input = &self.original.as_ref().expect("checked block")[offset..];
+            let index = self.scalars.as_ref().expect("checked tags");
+            if self.record.set_eager_scalar_tags(input, index) {
+                self.attributes_decoded = true;
+                self.scalars = None;
             }
         }
-        // A private BAM writer preserves the original tag block. A query
-        // comparison may still need to consult HI and report a decoding error.
-        Ok(opaque_tags || BinaryTagCodec::complete_tags(&data[end as usize..], arrays))
+        self.finish_eager_decode()
     }
     pub fn eagerDecode(&mut self) -> Result<()> {
-        self.decodeAll()?;
+        self.decode_through_qualities()?;
+        self.finish_eager_decode()
+    }
+    fn finish_eager_decode(&mut self) -> Result<()> {
+        self.decodeAttributes()?;
         self.record.eagerDecode()?;
         self.original = None;
         Ok(())
     }
     pub fn getSAMString(&mut self) -> Result<String> {
-        Ok(self.asSAMRecord()?.getSAMString()?)
+        // A CIGAR that was set as a text is written as it is, without decoding it.
+        self.getReadName()?;
+        self.decodeCigar()?;
+        self.record.tryGetCigarString()?;
+        self.getReadBases()?;
+        self.getBaseQualities()?;
+        self.decodeAttributes()?;
+        Ok(self.record.getSAMString()?)
     }
     /// Materialize all fields without invalidating the reusable BAM payload.
     pub fn asSAMRecord(&mut self) -> Result<&SAMRecord> {
@@ -679,69 +759,29 @@ impl BAMRecord {
     }
     pub fn intoSAMRecord(mut self) -> Result<SAMRecord> {
         self.decodeAll()?;
-        Ok(self.intoRetainedRecord())
-    }
-
-    // A full predecessor in the opt-in BAM read-end stream may contain
-    // long strings and arrays. Do not decode or replace its attributes.
-    // Record a location only after checking every key, boundary and value.
-    pub(super) fn remember_read_end_group(&mut self) {
-        if self.attributes_decoded || self.tag_proof.is_some() || self.getAttributesBinarySize() <= 256 {
-            return;
-        }
-        let Some(data) = self.getVariableBinaryRepresentation() else {
-            return;
-        };
-        let Ok(start) = usize::try_from(self.tagOffset()) else {
-            return;
-        };
-        let Some(bytes) = data.get(start..) else {
-            return;
-        };
-        self.tag_proof = Self::checked_read_end_group(bytes, self.read_length);
-    }
-
-    fn checked_read_end_group(bytes: &[u8], read_length: i32) -> Option<TagProof> {
-        let width = usize::try_from(read_length).ok()?;
-        let mut group = None;
-        let mut program = false;
-        BinaryTagCodec::scan_ascii_tags::<false>(bytes, width, |key, value, offset| {
-            match key.to_le_bytes() {
-                [b'P', b'G'] => {
-                    value?;
-                    program = true;
-                }
-                [b'R', b'G'] => {
-                    value?;
-                    group = Some(u16::try_from(offset).ok()?.to_le_bytes());
-                }
-                _ => {}
-            }
-            Some(())
-        })?;
-        group.map(|offset| {
-            if program {
-                TagProof::ReadEndPair
-            } else {
-                TagProof::ReadEndGroup(offset)
-            }
-        })
+        Ok(*self.intoRetainedRecord())
     }
 
     /// Transfer the frame without forcing fields that a coordinate-only
     /// filter does not need. Strict validation and eager reads happen earlier.
-    #[inline]
     pub(super) fn intoReaderRecord(self) -> Result<SAMRecord> {
+        Ok(*self.into_boxed_reader_record())
+    }
+
+    /// For `SAMRecord::for_bam_after`, if nothing else of the record is needed
+    pub(super) fn into_last(self) -> Box<SAMRecord> {
+        self.record
+    }
+    pub(super) fn into_boxed_reader_record(mut self) -> Box<SAMRecord> {
         let offset = (!self.attributes_decoded).then(|| self.tagOffset());
-        let tag_proof = if self.stale { None } else { self.tag_proof };
+        let scalars = self.scalars.take();
         let mut record = self.intoRetainedRecord();
         if let Some(offset) = offset {
-            record.deferBAMAttributes(offset, tag_proof);
+            record.deferBAMAttributes(offset, scalars);
         }
-        Ok(record)
+        record
     }
-    #[inline]
-    fn intoRetainedRecord(mut self) -> SAMRecord {
+    fn intoRetainedRecord(mut self) -> Box<SAMRecord> {
         // Materializing fields does not imply eagerDecode or a setter.
         // Preserve byte-for-byte tag order and integer widths for writers.
         let attributes_size = self.getAttributesBinarySize();
@@ -763,75 +803,12 @@ impl BAMRecord {
         }
         self.record
     }
-    // Only after validPackedGroup and only for a final, unfiltered pass.
-    // M ((I | D) M)+ with positive lengths has no clips, adjacent indels
-    // or CG sentinel. The last M ends at the maximum reference position.
-    // Leave all other CIGARs to the original decoder and error handling.
-    fn checkAlternatingMatches(&self) -> Option<()> {
-        if !self.cigar_length_valid
-            || !self.name_length_valid
-            || !self.read_length_valid
-            || self.getValidationStringency() != ValidationStringency::STRICT
-            || self.getReadUnmappedFlag()
-            || self.cigar_count % 2 != 1
-            || !(1..i32::MAX).contains(&self.read_length)
-        {
-            return None;
-        }
-        let data = self.getVariableBinaryRepresentation()?;
-        let n = usize::try_from(self.name_size).ok()?;
-        let name = data.get(..n)?.strip_suffix(&[0])?;
-        if name.is_empty() || !name.is_ascii() || name.contains(&0) {
-            return None;
-        }
-        let end = usize::try_from(self.basesOffset()).ok()?;
-        let (words, _) = data.get(n..end)?.as_chunks::<4>();
-        let start = self.record.getAlignmentStart();
-        let (mut read, mut pos) = (0i32, start);
-        for (i, &bytes) in words.iter().enumerate() {
-            let op = u32::from_le_bytes(bytes);
-            let len = (op >> 4) as i32;
-            if len == 0 {
-                return None;
-            }
-            match (i % 2, op & 15) {
-                (0, 0) => {
-                    read = read.checked_add(len)?;
-                    pos = pos.checked_add(len)?;
-                }
-                (1, 1) => read = read.checked_add(len)?,
-                (1, 2) => pos = pos.checked_add(len)?,
-                _ => return None,
-            }
-        }
-        let sequence = self.getHeader()?.getSequenceByIndex(self.getReferenceIndex().ok()?)?;
-        (read == self.read_length && start > 0 && pos - 1 <= sequence.getSequenceLength())
-            .then_some(())
-    }
-
-    /// Borrow a fresh frame only until its one consumer finishes the line.
-    /// Positive M cannot refer to CG. Decoded tags still use their getters.
-    pub(super) fn pending_text_frame(&self) -> Option<(usize, usize, &[u8])> {
-        if self.cigar_count != 1
-            || !self.cigar_length_valid
-            || !self.name_length_valid
-            || !self.read_length_valid
-            || self.attributes_decoded
-            || self.getReadUnmappedFlag()
-            || !(1..=256).contains(&self.read_length)
-        {
-            return None;
-        }
-        let n = usize::try_from(self.name_size).ok()?;
-        let bytes = self.getVariableBinaryRepresentation()?;
-        let word = bytes.get(n..n + 4)?;
-        (word == ((self.read_length as u32) << 4).to_le_bytes())
-            .then_some((n, self.read_length as usize, bytes))
-    }
     pub(super) fn encodingFields(&self) -> &SAMRecord {
         &self.record
     }
     pub(super) fn decodedForEncoding(&mut self) -> Result<&mut SAMRecord> {
+        // HTSJDK adds up the sizes of the tags before it reads the name.
+        self.decodeAttributes()?;
         self.decodeAll()?;
         Ok(&mut self.record)
     }
@@ -849,144 +826,20 @@ impl super::sam_record::ValidationInput for BAMRecord {
     fn cigarLength(&self) -> Result<i32> {
         self.getCigarLength()
     }
-    fn loadAttributes(&mut self) -> Result<()> {
-        self.decodeAttributes()
-    }
-    fn validPackedGroup(&mut self, final_tags: bool) -> bool {
-        self.tag_proof = None;
-        if self.stale
-            || self.attributes_decoded
-            || self.cigar_decoded
-            || self.name_size <= 0
-            || self.cigar_count < 0
-            || self.read_length < 0
-        {
-            return false;
+    // Equivalence: EQH-PACKED-TAGS
+    fn readGroup(&mut self) -> Result<(&SAMRecord, Option<&str>)> {
+        if let Some(offset) = self.checkScalars() {
+            let index = self.scalars.as_ref().expect("checked tag block");
+            let bytes = &self.original.as_ref().expect("checked tag block")[offset..];
+            return Ok((
+                &self.record,
+                index
+                    .string(bytes, SAMTag::RG.getBinaryTag())
+                    .expect("checked RG"),
+            ));
         }
-        let Some(data) = &self.original else {
-            return false;
-        };
-        let n = i64::from(self.read_length);
-        let offset = i64::from(self.name_size) + 4 * i64::from(self.cigar_count) + (n + 1) / 2 + n;
-        if data.len() > i32::MAX as usize || offset > data.len() as i64 {
-            return false;
-        }
-        // Only the final private iterator may leave arrays pending. Its proof
-        // is only for that exact byte slice and cannot answer scalar queries.
-        if final_tags {
-            let bytes = &data[offset as usize..];
-            if bytes.len() > 256 {
-                let mut group = None;
-                let mut proof = TagProof::PrintableTable;
-                let mut run = 0;
-                let mut first = 0;
-                let width = self.read_length as usize;
-                let complete = BinaryTagCodec::scan_ascii_tags::<false>(bytes, width, |key, text, start| {
-                    // Track adjacent same-width text while visiting every
-                    // tag for validation. No specific tag name is assumed.
-                    if text.is_some_and(|s| s.len() == width) {
-                        if run == 0 {
-                            first = start;
-                        }
-                        run += 1;
-                        if run == 4 {
-                            if let Ok(offset) = u16::try_from(first) {
-                                proof = TagProof::SequenceRun(offset.to_le_bytes());
-                            }
-                        }
-                    } else {
-                        run = 0;
-                    }
-                    if key == i16::from_le_bytes(*b"RG") {
-                        group = Some(std::str::from_utf8(text?).ok()?);
-                    }
-                    Some(())
-                });
-                let valid = complete.is_some()
-                    && group.is_none_or(|id| self.getHeader().is_some_and(|h| h.getReadGroup(id).is_some()));
-                if valid {
-                    self.tag_proof = Some(proof);
-                }
-                return valid;
-            }
-        }
-        // scalar_ids consumes the *entire* payload. Arrays, CG, duplicate
-        // keys, malformed tails, non-string RG or unknown group IDs return
-        // to readTags, preserving its exceptions and replacement order.
-        let checked = match BinaryTagCodec::scalar_ids(&data[offset as usize..]) {
-            Some((None, _)) => Some(false),
-            Some((Some(rg), _))
-                if self
-                    .getHeader()
-                    .is_some_and(|h| h.getReadGroup(rg).is_some()) =>
-            {
-                Some(true)
-            }
-            _ => None,
-        };
-        if !final_tags {
-            self.tag_proof = checked.map(TagProof::ScalarGroup);
-        }
-        checked.is_some()
-    }
-    fn checkedMatchLengths(&mut self, final_tags: bool) -> Option<(i32, i32)> {
-        if final_tags && self.cigar_count > 1 {
-            self.checkAlternatingMatches()?;
-            return Some((self.checkedQualityLength()?, self.read_length));
-        }
-        // The only alignment block of a single positive M must fit on
-        // the reference. This excludes the CG sentinel and every CIGAR
-        // validation error. Keep the decoded word for interval matching.
-        if self.cigar_count != 1
-            || self.getReadUnmappedFlag()
-            || !(1..=Self::MAX_CIGAR_ELEMENT_LENGTH).contains(&self.read_length)
-        {
-            return None;
-        }
-        let data = self.getVariableBinaryRepresentation()?;
-        let n = usize::try_from(self.name_size).ok()?;
-        let name = data.get(..n)?.strip_suffix(&[0])?;
-        let bytes = data.get(n..n + 4)?;
-        if name.is_empty()
-            || !name.is_ascii()
-            || name.contains(&0)
-            || bytes != ((self.read_length as u32) << 4).to_le_bytes()
-        {
-            return None;
-        }
-        let start = self.record.getAlignmentStart();
-        let end = start.checked_add(self.read_length - 1)?;
-        let sequence = self
-            .getHeader()?
-            .getSequenceByIndex(self.getReferenceIndex().ok()?)?;
-        if start <= 0 || end > sequence.getSequenceLength() {
-            return None;
-        }
-        // Match getBaseQualities' 0xff sentinel. Retaining the checked
-        // frame allows both the name and quality bytes to stay lazy.
-        let length = self.read_length as usize;
-        let first = data
-            .get(n + 4 + length.div_ceil(2)..)?
-            .get(..length)?
-            .first()?;
-        let qualities = if *first == 0xff { 0 } else { self.read_length };
-        let cigar = BinaryCigarCodec::decodeBytes(bytes).ok()?;
-        self.record.setCigar(cigar);
-        self.cigar_decoded = true;
-        Some((qualities, self.read_length))
-    }
-    fn checkedQualityLength(&self) -> Option<i32> {
-        // validPackedGroup checked all offsets, the tag table and the
-        // absence of CG. Only the first quality byte distinguishes missing
-        // qualities from a complete array. Do not touch the CIGAR here.
-        if !self.read_length_valid || self.record.getBaseQualities().is_some() {
-            return None;
-        }
-        let data = self.getVariableBinaryRepresentation()?;
-        let start = usize::try_from(self.qualsOffset()).ok()?;
-        let n = usize::try_from(self.read_length).ok()?;
-        let first = data.get(start..)?.get(..n)?.first()?;
-        Some(if *first == 0xff { 0 } else { self.read_length })
+        self.decodeAttributes()?;
+        Ok((&self.record, self.record.castString(SAMTag::RG)?))
     }
     fn readLength(&self) -> i32 {
         self.getReadLength()
@@ -996,5 +849,195 @@ impl super::sam_record::ValidationInput for BAMRecord {
     }
     fn cigarReadLength(&mut self) -> Result<i32> {
         Ok(self.getCigar()?.getReadLength())
+    }
+}
+
+// Equivalence: EQH-PACKED-VALIDATION
+/// A record of a private pass, which is validated like any other, but keeps the fields in their
+/// encoded form that are known to be valid without decoding them.
+pub(super) struct PackedInput<'a> {
+    record: &'a mut BAMRecord,
+    /// Leave arrays among the tags, too, and any CIGAR of matches and single gaps.
+    last: bool,
+    checked: bool,
+}
+impl<'a> PackedInput<'a> {
+    pub(super) fn new(record: &'a mut BAMRecord, last: bool) -> Self {
+        Self {
+            record,
+            last,
+            checked: false,
+        }
+    }
+
+    /// The offset of the tags, if nothing was decoded and all fields before them are there.
+    fn tags(&self) -> Option<usize> {
+        let r = &*self.record;
+        if r.stale
+            || r.attributes_decoded
+            || r.cigar_decoded
+            || r.name_size <= 0
+            || r.cigar_count < 0
+            || r.read_length < 0
+        {
+            return None;
+        }
+        let n = i64::from(r.read_length);
+        let offset = i64::from(r.name_size) + 4 * i64::from(r.cigar_count) + (n + 1) / 2 + n;
+        let length = r.original.as_ref()?.len();
+        (length <= i32::MAX as usize && offset <= length as i64).then_some(offset as usize)
+    }
+
+    /// Check a long block of tags as a whole. The inner option is the place of the read group.
+    fn table_group(&self, offset: usize) -> Option<Option<std::ops::Range<usize>>> {
+        let tags = &self.record.original.as_ref()?[offset..];
+        if !self.last || tags.len() <= 256 {
+            return None;
+        }
+        let mut group = None;
+        let width = self.record.read_length as usize;
+        BinaryTagCodec::scan_ascii_tags(tags, width, |key, text, start| {
+            if key == SAMTag::RG.getBinaryTag() {
+                let start = offset + start + 3;
+                group = Some(start..start + text?.len());
+            }
+            Some(())
+        })?;
+        Some(group)
+    }
+
+    /// Whether the CIGAR is M ((I | D) M)* over the read, inside of the reference. There are no
+    /// zero lengths, and it cannot stand for a longer one in the tag CG.
+    fn has_plain_cigar(&self) -> Option<()> {
+        let r = &*self.record;
+        if r.getReadUnmappedFlag()
+            || r.cigar_count % 2 != 1
+            || !(1..i32::MAX).contains(&r.read_length)
+        {
+            return None;
+        }
+        let data = r.original.as_ref()?;
+        let n = r.name_size as usize;
+        let name = data.get(..n)?.strip_suffix(&[0])?;
+        if name.is_empty() || !name.is_ascii() || name.contains(&0) {
+            return None;
+        }
+        let (words, _) = data
+            .get(n..usize::try_from(r.basesOffset()).ok()?)?
+            .as_chunks::<4>();
+        let start = r.record.getAlignmentStart();
+        let (mut read, mut end) = (0i32, start);
+        for (i, word) in words.iter().enumerate() {
+            let word = u32::from_le_bytes(*word);
+            let length = (word >> 4) as i32;
+            if length == 0 {
+                return None;
+            }
+            match (i % 2, word & 15) {
+                (0, 0) => {
+                    read = read.checked_add(length)?;
+                    end = end.checked_add(length)?;
+                }
+                (1, 1) => read = read.checked_add(length)?,
+                (1, 2) => end = end.checked_add(length)?,
+                _ => return None,
+            }
+        }
+        let sequence = r
+            .getHeader()?
+            .getSequenceByIndex(r.getReferenceIndex().ok()?)?;
+        (read == r.read_length && start > 0 && end - 1 <= sequence.getSequenceLength())
+            .then_some(())
+    }
+}
+impl super::sam_record::ValidationInput for PackedInput<'_> {
+    type Error = BAMRecordError;
+    fn fields(&self) -> &SAMRecord {
+        &self.record.record
+    }
+    fn diagnosticReadName(&mut self) -> Result<Option<&str>> {
+        self.record.getReadName()
+    }
+    fn cigarLength(&self) -> Result<i32> {
+        self.record.getCigarLength()
+    }
+    fn readGroup(&mut self) -> Result<(&SAMRecord, Option<&str>)> {
+        if let Some(offset) = self.tags() {
+            if let Some(group) = self.table_group(offset) {
+                self.checked = true;
+                let data = self.record.original.as_ref().expect("checked block");
+                let group = group.map(|text| std::str::from_utf8(&data[text]).expect("ASCII"));
+                return Ok((&self.record.record, group));
+            }
+            self.checked = self.record.checkScalars().is_some();
+        }
+        self.record.readGroup()
+    }
+    fn readLength(&self) -> i32 {
+        self.record.getReadLength()
+    }
+    fn qualities(&mut self) -> Result<Option<&[u8]>> {
+        self.record.getBaseQualities()
+    }
+    fn cigarReadLength(&mut self) -> Result<i32> {
+        self.record.cigarReadLength()
+    }
+    fn checkedLengths(&mut self) -> (Option<i32>, Option<i32>) {
+        let length = self.record.read_length;
+        if !self.checked || length <= 0 || self.record.record.getBaseQualities().is_some() {
+            return (None, None);
+        }
+        let quals = usize::try_from(self.record.qualsOffset()).ok();
+        let data = self.record.original.as_deref();
+        let quals = match quals.and_then(|start| data?.get(start)) {
+            Some(0xff) => 0,
+            Some(_) => length,
+            None => return (None, None),
+        };
+        let single = self.record.cigar_count == 1;
+        if !(single || self.last) || self.has_plain_cigar().is_none() {
+            return (self.last.then_some(quals), None);
+        }
+        if single {
+            // A query asks for it next.
+            if let Ok(cigar) = CigarElement::new(length, CigarOperator::M) {
+                self.record.record.setCigar(Cigar::single(cigar));
+                self.record.cigar_decoded = true;
+            }
+        }
+        (Some(quals), Some(length))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_length_that_java_has_no_array_for_is_an_error_of_the_vm() {
+        for (length, class) in [
+            (i32::MAX, "java.lang.OutOfMemoryError"),
+            (400, "java.lang.ArrayIndexOutOfBoundsException"),
+            (-1, "java.lang.NegativeArraySizeException"),
+        ] {
+            let mut record = BAMRecord::new(
+                None,
+                -1,
+                0,
+                2,
+                0,
+                0,
+                0,
+                4,
+                length,
+                -1,
+                0,
+                0,
+                vec![b'r', 0, 1, 2],
+            )
+            .unwrap();
+            assert_eq!(record.getBaseQualities().unwrap_err().className(), class);
+            assert_eq!(record.getReadBases().unwrap_err().className(), class);
+        }
     }
 }

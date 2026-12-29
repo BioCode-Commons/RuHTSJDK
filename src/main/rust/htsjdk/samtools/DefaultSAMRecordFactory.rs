@@ -21,6 +21,15 @@ impl SAMRecordFactory for DefaultSAMRecordFactory {
     fn supports_read_end_projection(&self) -> bool {
         true
     }
+    /// Only the ordinary lazy BAM constructor can be replaced by checks
+    /// on a complete frame with two resolved reference indices.
+    fn supports_validation_batches(&self) -> bool {
+        true
+    }
+    /// Only the default factory permits delayed construction by another default instance.
+    fn supports_metric_batches(&self) -> bool {
+        true
+    }
     fn supports_checked_index_projection(&self) -> bool {
         true
     }

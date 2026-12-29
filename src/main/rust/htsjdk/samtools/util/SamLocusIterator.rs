@@ -28,7 +28,9 @@
 
 use super::super::{CigarOperator, SAMRecord, SAMRecordError, SAMSequenceRecord};
 use super::{
-    abstract_locus_iterator::{starts_with_insertion, Accumulation, LocusModel, Targets},
+    abstract_locus_iterator::{
+        starts_with_insertion, Accumulation, LocusModel, LocusResult, Targets,
+    },
     AbstractLocusInfo, AbstractLocusIterator, AbstractRecordAndOffset, AlignmentType, Locatable,
     Locus, LocusIteratorError,
 };
@@ -59,7 +61,7 @@ impl RecordAndOffset {
             alignmentType,
         ))
     }
-    pub fn validateOffset(&self, offset: i32, array: &[u8]) -> Result<(), String> {
+    pub fn validateOffset(&self, offset: i32, array: &[u8]) -> Result<(), SAMRecordError> {
         self.0.validate_for(offset, array, "RecordAndOffset")
     }
 }
@@ -170,11 +172,76 @@ fn passes(qualities: Option<&[u8]>, offset: i32, minimum: i32) -> Result<bool, S
     Ok(i32::from(*q as i8) >= minimum)
 }
 
+fn scores_to_check(record: &SAMRecord, minimum: i32) -> Result<Option<&[u8]>, SAMRecordError> {
+    if minimum == 0 {
+        return Ok(None);
+    }
+    record.tryGetBaseQualities()
+}
+
+/// The scores of a block of aligned bases, or None if one of them is missing.
+fn scores_of(scores: &[u8], first: i32, length: i32) -> Option<&[u8]> {
+    let first = usize::try_from(first).ok()?;
+    let length = usize::try_from(length).ok()?;
+    scores.get(first..first.checked_add(length)?)
+}
+
+// Equivalence: EQH-LOCUS-PAGES
+/// Call `add` with every locus under an aligned base which passes the quality cutoff, the
+/// offset of the base in the read and its position.
+pub(super) fn for_each_aligned_base<K: LocusModel>(
+    span: &mut Accumulation<K>,
+    record: &SAMRecord,
+    quality: i32,
+    mut add: impl FnMut(&mut K, i32, i32),
+) -> LocusResult<()> {
+    let scores = scores_to_check(record, quality)?;
+    for block in record.getAlignmentBlocks()? {
+        let first = block.getReadStart().wrapping_sub(1);
+        let start = block.getReferenceStart();
+        let length = block.getLength();
+        let mut add = |locus: &mut K, i: i32| {
+            add(locus, first.wrapping_add(i), start.wrapping_add(i));
+        };
+        // Usually every base has a score, so that `passes` cannot fail.
+        let done = match scores {
+            None => quality == 0 && span.for_each(start, length, |_| true, &mut add)?,
+            Some([]) => span.for_each(start, length, |_| true, &mut add)?,
+            Some(scores) => match scores_of(scores, first, length) {
+                None => false,
+                Some(scores) => {
+                    let passes = |i: i32| i32::from(scores[i as usize] as i8) >= quality;
+                    span.for_each(start, length, passes, &mut add)?
+                }
+            },
+        };
+        if done {
+            continue;
+        }
+        for i in 0..length {
+            if passes(scores, first.wrapping_add(i), quality)? {
+                add(span.at(start.wrapping_add(i))?, i);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl LocusModel for LocusInfo {
     const NAME: &'static str = "SamLocusIterator";
     const EDGE: bool = false;
+    const INDELS: bool = true;
+    type Shared = ();
     fn new_locus(sequence: Arc<SAMSequenceRecord>, position: i32) -> Self {
         Self::new(sequence, position)
+    }
+    fn clear(&mut self) {
+        self.base.clear();
+        self.deleted.clear();
+        self.inserted.clear();
+    }
+    fn move_to(&mut self, sequence: &Arc<SAMSequenceRecord>, position: i32) {
+        self.base.move_to(sequence, position);
     }
     fn matching_depth(&self) -> i32 {
         self.base.size()
@@ -182,11 +249,12 @@ impl LocusModel for LocusInfo {
     fn accumulate(
         span: &mut Accumulation<Self>,
         _: &mut Targets,
-        reference: Arc<SAMSequenceRecord>,
+        (): &mut (),
+        reference: &Arc<SAMSequenceRecord>,
         record: &Arc<SAMRecord>,
         quality: i32,
         indels: bool,
-    ) -> Result<(), LocusIteratorError> {
+    ) -> LocusResult<()> {
         let start = record.getAlignmentStart();
         let end = record.getAlignmentEnd()?;
         let prepend = indels
@@ -197,21 +265,10 @@ impl LocusModel for LocusInfo {
         } else {
             start
         };
-        span.extend(reference, first, end, prepend);
-        let scores = if quality == 0 {
-            None
-        } else {
-            record.tryGetBaseQualities()?
-        };
-        for block in record.getAlignmentBlocks()? {
-            for i in 0..block.getLength() {
-                let offset = block.getReadStart().wrapping_add(i).wrapping_sub(1);
-                if passes(scores, offset, quality)? {
-                    span.at(block.getReferenceStart().wrapping_add(i))?
-                        .add(RecordAndOffset::new(record.clone(), offset));
-                }
-            }
-        }
+        span.extend(reference, first, end, prepend)?;
+        for_each_aligned_base(span, record, quality, |locus, offset, _| {
+            locus.add(RecordAndOffset::new(record.clone(), offset));
+        })?;
         if !indels {
             return Ok(());
         }
@@ -220,6 +277,7 @@ impl LocusModel for LocusInfo {
                 "Index 0 out of bounds for length 0".into(),
             ));
         }
+        let scores = scores_to_check(record, quality)?;
         let mut read = 0_i32;
         let mut position = start;
         for element in record.getCigar()?.getCigarElements() {

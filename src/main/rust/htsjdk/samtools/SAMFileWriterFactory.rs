@@ -35,19 +35,18 @@ use super::{
     },
     util::{
         zip::DeflaterFactory, BlockCompressedOutputStream as Bgzf,
-        BlockCompressedStreamConstants as BgzfConstants, Md5CalculatingOutputStream,
-        ProgressLoggerInterface, RuntimeIOException, SortingError,
+        BlockCompressedStreamConstants as BgzfConstants, BufferedFile, IOUtil, Log,
+        Md5CalculatingOutputStream, ProgressLoggerInterface, RuntimeIOException, SortingError,
     },
-    AsyncSAMFileWriter, BAMFileWriter, CRAMFileWriter, Defaults, SAMAttributeError, SAMException,
-    SAMFileHeader, SAMFileWriter, SAMFileWriterImpl, SAMRecord, SAMRecordError, SAMTextWriter,
-    SAMWriterError, SAMWriterSink, SamFlagField, SamInputResource, SamReaderType as Format,
-    SortOrder,
+    AsyncSAMFileWriter, BAMFileWriter, CRAMFileWriter, Defaults, SAMException, SAMFileHeader,
+    SAMFileWriter, SAMFileWriterImpl, SAMRecord, SAMRecordError, SAMTextWriter, SAMWriterError,
+    SAMWriterSink, SamFlagField, SamInputResource, SamReaderType as Format, SortOrder,
 };
 use std::{
     cell::RefCell,
     fmt,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -71,23 +70,27 @@ fn uri(path: &Path) -> String {
         |s| s.replacen("file:", "file://", 1),
     )
 }
-fn regular(path: &Path) -> bool {
-    !path.exists() || path.is_file()
+fn log() -> Log {
+    Log::getInstance("SAMFileWriterFactory")
+}
+/// Say that a side file of an output is left out.
+fn warn_no_regular_file(product: &str, format: &str, path: &Path) {
+    log().warn([format!(
+        "Cannot create {product} for {format} because output file is not a regular file: {}",
+        uri(path)
+    )]);
 }
 fn argument(message: &str) -> SAMWriterError {
     SAMRecordError::IllegalArgument(message.to_owned()).into()
 }
 fn reference_error(error: SAMException) -> SAMWriterError {
-    SAMRecordError::from(SAMAttributeError::Sam(
-        error.getMessage().unwrap_or_default().to_owned(),
-    ))
-    .into()
+    SAMWriterError::Io(io::Error::other(error))
 }
 fn create(path: &Path, context: &str) -> Result<File> {
     File::create(path).map_err(|error| {
-        let cause =
-            RuntimeIOException::withMessageAndCause(format!("{context}{}", uri(path)), error);
-        SAMWriterError::Sorting(SortingError::RuntimeIOException(io::Error::other(cause)))
+        let message = format!("{context}{}", uri(path));
+        let error = RuntimeIOException::withMessageAndCause(message, IOUtil::unopened(path)(error));
+        SAMWriterError::Sorting(SortingError::RuntimeIOException(io::Error::other(error)))
     })
 }
 
@@ -175,11 +178,17 @@ impl SAMFileWriter for FactorySAMFileWriter<'_> {
     fn addAlignment(&mut self, alignment: SAMRecord) -> Result<()> {
         Self::addAlignment(self, alignment)
     }
+    fn addAlignmentShared(&mut self, alignment: &Rc<RefCell<SAMRecord>>) -> Result<()> {
+        self.inner.addAlignmentShared(alignment)
+    }
     fn setProgressLogger(&mut self, progress: Option<Box<dyn ProgressLoggerInterface + Send>>) {
         Self::setProgressLogger(self, progress)
     }
     fn setSortOrderChecking(&mut self, check: bool) -> Result<()> {
         Self::setSortOrderChecking(self, check)
+    }
+    fn settle(&mut self) -> Result<()> {
+        self.inner.settle()
     }
     fn close(&mut self) -> Result<()> {
         Self::close(self)
@@ -199,7 +208,6 @@ struct Settings {
     limit: Option<i32>,
     deflater: DeflaterFactory,
     strategy: CRAMEncodingStrategy,
-    ordered_workers: usize,
 }
 
 #[derive(Debug)]
@@ -244,12 +252,11 @@ impl SAMFileWriterFactory {
             limit: None,
             deflater: Bgzf::getDefaultDeflaterFactory(),
             strategy: CRAMEncodingStrategy::new(),
-            ordered_workers: 0,
         })
     }
-    /// Opt in only for a private file that is not inspected until close.
-    pub fn setOrderedBamWorkers(&mut self, workers: usize) -> &mut Self {
-        self.0.ordered_workers = workers.min(31);
+    /// For a private file that nobody looks at before it is closed. There is nothing to opt in
+    /// to: the pool compresses the blocks of every long BAM file, in their order.
+    pub fn setOrderedBamWorkers(&mut self, _workers: usize) -> &mut Self {
         self
     }
     pub fn copyOf<'a>(other: impl Into<Option<&'a Self>>) -> Result<Self> {
@@ -483,6 +490,12 @@ impl SAMFileWriterFactory {
         if Format::SAM_TYPE.hasValidFileExtension(path.file_name().and_then(|s| s.to_str())) {
             self.makeSAMWriter(header, presorted, path)
         } else {
+            if !Format::BAM_TYPE.hasValidFileExtension(path.file_name().and_then(|s| s.to_str())) {
+                log().info([format!(
+                    "Unknown file extension, assuming BAM format when writing file: {}",
+                    uri(path)
+                )]);
+            }
             self.makeBAMWriter(header, presorted, path)
         }
     }
@@ -538,16 +551,31 @@ impl SAMFileWriterFactory {
             Some(reference) => {
                 Box::new(ReferenceSource::fromPath(reference).map_err(reference_error)?)
             }
-            None => ReferenceSource::getDefaultCRAMReferenceSource(),
+            None => {
+                let log = log();
+                let reference = Defaults::REFERENCE_FASTA;
+                let reference = reference.map_or("null".into(), |p| p.display().to_string());
+                let download = Defaults::USE_CRAM_REF_DOWNLOAD;
+                for line in [
+                    format!("Reference fasta is not provided when writing CRAM file {}", uri(path)),
+                    "Will attempt to use a default reference or download as set by defaults:".into(),
+                    format!("Default REFERENCE_FASTA (-Dsamjdk.reference_fasta): {reference}"),
+                    format!("Default USE_CRAM_REF_DOWNLOAD (-Dsamjdk.use_cram_ref_download): {download}"),
+                ] {
+                    log.info([line]);
+                }
+                ReferenceSource::getDefaultCRAMReferenceSource()
+            }
         };
-        let index: Option<Output> = if self.0.create_index && regular(path) {
-            Some(Box::new(create(
-                &extension(path, ".bai"),
-                "Error creating index file for: ",
-            )?))
-        } else {
-            None
-        };
+        let mut index: Option<Output> = None;
+        if self.0.create_index {
+            if IOUtil::isRegularPath(path) {
+                let file = create(&extension(path, ".bai"), "Error creating index file for: ")?;
+                index = Some(Box::new(file));
+            } else {
+                warn_no_regular_file("index", "CRAM", path);
+            }
+        }
         let (output, digest) = self.0.output(path, Format::CRAM_TYPE)?;
         let writer = CRAMFileWriter::withOwnedEncodingStrategy(
             self.0.strategy.clone(),
@@ -564,16 +592,15 @@ impl SAMFileWriterFactory {
     }
 }
 
-// A BAM path receives one BGZF member at a time from send_block. Java's
-// buffered file commits data only on overflow, flush or explicit close.
+// A BAM path receives one BGZF member at a time from send_block.
 struct BufferedBamFile {
-    output: Option<BufWriter<File>>,
+    output: BufferedFile,
     offset: usize,
 }
 
 impl Write for BufferedBamFile {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let out = self.output.as_mut().expect("open BAM file");
+        let out = self.output.writer();
         let total = self.offset + data.len();
         // When a whole member fits, a single write has the same effect. On
         // overflow match writeGzipBlock's field boundaries: the next header
@@ -613,17 +640,7 @@ impl Write for BufferedBamFile {
         Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.output.as_mut().expect("open BAM file").flush()
-    }
-}
-
-impl Drop for BufferedBamFile {
-    fn drop(&mut self) {
-        // Dropping a BufWriter normally flushes it, publishing an extra
-        // prefix if a caller abandoned the writer after a parse failure.
-        if let Some(out) = self.output.take() {
-            drop(out.into_parts());
-        }
+        self.output.flush()
     }
 }
 
@@ -637,7 +654,10 @@ impl Settings {
         Ok(())
     }
     fn output(&self, path: &Path, format: Format) -> Result<(Output, Option<Digest>)> {
-        let checksum = self.md5 && (format != Format::BAM_TYPE || regular(path));
+        let checksum = self.md5 && (format != Format::BAM_TYPE || IOUtil::isRegularPath(path));
+        if self.md5 && !checksum {
+            warn_no_regular_file("MD5 file", "BAM", path);
+        }
         let context = if format == Format::CRAM_TYPE {
             "Error creating CRAM file: "
         } else {
@@ -646,11 +666,11 @@ impl Settings {
         let file = create(path, context)?;
         let output: Output = if format == Format::BAM_TYPE && self.buffer > 0 {
             Box::new(BufferedBamFile {
-                output: Some(BufWriter::with_capacity(self.buffer as usize, file)),
+                output: BufferedFile::new(file, self.buffer as usize),
                 offset: 0,
             })
         } else if format == Format::CRAM_TYPE && self.buffer > 0 {
-            Box::new(BufWriter::with_capacity(self.buffer as usize, file))
+            Box::new(BufferedFile::new(file, self.buffer as usize))
         } else {
             Box::new(file)
         };
@@ -703,27 +723,23 @@ impl Settings {
             result.digest = digest;
             Ok(result)
         } else {
-            let mut writer =
-                BAMFileWriter::withDeflaterFactory(output, path, self.level, self.deflater)?;
+            let mut writer = match path {
+                Some(path) => BAMFileWriter::withPath(output, path, self.level, self.deflater)?,
+                None => {
+                    BAMFileWriter::withDeflaterFactory(output, None, self.level, self.deflater)?
+                }
+            };
             if let Some(digest) = digest {
                 writer.setOutputCloseAction(move || digest.0.borrow_mut().close());
             }
+            let mut create_index = self.create_index && path.is_some();
+            if let Some(path) = path.filter(|path| create_index && !IOUtil::isRegularPath(path)) {
+                warn_no_regular_file("index", "BAM", path);
+                create_index = false;
+            }
             self.initialize(&mut writer, header, presorted)?;
-            if self.create_index
-                && path.is_some_and(regular)
-                && writer.getSortOrder() == Some(SortOrder::coordinate)
-            {
+            if create_index && writer.getSortOrder() == Some(SortOrder::coordinate) {
                 writer.enableBamIndexConstruction()?;
-            }
-            if let Some(path) = path {
-                writer.setOutputResource(uri(path));
-            }
-            if !self.asynchronous && self.ordered_workers >= 2 && path.is_some() {
-                if presorted {
-                    writer.parallel_indexed_output(self.ordered_workers);
-                } else {
-                    writer.parallel_sorted_output(self.ordered_workers);
-                }
             }
             Ok(FactorySAMFileWriter::new(writer, format))
         }

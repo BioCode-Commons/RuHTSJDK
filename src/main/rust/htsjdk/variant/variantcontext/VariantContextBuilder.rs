@@ -30,30 +30,27 @@
 //! changes observable through earlier records.
 #![allow(non_snake_case)]
 use super::{
+    info_order::{Copying, InfoOrder, Step},
     Allele, Genotype, GenotypesContext, VariantAttribute, VariantAttributes, VariantContext,
     VariantContextError as Error, VariantContextUtils, VariantValidation as Check,
 };
-use crate::htsjdk::{
-    samtools::util::{JavaComparable, TupleElement},
-    variant::vcf::VCFConstants,
-};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use crate::htsjdk::variant::vcf::VCFConstants;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 #[derive(Debug)]
 pub struct VariantContextBuilder {
-    pub(super) source: Option<String>,
-    pub(super) contig: Option<String>,
+    pub(super) source: Option<Arc<str>>,
+    pub(super) contig: Option<Arc<str>>,
     pub(super) start: i64,
     pub(super) stop: i64,
-    pub(super) alleles: Option<Vec<Allele>>,
-    pub(super) id: Option<String>,
+    pub(super) alleles: Option<Arc<[Allele]>>,
+    pub(super) id: Option<Arc<str>>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     no_genotypes: bool,
     pub(super) log_error: f64,
     pub(super) filters: Option<Vec<Option<String>>>,
     pub(super) attributes: Option<VariantAttributes>,
-    info_keys: Vec<String>,
-    info_capacity: usize,
+    info_keys: InfoOrder,
     pub(super) fully_decoded: bool,
     pub(super) checks: [bool; 3],
     filters_modifiable: bool,
@@ -62,6 +59,10 @@ pub struct VariantContextBuilder {
     immutable_attributes: bool,
     attribute_link: Weak<Mutex<InfoMap>>,
     filter_link: Weak<Mutex<FilterSet>>,
+}
+fn no_id() -> Arc<str> {
+    static NO_ID: LazyLock<Arc<str>> = LazyLock::new(|| VCFConstants::EMPTY_ID_FIELD.into());
+    Arc::clone(&NO_ID)
 }
 impl Default for VariantContextBuilder {
     fn default() -> Self {
@@ -76,14 +77,13 @@ impl VariantContextBuilder {
             start: -1,
             stop: -1,
             alleles: None,
-            id: Some(VCFConstants::EMPTY_ID_FIELD.into()),
+            id: Some(no_id()),
             genotypes: None,
             no_genotypes: false,
             log_error: VariantContext::NO_LOG10_PERROR,
             filters: None,
             attributes: None,
-            info_keys: Vec::new(),
-            info_capacity: 0,
+            info_keys: InfoOrder::default(),
             fully_decoded: false,
             checks: [false; 3],
             filters_modifiable: false,
@@ -102,8 +102,8 @@ impl VariantContextBuilder {
         alleles: impl Into<Vec<Allele>>,
     ) -> Self {
         let mut b = Self::new();
-        b.source = Some(source.into());
-        b.contig = Some(contig.into());
+        b.source = Some(source.into().into());
+        b.contig = Some(contig.into().into());
         b.start = start;
         b.stop = stop;
         b.alleles(alleles);
@@ -115,28 +115,28 @@ impl VariantContextBuilder {
     }
     pub fn fromVariant(parent: &VariantContext) -> Self {
         let mut b = Self::new();
-        b.source = parent.getSource().map(str::to_owned);
-        b.contig = Some(parent.getContig().to_owned());
+        b.source = parent.getCommonInfo().shared_name();
+        b.contig = Some(Arc::clone(&parent.contig));
         b.start = i64::from(parent.getStart());
         b.stop = i64::from(parent.getEnd());
-        b.id = Some(parent.getID().to_owned());
+        b.id = Some(Arc::clone(&parent.id));
         b.log_error = parent.getLog10PError();
         b.fully_decoded = parent.isFullyDecoded();
         b.genotypes = parent.genotypes.clone();
-        b.alleles = Some(parent.getAlleles().to_vec());
-        b.set_attributes(parent.getAttributes().clone(), parent.info_order.clone());
+        b.alleles = Some(Arc::clone(&parent.alleles));
+        b.copy_attributes(parent.getAttributes().clone(), &parent.info_order);
         if parent.filtersWereApplied() {
             b.filters(&parent.filter_order);
         }
         b
     }
-    /// Equivalent to fromVariant when the caller surrenders the original site.
-    /// Genotypes retain their existing ownership and lazy decoding behavior.
+    /// `fromVariant` for a record that is not used again.
     pub fn fromOwnedVariant(mut parent: VariantContext) -> Self {
-        let keys = std::mem::take(&mut parent.info_order);
-        let values = parent.mutable_common_info().take_attributes();
+        let map = parent.mutable_common_info().take_attributes();
+        let mut keys = std::mem::take(&mut parent.info_order);
+        keys.copy(Copying::PutAll);
         let mut builder = Self::fromVariant(&parent);
-        builder.set_attributes(values, keys);
+        builder.set_attributes(map, keys);
         builder
     }
     pub fn fromOptionalVariant(parent: Option<&VariantContext>) -> Result<Self, Error> {
@@ -157,9 +157,9 @@ impl VariantContextBuilder {
         b.genotypes = parent.genotypes.clone();
         b.no_genotypes = parent.no_genotypes;
         b.fully_decoded = parent.fully_decoded;
-        b.set_attributes(
+        b.copy_attributes(
             parent.attributes.clone().unwrap_or_default(),
-            parent.info_order(),
+            &parent.info_keys,
         );
         if let Some(filters) = &parent.filters {
             b.set_filters(filters.clone());
@@ -222,6 +222,9 @@ impl VariantContextBuilder {
         self.allelesOptional(Some(alleles.into()))
     }
     pub fn allelesOptional(&mut self, alleles: Option<Vec<Allele>>) -> &mut Self {
+        self.shared_alleles(alleles.map(Arc::from))
+    }
+    pub(crate) fn shared_alleles(&mut self, alleles: Option<Arc<[Allele]>>) -> &mut Self {
         self.alleles = alleles;
         self.checks[Check::ALLELES as usize] = true;
         self
@@ -238,28 +241,19 @@ impl VariantContextBuilder {
         Ok(self.alleles(alleles))
     }
     pub fn getAlleles(&self) -> Result<Vec<Allele>, Error> {
-        self.alleles.clone().ok_or_else(|| {
+        self.alleles.as_deref().map(<[_]>::to_vec).ok_or_else(|| {
             Error::null("Cannot invoke \"java.util.Collection.toArray()\" because \"c\" is null")
         })
     }
+    /// The names count as put into a `new HashMap<>()` in the order of `attributes`.
     pub fn attributes<'a>(
         &mut self,
         attributes: impl Into<Option<&'a VariantAttributes>>,
     ) -> &mut Self {
         let map = attributes.into().cloned().unwrap_or_default();
-        let keys = Self::unordered_keys(&map);
-        self.set_attributes(map, keys)
+        self.set_attributes(map, InfoOrder::decoded(None))
     }
-    // A Rust HashMap supplied by a caller has no insertion order. Break
-    // bucket ties in UTF-16 order for that API. Codecs retain source order.
-    fn unordered_keys(map: &VariantAttributes) -> Vec<String> {
-        let mut keys: Vec<_> = map.keys().cloned().collect();
-        keys.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
-        keys
-    }
-    fn set_attributes(&mut self, map: VariantAttributes, keys: Vec<String>) -> &mut Self {
-        // HashMap.putAll sizes an empty target from floor(n / 0.75) + 1.
-        self.info_capacity = Self::copy_capacity(keys.len());
+    fn set_attributes(&mut self, map: VariantAttributes, keys: InfoOrder) -> &mut Self {
         self.attribute_link = Weak::new();
         self.attributes_modifiable = true;
         self.immutable_attributes = false;
@@ -267,101 +261,20 @@ impl VariantContextBuilder {
         self.info_keys = keys;
         self
     }
-    // Preserve iteration order through both the source HashMap and the
-    // builder copy. The first map is constructed with individual put calls.
+    /// `attributes(map)` for the map of another builder or of a variant.
+    fn copy_attributes(&mut self, map: VariantAttributes, keys: &InfoOrder) {
+        let mut keys = keys.clone();
+        keys.copy(Copying::PutAll);
+        self.set_attributes(map, keys);
+    }
+    /// The attributes in the order in which a codec puts them into a map with this initial
+    /// capacity.
     pub(crate) fn decoded_attributes(
         &mut self,
         map: VariantAttributes,
-        keys: Vec<String>,
-        initial_capacity: usize,
+        initial_capacity: Option<i32>,
     ) -> &mut Self {
-        let capacity = initial_capacity
-            .max((keys.len() * 4).div_ceil(3))
-            .next_power_of_two();
-        self.set_attributes(map, keys);
-        // The final stable bucket sort repeats the source ordering when
-        // capacities match. Different capacities can reorder collisions.
-        if capacity != self.info_capacity {
-            Self::order_buckets(&mut self.info_keys, capacity);
-        }
-        self
-    }
-    fn order_buckets(keys: &mut [String], capacity: usize) {
-        let bucket = |key: &String| {
-            let hash = key.as_str().javaHashCode() as u32;
-            (hash ^ (hash >> 16)) as usize & (capacity - 1)
-        };
-        if keys.len() < 16 {
-            keys.sort_by_key(bucket);
-        } else if capacity <= 256 && keys.len() <= 256 {
-            // Stable counting sort for dense INFO. A destination is the
-            // bucket start plus the number of earlier keys in that bucket.
-            // Moving the destination with each swap preserves collision ties.
-            let mut slots = [0u16; 256];
-            let mut starts = [0u16; 256];
-            let mut sorted = true;
-            let mut last = 0;
-            for (slot, key) in slots.iter_mut().zip(keys.iter()) {
-                let index = bucket(key);
-                sorted &= last <= index;
-                last = index;
-                *slot = index as u16;
-                starts[index] += 1;
-            }
-            if sorted {
-                return;
-            }
-            let mut next = 0;
-            for count in &mut starts[..capacity] {
-                let size = *count;
-                *count = next;
-                next += size;
-            }
-            for slot in &mut slots[..keys.len()] {
-                let start = &mut starts[*slot as usize];
-                *slot = *start;
-                *start += 1;
-            }
-            for i in 0..keys.len() {
-                while slots[i] as usize != i {
-                    let j = slots[i] as usize;
-                    keys.swap(i, j);
-                    slots.swap(i, j);
-                }
-            }
-        } else if !keys.iter().map(bucket).is_sorted() {
-            keys.sort_by_cached_key(bucket);
-        }
-    }
-    fn copy_capacity(len: usize) -> usize {
-        if len == 0 {
-            0
-        } else {
-            (len * 4 / 3 + 1).next_power_of_two()
-        }
-    }
-    pub(super) fn order_copied_keys(keys: &mut [String]) {
-        if keys.len() > 1 {
-            Self::order_buckets(keys, Self::copy_capacity(keys.len()));
-        }
-    }
-    fn info_order(&self) -> Vec<String> {
-        self.ordered_info_keys(self.info_keys.clone())
-    }
-    fn ordered_info_keys(&self, mut keys: Vec<String>) -> Vec<String> {
-        if !keys.is_empty() {
-            Self::order_buckets(&mut keys, self.info_capacity);
-        }
-        keys
-    }
-    fn append_key(&mut self, key: String) {
-        self.info_keys.push(key);
-        if self.info_capacity == 0 {
-            self.info_capacity = 16;
-        }
-        if self.info_keys.len() * 4 > self.info_capacity * 3 {
-            self.info_capacity *= 2;
-        }
+        self.set_attributes(map, InfoOrder::decoded(initial_capacity))
     }
     /// Use tryPutAttributes to detect attempts to write directly into the
     /// immutable empty map supplied by the location constructor.
@@ -372,15 +285,17 @@ impl VariantContextBuilder {
         // Unlike attribute(), putAttributes calls putAll directly, including
         // after make(false). The original map can still be visible to a record.
         self.attributes_modifiable = true;
-        self.attributes.get_or_insert_with(VariantAttributes::new);
+        self.attributes.get_or_insert_default();
         if let Some(map) = attributes.into().filter(|map| !map.is_empty()) {
-            let keys = Self::unordered_keys(map);
-            if self.info_capacity == 0 {
-                return self.set_attributes(map.clone(), keys);
+            self.immutable_attributes = false;
+            let names = InfoOrder::default().list(Some(map)).to_vec();
+            self.info_keys
+                .edit(self.attributes.as_ref(), Step::PutAll(names.clone()));
+            for name in names {
+                let value = map[&name].clone();
+                self.attributes_mut().insert(name, value);
             }
-            for key in keys {
-                self.attribute(&key, map[&key].clone());
-            }
+            self.publish_attributes();
         }
         self
     }
@@ -420,33 +335,47 @@ impl VariantContextBuilder {
         self.put_raw(key.into(), value.into());
         self
     }
+    fn attributes_mut(&mut self) -> &mut VariantAttributes {
+        self.attributes.get_or_insert_default()
+    }
     fn put_raw(&mut self, key: String, value: VariantAttribute) -> Option<VariantAttribute> {
-        let previous = self
+        if !self
             .attributes
-            .get_or_insert_with(VariantAttributes::new)
-            .insert(key.clone(), value);
-        if previous.is_none() {
-            self.append_key(key);
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&key))
+        {
+            self.info_keys
+                .edit(self.attributes.as_ref(), Step::Put(key.clone()));
         }
+        let previous = self.attributes_mut().insert(key, value);
         self.publish_attributes();
         previous
     }
+    fn remove_raw(&mut self, key: &str) -> Option<VariantAttribute> {
+        if !self
+            .attributes
+            .as_ref()
+            .is_some_and(|map| map.contains_key(key))
+        {
+            return None;
+        }
+        self.info_keys
+            .edit(self.attributes.as_ref(), Step::Remove(key.to_owned()));
+        self.attributes_mut().remove(key)
+    }
     pub fn rmAttribute(&mut self, key: &str) -> &mut Self {
         self.prepare_attributes();
-        self.attributes
-            .get_or_insert_with(VariantAttributes::new)
-            .remove(key);
-        self.info_keys.retain(|k| k != key);
+        self.attributes.get_or_insert_default();
+        self.remove_raw(key);
         self.publish_attributes();
         self
     }
     pub fn rmAttributes(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
         self.prepare_attributes();
-        let values = self.attributes.get_or_insert_with(VariantAttributes::new);
+        self.attributes.get_or_insert_default();
         for key in keys {
-            values.remove(key.as_ref());
+            self.remove_raw(key.as_ref());
         }
-        self.info_keys.retain(|k| values.contains_key(k));
         self.publish_attributes();
         self
     }
@@ -522,9 +451,8 @@ impl VariantContextBuilder {
         self.checks[Check::GENOTYPES as usize] = true;
         self.genotypesNoValidation(g)
     }
-    /// Equivalent to setting the parent's immutable genotypes again after
-    /// fromVariant or fromOwnedVariant. Keep the shared collection and let
-    /// make validate its alleles, including any still-lazy VCF fields.
+    /// The effect of `genotypes` with the genotypes that the builder has from its parent: `make`
+    /// compares their alleles with those of the site. That decodes them.
     pub fn validateInheritedGenotypes(&mut self) -> &mut Self {
         self.checks[Check::GENOTYPES as usize] = true;
         self
@@ -549,18 +477,25 @@ impl VariantContextBuilder {
         self.genotypesNoValidation(None)
     }
     pub fn id<'a>(&mut self, id: impl Into<Option<&'a str>>) -> &mut Self {
-        self.id = id.into().map(str::to_owned);
+        self.id = id.into().map(Arc::from);
         self
     }
     pub fn noID(&mut self) -> &mut Self {
-        self.id(VCFConstants::EMPTY_ID_FIELD)
+        self.id = Some(no_id());
+        self
     }
     pub fn log10PError(&mut self, error: f64) -> &mut Self {
         self.log_error = error;
         self
     }
     pub fn source<'a>(&mut self, source: impl Into<Option<&'a str>>) -> &mut Self {
-        self.source = source.into().map(str::to_owned);
+        self.source = source.into().map(Arc::from);
+        self
+    }
+    /// The codec's name and the contig, which many records share.
+    pub(crate) fn shared_names(&mut self, source: Option<Arc<str>>, contig: Arc<str>) -> &mut Self {
+        self.source = source;
+        self.contig = Some(contig);
         self
     }
     pub fn loc<'a>(
@@ -572,7 +507,7 @@ impl VariantContextBuilder {
         self.chr(contig).start(start).stop(stop)
     }
     pub fn chr<'a>(&mut self, contig: impl Into<Option<&'a str>>) -> &mut Self {
-        self.contig = contig.into().map(str::to_owned);
+        self.contig = contig.into().map(Arc::from);
         self
     }
     pub fn start(&mut self, start: i64) -> &mut Self {
@@ -619,64 +554,23 @@ impl VariantContextBuilder {
             self.attributes_modifiable = false;
             self.filters_modifiable = false;
         }
-        VariantContext::build(self, self.attributes.clone(), self.info_order())
+        VariantContext::build(self, self.attributes.clone(), self.info_keys.clone(), false)
     }
 
-    /// Equivalent to calculateChromosomeCountsForBuilder followed by makeOwned.
-    /// Both snapshots are validated. Counts depend on the genotypes and alleles
-    /// only, so the existing INFO map can move through the intermediate site.
+    // Equivalence: EQH-VCF-AHEAD
+    /// A private record of a job gets its diagnostic number only on delivery.
+    pub(crate) fn make_ahead(self) -> Result<VariantContext, Error> {
+        VariantContext::build(&self, self.attributes.clone(), self.info_keys.clone(), true)
+    }
+
+    /// `VariantContextUtils::calculateChromosomeCountsForBuilder` and `makeOwned`. Both records
+    /// are validated.
     pub fn makeOwnedWithChromosomeCounts(
         mut self,
         removeStaleValues: bool,
     ) -> Result<VariantContext, Error> {
-        let attributes = self.attributes.take();
-        let keys = std::mem::take(&mut self.info_keys);
-        let mut site = VariantContext::build(&self, attributes, self.ordered_info_keys(keys))?;
-        let mut attributes = site.mutable_common_info().take_attributes();
-        let count_keys = [
-            VCFConstants::ALLELE_COUNT_KEY,
-            VCFConstants::ALLELE_FREQUENCY_KEY,
-            VCFConstants::ALLELE_NUMBER_KEY,
-        ];
-        let was_present = count_keys.map(|key| attributes.contains_key(key));
-        VariantContextUtils::calculateChromosomeCounts(&site, &mut attributes, removeStaleValues)?;
-        let mut keys = site.info_order;
-        let mut added = false;
-        for (key, old) in count_keys.into_iter().zip(was_present) {
-            match (old, attributes.contains_key(key)) {
-                (true, false) => keys.retain(|k| k != key),
-                (false, true) => {
-                    keys.push(key.to_owned());
-                    added = true;
-                }
-                _ => {}
-            }
-        }
-        // attributes(&map) sorts by UTF-16, then makes a stable hash-bucket
-        // sort. The first snapshot has already grouped most of these keys.
-        // Preserve its owned strings, recomputing order only within each tie.
-        if !keys.is_empty() {
-            let capacity = Self::copy_capacity(keys.len());
-            if added || capacity != self.info_capacity {
-                Self::order_buckets(&mut keys, capacity);
-            }
-            let bucket = |key: &str| {
-                let h = key.javaHashCode() as u32;
-                (h ^ (h >> 16)) as usize & (capacity - 1)
-            };
-            let mut start = 0;
-            let mut current = bucket(&keys[0]);
-            for i in 1..keys.len() {
-                let next = bucket(&keys[i]);
-                if next != current {
-                    keys[start..i].sort_unstable_by(|a, b| a.javaCompareTo(b).cmp(&0));
-                    current = next;
-                    start = i;
-                }
-            }
-            keys[start..].sort_unstable_by(|a, b| a.javaCompareTo(b).cmp(&0));
-        }
-        VariantContext::build(&self, Some(attributes), keys)
+        VariantContextUtils::calculateChromosomeCountsForBuilder(&mut self, removeStaleValues)?;
+        self.makeOwned()
     }
 
     /// Consume a single-use builder without copying INFO values or key strings.
@@ -688,9 +582,9 @@ impl VariantContextBuilder {
                 *g = Arc::new(GenotypesContext::copy(g)?);
             }
         }
-        let attributes = self.attributes.take();
         let keys = std::mem::take(&mut self.info_keys);
-        VariantContext::build(&self, attributes, self.ordered_info_keys(keys))
+        let attributes = self.attributes.take();
+        VariantContext::build(&self, attributes, keys, false)
     }
 }
 
@@ -702,8 +596,7 @@ type FilterSet = Option<Vec<Option<String>>>;
 #[derive(Debug, Default)]
 struct InfoMap {
     values: VariantAttributes,
-    keys: Vec<String>,
-    capacity: usize,
+    order: InfoOrder,
 }
 
 fn locked<T>(source: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -716,22 +609,14 @@ impl VariantContextBuilder {
             self.attribute_link = Weak::new();
             self.attributes_modifiable = true;
             self.immutable_attributes = false;
-            // HashMap's copy constructor uses the current iteration order
-            // and sizes its buckets from the remaining entries.
-            self.info_keys = self.info_order();
-            self.info_capacity = if self.info_keys.is_empty() {
-                0
-            } else {
-                (self.info_keys.len() * 4 / 3 + 1).next_power_of_two()
-            };
+            self.info_keys.copy(Copying::Constructor);
         }
     }
 
     fn current_attributes(&self) -> InfoMap {
         InfoMap {
             values: self.attributes.clone().unwrap_or_default(),
-            keys: self.info_keys.clone(),
-            capacity: self.info_capacity,
+            order: self.info_keys.clone(),
         }
     }
 
@@ -800,10 +685,7 @@ impl SharedVariantContext {
         record
             .mutable_common_info()
             .setAttributes(Some(&info.values));
-        record.info_order.clone_from(&info.keys);
-        if !record.info_order.is_empty() {
-            VariantContextBuilder::order_buckets(&mut record.info_order, info.capacity);
-        }
+        record.info_order = info.order.clone();
         let filters = locked(&self.filters);
         record.filter_order = filters
             .iter()
@@ -836,8 +718,7 @@ impl SharedVariantContext {
             .ptr_eq(&Arc::downgrade(&self.attributes))
         {
             builder.attributes = Some(info.values.clone());
-            builder.info_keys.clone_from(&info.keys);
-            builder.info_capacity = info.capacity;
+            builder.info_keys = info.order.clone();
         }
     }
 
@@ -859,23 +740,23 @@ impl SharedVariantContext {
                 self.record.getCommonInfo()
             )));
         }
-        if info.values.insert(key.clone(), value).is_none() {
-            info.keys.push(key);
-            if info.capacity == 0 {
-                info.capacity = 16;
-            }
-            if info.keys.len() * 4 > info.capacity * 3 {
-                info.capacity *= 2;
-            }
+        let info = &mut *info;
+        if !info.values.contains_key(&key) {
+            info.order.edit(Some(&info.values), Step::Put(key.clone()));
         }
-        self.refresh_builder(builder, &info);
+        info.values.insert(key, value);
+        self.refresh_builder(builder, info);
         Ok(())
     }
 
     pub fn removeAttribute(&mut self, builder: &mut VariantContextBuilder, key: &str) {
         let mut info = locked(&self.attributes);
-        info.values.remove(key);
-        info.keys.retain(|k| k != key);
+        if info.values.contains_key(key) {
+            let info = &mut *info;
+            info.order
+                .edit(Some(&info.values), Step::Remove(key.to_owned()));
+            info.values.remove(key);
+        }
         self.refresh_builder(builder, &info);
     }
 
@@ -941,8 +822,8 @@ impl VariantBuilderAttributes<'_> {
     }
 
     pub fn remove(&mut self, key: &str) -> Option<VariantAttribute> {
-        let previous = self.builder.attributes.as_mut()?.remove(key)?;
-        self.builder.info_keys.retain(|k| k != key);
+        self.builder.attributes.as_ref()?;
+        let previous = self.builder.remove_raw(key)?;
         self.builder.publish_attributes();
         Some(previous)
     }
@@ -950,10 +831,12 @@ impl VariantBuilderAttributes<'_> {
     /// Clear in place. CommonInfo.clearAttributes replaces its map and
     /// therefore has a different effect on aliases.
     pub fn clear(&mut self) {
+        self.builder
+            .info_keys
+            .edit(self.builder.attributes.as_ref(), Step::Clear);
         if let Some(map) = self.builder.attributes.as_mut() {
             map.clear();
         }
-        self.builder.info_keys.clear();
         self.builder.publish_attributes();
     }
 }

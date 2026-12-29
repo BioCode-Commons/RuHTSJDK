@@ -42,6 +42,33 @@ impl LZMAExternalCompressor {
     pub const fn new() -> Self {
         Self
     }
+    // See EQH-CRAM-AHEAD. Read through the end of the member, including
+    // its integrity check. One extra output byte disproves a prediction.
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn predict(data: &[u8], size: usize) -> io::Result<Vec<u8>> {
+        Self::decode(data, Some(size))
+    }
+
+    fn decode(data: &[u8], limit: Option<usize>) -> io::Result<Vec<u8>> {
+        if limit.is_some() && !single_block(data) {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        check_header(data)?;
+        let mut decoder = XzReader::new(data, false);
+        let mut decoded = Vec::new();
+        match limit {
+            Some(size) => decoder.take(size as u64 + 1).read_to_end(&mut decoded),
+            None => decoder.read_to_end(&mut decoded),
+        }
+        .map_err(|cause| match cause.kind() {
+            ErrorKind::UnexpectedEof => copy_error(end_of_file()),
+            _ => copy_error(cause),
+        })?;
+        if limit.is_some_and(|size| decoded.len() != size) {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(decoded)
+    }
 }
 impl ExternalCompressor for LZMAExternalCompressor {
     fn compress<'a>(
@@ -67,19 +94,13 @@ impl ExternalCompressor for LZMAExternalCompressor {
         encoder.finish().map(Cow::Owned).map_err(stream_error)
     }
     fn uncompress<'a>(&self, data: &'a [u8]) -> io::Result<Cow<'a, [u8]>> {
-        check_header(data)?;
-        let mut decoder = XzReader::new(data, false);
-        let mut decoded = Vec::new();
-        decoder.read_to_end(&mut decoded).map_err(|cause| {
-            io::Error::new(
-                cause.kind(),
-                SAMException::withMessageAndCause("Exception copying stream", cause),
-            )
-        })?;
-        Ok(Cow::Owned(decoded))
+        Self::decode(data, None).map(Cow::Owned)
     }
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::LZMA)
+    }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((Method::LZMA, <dyn ExternalCompressor>::NO_COMPRESSION_ARG))
     }
 }
 impl fmt::Display for LZMAExternalCompressor {
@@ -91,52 +112,81 @@ impl fmt::Display for LZMAExternalCompressor {
 fn stream_error(cause: io::Error) -> io::Error {
     io::Error::new(cause.kind(), RuntimeIOException::withCause(cause))
 }
-fn header_error(message: &'static str, kind: ErrorKind) -> io::Error {
+fn copy_error(cause: io::Error) -> io::Error {
+    let message = "Exception copying stream";
     io::Error::new(
-        kind,
-        RuntimeIOException::withMessageAndCause(message, io::Error::from(kind)),
+        cause.kind(),
+        SAMException::withMessageAndCause(message, cause),
     )
+}
+fn end_of_file() -> io::Error {
+    let class = "java.io.EOFException";
+    io::Error::new(ErrorKind::UnexpectedEof, SAMException::classOnly(class))
+}
+fn unusable(class: &'static str, message: impl Into<String>) -> io::Error {
+    let cause = SAMException::withClassName(class, message);
+    stream_error(io::Error::new(ErrorKind::InvalidData, cause))
 }
 
 /// SingleXZInputStream reads all twelve header bytes at construction.
 /// Later read errors instead pass through HTSJDK's stream-copy wrapper.
 fn check_header(data: &[u8]) -> io::Result<()> {
-    let Some(header) = data.first_chunk::<12>() else {
-        return Err(header_error(
-            "java.io.EOFException",
-            ErrorKind::UnexpectedEof,
-        ));
-    };
+    let header = data
+        .first_chunk::<12>()
+        .ok_or_else(|| stream_error(end_of_file()))?;
     if !header.starts_with(b"\xfd7zXZ\0") {
-        return Err(header_error(
-            "org.tukaani.xz.XZFormatException: Input is not in the XZ format",
-            ErrorKind::InvalidData,
-        ));
+        let class = "org.tukaani.xz.XZFormatException";
+        return Err(unusable(class, "Input is not in the XZ format"));
     }
     if crc32fast::hash(&header[6..8]).to_le_bytes() != header[8..12] {
-        return Err(header_error(
-            "org.tukaani.xz.CorruptedInputException: XZ Stream Header is corrupt",
-            ErrorKind::InvalidData,
-        ));
+        let class = "org.tukaani.xz.CorruptedInputException";
+        return Err(unusable(class, "XZ Stream Header is corrupt"));
     }
+    let class = "org.tukaani.xz.UnsupportedOptionsException";
     if header[6] != 0 || header[7] & 0xf0 != 0 {
-        return Err(header_error(
-            "org.tukaani.xz.UnsupportedOptionsException: Unsupported XZ Stream Features",
-            ErrorKind::InvalidData,
-        ));
+        return Err(unusable(class, "Unsupported options in XZ Stream Header"));
     }
     if !matches!(header[7], 0 | 1 | 4 | 10) {
-        let message = format!(
-            "org.tukaani.xz.UnsupportedOptionsException: Unsupported Check ID {}",
-            header[7]
-        );
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            RuntimeIOException::withMessageAndCause(
-                message,
-                io::Error::from(ErrorKind::InvalidData),
-            ),
-        ));
+        let message = format!("Unsupported Check ID {}", header[7]);
+        return Err(unusable(class, message));
     }
     Ok(())
+}
+
+// XzReader allocates from each filter header and the index count. Locate
+// the index by walking the actual LZMA2 chunks, independently of the footer.
+// Only accept a single LZMA2 filter with a dictionary of at most 8 MiB.
+// XzReader itself still checks the entire stream.
+fn single_block(data: &[u8]) -> bool {
+    let Some([2, 0, 0x21, 1, 0..=22]) = data.get(12..17) else {
+        return false;
+    };
+    let check = match data[7] {
+        0 => 0,
+        1 => 4,
+        4 => 8,
+        10 => 32,
+        _ => return false,
+    };
+    let mut position = 24; // Stream header and twelve-byte block header
+    while let Some(&control) = data.get(position) {
+        let length_at = match control {
+            0 => {
+                let index = (position + 1).next_multiple_of(4) + check;
+                return data.get(index..index + 2) == Some(&[0, 1]);
+            }
+            1 | 2 => position + 1,
+            128.. => position + 3,
+            _ => return false,
+        };
+        let Some(length) = data.get(length_at..).and_then(<[u8]>::first_chunk::<2>) else {
+            return false;
+        };
+        position = length_at
+            + 2
+            + usize::from(control >= 192)
+            + usize::from(u16::from_be_bytes(*length))
+            + 1;
+    }
+    false
 }

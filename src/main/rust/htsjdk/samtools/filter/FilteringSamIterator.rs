@@ -54,7 +54,7 @@ impl FilteringIteratorError {
         match self {
             Self::NoSuchElementException => Some("Iterator has no more elements.".into()),
             Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
-            Self::Mate(e) => Some(e.getMessage().into()),
+            Self::Mate(e) => e.getMessageOrNull().map(str::to_owned),
             Self::Reader(e) => e.getMessage(),
         }
     }
@@ -104,6 +104,8 @@ pub struct FilteringSamIterator<I, F, T = SAMRecord> {
     pull: fn(&mut I) -> FilterResult<Option<T>>,
     close_source: fn(&mut I),
     filter: F,
+    /// The filter can change a record that the iterator owns.
+    test: fn(&mut F, &mut T) -> Result<bool, SAMRecordError>,
     by_pair: bool,
     peek: Option<T>,
     pending: Option<T>,
@@ -118,7 +120,14 @@ impl<I: Iterator<Item = SAMRecord>, F: SamRecordFilter> FilteringSamIterator<I, 
     /// Plain Rust iterators have no explicit close or sort-order operation.
     /// Use the corresponding source-specific constructor to forward those.
     pub fn withPairFiltering(source: I, filter: F, filterByPair: bool) -> FilterResult<Self> {
-        Self::wrap(source, filter, filterByPair, |s| Ok(s.next()), |_| {})
+        Self::wrap(
+            source,
+            filter,
+            F::filterOutMut,
+            filterByPair,
+            |s| Ok(s.next()),
+            |_| {},
+        )
     }
 }
 
@@ -127,6 +136,7 @@ impl<I: CloseableIterator<Item = SAMRecord>, F: SamRecordFilter> FilteringSamIte
         Self::wrap(
             source,
             filter,
+            F::filterOutMut,
             filterByPair,
             |s| Ok(if s.hasNext() { s.next() } else { None }),
             I::close,
@@ -173,6 +183,7 @@ impl<I, F: SamRecordFilter> FilteringSamIterator<I, F> {
         Self::wrap(
             source,
             filter,
+            F::filterOutMut,
             filterByPair,
             |s| {
                 if s.hasNext() {
@@ -193,6 +204,7 @@ impl<I, F: SamRecordFilter> FilteringSamIterator<I, F> {
         Self::wrap(
             source,
             filter,
+            F::filterOutMut,
             filterByPair,
             |s| s.next().transpose().map_err(Into::into),
             |_| {},
@@ -206,7 +218,14 @@ impl<'a, I: Iterator<Item = &'a SAMRecord>, F: SamRecordFilter>
     /// Filter an existing collection without cloning bases, qualities or tags.
     /// The caller owns the records for the lifetime of the iterator and its results.
     pub fn fromBorrowed(source: I, filter: F, filterByPair: bool) -> FilterResult<Self> {
-        Self::wrap(source, filter, filterByPair, |s| Ok(s.next()), |_| {})
+        Self::wrap(
+            source,
+            filter,
+            |filter, record| filter.filterOut(record),
+            filterByPair,
+            |s| Ok(s.next()),
+            |_| {},
+        )
     }
 
     /// Borrow records while retaining the source's explicit close operation.
@@ -217,6 +236,7 @@ impl<'a, I: Iterator<Item = &'a SAMRecord>, F: SamRecordFilter>
         Self::wrap(
             source,
             filter,
+            |filter, record| filter.filterOut(record),
             filterByPair,
             |s| Ok(if s.hasNext() { s.next() } else { None }),
             I::close,
@@ -228,6 +248,7 @@ impl<I, F: SamRecordFilter, T: std::borrow::Borrow<SAMRecord>> FilteringSamItera
     fn wrap(
         mut source: I,
         filter: F,
+        test: fn(&mut F, &mut T) -> Result<bool, SAMRecordError>,
         by_pair: bool,
         pull: fn(&mut I) -> FilterResult<Option<T>>,
         close_source: fn(&mut I),
@@ -238,6 +259,7 @@ impl<I, F: SamRecordFilter, T: std::borrow::Borrow<SAMRecord>> FilteringSamItera
             pull,
             close_source,
             filter,
+            test,
             by_pair,
             peek,
             pending: None,
@@ -284,7 +306,7 @@ impl<I, F: SamRecordFilter, T: std::borrow::Borrow<SAMRecord>> FilteringSamItera
     }
 
     fn get_next_record(&mut self) -> FilterResult<Option<T>> {
-        while let Some(record) = self.advance()? {
+        while let Some(mut record) = self.advance()? {
             let current: &SAMRecord = record.borrow();
             let paired = self.by_pair && current.getReadPairedFlag();
             if paired && current.getFirstOfPairFlag()? {
@@ -300,7 +322,9 @@ impl<I, F: SamRecordFilter, T: std::borrow::Borrow<SAMRecord>> FilteringSamItera
             }
             // A second end is presumed to have passed together with its
             // first end. A lone trailing first end uses the single filter.
-            if (paired && current.getSecondOfPairFlag()?) || !self.filter.filterOut(current)? {
+            if (paired && current.getSecondOfPairFlag()?)
+                || !(self.test)(&mut self.filter, &mut record)?
+            {
                 return Ok(Some(record));
             }
         }

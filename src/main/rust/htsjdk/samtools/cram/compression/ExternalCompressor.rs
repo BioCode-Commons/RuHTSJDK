@@ -6,6 +6,7 @@ use super::{
     GZIPExternalCompressor, RANS4x8ExternalCompressor, RANSNx16ExternalCompressor,
     RAWExternalCompressor,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use std::{
     any::Any,
     borrow::Cow,
@@ -13,6 +14,14 @@ use std::{
     io::{self, ErrorKind},
     rc::Rc,
 };
+
+/// What a job computes for one block, instead of the compressor itself.
+pub struct CompressionPlan {
+    /// The index of the first codec among the candidates of the compressor.
+    pub(crate) first: usize,
+    /// The arguments of `getCompressorForMethod`.
+    pub(crate) codecs: Vec<(Method, i32)>,
+}
 
 pub trait ExternalCompressor: Any + Display {
     fn compress<'a>(
@@ -24,6 +33,34 @@ pub trait ExternalCompressor: Any + Display {
     fn getMethod(&self) -> io::Result<Method>;
     fn toString(&self) -> String {
         self.to_string()
+    }
+
+    /// The arguments of `getCompressorForMethod` for a codec that gives the same bytes. There are
+    /// none if they depend on more than the data and the context.
+    #[doc(hidden)]
+    fn codec(&self) -> Option<(Method, i32)> {
+        None
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// The codecs whose results `settle` can need for a block, if up to `ahead` other blocks are
+    /// settled before it.
+    #[doc(hidden)]
+    fn plan(&self, _ahead: i32) -> Option<CompressionPlan> {
+        self.codec().map(|codec| CompressionPlan {
+            first: 0,
+            codecs: vec![codec],
+        })
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// Do what `compress` and `getMethod` do for data that is not empty. `results` are the bytes
+    /// that the codecs of the plan made of it.
+    #[doc(hidden)]
+    fn settle(
+        &self,
+        _plan: &CompressionPlan,
+        mut results: Vec<Vec<u8>>,
+    ) -> io::Result<(Method, Vec<u8>)> {
+        Ok((self.getMethod()?, results.swap_remove(0)))
     }
 
     #[doc(hidden)]
@@ -54,7 +91,7 @@ impl dyn ExternalCompressor {
         if matches!(method, Method::RAW | Method::LZMA | Method::BZIP2)
             && arg != Self::NO_COMPRESSION_ARG
         {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Invalid compression arg ({arg}) requested for CRAM {method} compressor"),
             ));

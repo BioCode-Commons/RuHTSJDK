@@ -26,21 +26,24 @@
 //! Genotype classification, display, filtering and typed VCF attributes.
 #![allow(non_snake_case, non_upper_case_globals)]
 use super::{
-    genotype_likelihoods::parse_vcf_double, Allele, FastGenotype, GenotypeLikelihoods, GenotypeType,
+    genotype_likelihoods::parse_vcf_double, Allele, FastGenotype, GenotypeLikelihoods,
+    GenotypeType, VariantAttributes,
 };
 use crate::htsjdk::{
-    samtools::util::{FormatUtil, JavaComparable},
+    samtools::util::{
+        java17_decimal::{doubleToString, writeDouble, writeFloat},
+        FormatUtil, JavaComparable,
+    },
     tribble::util::ParsingUtils,
     variant::vcf::VCFConstants as C,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fmt::{self, Display},
 };
 
 /// FastGenotype is HTSJDK's concrete implementation of Genotype.
 pub type Genotype = FastGenotype;
-pub type VariantAttributes = HashMap<String, VariantAttribute>;
 
 /// A typed PL attribute retains the lazy string representation. Cloning
 /// an attribute shares its immutable likelihoods and their decoding cache.
@@ -70,8 +73,8 @@ impl Display for VariantLikelihoods {
 
 /// Object-valued VCF attributes. An absent key is distinct from a key set
 /// to Null. Missing models the shared VCF missing-value string, which the
-/// deprecated integer getter tests by identity.
-#[derive(Debug, Clone, PartialEq)]
+/// integer getters test by identity. It equals any other string `.`.
+#[derive(Debug, Clone)]
 pub enum VariantAttribute {
     Null,
     Missing,
@@ -88,6 +91,30 @@ pub enum VariantAttribute {
     Alleles(Vec<Allele>),
     Integers(Vec<i32>),
     Doubles(Vec<f64>),
+}
+impl PartialEq for VariantAttribute {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) | (Self::Missing, Self::Missing) => true,
+            (Self::Missing, Self::String(s)) | (Self::String(s), Self::Missing) => {
+                s == C::MISSING_VALUE_v4
+            }
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Long(a), Self::Long(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::Double(a), Self::Double(b)) => a == b,
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::Character(a), Self::Character(b)) => a == b,
+            (Self::Allele(a), Self::Allele(b)) => a == b,
+            (Self::Likelihoods(a), Self::Likelihoods(b)) => a == b,
+            (Self::List(a), Self::List(b)) => a == b,
+            (Self::Alleles(a), Self::Alleles(b)) => a == b,
+            (Self::Integers(a), Self::Integers(b)) => a == b,
+            (Self::Doubles(a), Self::Doubles(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 macro_rules! attr_from {
     ($type:ty,$case:ident) => {
@@ -132,7 +159,10 @@ impl VariantAttribute {
             Self::String(allele.getBaseString())
         }
     }
-    pub(super) fn java_class(&self) -> &'static str {
+    pub(super) const ARRAY_LIST: &'static str = "java.util.ArrayList";
+    /// The class of the result of BCF2Utils.explodeStringList, which uses Arrays.asList.
+    pub(super) const SPLIT_STRINGS: &'static str = "java.util.Arrays$ArrayList";
+    pub(crate) fn java_class(&self) -> &'static str {
         match self {
             Self::Null => "null",
             Self::Missing | Self::String(_) => "java.lang.String",
@@ -144,8 +174,12 @@ impl VariantAttribute {
             Self::Character(_) => "java.lang.Character",
             Self::Allele(_) => "htsjdk.variant.variantcontext.SimpleAllele",
             Self::Likelihoods(_) => "htsjdk.variant.variantcontext.GenotypeLikelihoods",
+            // Only the strings of a BCF file reach a cast in this form, but for CommonInfo.
+            Self::List(items) if matches!(items.first(), Some(Self::Missing | Self::String(_))) => {
+                Self::SPLIT_STRINGS
+            }
             Self::List(_) | Self::Alleles(_) | Self::Integers(_) | Self::Doubles(_) => {
-                "java.util.ArrayList"
+                Self::ARRAY_LIST
             }
         }
     }
@@ -182,69 +216,6 @@ impl VariantAttribute {
     }
 }
 
-// Determine exactly whether the binary value lies halfway between two
-// decimal values at the chosen scale. Promoting f32 to f64 is lossless.
-// For x = odd * 2^power, x * 10^scale has fractional part 1/2 precisely
-// when power + scale == -1 and any negative powers of five cancel.
-fn decimal_halfway(value: f64, scale: i32) -> bool {
-    let bits = value.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    let significand = (bits & ((1u64 << 52) - 1)) | (u64::from(exponent != 0) << 52);
-    let zeros = significand.trailing_zeros();
-    let power = exponent.max(1) - 1023 - 52 + zeros as i32;
-    if power + scale != -1 {
-        return false;
-    }
-    if scale >= 0 {
-        return true;
-    }
-    5u64.checked_pow(scale.unsigned_abs())
-        .is_some_and(|divisor| (significand >> zeros).is_multiple_of(divisor))
-}
-
-fn real_text<T>(x: T) -> String
-where
-    T: Into<f64> + Copy + fmt::Debug + fmt::LowerExp,
-{
-    let value = x.into();
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value == f64::INFINITY {
-        return "Infinity".into();
-    }
-    if value == f64::NEG_INFINITY {
-        return "-Infinity".into();
-    }
-    if value == 0.0 {
-        return format!("{x:?}");
-    }
-    // Shortest Rust conversion may select the upper candidate on a tie.
-    // Keep its precision and explicitly round the original binary value
-    // to nearest even at exactly that precision, as Java does.
-    if (1e-3..1e7).contains(&value.abs()) {
-        let text = format!("{x:?}");
-        if let Some((_, fraction)) = text.split_once('.') {
-            let precision = fraction.len();
-            if decimal_halfway(value, precision as i32) {
-                return format!("{value:.precision$}");
-            }
-        }
-        return text;
-    }
-    let text = format!("{x:e}");
-    let (mantissa, exponent) = text.split_once('e').expect("finite scientific number");
-    if let Some((_, fraction)) = mantissa.split_once('.') {
-        let precision = fraction.len();
-        let scale = precision as i32 - exponent.parse::<i32>().expect("decimal exponent");
-        if decimal_halfway(value, scale) {
-            return format!("{value:.precision$E}");
-        }
-        text.replace('e', "E")
-    } else {
-        format!("{x:.1e}").replace('e', "E")
-    }
-}
 impl Display for VariantAttribute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -253,8 +224,8 @@ impl Display for VariantAttribute {
             Self::String(s) => f.write_str(s),
             Self::Integer(x) => x.fmt(f),
             Self::Long(x) => x.fmt(f),
-            Self::Float(x) => f.write_str(&real_text(*x)),
-            Self::Double(x) => f.write_str(&real_text(*x)),
+            Self::Float(x) => writeFloat(f, *x),
+            Self::Double(x) => writeDouble(f, *x),
             Self::Boolean(x) => x.fmt(f),
             Self::Character(x) => x.fmt(f),
             Self::Allele(a) => a.fmt(f),
@@ -265,7 +236,7 @@ impl Display for VariantAttribute {
             Self::Doubles(v) => write!(
                 f,
                 "[{}]",
-                ParsingUtils::join(", ", v.iter().copied().map(real_text))
+                ParsingUtils::join(", ", v.iter().copied().map(doubleToString))
             ),
         }
     }
@@ -592,7 +563,7 @@ impl FastGenotype {
     pub fn hasForbiddenKey(attributes: &VariantAttributes) -> bool {
         Self::PRIMARY_KEYS
             .iter()
-            .any(|key| attributes.contains_key(*key))
+            .any(|key| attributes.contains_key(key))
     }
     pub fn isForbiddenKey(key: &str) -> bool {
         Self::PRIMARY_KEYS.contains(&key)

@@ -135,7 +135,7 @@ impl HtsgetPOSTRequest {
             if !tags.is_empty() {
                 body.insert(
                     key.into(),
-                    Value::Array(tags.iter().cloned().map(Value::String).collect()),
+                    Value::Array(tags.into_iter().map(Value::from).collect()),
                 );
             }
         }

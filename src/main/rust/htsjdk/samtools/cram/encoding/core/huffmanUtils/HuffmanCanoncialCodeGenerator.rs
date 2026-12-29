@@ -28,6 +28,7 @@
 #![allow(non_snake_case)]
 use super::{HuffmanBitCode, HuffmanParams};
 use crate::htsjdk::samtools::cram::io::{BitInputStream, BitOutputStream};
+use crate::htsjdk::samtools::cram::thrown;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
@@ -44,16 +45,22 @@ pub struct HuffmanCanoncialCodeGenerator<T> {
 }
 
 impl<T: Copy + Ord + Display> HuffmanCanoncialCodeGenerator<T> {
-    pub fn newNullable(params: Option<&HuffmanParams<T>>) -> Result<Self, String> {
-        Self::new(params.ok_or("requires huffman params cannot be null.")?)
+    pub fn newNullable(params: Option<&HuffmanParams<T>>) -> io::Result<Self> {
+        Self::new(params.ok_or_else(|| {
+            thrown::argument(
+                ErrorKind::InvalidInput,
+                "requires huffman params cannot be null.",
+            )
+        })?)
     }
-    pub fn new(params: &HuffmanParams<T>) -> Result<Self, String> {
+    pub fn new(params: &HuffmanParams<T>) -> io::Result<Self> {
         let symbols = params.getSymbols();
         let mut ordered = BTreeSet::new();
         for (i, &len) in params.getCodeWordLengths().iter().enumerate() {
-            let symbol = *symbols
-                .get(i)
-                .ok_or_else(|| format!("Index {i} out of bounds for length {}", symbols.len()))?;
+            let symbol = *symbols.get(i).ok_or_else(|| {
+                let text = format!("Index {i} out of bounds for length {}", symbols.len());
+                thrown::list_index(ErrorKind::InvalidInput, text)
+            })?;
             ordered.insert((len, symbol));
         }
         let mut codes = Vec::with_capacity(ordered.len());
@@ -68,16 +75,19 @@ impl<T: Copy + Ord + Display> HuffmanCanoncialCodeGenerator<T> {
             // The reference checks the population count, even for oversubscribed alphabets.
             let ones = word.count_ones() as i32;
             if ones > length {
-                return Err(format!(
-                    "Bit length ({ones}) for symbol ({symbol}) out of range"
-                ));
+                let text = format!("Bit length ({ones}) for symbol ({symbol}) out of range");
+                return Err(thrown::argument(ErrorKind::InvalidInput, text));
             }
-            codes.push(HuffmanBitCode::new(symbol, word, length)?);
+            let code = HuffmanBitCode::new(symbol, word, length);
+            codes.push(code.map_err(|text| thrown::argument(ErrorKind::InvalidInput, text))?);
             maximum = maximum.max(word);
         }
         let limit = maximum.wrapping_add(1);
         if limit < 0 {
-            return Err(limit.to_string());
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                limit.to_string(),
+            ));
         }
         let mut by_symbol = BTreeMap::new();
         let mut by_code = BTreeMap::new();
@@ -88,7 +98,8 @@ impl<T: Copy + Ord + Display> HuffmanCanoncialCodeGenerator<T> {
             let word = code.getCodeWord();
             let length = code.getCodeWordBitLength();
             if word < 0 {
-                return Err(format!("Index {word} out of bounds for length {limit}"));
+                let text = format!("Index {word} out of bounds for length {limit}");
+                return Err(thrown::array_index(ErrorKind::InvalidInput, text));
             }
             if lengths.last() != Some(&length) {
                 lengths.push(length);
@@ -111,10 +122,7 @@ impl<T: Copy + Ord + Display> HuffmanCanoncialCodeGenerator<T> {
         self.by_symbol.get(&value).map(|&i|self.codes[i].getCodeWordBitLength()).ok_or_else(||"Cannot invoke \"htsjdk.samtools.cram.encoding.core.huffmanUtils.HuffmanBitCode.getCodeWordBitLength()\" because the return value of \"java.util.Map.get(Object)\" is null".to_owned())
     }
     pub fn write(&self, out: &mut (impl BitOutputStream + ?Sized), symbol: T) -> io::Result<i64> {
-        let &index=self.by_symbol.get(&symbol).ok_or_else(||io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("Attempt to write a symbol ({symbol}) that is not in the symbol alphabet for this huffman encoder (found code word null).")
-        ))?;
+        let &index=self.by_symbol.get(&symbol).ok_or_else(||thrown::runtime(ErrorKind::InvalidInput, format!("Attempt to write a symbol ({symbol}) that is not in the symbol alphabet for this huffman encoder (found code word null).")))?;
         let code = &self.codes[index];
         let length = code.getCodeWordBitLength();
         out.writeBits(code.getCodeWord(), length)?;
@@ -128,7 +136,7 @@ impl<T: Copy + Ord + Display> HuffmanCanoncialCodeGenerator<T> {
             word = (word << delta) | input.readBits(delta)?;
             previous = length;
             if word < 0 || word >= self.limit {
-                return Err(io::Error::new(
+                return Err(thrown::array_index(
                     ErrorKind::InvalidData,
                     format!("Index {word} out of bounds for length {}", self.limit),
                 ));
@@ -141,14 +149,14 @@ impl<T: Copy + Ord + Display> HuffmanCanoncialCodeGenerator<T> {
             }
         }
         if self.codes.is_empty() {
-            return Err(io::Error::new(
+            return Err(thrown::runtime(
                 ErrorKind::InvalidData,
                 "Unable to map huffman code from input stream to a valid symbol",
             ));
         }
         // After the last group Java attempts to inspect the next code's length.
         let n = self.codes.len();
-        Err(io::Error::new(
+        Err(thrown::list_index(
             ErrorKind::InvalidData,
             format!("Index {n} out of bounds for length {n}"),
         ))

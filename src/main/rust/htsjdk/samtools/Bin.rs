@@ -105,6 +105,17 @@ impl Bin {
         Ok(())
     }
 
+    pub(super) fn relocate(&mut self, locate: impl Fn(i64) -> i64) {
+        let detached = match &mut self.last_chunk {
+            Some(LastChunk::Detached(chunk)) => Some(chunk),
+            _ => None,
+        };
+        for chunk in self.chunks.iter_mut().flatten().chain(detached) {
+            chunk.setChunkStart(locate(chunk.getChunkStart()));
+            chunk.setChunkEnd(locate(chunk.getChunkEnd()));
+        }
+    }
+
     /// Replacing the list leaves the builder pointing at its previous chunk.
     /// Preserve its value independently before dropping the old storage.
     pub fn setChunkList(&mut self, list: Option<Vec<Chunk>>) {

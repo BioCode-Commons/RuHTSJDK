@@ -40,7 +40,7 @@ pub enum IteratorError {
 }
 
 impl IteratorError {
-    pub const fn className(self) -> &'static str {
+    pub const fn className(&self) -> &'static str {
         match self {
             Self::NoSuchElementException => "java.util.NoSuchElementException",
             Self::UnsupportedOperationException(_) => "java.lang.UnsupportedOperationException",
@@ -50,13 +50,13 @@ impl IteratorError {
         }
     }
 
-    pub const fn getMessage(self) -> Option<&'static str> {
+    pub const fn getMessage(&self) -> Option<&'static str> {
         match self {
             Self::NoSuchElementException => None,
-            Self::UnsupportedOperationException(message) => message,
+            Self::UnsupportedOperationException(message) => *message,
             Self::ConcurrentModificationException(message)
             | Self::IllegalStateException(message)
-            | Self::RuntimeException(message) => Some(message),
+            | Self::RuntimeException(message) => Some(*message),
         }
     }
 }

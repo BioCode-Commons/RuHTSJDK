@@ -6,6 +6,7 @@ use super::{
     AbstractSerialDigest, ByteSumCombine, Crc32Hasher, IntegerSumCombine, MessageDigestHasher,
     SERIES,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::structure::CRAMCompressionRecord, util::Log, SAMBinaryTagAndValue as Tag, SAMRecord,
     SAMTag, SAMTagValue,
@@ -107,12 +108,17 @@ fn invalid(message: impl Into<String>) -> io::Error {
 impl Digester {
     fn add(&mut self, bytes: Option<&[u8]>) -> io::Result<()> {
         match &mut self.hash {
-            Hash::Crc(digest) => digest
-                .add(bytes.ok_or_else(|| {
-                    invalid("Cannot read the array length because \"b\" is null")
-                })?),
+            Hash::Crc(digest) => digest.add(bytes.ok_or_else(|| {
+                thrown::null_pointer(
+                    io::ErrorKind::InvalidInput,
+                    "Cannot read the array length because \"b\" is null",
+                )
+            })?),
             Hash::Message(digest) => digest.add(bytes.ok_or_else(|| {
-                invalid("Cannot read the array length because \"input\" is null")
+                thrown::null_pointer(
+                    io::ErrorKind::InvalidInput,
+                    "Cannot read the array length because \"input\" is null",
+                )
             })?),
         }
     }
@@ -184,15 +190,18 @@ impl ContentDigests {
         let tags = tags.into();
         let log = Log::getInstance("htsjdk.samtools.cram.digest.ContentDigests");
         for digest in &mut self.digesters {
-            let tags=tags.ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMBinaryTagAndValue.find(short)\" because \"tags\" is null"))?;
+            let tags=tags.ok_or_else(||thrown::null_pointer(io::ErrorKind::InvalidInput, "Cannot invoke \"htsjdk.samtools.SAMBinaryTagAndValue.find(short)\" because \"tags\" is null"))?;
             let Some(node) = tags.find(digest.code) else {
                 continue;
             };
             let SAMTagValue::ByteArray(expected) = node.value() else {
-                return Err(invalid(format!(
-                    "Expecting a byte array but got: {}",
-                    node.value().className()
-                )));
+                return Err(thrown::runtime(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Expecting a byte array but got: {}",
+                        node.value().className()
+                    ),
+                ));
             };
             let expected = expected.toVec();
             let actual = digest.bytes()?;

@@ -28,7 +28,7 @@
 
 use super::{
     super::{
-        GenotypeError, GenotypesContextError, VariantAttribute as Value, VariantContext,
+        GenotypeError, GenotypesContextError, Stored, VariantAttribute as Value, VariantContext,
         VariantContextError,
     },
     BCF2Encoder,
@@ -146,7 +146,7 @@ impl BCF2FieldEncoder {
             return Ok(0);
         }
         match self.kind {
-            Kind::StringOrCharacter => Ok(string_value(value)?.encode_utf16().count() as i32),
+            Kind::StringOrCharacter => Ok(java_length(&string_value(value)?)),
             Kind::IntArray => Ok(array(value)?.len() as i32),
             _ => Ok(match value {
                 Value::List(v) => v.len() as i32,
@@ -203,11 +203,11 @@ impl BCF2FieldEncoder {
             Kind::AtomicInt => Utils::determineIntegerType(Self::integer(value)?),
             _ => {
                 let mut ty = Type::INT8;
-                for item in elements(value).iter() {
-                    if *item == Value::Null {
+                for item in Utils::toList(value) {
+                    if item == Value::Null {
                         return Err(Error::null("Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Iterator.next()\" is null"));
                     }
-                    ty = ty.max(Utils::determineIntegerType(Self::integer(item)?)?);
+                    ty = ty.max(Utils::determineIntegerType(Self::integer(&item)?)?);
                     if ty == Type::INT32 {
                         break;
                     }
@@ -223,18 +223,26 @@ impl BCF2FieldEncoder {
             Err(cast(value, "java.lang.Integer"))
         }
     }
-    pub(super) fn encode_int_slice(
+    // Equivalence: EQH-INFO-BCF
+    /// The type, number and bytes of an INFO text, which `numElementsFor` and `encodeValue`
+    /// would both work out. The number of elements is the length of the text.
+    pub(super) fn encode_site_text(
+        &self,
         encoder: &mut BCF2Encoder,
-        values: &[i32],
-        ty: Type,
-        min_values: i32,
+        value: Stored<'_>,
     ) -> Result<(), Error> {
-        let mut count = 0;
-        for &value in values {
-            encoder.encodeRawInt(value, ty)?;
-            count += 1;
-        }
-        encoder.encodeRawMissingValues(min_values.saturating_sub(count), ty)
+        let (prefix, text) = match value {
+            // The list of its parts is written with a comma before each of them.
+            Stored::Text(text) if text.contains(',') => (",", Cow::Borrowed(text)),
+            Stored::Text(text) => ("", Cow::Borrowed(text)),
+            Stored::Value(value) => ("", string_value(value)?),
+        };
+        let first = prefix.len() as i32;
+        let length = java_length(&text);
+        encoder.encodeType(first + length, Type::CHAR)?;
+        encoder.encodeRawString(prefix, first);
+        encoder.encodeRawString(&text, length);
+        Ok(())
     }
     pub fn encodeValue(
         &self,
@@ -247,12 +255,15 @@ impl BCF2FieldEncoder {
         match self.kind {
             Kind::StringOrCharacter => {
                 let text = string_value(value)?;
-                encoder.encodeRawString(&text, minValues.max(text.encode_utf16().count() as i32));
+                encoder.encodeRawString(&text, minValues.max(java_length(&text)));
                 return Ok(());
             }
             Kind::Flag => return encoder.encodeRawBytes(1, Type::INT8),
             Kind::IntArray => {
-                return Self::encode_int_slice(encoder, array(value)?, ty, minValues);
+                for &n in array(value)? {
+                    encoder.encodeRawInt(n, ty)?;
+                    count += 1
+                }
             }
             Kind::AtomicInt => {
                 if !matches!(value, Value::Null) {
@@ -267,14 +278,14 @@ impl BCF2FieldEncoder {
                 }
             }
             Kind::Float | Kind::GenericInts => {
-                for item in elements(value).iter() {
+                for item in Utils::toList(value) {
                     if matches!(item, Value::Null) {
                         continue;
                     }
                     if self.kind == Kind::Float {
-                        encoder.encodeRawFloat(double(item)?)?
+                        encoder.encodeRawFloat(double(&item)?)?
                     } else {
-                        encoder.encodeRawInt(Self::integer(item)?, ty)?
+                        encoder.encodeRawInt(Self::integer(&item)?, ty)?
                     }
                     count += 1;
                 }
@@ -309,19 +320,14 @@ fn double(value: &Value) -> Result<f64, Error> {
         Err(cast(value, "java.lang.Double"))
     }
 }
-// Match BCF2Utils.toList without cloning plain values or list elements.
-// Primitive arrays still need the same element conversion as the public API.
-fn elements(value: &Value) -> Cow<'_, [Value]> {
-    match value {
-        Value::Null => Cow::Borrowed(&[]),
-        Value::List(values) => Cow::Borrowed(values),
-        Value::Alleles(_) | Value::Integers(_) | Value::Doubles(_) => {
-            Cow::Owned(Utils::toList(value))
-        }
-        _ => Cow::Borrowed(std::slice::from_ref(value)),
+/// The length of a String in Java.
+fn java_length(text: &str) -> i32 {
+    if text.is_ascii() {
+        text.len() as i32
+    } else {
+        text.encode_utf16().count() as i32
     }
 }
-
 fn string_value(value: &Value) -> Result<Cow<'_, str>, Error> {
     match value {
         Value::Null => Ok(Cow::Borrowed("")),

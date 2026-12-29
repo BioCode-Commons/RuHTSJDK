@@ -3,10 +3,13 @@
 //! buffers and a fresh VCF 4.2 decoder, retaining only encoder settings.
 //!
 //! The sorting stream uses UTF-8 text, matching the reference JVM's default
-//! charset. Output failures are reported to the caller to prevent data loss.
+//! charset. Native callers receive output errors. The Java view retains a failure flag.
 #![allow(non_snake_case)]
 
-use super::{VCFCodec, VCFCodecError as Error, VCFEncoder, VCFHeader, VCFHeaderVersion};
+use super::{
+    VCFCodec, VCFCodecError as Error, VCFEncoder, VCFHeader, VCFHeaderVersion, VCFPlainSite,
+    VCFProjectedInfo, VCFSiteInfo, VCFSiteRecord,
+};
 use crate::htsjdk::{
     samtools::util::{decode_utf8, SortingCollectionCodec},
     variant::variantcontext::VariantContext,
@@ -20,12 +23,14 @@ pub struct VCFRecordCodec {
     header: Arc<VCFHeader>,
     encoder: VCFEncoder,
     decoder: VCFCodec,
-    projection: Option<super::VCFProjectedInfo>,
-    checked_keys: Option<Arc<super::VCFSiteInfo>>,
     buf: Box<[u8]>,
     start: usize,
     end: usize,
     skip_lf: bool,
+    text: String,
+    projection: Option<VCFProjectedInfo>,
+    /// The last INFO declarations that agreed with the header.
+    checked_keys: Option<Arc<VCFSiteInfo>>,
 }
 
 /// Explicit compatibility view of the Java PrintStream used for sorting records.
@@ -60,13 +65,9 @@ impl<'a> VCFRecordOutput<'a> {
         })?;
         text.push('\n');
         let mut rest = text.as_str();
-        // Match the reference UTF-8 StreamEncoder's byte buffer. A failed
-        // write sets the error flag without preventing later buffer writes.
+        // The reference stream continues at the next UTF-8 chunk after a failed write.
         while !rest.is_empty() {
-            let mut end = rest.len().min(8192);
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = rest.floor_char_boundary(8192);
             if stream.write_all(&rest.as_bytes()[..end]).is_err() {
                 self.failed = true;
             }
@@ -98,7 +99,7 @@ impl VCFRecordCodec {
         let mut decoder = VCFCodec::new();
         let reader_header = decoder.setVCFHeader(header.clone(), VCFHeaderVersion::VCF4_2)?;
         let projection = if reader_header.hasGenotypingData() {
-            super::VCFProjectedInfo::new(reader_header)
+            VCFProjectedInfo::new(reader_header)
         } else {
             None
         };
@@ -107,12 +108,13 @@ impl VCFRecordCodec {
             header,
             encoder,
             decoder,
-            projection,
-            checked_keys: None,
             buf: vec![0; 8192].into_boxed_slice(),
             start: 0,
             end: 0,
             skip_lf: false,
+            text: String::new(),
+            projection,
+            checked_keys: None,
         })
     }
 
@@ -166,23 +168,25 @@ impl VCFRecordCodec {
         }
     }
 
-    /// Preserve diagnostic line numbers when reading the next exceptional
-    /// row after a span of canonical sites. The parser has a fixed header.
+    /// `decodeSiteRecord` after `count` sites that the caller has read itself. Errors then name
+    /// the right line.
     #[doc(hidden)]
     pub fn decodeAfterPlainSites(
         &mut self,
         count: usize,
         stream: &mut dyn Read,
-    ) -> Result<Option<super::VCFSiteRecord>, Error> {
+    ) -> Result<Option<VCFSiteRecord>, Error> {
         for _ in 0..count {
             self.decoder.advanceValidatedReference();
         }
         self.decodeSiteRecord(stream)
     }
+    // Equivalence: EQH-VCF-COPY
+    /// `decodeRecord` that leaves a record as text if the encoder would write this text again.
     pub fn decodeSiteRecord(
         &mut self,
         stream: &mut dyn Read,
-    ) -> Result<Option<super::VCFSiteRecord>, Error> {
+    ) -> Result<Option<VCFSiteRecord>, Error> {
         let Some(mut line) = self.input_line(stream)? else {
             return Ok(None);
         };
@@ -196,49 +200,44 @@ impl VCFRecordCodec {
         {
             return Ok(Some(site));
         }
-        Ok(self
-            .decoder
-            .decode(&line)?
-            .map(super::VCFSiteRecord::parsed))
+        Ok(self.decoder.decode(&line)?.map(VCFSiteRecord::parsed))
     }
-    /// Write a canonical GT block directly only when its sample names and
-    /// scalar declarations still agree with the merged header. Otherwise
-    /// invoke the same materializing encoder used by the other sort records.
+    // Equivalence: EQH-VCF-COPY
+    /// `encode` for both forms of a record. The text of a site is written as it is if the header
+    /// here has the same samples and declares its INFO fields in the same way.
     pub fn encodeSiteRecord(
         &mut self,
-        value: &super::VCFSiteRecord,
+        value: &VCFSiteRecord,
         stream: &mut dyn Write,
     ) -> io::Result<()> {
-        use super::VCFSiteRecord::{Parsed, Plain};
-        match value {
-            Parsed(vc) => self.encode(vc, stream),
-            Plain(site)
-                if !self.header.hasGenotypingData()
-                    && site.info_keys().is_none_or(|keys| !keys.canonical()) =>
-            {
-                writeln!(stream, "{}", site.text())
-            }
-            Plain(site) => {
-                if !site.compatible_samples(&self.header) {
-                    return self.encode(&site.materialize()?, stream);
-                }
-                if let Some(keys) = site.info_keys().filter(|keys| {
-                    self.checked_keys.as_ref().is_none_or(|cached| {
-                        !Arc::ptr_eq(keys, cached) && !cached.same_declarations(keys)
-                    })
-                }) {
-                    if !keys.compatible(&self.header) {
-                        return self.encode(&site.materialize()?, stream);
-                    }
-                    self.checked_keys = Some(Arc::clone(keys));
-                }
-                writeln!(stream, "{}", site.text())
-                    .map_err(Error::from)
-                    .map_err(io::Error::other)
-            }
+        let site = match value {
+            VCFSiteRecord::Parsed(record) => return self.encode(record, stream),
+            VCFSiteRecord::Plain(site) => site,
+        };
+        if !self.accepts(site) {
+            return self.encode(&site.materialize()?, stream);
         }
+        writeln!(stream, "{}", site.text()).map_err(|e| io::Error::other(Error::from(e)))
     }
-
+    fn accepts(&mut self, site: &VCFPlainSite) -> bool {
+        if !site.compatible_samples(&self.header) {
+            return false;
+        }
+        let Some(keys) = site.info_keys() else {
+            return true;
+        };
+        let checked = self
+            .checked_keys
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(keys, last) || last.same_declarations(keys));
+        if !checked {
+            if !keys.compatible(&self.header) {
+                return false;
+            }
+            self.checked_keys = Some(Arc::clone(keys));
+        }
+        true
+    }
     pub fn encodeRecord(
         &self,
         value: &VariantContext,
@@ -266,7 +265,16 @@ impl SortingCollectionCodec<VariantContext> for VCFRecordCodec {
         Ok(())
     }
     fn encode(&mut self, value: &VariantContext, stream: &mut dyn Write) -> io::Result<()> {
-        self.encodeRecord(value, stream).map_err(io::Error::other)
+        // As encodeRecord, with one buffer for all records. Nothing of a record that can't
+        // be encoded reaches the stream.
+        self.text.clear();
+        self.encoder
+            .write(&mut self.text, value)
+            .map_err(|e| io::Error::other(Error::from(e)))?;
+        self.text.push('\n');
+        stream
+            .write_all(self.text.as_bytes())
+            .map_err(|e| io::Error::other(Error::from(e)))
     }
     fn decode(&mut self, stream: &mut dyn Read) -> io::Result<Option<VariantContext>> {
         self.decodeRecord(stream).map_err(io::Error::other)

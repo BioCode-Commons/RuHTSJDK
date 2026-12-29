@@ -26,7 +26,7 @@ use super::{
     },
     cram_iterator::Reference,
     seekablestream::{SeekableFileStream, SeekableStream},
-    util::{CloseableIterator, FileExtensions, IteratorError, Log, LogLevel},
+    util::{CloseableIterator, FileExtensions, IOUtil, IteratorError, Log, LogLevel},
     BAMFileSpan, BAMIndex, BAMIteratorFilter, BAMQueryMultipleIntervalsIteratorFilter,
     BAMReaderIndex, BAMStartingAtIteratorFilter, CRAMIterator, CachingBAMFileIndex, Chunk,
     DiskBasedBAMFileIndex, FilteringIteratorState, PrimitiveSamReader, QueryInterval,
@@ -140,6 +140,8 @@ impl<'a> LoadedIndex<'a> {
 
 pub struct CRAMFileReader<'a> {
     path: Option<PathBuf>,
+    /// For warnings.
+    name: Option<String>,
     reference: Reference<'a>,
     stream: Option<SharedStream<'a>>,
     iterator: CRAMIterator<'a>,
@@ -185,23 +187,14 @@ impl<'a> CRAMFileReader<'a> {
             .map(Path::to_owned)
             .or_else(|| SamFiles::findIndex(path));
         if let Some(idx) = index_path.as_ref() {
-            if let (Ok(index_date), Ok(cram_date)) = (
-                idx.metadata().and_then(|m| m.modified()),
-                path.metadata().and_then(|m| m.modified()),
-            ) {
-                // File.lastModified() compares millisecond timestamps.
-                let millis = |time: std::time::SystemTime| match time.duration_since(std::time::UNIX_EPOCH) {
-                    Ok(t) => t.as_millis() as i128,
-                    Err(e) => (-(e.duration().as_nanos() as i128)).div_euclid(1_000_000),
-                };
-                if millis(index_date) < millis(cram_date) && Log::isEnabled(LogLevel::WARNING) {
-                    let dir = std::env::current_dir().unwrap_or_default();
-                    Log::getInstance("CRAMFileReader").warn([format!(
-                        "CRAM index file {} is older than CRAM {}",
-                        dir.join(idx).display(),
-                        dir.join(path).display()
-                    )]);
-                }
+            if Log::isEnabled(LogLevel::WARNING)
+                && SamFiles::lastModified(idx) < SamFiles::lastModified(path)
+            {
+                Log::getInstance("CRAMFileReader").warn([format!(
+                    "CRAM index file {} is older than CRAM {}",
+                    IOUtil::displayPath(idx).display(),
+                    IOUtil::displayPath(path).display()
+                )]);
             }
         }
         let index = if policy.is_some() {
@@ -210,7 +203,8 @@ impl<'a> CRAMFileReader<'a> {
             None
         };
         let input = InputStreamUtils::fromReader(BufReader::new(File::open(path)?));
-        let mut reader = Self::create(input, reference, policy, index)?;
+        let name = Some(path.display().to_string());
+        let mut reader = Self::create(input, reference, policy, index, name)?;
         reader.path = Some(path.to_owned());
         reader.index_path = index_path;
         Ok(reader)
@@ -237,6 +231,7 @@ impl<'a> CRAMFileReader<'a> {
             Reference::borrowed(reference),
             None,
             None,
+            None,
         )
     }
     pub fn fromInputStream(
@@ -258,7 +253,8 @@ impl<'a> CRAMFileReader<'a> {
         reference: &'a mut dyn CRAMReferenceSource,
         policy: ValidationStringency,
     ) -> Result<Self> {
-        Self::create(input, Reference::borrowed(reference), Some(policy), index)
+        let reference = Reference::borrowed(reference);
+        Self::create(input, reference, Some(policy), index, None)
     }
     pub fn fromInputStreamWithIndexFile(
         input: impl Read + 'a,
@@ -288,6 +284,7 @@ impl<'a> CRAMFileReader<'a> {
             reference,
             Some(policy),
             index,
+            stream.getSource().map(str::to_owned),
         )?;
         reader.stream = Some(stream);
         Ok(reader)
@@ -306,8 +303,9 @@ impl<'a> CRAMFileReader<'a> {
         reference: Reference<'a>,
         policy: Option<ValidationStringency>,
         index: Option<Input<'a>>,
+        name: Option<String>,
     ) -> Result<Self> {
-        let iterator = CRAMIterator::shared(input, reference.clone(), policy)?;
+        let iterator = CRAMIterator::shared(input, reference.clone(), policy, name.clone())?;
         let index = if let Some(stream) = index {
             let dictionary = iterator.getSAMFileHeader().getSequenceDictionary();
             let bai =
@@ -322,6 +320,7 @@ impl<'a> CRAMFileReader<'a> {
         };
         Ok(Self {
             path: None,
+            name,
             reference,
             stream: None,
             iterator,
@@ -415,10 +414,25 @@ impl<'a> CRAMFileReader<'a> {
     pub fn getFileHeader(&self) -> &SAMFileHeader {
         self.iterator.getSAMFileHeader()
     }
+    // Equivalence: EQH-CRAM-AHEAD
     pub fn getIterator(&mut self) -> Result<&mut CRAMIterator<'a>> {
         if let Some(path) = self.path.as_ref() {
-            let input = InputStreamUtils::fromReader(BufReader::new(File::open(path)?));
-            self.iterator = CRAMIterator::shared(input, self.reference.clone(), self.policy)?;
+            let file = File::open(path)?;
+            let (reference, name) = (self.reference.clone(), self.name.clone());
+            self.iterator = if super::cram_ahead::Ahead::enabled(&file) {
+                let (input, ahead) = super::cram_ahead::Ahead::new(file);
+                let mut iterator = CRAMIterator::shared(
+                    InputStreamUtils::fromReader(input),
+                    reference,
+                    self.policy,
+                    name,
+                )?;
+                iterator.read_ahead(ahead);
+                iterator
+            } else {
+                let input = InputStreamUtils::fromReader(BufReader::new(file));
+                CRAMIterator::shared(input, reference, self.policy, name)?
+            };
         }
         Ok(&mut self.iterator)
     }
@@ -452,6 +466,7 @@ impl<'a> CRAMFileReader<'a> {
             InputStreamUtils::fromSeekable(input.clone()),
             self.reference.clone(),
             self.policy,
+            self.name.clone(),
         )?;
         if start != -1 {
             input.seek(((start as u64) >> 16) as i64)?;
@@ -510,7 +525,7 @@ impl<'a> CRAMFileReader<'a> {
         for q in intervals {
             spans.push(index.getSpanOverlapping(q.referenceIndex, q.start, q.end)?);
         }
-        Ok(BAMFileSpan::merge(&mut spans).toCoordinateArray())
+        Ok(BAMFileSpan::merge(&mut spans)?.toCoordinateArray())
     }
     fn filtered(
         &self,
@@ -525,6 +540,7 @@ impl<'a> CRAMFileReader<'a> {
                 self.policy,
                 intervals,
                 coords,
+                self.name.clone(),
             )?)
         } else {
             None
@@ -689,7 +705,7 @@ impl<'a> SamReaderIndexing<'a> for CRAMFileReader<'a> {
         }
     }
     fn iteratorForSpan(&mut self, span: &BAMFileSpan) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(self.iterator(span)?))
+        Ok(SamReadIterator::from_cram(self.iterator(span)?))
     }
     fn getFilePointerSpanningReads(&self) -> Result<BAMFileSpan> {
         Ok(Self::getFilePointerSpanningReads(self))
@@ -709,24 +725,24 @@ impl<'a> PrimitiveSamReader<'a> for CRAMFileReader<'a> {
         Some(self.sharedFileHeader())
     }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::getIterator(self)?))
+        Ok(SamReadIterator::from_cram(Self::getIterator(self)?))
     }
     fn query(
         &mut self,
         intervals: &[QueryInterval],
         contained: bool,
     ) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::query(
+        Ok(SamReadIterator::from_cram(Self::query(
             self, intervals, contained,
         )?))
     }
     fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::queryAlignmentStart(
+        Ok(SamReadIterator::from_cram(Self::queryAlignmentStart(
             self, sequence, start,
         )?))
     }
     fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::queryUnmapped(self)?))
+        Ok(SamReadIterator::from_cram(Self::queryUnmapped(self)?))
     }
     fn close(&mut self) -> Result<()> {
         Self::close(self)
@@ -755,5 +771,218 @@ impl<'a> ReaderImplementation<'a> for CRAMFileReader<'a> {
     }
     fn setValidationStringency(&mut self, policy: ValidationStringency) {
         Self::setValidationStringency(self, policy);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::{
+        cram::{r#ref::CRAMLazyReferenceSource, structure::CRAMEncodingStrategy},
+        seekablestream::SeekableMemoryStream,
+        CRAMFileWriter, SAMFileWriter, SamInputResource, SamReader, SamReaderFactory, SortOrder,
+    };
+
+    /// A CRAM file with the unmapped records r0, r1 and so on, ten in a container.
+    pub fn cram(records: usize) -> Vec<u8> {
+        let mut strategy = CRAMEncodingStrategy::new();
+        strategy.setMinimumSingleReferenceSliceSize(10).unwrap();
+        strategy.setReadsPerSlice(10).unwrap();
+        let header = Arc::new(SAMFileHeader::new());
+        let mut file = Vec::new();
+        let mut none = CRAMLazyReferenceSource::new();
+        let mut writer = CRAMFileWriter::withEncodingStrategy(
+            strategy, &mut file, None, true, &mut none, &header, None,
+        )
+        .unwrap();
+        for i in 0..records {
+            let mut record = SAMRecord::new(header.clone());
+            record.setReadName(format!("r{i}").as_str());
+            record.setFlags(4);
+            record.setReadBases(b"ACGT".to_vec());
+            record.setBaseQualities(Some(vec![30; 4]));
+            writer.addAlignment(record).unwrap();
+        }
+        writer.close().unwrap();
+        drop(writer);
+        file
+    }
+
+    #[test]
+    fn index_warning_respects_millisecond_precision_and_scoped_level() {
+        use crate::htsjdk::samtools::util::held_messages::hold;
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let file = std::env::temp_dir().join(format!("index-age-{}.cram", std::process::id()));
+        let index = file.with_extension("crai");
+        fs::write(&file, cram(1)).unwrap();
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::open(&file)
+            .unwrap()
+            .set_modified(time + Duration::from_micros(900))
+            .unwrap();
+        let idx = File::create(&index).unwrap();
+        let held = hold();
+        let open = |level| {
+            Log::withLogLevel(level, || {
+                let mut reference = CRAMLazyReferenceSource::new();
+                CRAMFileReader::withIndex(&file, Some(&index), &mut reference).unwrap();
+            });
+            held.take()
+        };
+        idx.set_modified(time).unwrap();
+        assert!(open(LogLevel::WARNING).is_empty());
+        idx.set_modified(time - Duration::from_millis(1)).unwrap();
+        assert!(open(LogLevel::ERROR).is_empty());
+        let warnings = open(LogLevel::WARNING);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].text().ends_with(&format!(
+            "\tCRAMFileReader\tCRAM index file {} is older than CRAM {}\n",
+            index.display(),
+            file.display()
+        )));
+        // Both times fall in the same second.
+        File::open(&file)
+            .unwrap()
+            .set_modified(time + Duration::from_millis(1))
+            .unwrap();
+        idx.set_modified(time).unwrap();
+        assert_eq!(open(LogLevel::WARNING).len(), 1);
+        drop(idx);
+        fs::remove_file(&index).unwrap();
+        assert_eq!(
+            open(LogLevel::WARNING)[0]
+                .text()
+                .split_once("CRAM index file ")
+                .unwrap()
+                .1,
+            warnings[0].text().split_once("CRAM index file ").unwrap().1
+        );
+        File::open(&file).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        assert!(open(LogLevel::WARNING).is_empty());
+        fs::remove_file(file).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readable_files_survive_a_removed_working_directory() {
+        use crate::htsjdk::samtools::{
+            reference::FastaSequenceFile, seekablestream::SeekablePathStream,
+            util::held_messages::hold,
+        };
+        use std::{env, fs, process::Command};
+        // Run in a child so the other tests keep their working directory.
+        const CHILD: &str = "HTSJDK_REMOVED_DIRECTORY_TEST";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = Path::new(&root);
+            assert_eq!(env::current_dir().unwrap(), root.join("empty"));
+            fs::remove_dir(root.join("empty")).unwrap();
+            let held = hold();
+            let mut source = CRAMLazyReferenceSource::new();
+            let mut file =
+                CRAMFileReader::withIndex("../a.cram", Some(Path::new("../a.crai")), &mut source)
+                    .unwrap();
+            assert!(held
+                .take()
+                .iter()
+                .any(|m| m.text().contains("is older than CRAM")));
+            assert_eq!(
+                file.getIterator()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .getReadName(),
+                Some("r0")
+            );
+            assert!(SamInputResource::ofFile(root.join("a.fa"))
+                .data()
+                .asUrl()
+                .unwrap()
+                .ends_with("/a.fa"));
+            for path in [root.join("a.fa"), PathBuf::from("../a.fa")] {
+                assert!(crate::htsjdk::tribble::Tribble::indexFileForFile(&path)
+                    .unwrap()
+                    .ends_with("a.fa.idx"));
+                let (_, first) = FastaSequenceFile::openWithFirstSequence(&path, true).unwrap();
+                assert_eq!(first.unwrap().getBases(), b"ACGT");
+                SeekableFileStream::new(&path).unwrap();
+                SeekablePathStream::new(&path).unwrap();
+            }
+            return;
+        }
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("removed-cwd-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::write(root.join("a.fa"), ">one\nACGT\n").unwrap();
+        fs::write(root.join("a.cram"), cram(1)).unwrap();
+        File::create(root.join("a.crai"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .arg("readable_files_survive_a_removed_working_directory")
+            .current_dir(root.join("empty"))
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn has_next_reports_a_damaged_container_like_in_htsjdk() {
+        // The last container of a file has 38 bytes. The third one breaks off or fails its checksum.
+        let third = cram(20).len() - 38;
+        let whole = cram(50);
+        let mut changed = whole.clone();
+        changed[third + 60] ^= 0x55;
+        let cut = whole[..third + 20].to_vec();
+        // An index without references, in place of the one of a file without mapped records.
+        let index = b"BAI\x01\0\0\0\0".to_vec();
+        // HTSJDK 5.0.0 returns 50 or 20 records with each iterator, and then hasNext fails.
+        for (file, expected) in [
+            (whole, (50, true)),
+            (cut, (20, false)),
+            (changed, (20, false)),
+        ] {
+            let mut resource = SamInputResource::ofSeekableStream(SeekableMemoryStream::new(
+                file.clone(),
+                "x.cram",
+            ));
+            resource.indexSeekableStream(SeekableMemoryStream::new(index.clone(), None));
+            let mut reader = SamReaderFactory::makeDefault()
+                .setValidationStringency(ValidationStringency::SILENT)
+                .openResource(resource)
+                .unwrap();
+            let count = |mut records: SamReadIterator<'_>| {
+                let mut found = 0;
+                loop {
+                    match records.try_has_next() {
+                        Ok(true) => records.next().unwrap().unwrap(),
+                        end => {
+                            // The stream behind a damaged container cannot be read either.
+                            assert_eq!(records.try_has_next().is_ok(), end.is_ok());
+                            return (found, end.is_ok());
+                        }
+                    };
+                    found += 1;
+                }
+            };
+            assert_eq!(count(reader.iterator().unwrap()), expected);
+            assert_eq!(count(reader.queryUnmapped().unwrap()), expected);
+            let span = reader.getFilePointerSpanningReads().unwrap();
+            assert_eq!(count(reader.iteratorForSpan(&span).unwrap()), expected);
+            let mut none = CRAMLazyReferenceSource::new();
+            let mut records =
+                CRAMIterator::fromReader(&file[..], &mut none, ValidationStringency::SILENT)
+                    .unwrap();
+            assert_eq!(count(records.assertSorted(SortOrder::unsorted)), expected);
+        }
     }
 }

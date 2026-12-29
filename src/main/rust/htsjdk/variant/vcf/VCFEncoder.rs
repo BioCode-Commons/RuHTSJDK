@@ -5,111 +5,39 @@
 #![allow(non_snake_case)]
 use super::{VCFConstants as C, VCFHeader};
 use crate::htsjdk::{
-    samtools::util::JavaComparable,
+    samtools::util::{
+        fast_hash::FastHashMap,
+        java17_decimal::{formatFixed, formatScientific},
+        JavaComparable,
+    },
     tribble::util::ParsingUtils,
-    variant::variantcontext::{
-        writer::IntGenotypeFieldAccessors, Allele, Genotype, GenotypeBuilder, GenotypeError,
-        VariantAttribute as Value, VariantAttributes, VariantContext, VariantContextError,
+    variant::{
+        bcf2::{transfer::text::Columns as CallColumns, BCF2LazyData},
+        variantcontext::{
+            writer::{Accessor, DPAccessor, GQAccessor, IntGenotypeFieldAccessors},
+            Allele, Genotype, GenotypeBuilder, GenotypeError, Stored, VariantAttribute as Value,
+            VariantContext, VariantContextError,
+        },
     },
 };
 use std::{
     borrow::Cow,
     collections::HashMap,
-    fmt,
-    sync::{Arc, OnceLock},
+    fmt::{self, Write as _},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
-
-// The shortest round-trip decimal differs from the exact binary64 by at
-// most one ulp. After scaling to at most 10^12, that plus arithmetic rounding
-// contributes less than 0.001. Always use decimal digits at a possible tie.
-fn direct_vcf_decimal(value: f64, output: &mut String) -> Option<()> {
-    // Use the signed comparison in Java's formatVCFDouble. All negative
-    // values above the near-zero cutoff use scientific notation.
-    let scientific = value < 0.01;
-    let decimal = if value < 1.0 { 1000 } else { 100 };
-    let (scaled, mut exponent) = if scientific {
-        const POWERS: [f64; 41] = [
-            1e-20, 1e-19, 1e-18, 1e-17, 1e-16, 1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9,
-            1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-            1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
-        ];
-        let magnitude = value.abs();
-        // The ordinary formatter returns exactly this literal below
-        // the cutoff, including both signs of zero.
-        if magnitude < 1e-20 {
-            output.push_str("0.00");
-            return Some(());
-        }
-        if magnitude >= 1e20 {
-            return None;
-        }
-        let i = POWERS.partition_point(|p| *p <= magnitude) - 1;
-        (magnitude / POWERS[i] * 1000.0, i as i32 - 20)
-    } else {
-        (value * decimal as f64, 0)
-    };
-    if !(1.0..=1e12).contains(&scaled) {
-        return None;
-    }
-    let lower = scaled as u64;
-    let fraction = scaled - lower as f64;
-    if (fraction - 0.5).abs() <= 0.001 {
-        return None;
-    }
-    let mut rounded = lower + u64::from(fraction > 0.5);
-    output.reserve(16);
-    let digit = |x: u64| char::from(b'0' + (x % 10) as u8);
-    if scientific {
-        if rounded == 10000 {
-            rounded = 1000;
-            exponent += 1;
-        }
-        if value.is_sign_negative() {
-            output.push('-');
-        }
-        output.push(digit(rounded / 1000));
-        output.push('.');
-    } else {
-        let whole = rounded / decimal;
-        if whole < 100 {
-            // Common INFO values fit in one or two digits. The carry
-            // decision has already been made before reaching this branch.
-            if whole >= 10 {
-                output.push(digit(whole / 10));
-            }
-            output.push(digit(whole));
-        } else {
-            use std::fmt::Write;
-            write!(output, "{whole}").expect("writing a string");
-        }
-        output.push('.');
-    }
-    if decimal == 1000 {
-        output.push(digit(rounded / 100));
-    }
-    output.push(digit(rounded / 10));
-    output.push(digit(rounded));
-    if scientific {
-        output.push('e');
-        output.push(if exponent < 0 { '-' } else { '+' });
-        let exponent = u64::from(exponent.unsigned_abs());
-        output.push(digit(exponent / 10));
-        output.push(digit(exponent));
-    }
-    Some(())
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VCFEncoderError {
-    class: String,
+    class: &'static str,
     message: Option<String>,
 }
 
 use VCFEncoderError as Error;
 impl Error {
-    fn new(class: &str, message: impl Into<String>) -> Self {
+    fn new(class: &'static str, message: impl Into<String>) -> Self {
         Self {
-            class: class.into(),
+            class,
             message: Some(message.into()),
         }
     }
@@ -119,8 +47,8 @@ impl Error {
     fn state(message: impl Into<String>) -> Self {
         Self::new("java.lang.IllegalStateException", message)
     }
-    pub fn className(&self) -> &str {
-        &self.class
+    pub fn className(&self) -> &'static str {
+        self.class
     }
     pub fn getMessage(&self) -> Option<&str> {
         self.message.as_deref()
@@ -130,7 +58,7 @@ impl Error {
 impl From<VariantContextError> for Error {
     fn from(e: VariantContextError) -> Self {
         Self {
-            class: e.className().into(),
+            class: e.className(),
             message: e.getMessage().map(str::to_owned),
         }
     }
@@ -152,16 +80,42 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-// The header owns immutable declarations while a shared encoder holds it.
-type InfoPlan = Arc<[(String, bool)]>;
-type InfoEntry<'a> = (&'a str, bool, Cow<'a, str>);
-
 #[derive(Clone)]
 pub struct VCFEncoder {
-    info_plan: OnceLock<InfoPlan>,
     header: Option<Arc<VCFHeader>>,
     allowMissingFieldsInHeader: bool,
     outputTrailingFormatFields: bool,
+    // Read from the header on first use.
+    info: OnceLock<FastHashMap<String, InfoLine>>,
+    calls: Arc<Mutex<Vec<CallsOf>>>,
+}
+
+/// The header of BCF records, and how their genotypes become text if that needs no decoder.
+type CallsOf = (Arc<VCFHeader>, Option<Arc<CallColumns>>);
+
+/// What the header says about an INFO field.
+#[derive(Clone, Copy)]
+struct InfoLine {
+    /// Position of the name among those of all INFO lines in the order of a TreeMap.
+    rank: u32,
+    /// The line has Number=0, so the field appears without its value.
+    bare: bool,
+}
+
+/// One entry of an INFO column.
+struct InfoField<'a> {
+    name: &'a str,
+    text: Cow<'a, str>,
+    line: Option<InfoLine>,
+}
+
+/// How a FORMAT column finds its text in a genotype.
+enum GenotypeColumn<'a> {
+    Alleles,
+    Filters,
+    Scalar(fn(&Genotype) -> i32),
+    Integers(&'static dyn Accessor),
+    Attribute(&'a str),
 }
 
 impl VCFEncoder {
@@ -174,9 +128,10 @@ impl VCFEncoder {
     ) -> Self {
         Self {
             header: Some(header.into()),
-            info_plan: OnceLock::new(),
             allowMissingFieldsInHeader,
             outputTrailingFormatFields,
+            info: OnceLock::new(),
+            calls: Arc::default(),
         }
     }
 
@@ -194,10 +149,14 @@ impl VCFEncoder {
     }
     pub fn setVCFHeader(&mut self, header: impl Into<Option<Arc<VCFHeader>>>) {
         self.header = header.into();
-        self.info_plan.take();
+        self.info = OnceLock::new();
+        self.calls = Arc::default();
     }
     pub fn getVCFHeader(&self) -> Option<&VCFHeader> {
         self.header.as_deref()
+    }
+    pub(crate) fn shared_header(&self) -> Option<&Arc<VCFHeader>> {
+        self.header.as_ref()
     }
     pub fn setAllowMissingFieldsInHeader(&mut self, allow: bool) {
         self.allowMissingFieldsInHeader = allow;
@@ -224,50 +183,46 @@ impl VCFEncoder {
         output: &mut W,
         context: &VariantContext,
     ) -> Result<(), Error> {
-        self.write_fields(output, context, false)
-    }
-
-    pub(crate) fn write_record(&self, output: &mut String, context: &VariantContext) -> Result<(), Error> {
-        self.write_fields(output, context, true)
-    }
-
-    fn write_fields<W: fmt::Write + ?Sized>(
-        &self, output: &mut W, context: &VariantContext, buffered: bool,
-    ) -> Result<(), Error> {
         let header = self.header()?;
         write!(
             output,
-            "{}\t{}\t{}\t{}\t",
+            "{}\t{}\t{}\t",
             context.getContig(),
             context.getStart(),
             context.getID(),
-            context.getReference().getDisplayString()
         )?;
+        Self::write_bases(context.getReference(), output)?;
+        output.write_char('\t')?;
         if context.isVariant() {
             for (i, alt) in context.getAlternateAlleles().iter().enumerate() {
                 if i > 0 {
                     output.write_char(',')?;
                 }
-                output.write_str(&alt.getDisplayString())?;
+                Self::write_bases(alt, output)?;
             }
         } else {
             output.write_str(C::EMPTY_ALTERNATE_ALLELE_FIELD)?;
         }
         output.write_char('\t')?;
         if context.hasLog10PError() {
-            let qual = VariantContext::format_decimal(context.getPhredScaledQual(), 2);
-            output.write_str(qual.strip_suffix(".00").unwrap_or(&qual))?;
+            let qual = context.getPhredScaledQual();
+            if qual.trunc() == qual && qual.abs() < 1e9 {
+                write!(output, "{}", qual as i64)?;
+            } else {
+                let qual = formatFixed(qual, 2);
+                output.write_str(qual.strip_suffix(".00").unwrap_or(&qual))?;
+            }
         } else {
             output.write_str(C::MISSING_VALUE_v4)?;
         }
         output.write_char('\t')?;
-        output.write_str(&self.filter_string(context, header)?)?;
+        self.write_filters(context, header, output)?;
         output.write_char('\t')?;
         self.write_info(context, header, output)?;
 
         let genotypes = context.getGenotypes();
         if genotypes.isLazyWithData() {
-            if let Some(text) = genotypes.getUnparsedGenotypeData::<String>() {
+            if let Some(text) = genotypes.text_for_encoder() {
                 output.write_char('\t')?;
                 output.write_str(&text)?;
                 return Ok(());
@@ -277,70 +232,46 @@ impl VCFEncoder {
                 output.write_str(*text)?;
                 return Ok(());
             }
+            if let Some(text) = self.binary_calls(context, header) {
+                output.write_str(&text)?;
+                return Ok(());
+            }
         }
-        if buffered && self.try_write_single_sample(output, context, header)? {
-            return Ok(());
-        }
-        let keys = context.calcVCFGenotypeKeys(header)?;
+        let keys = context.genotype_keys(header)?;
         if !keys.is_empty() {
             for key in &keys {
                 if !header.hasFormatLine(key) {
                     self.check_missing(context, key, "FORMAT")?;
                 }
             }
-            output.write_char('\t')?;
-            output.write_str(&keys.join(C::GENOTYPE_FIELD_SEPARATOR))?;
-            self.append_genotype_data(context, &Self::buildAlleleStrings(context), &keys, output, buffered)?;
+            for (i, key) in keys.iter().enumerate() {
+                let separator = if i == 0 {
+                    "\t"
+                } else {
+                    C::GENOTYPE_FIELD_SEPARATOR
+                };
+                output.write_str(separator)?;
+                output.write_str(key)?;
+            }
+            // As buildAlleleStrings, where a later allele takes the place of an equal one.
+            let number = |allele: &Allele| {
+                let index = context.getAlleles().iter().rposition(|a| a == allele);
+                match index {
+                    Some(i @ 0..=9) => Some(Cow::Borrowed(&"0123456789"[i..=i])),
+                    Some(i) => Some(Cow::Owned(i.to_string())),
+                    None => (*allele == Allele::NO_CALL).then_some(Cow::Borrowed(C::EMPTY_ALLELE)),
+                }
+            };
+            self.append_genotype_data(context, number, &keys, output)?;
         }
         Ok(())
     }
 
-    /// When VCFWriter owns the destination String, write a complete
-    /// biallelic diploid genotype directly into it. Other Appendables may
-    /// observe the exact sequence of write calls and stay on the general path.
-    fn try_write_single_sample<W: fmt::Write + ?Sized>(
-        &self,
-        output: &mut W,
-        vc: &VariantContext,
-        header: &VCFHeader,
-    ) -> Result<bool, Error> {
-        let [sample] = header.getGenotypeSamples() else { return Ok(false); };
-        if !vc.isBiallelic() || vc.getNSamples() != 1 {
-            return Ok(false);
+    fn write_bases<W: fmt::Write + ?Sized>(allele: &Allele, output: &mut W) -> fmt::Result {
+        match std::str::from_utf8(allele.getDisplayBases()) {
+            Ok(bases) => output.write_str(bases),
+            Err(_) => output.write_str(&allele.getDisplayString()),
         }
-        let [g] = vc.getGenotypes().getGenotypes().map_err(VariantContextError::from)? else { return Ok(false); };
-        let ([a, b], Some([ad0, ad1]), Some([pl0, pl1, pl2])) =
-            (g.getAlleles(), g.getAD(), g.getPL()) else { return Ok(false); };
-        if !g.hasDP() || !g.hasGQ() || g.isFiltered() || !g.isAvailable()
-            || g.getSampleName() != Some(sample.as_str())
-            || !g.withExtendedAttributes(|attrs| attrs.is_empty())
-        {
-            return Ok(false);
-        }
-        // Exactly the keys produced by calcVCFGenotypeKeys in this case.
-        for key in [C::GENOTYPE_KEY, C::GENOTYPE_ALLELE_DEPTHS, C::DEPTH_KEY,
-                    C::GENOTYPE_QUALITY_KEY, C::GENOTYPE_PL_KEY] {
-            if !header.hasFormatLine(key) {
-                return Ok(false);
-            }
-        }
-        let allele = |a: &Allele| {
-            if a == vc.getReference() { Some('0') }
-            else if a == &vc.getAlternateAlleles()[0] { Some('1') }
-            else if a == &Allele::NO_CALL { Some('.') }
-            else { None }
-        };
-        let (Some(a), Some(b)) = (allele(a), allele(b)) else { return Ok(false); };
-        // Preserve the ordinary writer's ploidy cache and named lookup.
-        vc.getMaxPloidy(2)?;
-        if !vc.getGenotype(sample.as_str())?.is_some_and(|it| Arc::ptr_eq(it, g)) {
-            return Ok(false);
-        }
-        let phase = if g.isPhased() { C::PHASED } else { C::UNPHASED };
-        let dp = g.getDP();
-        let gq = g.getGQ().min(C::MAX_GENOTYPE_QUAL);
-        write!(output, "\tGT:AD:DP:GQ:PL\t{a}{phase}{b}:{ad0},{ad1}:{dp}:{gq}:{pl0},{pl1},{pl2}")?;
-        Ok(true)
     }
 
     fn check_missing(&self, vc: &VariantContext, id: &str, field: &str) -> Result<(), Error> {
@@ -350,137 +281,129 @@ impl VCFEncoder {
         Err(Error::state(format!("Key {id} found in VariantContext field {field} at {}:{} but this key isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers by default.", vc.getContig(), vc.getStart())))
     }
 
-    fn filter_string(&self, vc: &VariantContext, header: &VCFHeader) -> Result<String, Error> {
+    fn write_filters<W: fmt::Write + ?Sized>(
+        &self,
+        vc: &VariantContext,
+        header: &VCFHeader,
+        output: &mut W,
+    ) -> Result<(), Error> {
         if !vc.isFiltered() {
-            return Ok(if vc.filtersWereApplied() {
+            output.write_str(if vc.filtersWereApplied() {
                 C::PASSES_FILTERS_v4
             } else {
                 C::UNFILTERED
-            }
-            .into());
+            })?;
+            return Ok(());
         }
         for filter in &vc.filter_order {
             if !header.hasFilterLine(filter) {
                 self.check_missing(vc, filter, "FILTER")?;
             }
         }
-        let mut filters = vc.filter_order.clone();
+        let mut filters: Vec<_> = vc.filter_order.iter().map(String::as_str).collect();
         filters.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
-        Ok(filters.join(";"))
+        for (i, filter) in filters.into_iter().enumerate() {
+            if i > 0 {
+                output.write_char(';')?;
+            }
+            output.write_str(filter)?;
+        }
+        Ok(())
     }
 
-    // Dense records normally contain most of the same INFO keys. Visit
-    // these in Java TreeMap order and borrow the original strings. Do not
-    // touch the sink until all keys and values have been accounted for.
-    fn planned_info<'a>(
-        &'a self,
-        attrs: &'a VariantAttributes,
-        header: &VCFHeader,
-    ) -> Option<Vec<InfoEntry<'a>>> {
-        let plan = self.info_plan.get_or_init(|| {
-            let mut fields: Vec<_> = header
+    // Equivalence: EQH-VCF-COLUMNS
+    fn info_lines(&self, header: &VCFHeader) -> &FastHashMap<String, InfoLine> {
+        self.info.get_or_init(|| {
+            let mut names: Vec<_> = header
                 .getInfoHeaderLines()
                 .into_iter()
-                .map(|line| {
-                    let key = line.getID();
-                    let flag = header
-                        .getInfoHeaderLine(key)
-                        .is_some_and(|h| h.isFixedCount() && h.getCount().ok() == Some(0));
-                    (key.to_owned(), flag)
-                })
+                .map(|line| line.getID())
                 .collect();
-            fields.sort_unstable_by(|(a, _), (b, _)| a.javaCompareTo(b).cmp(&0));
-            fields.dedup_by(|a, b| a.0 == b.0);
-            fields.into()
-        });
-        if attrs.len() > plan.len() || plan.len() > attrs.len().saturating_mul(2) {
-            return None;
-        }
-        let mut entries = Vec::with_capacity(attrs.len());
-        let mut seen = 0;
-        for (key, flag) in plan.iter() {
-            let Some(value) = attrs.get(key) else {
-                continue;
-            };
-            seen += 1;
-            let text = match value {
-                Value::String(text) => Cow::Borrowed(text.as_str()),
-                Value::Boolean(true) => Cow::Borrowed(""),
-                Value::Boolean(false) => continue,
-                Value::Null | Value::Missing => Cow::Borrowed(C::MISSING_VALUE_v4),
-                // A failed conversion must be diagnosed in the original
-                // bucket order, including any earlier missing-header error.
-                _ => match Self::formatVCFField(value).ok()? {
-                    Some(text) => Cow::Owned(text),
-                    None => continue,
-                },
-            };
-            entries.push((key.as_str(), *flag, text));
-        }
-        (seen == attrs.len()).then_some(entries)
+            names.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+            names
+                .into_iter()
+                .zip(0..)
+                .filter_map(|(name, rank)| {
+                    let line = header.getInfoHeaderLine(name)?;
+                    let bare = line.isFixedCount() && line.getCount().ok() == Some(0);
+                    Some((name.to_owned(), InfoLine { rank, bare }))
+                })
+                .collect()
+        })
     }
 
+    // Equivalence: EQH-VCF-COLUMNS
+    /// The fields in the order of the header. If one fails, `first_info_error` finds the one that
+    /// HTSJDK reports.
     fn write_info<W: fmt::Write + ?Sized>(
         &self,
         vc: &VariantContext,
         header: &VCFHeader,
         output: &mut W,
     ) -> Result<(), Error> {
-        let attrs = vc.getAttributes();
-        if attrs.is_empty() {
-            return Ok(output.write_str(C::EMPTY_INFO_FIELD)?);
-        }
-        if attrs.len() > 1 {
-            if let Some(entries) = self.planned_info(attrs, header) {
-                return Self::emit_info(output, entries);
+        let lines = self.info_lines(header);
+        let stored = vc.getAttributes().stored();
+        let entries = stored.iter();
+        let mut fields = Vec::with_capacity(entries.len());
+        for (name, value) in entries {
+            let line = lines.get(name).copied();
+            if line.is_none() && !self.allowMissingFieldsInHeader {
+                self.first_info_error(vc, header)?;
             }
+            let text = match value {
+                Stored::Text(text) => Cow::Borrowed(text),
+                Stored::Value(value) => match Self::format_field(value) {
+                    Ok(Some(text)) => text,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.first_info_error(vc, header)?;
+                        return Err(error);
+                    }
+                },
+            };
+            fields.push(InfoField { name, text, line });
         }
-        let mut entries = Vec::with_capacity(attrs.len());
-        // The builder tracks the map's actual iteration order, including
-        // copy-constructor capacity and collisions. Validation follows this
-        // order before the TreeMap sort used for output. An attribute view
-        // can be replaced, in which case all current fields still need checks.
-        let mut fields = Vec::with_capacity(attrs.len());
-        let keys = vc.attributeKeysInIterationOrder();
-        if !self.allowMissingFieldsInHeader && keys.len() == attrs.len() {
-            fields.extend(keys.iter().filter_map(|k| attrs.get_key_value(k)));
-        }
-        if fields.len() != attrs.len() {
-            fields.clear();
-            fields.extend(attrs.iter());
-        }
-        for (key, value) in fields {
-            let line = header.getInfoHeaderLine(key);
-            if line.is_none() {
-                self.check_missing(vc, key, "INFO")?;
-            }
-            if let Some(text) = Self::formatVCFField(value)? {
-                let flag = line.is_some_and(|h| h.isFixedCount() && h.getCount().ok() == Some(0));
-                entries.push((key.as_str(), flag, Cow::Owned(text)));
-            }
-        }
-        entries.sort_by(|a, b| a.0.javaCompareTo(b.0).cmp(&0));
-        Self::emit_info(output, entries)
-    }
-
-    fn emit_info<W: fmt::Write + ?Sized>(
-        output: &mut W,
-        entries: Vec<InfoEntry<'_>>,
-    ) -> Result<(), Error> {
-        if entries.is_empty() {
+        if fields.is_empty() {
             output.write_str(C::EMPTY_INFO_FIELD)?;
         }
-        for (i, (key, flag, value)) in entries.into_iter().enumerate() {
+        fields.sort_unstable_by(|a, b| match (a.line, b.line) {
+            (Some(x), Some(y)) => x.rank.cmp(&y.rank),
+            _ => a.name.javaCompareTo(b.name).cmp(&0),
+        });
+        for (i, field) in fields.iter().enumerate() {
             if i > 0 {
                 output.write_char(';')?;
             }
-            output.write_str(key)?;
-            if !value.is_empty() && !flag {
+            output.write_str(field.name)?;
+            if !field.text.is_empty() && !field.line.is_some_and(|line| line.bare) {
                 output.write_char('=')?;
-                output.write_str(&value)?;
+                output.write_str(&field.text)?;
             }
         }
         Ok(())
+    }
+
+    // Equivalence: EQH-VCF-COLUMNS
+    /// The error of the first field that fails in the order of Java's getAttributes().
+    fn first_info_error(&self, vc: &VariantContext, header: &VCFHeader) -> Result<(), Error> {
+        let attrs = vc.getAttributes();
+        for key in vc.info_order() {
+            if !header.hasInfoLine(key) {
+                self.check_missing(vc, key, "INFO")?;
+            }
+            Self::formatVCFField(&attrs[key])?;
+        }
+        Ok(())
+    }
+
+    /// `formatVCFField` without a copy of a text that is there already.
+    fn format_field(value: &Value) -> Result<Option<Cow<'_, str>>, Error> {
+        Ok(match value {
+            Value::String(text) => Some(Cow::Borrowed(text)),
+            Value::Boolean(true) => Some(Cow::Borrowed("")),
+            Value::Null | Value::Missing => Some(Cow::Borrowed(C::MISSING_VALUE_v4)),
+            _ => Self::formatVCFField(value)?.map(Cow::Owned),
+        })
     }
 
     /// Empty strings represent present flags. None suppresses an absent flag.
@@ -518,37 +441,16 @@ impl VCFEncoder {
     /// VCFEncoder compares the signed value with 0.01. Negative values
     /// outside the near-zero cutoff therefore also use scientific notation.
     pub fn formatVCFDouble(d: f64) -> String {
-        if !d.is_finite() {
-            return Value::Double(d).to_string();
-        }
-        let mut out = String::new();
-        Self::appendVCFDouble(&mut out, d);
-        out
-    }
-
-    pub(crate) fn appendVCFDouble(dst: &mut String, d: f64) {
-        if direct_vcf_decimal(d, dst).is_none() {
-            dst.push_str(&Self::fallback_decimal(d));
-        }
-    }
-
-    fn fallback_decimal(d: f64) -> String {
         if d < 0.01 {
             if d.abs() < 1e-20 {
                 return "0.00".into();
             }
-            let sign = if d.is_sign_negative() { "-" } else { "" };
-            let text = format!("{:e}", d.abs());
-            let (coefficient, exponent) = text.split_once('e').expect("finite scientific number");
-            let mut exponent: i32 = exponent.parse().expect("decimal exponent");
-            let mut digits = VariantContext::format_decimal_digits(coefficient, 3);
-            if digits == "10.000" {
-                digits = "1.000".into();
-                exponent += 1;
-            }
-            return format!("{sign}{digits}e{exponent:+03}");
+            return formatScientific(d, 3);
         }
-        VariantContext::format_decimal(d, if d < 1.0 { 3 } else { 2 })
+        formatFixed(d, if d < 1.0 { 3 } else { 2 })
+    }
+    pub(crate) fn appendVCFDouble(dst: &mut String, d: f64) {
+        dst.push_str(&Self::formatVCFDouble(d));
     }
     pub fn countOccurrences(c: char, s: &str) -> i32 {
         if c.len_utf16() != 1 {
@@ -572,146 +474,174 @@ impl VCFEncoder {
         genotypeFormatKeys: &[String],
         builder: &mut String,
     ) -> Result<(), Error> {
-        self.append_genotype_data(vc, alleleMap, genotypeFormatKeys, builder, false)
+        let number = |allele: &Allele| alleleMap.get(allele).map(|s| Cow::Borrowed(s.as_str()));
+        self.append_genotype_data(vc, number, genotypeFormatKeys, builder)
     }
 
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "Encoding only borrows the public allele map for lookups and never edits its keys."
-    )]
-    fn append_genotype_data<W: fmt::Write + ?Sized>(
+    // Equivalence: EQH-BCF-CALLS
+    /// The FORMAT and sample columns of a BCF record whose genotypes nobody has decoded.
+    fn binary_calls(&self, context: &VariantContext, header: &VCFHeader) -> Option<String> {
+        /// The headers that are remembered. A program that merges more files decodes the others.
+        const HEADERS: usize = 16;
+        let data = context
+            .getGenotypes()
+            .getUnparsedGenotypeData::<BCF2LazyData>()?;
+        let alleles = context.getAlleles();
+        if self.outputTrailingFormatFields || alleles.iter().any(Allele::isNoCall) {
+            return None;
+        }
+        let mut known = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let columns = match known
+            .iter()
+            .find(|(source, _)| Arc::ptr_eq(source, &data.header))
+        {
+            Some((_, columns)) => columns.clone()?,
+            None if known.len() == HEADERS => return None,
+            None => {
+                let columns = CallColumns::new(&data.header, header).map(Arc::new);
+                known.push((Arc::clone(&data.header), columns.clone()));
+                columns?
+            }
+        };
+        drop(known);
+        let fields = usize::try_from(data.nGenotypeFields).ok()?;
+        let mut text = String::with_capacity(2 * data.bytes.len());
+        columns.append(&data.bytes, fields, alleles.len(), &mut text)?;
+        Some(text)
+    }
+
+    // Equivalence: EQH-VCF-COLUMNS
+    fn append_genotype_data<'a, W: fmt::Write + ?Sized>(
         &self,
         vc: &VariantContext,
-        allele_map: &HashMap<Allele, String>,
-        keys: &[String],
+        number: impl Fn(&Allele) -> Option<Cow<'a, str>>,
+        keys: &[impl AsRef<str>],
         output: &mut W,
-        buffered: bool,
     ) -> Result<(), Error> {
         let ploidy = vc.getMaxPloidy(2)?;
-        let has_gt = keys.iter().any(|key| key == C::GENOTYPE_KEY);
-        let mut fields = String::new();
-        for sample in self.header()?.getGenotypeSamples() {
+        let accessors = IntGenotypeFieldAccessors::new();
+        let columns: Vec<_> = keys
+            .iter()
+            .map(|key| match key.as_ref() {
+                C::GENOTYPE_KEY => GenotypeColumn::Alleles,
+                C::GENOTYPE_FILTER_KEY => GenotypeColumn::Filters,
+                // Avoid allocating a singleton array for each sample's DP and GQ.
+                C::DEPTH_KEY => GenotypeColumn::Scalar(|g| DPAccessor.getValue(g)),
+                C::GENOTYPE_QUALITY_KEY => GenotypeColumn::Scalar(|g| GQAccessor.getValue(g)),
+                field => accessors
+                    .getAccessor(field)
+                    .map_or(GenotypeColumn::Attribute(field), GenotypeColumn::Integers),
+            })
+            .collect();
+        let has_gt = keys.iter().any(|key| key.as_ref() == C::GENOTYPE_KEY);
+        let samples = self.header()?.getGenotypeSamples();
+        let in_order = vc.genotypes_in_order_of(samples)?;
+        let mut text = String::new();
+        for (index, sample) in samples.iter().enumerate() {
             output.write_char('\t')?;
             let missing;
-            let g: &Genotype = match vc.getGenotype(sample.as_str())? {
+            let found = match in_order {
+                Some(genotypes) => Some(&genotypes[index]),
+                None => vc.getGenotype(sample.as_str())?,
+            };
+            let g: &Genotype = match found {
                 Some(g) => g,
                 None => {
                     missing = GenotypeBuilder::createMissing(sample, ploidy)?;
                     &missing
                 }
             };
-            if buffered {
-                // Only VCFWriter owns the destination here. A caller-provided
-                // Appendable still observes exactly the original write calls.
-                fields.clear();
-                let mut keep = 0;
-                let mut separated = has_gt;
-                for key in keys {
-                    if key == C::GENOTYPE_KEY {
-                        if !g.isAvailable() {
-                            return Err(Error::state("GTs cannot be missing for some samples if they are available for others in the record"));
-                        }
-                        Self::writeGtField(allele_map, output, g)?;
-                        continue;
-                    }
-                    let start = fields.len();
-                    if separated {
-                        fields.push_str(C::GENOTYPE_FIELD_SEPARATOR);
-                    }
-                    let value_start = fields.len();
-                    if !Self::append_format_value(&mut fields, g, key)? {
-                        fields.truncate(start);
-                        continue;
-                    }
-                    separated = true;
-                    if self.outputTrailingFormatFields || !Self::isMissingValue(&fields[value_start..]) {
-                        keep = fields.len();
-                    }
-                }
-                output.write_str(&fields[..keep])?;
-                continue;
-            }
-            let mut attrs = Vec::with_capacity(keys.len());
-            for key in keys {
-                if key == C::GENOTYPE_KEY {
+            // The fields after GT, and their length without missing values at the end.
+            text.clear();
+            let mut kept = 0;
+            let mut separate = has_gt;
+            for column in &columns {
+                if matches!(column, GenotypeColumn::Alleles) {
                     if !g.isAvailable() {
                         return Err(Error::state("GTs cannot be missing for some samples if they are available for others in the record"));
                     }
-                    Self::writeGtField(allele_map, output, g)?;
-                } else if let Some(value) = Self::genotype_field(g, key)? {
-                    attrs.push(value);
+                    Self::write_gt(&number, output, g)?;
+                    continue;
+                }
+                let before = text.len();
+                if separate {
+                    text.push_str(C::GENOTYPE_FIELD_SEPARATOR);
+                }
+                let start = text.len();
+                if !Self::write_genotype_field(g, column, &mut text)? {
+                    text.truncate(before);
+                    continue;
+                }
+                separate = true;
+                if !Self::isMissingValue(&text[start..]) {
+                    kept = text.len();
                 }
             }
             if !self.outputTrailingFormatFields {
-                while attrs.last().is_some_and(|s| Self::isMissingValue(s)) {
-                    attrs.pop();
-                }
+                text.truncate(kept);
             }
-            for (i, value) in attrs.iter().enumerate() {
-                if i > 0 || has_gt {
-                    output.write_str(C::GENOTYPE_FIELD_SEPARATOR)?;
-                }
-                output.write_str(value)?;
-            }
+            output.write_str(&text)?;
         }
         Ok(())
     }
 
-    /// Write one FORMAT field into the per-record scratch string. False
-    /// means the entire field was suppressed, as for a false flag.
-    fn append_format_value(out: &mut String, g: &Genotype, key: &str) -> Result<bool, Error> {
-        use std::fmt::Write;
-        match key {
-            C::GENOTYPE_FILTER_KEY => out.push_str(g.getFilters().unwrap_or(C::PASSES_FILTERS_v4)),
-            C::DEPTH_KEY | C::GENOTYPE_QUALITY_KEY => {
-                let number = if key == C::DEPTH_KEY { g.getDP() } else { g.getGQ().min(C::MAX_GENOTYPE_QUAL) };
-                if number == -1 { out.push_str(C::MISSING_VALUE_v4); }
-                else { write!(out, "{number}")?; }
+    // Most depths and capped qualities fit in one or two digits.
+    fn write_integer(output: &mut String, value: i32) -> fmt::Result {
+        if (0..100).contains(&value) {
+            if value >= 10 {
+                output.push(char::from(b'0' + (value / 10) as u8));
             }
-            C::GENOTYPE_ALLELE_DEPTHS | C::GENOTYPE_PL_KEY => {
-                let values = if key == C::GENOTYPE_ALLELE_DEPTHS { g.getAD() } else { g.getPL() };
-                match values {
-                    None => out.push_str(C::MISSING_VALUE_v4),
-                    Some([]) => return Err(Error::new("java.lang.ArrayIndexOutOfBoundsException", "Index 0 out of bounds for length 0")),
-                    Some([first, rest @ ..]) => {
-                        write!(out, "{first}")?;
-                        for value in rest { write!(out, ",{value}")?; }
-                    }
-                }
-            }
-            _ => return g.withExtendedAttribute(key, |value| {
-                match value {
-                    None | Some(Value::Null | Value::Missing) => out.push_str(C::MISSING_VALUE_v4),
-                    Some(Value::String(s)) => out.push_str(s),
-                    Some(value) => match Self::formatVCFField(value)? {
-                        None => return Ok(false),
-                        Some(text) => out.push_str(&text),
-                    },
-                }
-                Ok(true)
-            }),
+            output.push(char::from(b'0' + (value % 10) as u8));
+            Ok(())
+        } else {
+            write!(output, "{value}")
         }
-        Ok(true)
     }
 
-    fn genotype_field(g: &Genotype, field: &str) -> Result<Option<String>, Error> {
-        if field == C::GENOTYPE_FILTER_KEY {
-            return Ok(Some(g.getFilters().unwrap_or(C::PASSES_FILTERS_v4).into()));
-        }
-        if let Some(accessor) = IntGenotypeFieldAccessors::new().getAccessor(field) {
-            return Ok(Some(match accessor.getValues(g).as_deref() {
-                None => C::MISSING_VALUE_v4.to_owned(),
+    /// Returns false for a field without any text, which has no separator either.
+    fn write_genotype_field(
+        g: &Genotype,
+        column: &GenotypeColumn,
+        output: &mut String,
+    ) -> Result<bool, Error> {
+        match column {
+            GenotypeColumn::Alleles => return Ok(false),
+            GenotypeColumn::Filters => {
+                output.push_str(g.getFilters().unwrap_or(C::PASSES_FILTERS_v4));
+            }
+            GenotypeColumn::Scalar(get) => match get(g) {
+                -1 => output.push_str(C::MISSING_VALUE_v4),
+                value => Self::write_integer(output, value)?,
+            },
+            GenotypeColumn::Integers(accessor) => match accessor.getValues(g).as_deref() {
+                None => output.push_str(C::MISSING_VALUE_v4),
                 Some([]) => {
                     return Err(Error::new(
                         "java.lang.ArrayIndexOutOfBoundsException",
                         "Index 0 out of bounds for length 0",
                     ))
                 }
-                Some([value]) => value.to_string(),
-                Some(values) => ParsingUtils::join(",", values),
-            }));
+                Some([first, rest @ ..]) => {
+                    Self::write_integer(output, *first)?;
+                    for value in rest {
+                        output.push(',');
+                        Self::write_integer(output, *value)?;
+                    }
+                }
+            },
+            GenotypeColumn::Attribute(field) => {
+                return g.withExtendedAttributes(|attributes| {
+                    let text = match attributes.get_stored(field) {
+                        None => Some(Cow::Borrowed(C::MISSING_VALUE_v4)),
+                        Some(Stored::Text(text)) => Some(Cow::Borrowed(text)),
+                        Some(Stored::Value(value)) => Self::format_field(value)?,
+                    };
+                    output.push_str(text.as_deref().unwrap_or_default());
+                    Ok(text.is_some())
+                });
+            }
         }
-        Self::formatVCFField(&g.getExtendedAttribute(field).unwrap_or(Value::Missing))
+        Ok(true)
     }
 
     /// The caller must not edit any allele array while its allele is a map key.
@@ -724,17 +654,25 @@ impl VCFEncoder {
         output: &mut W,
         g: &Genotype,
     ) -> Result<(), Error> {
+        let number = |allele: &Allele| alleleMap.get(allele).map(|s| Cow::Borrowed(s.as_str()));
+        Self::write_gt(&number, output, g)
+    }
+    fn write_gt<'a, W: fmt::Write + ?Sized>(
+        number: &impl Fn(&Allele) -> Option<Cow<'a, str>>,
+        output: &mut W,
+        g: &Genotype,
+    ) -> Result<(), Error> {
         let mut write_allele = |allele: &Allele, separator: &str| -> Result<(), Error> {
             if !separator.is_empty() {
                 output.write_str(separator)?;
             }
-            let encoding = alleleMap.get(allele).ok_or_else(|| {
+            let encoding = number(allele).ok_or_else(|| {
                 Error::new(
                     "java.lang.RuntimeException",
                     format!("Allele {allele} is not an allele in the variant context"),
                 )
             })?;
-            output.write_str(encoding)?;
+            output.write_str(&encoding)?;
             Ok(())
         };
         write_allele(g.getAllele(0)?, "")?;

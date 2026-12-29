@@ -28,24 +28,73 @@
 //! Quality and base buffers share in-place edits with SAM records as in HTSJDK.
 #![allow(non_snake_case)]
 use super::{
-    cram_record_read_features::{arraycopy, bases_equal, normalize},
+    cram_record_read_features::{arraycopy, bases_equal, bounds, exact_run, normalize},
     AlignmentContext, CRAMEncodingStrategy, CRAMReadFeature as Feature,
     CRAMRecordReadFeatures as Features, ReadTag, SubstitutionMatrix,
 };
+use crate::htsjdk::samtools::util::hash_step;
 use crate::htsjdk::samtools::{
     cram::{
         build::CRAMReferenceRegion,
         common::{CRAMVersion, CramVersions, MutableInt},
+        thrown,
     },
-    util::TupleElement,
-    Cigar, CigarOperator as Op, RecordBytes, SAMFileHeader, SAMFlag as Flag, SAMRecord,
-    SAMRecordBufferMut, SAMTag, SAMTagValue as Value,
+    util::{Log, TupleElement},
+    Cigar, CigarOperator as Op, RecordBytes, SAMAttributeError, SAMException, SAMFileHeader,
+    SAMFlag as Flag, SAMRecord, SAMRecordBufferMut, SAMRecordError, SAMTag, SAMTagValue as Value,
 };
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
-    sync::{Arc, Mutex},
+    io::{self, ErrorKind},
+    sync::{Arc, Mutex, OnceLock},
 };
+
+/// Why a SAM record has no CRAM record. An error of the record keeps its class.
+#[derive(Debug)]
+pub enum CRAMConversionError {
+    Record(SAMRecordError),
+    Thrown(SAMException),
+    Message(String),
+}
+impl std::error::Error for CRAMConversionError {}
+impl std::fmt::Display for CRAMConversionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Record(error) => error.fmt(f),
+            Self::Thrown(error) => error.fmt(f),
+            Self::Message(text) => f.write_str(text),
+        }
+    }
+}
+impl From<SAMRecordError> for CRAMConversionError {
+    fn from(error: SAMRecordError) -> Self {
+        Self::Record(error)
+    }
+}
+impl From<SAMAttributeError> for CRAMConversionError {
+    fn from(error: SAMAttributeError) -> Self {
+        Self::Record(error.into())
+    }
+}
+impl From<io::Error> for CRAMConversionError {
+    fn from(error: io::Error) -> Self {
+        match error.downcast() {
+            Ok(error) => Self::Thrown(error),
+            Err(error) => Self::Message(error.to_string()),
+        }
+    }
+}
+impl From<String> for CRAMConversionError {
+    fn from(text: String) -> Self {
+        Self::Message(text)
+    }
+}
+impl From<&str> for CRAMConversionError {
+    fn from(text: &str) -> Self {
+        Self::Message(text.to_owned())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CRAMCompressionRecord {
@@ -65,7 +114,7 @@ pub struct CRAMCompressionRecord {
     bases: Arc<RecordBytes>,
     qualities: Arc<RecordBytes>,
     cached_cigar: Option<Cigar>,
-    tag_ids: Option<Arc<Mutex<MutableInt>>>,
+    tag_ids: TagIds,
     mate_flags: i32,
     mate_start: i32,
     mate_reference: i32,
@@ -73,6 +122,22 @@ pub struct CRAMCompressionRecord {
     next: Option<usize>,
     previous: Option<usize>,
     normalized: bool,
+}
+
+// Equivalence: EQH-CRAM-RECORDS
+/// The index of the tags, which a new record has. It is made when somebody asks for it, because
+/// only a writer does.
+#[derive(Debug, Default)]
+struct TagIds(OnceLock<Option<Arc<Mutex<MutableInt>>>>);
+impl TagIds {
+    fn get(&self) -> Option<&Arc<Mutex<MutableInt>>> {
+        self.0.get_or_init(|| Some(Arc::default())).as_ref()
+    }
+}
+impl Clone for TagIds {
+    fn clone(&self) -> Self {
+        Self(OnceLock::from(self.get().cloned()))
+    }
 }
 
 const PAIRED_BITS: i32 =
@@ -119,18 +184,20 @@ impl CRAMCompressionRecord {
         mate_reference: i32,
         mate_start: i32,
         distance: i32,
-    ) -> Result<Self, String> {
-        let qualities = qualities
-            .ok_or("quality scores argument must be null or nonzero length cannot be null.")?;
-        let bases = bases.ok_or("read bases argument cannot be null cannot be null.")?;
+    ) -> io::Result<Self> {
+        let qualities = qualities.ok_or_else(|| {
+            argument("quality scores argument must be null or nonzero length cannot be null.")
+        })?;
+        let bases =
+            bases.ok_or_else(|| argument("read bases argument cannot be null cannot be null."))?;
         if tags.as_ref().is_some_and(Vec::is_empty) {
-            return Err("invalid read tag argument".into());
+            return Err(argument("invalid read tag argument"));
         }
         if features.as_ref().is_some_and(Vec::is_empty) {
-            return Err("invalid read features argument".into());
+            return Err(argument("invalid read features argument"));
         }
         if index < 0 {
-            return Err("index must be >= 0".into());
+            return Err(argument("index must be >= 0"));
         }
         let mut record = Self {
             index,
@@ -153,7 +220,7 @@ impl CRAMCompressionRecord {
             distance,
             alignment_end: AlignmentContext::NO_ALIGNMENT_END,
             cached_cigar: None,
-            tag_ids: Some(Arc::new(Mutex::new(MutableInt::new()))),
+            tag_ids: TagIds::default(),
             next: None,
             previous: None,
             normalized: false,
@@ -166,6 +233,7 @@ impl CRAMCompressionRecord {
         Ok(record)
     }
 
+    // Equivalence: EQH-CRAM-TAGS
     /// Encode a SAM record as a detached CRAM record. A mapped record uses
     /// a complete reference contig starting at coordinate zero.
     pub fn fromSAMRecord<M>(
@@ -175,22 +243,46 @@ impl CRAMCompressionRecord {
         reference: Option<&[u8]>,
         index: i64,
         group_ids: &HashMap<String, i32>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CRAMConversionError> {
+        Self::from_window(
+            version,
+            strategy,
+            record,
+            reference,
+            index,
+            group_ids,
+            record.getAlignmentStart(),
+        )
+    }
+
+    // Equivalence: EQH-CRAM-PIECES, EQH-CRAM-STAGING
+    /// Only the two comparisons use coordinates relative to the window.
+    pub(crate) fn from_window<M>(
+        version: &CRAMVersion,
+        strategy: &CRAMEncodingStrategy<M>,
+        record: &SAMRecord,
+        reference: Option<&[u8]>,
+        index: i64,
+        group_ids: &HashMap<String, i32>,
+        comparison_start: i32,
+    ) -> Result<Self, CRAMConversionError> {
         if record.getHeader().is_none() {
-            return Err("SAMRecord must have a valid header cannot be null.".into());
+            return Err(argument("SAMRecord must have a valid header cannot be null.").into());
         }
         if index < 0 {
-            return Err("sequential index must be >= 0".into());
+            return Err(argument("sequential index must be >= 0").into());
         }
         let paired = record.getReadPairedFlag();
         let unmapped = record.getReadUnmappedFlag();
         let flags = record.getFlags();
         let bam_flags = flags & (COPIED_BITS | if paired { PAIRED_BITS | MATE_BITS } else { 0 });
         let mut cram_flags = Self::CF_DETACHED;
-        let reference_index = record.getReferenceIndex().map_err(message)?;
+        // The name comes first: of several damaged fields, it is the one reported.
+        let name = record.tryGetReadName()?.map(str::to_owned);
+        let reference_index = record.getReferenceIndex()?;
         let read_length = record.getReadLength();
         let alignment_start = record.getAlignmentStart();
-        let original = record.getReadBases();
+        let original = record.tryGetReadBases()?;
         let missing_sequence = original.is_none() || record.isNullSequenceSentinel();
         let bases = normalize(original.unwrap_or_default().to_vec())?;
         let (features, alignment_end) = if unmapped {
@@ -200,15 +292,20 @@ impl CRAMCompressionRecord {
             // reference only fails when an aligned operator actually uses it.
             if reference.is_none()
                 && record
-                    .getCigar()
-                    .map_err(message)?
+                    .getCigar()?
                     .getCigarElements()
                     .iter()
                     .any(|ce| ce.getOperator().isAlignment() && ce.getLength() > 0)
             {
-                return Err("Cannot read the array length because \"refBases\" is null".into());
+                let text = "Cannot read the array length because \"refBases\" is null";
+                return Err(SAMRecordError::NullPointer(text.into()).into());
             }
-            let f = Features::fromSAMRecord(record, &bases, reference.unwrap_or_default())?;
+            let f = Features::from_window(
+                record,
+                &bases,
+                reference.unwrap_or_default(),
+                comparison_start,
+            )?;
             let end = f.getAlignmentEnd(alignment_start, read_length)?;
             (f, end)
         };
@@ -222,7 +319,7 @@ impl CRAMCompressionRecord {
             }
             (
                 record.getMateAlignmentStart(),
-                record.getMateReferenceIndex().map_err(message)?,
+                record.getMateReferenceIndex()?,
             )
         } else {
             (
@@ -242,6 +339,7 @@ impl CRAMCompressionRecord {
             }
         }
 
+        record.tryGetBaseQualities()?;
         let mut qualities = record.qualityBuffer().ok_or(
             "Cannot invoke \"Object.equals(Object)\" because \"this.qualityScores\" is null",
         )?;
@@ -254,7 +352,7 @@ impl CRAMCompressionRecord {
             ]);
             cram_flags |= Self::CF_QS_PRESERVED_AS_ARRAY;
         }
-        let group = if let Some(rg) = record.getReadGroup().map_err(message)? {
+        let group = if let Some(rg) = record.getReadGroup()? {
             *rg.getId().and_then(|id|group_ids.get(id)).ok_or("Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Map.get(Object)\" is null")?
         } else {
             Self::NO_READGROUP_ID
@@ -263,35 +361,62 @@ impl CRAMCompressionRecord {
         let mut strip_md = !unmapped && !strategy.getStoreMD();
         if strip_nm || strip_md {
             if let (Some(r), Some(read)) = (reference, original) {
-                let cigar = record.getCigar().map_err(message)?;
+                let cigar = record.getCigar()?;
                 if !cigar.isEmpty() && !read.is_empty() {
-                    let (md, nm) = calculate_md_nm(cigar, read, r, alignment_start)?;
+                    let (md, nm) = calculate_md_nm(cigar, read, r, comparison_start)?;
                     if strip_nm {
-                        if let Some(v) = record.getAttribute(SAMTag::NM).map_err(message)? {
+                        if let Some(v) = record.getAttribute(SAMTag::NM)? {
                             strip_nm = number(v)? == nm;
                         }
                     }
                     if strip_md {
-                        if let Some(v) = record.getAttribute(SAMTag::MD).map_err(message)? {
+                        if let Some(text) = record.cram_scalars().and_then(|(index, bytes)| {
+                            index.string(bytes, SAMTag::MD.getBinaryTag())
+                        }) {
+                            strip_md = text.is_none_or(|value| value == md);
+                        } else if let Some(v) = record.getAttribute(SAMTag::MD)? {
                             strip_md = matches!(v,Value::String(s) if *s==md);
                         }
                     }
                 }
             }
         }
-        let attrs = record.getAttributes().map_err(message)?;
-        let tags = if attrs.is_empty() {
-            None
-        } else {
-            let mut out = Vec::with_capacity(attrs.len());
-            for attribute in attrs {
-                let key = attribute.tag.as_str();
-                if key == "RG" || (strip_nm && key == "NM") || (strip_md && key == "MD") {
+        // See EQH-CRAM-STAGING
+        let skip =
+            |key: &str| key == "RG" || (strip_nm && key == "NM") || (strip_md && key == "MD");
+        let scalars = record
+            .cram_scalars()
+            .and_then(|(index, bytes)| index.ordered_scalars(bytes));
+        let tags = if let Some(fields) = scalars {
+            let count = fields.len();
+            let mut out = Vec::with_capacity(count);
+            for (tag, value) in fields {
+                let key = SAMTag::makeStringTag(tag).map_err(SAMAttributeError::Index)?;
+                if !skip(key) {
+                    out.push(ReadTag::from_attribute(key, value()).map_err(message)?);
+                }
+            }
+            (count != 0).then_some(out)
+        } else if let Some(head) = record.tryGetBinaryAttributes()? {
+            // Resolve every name before deriving any type, as getAttributes
+            // does. The immutable list can be walked again without staging
+            // a second vector of key/value pairs.
+            let mut count = 0;
+            for attr in head.iter() {
+                SAMTag::makeStringTag(attr.tag()).map_err(SAMAttributeError::Index)?;
+                count += 1;
+            }
+            let mut out = Vec::with_capacity(count);
+            for attr in head.iter() {
+                let key = SAMTag::makeStringTag(attr.tag()).map_err(SAMAttributeError::Index)?;
+                if skip(key) {
                     continue;
                 }
-                out.push(ReadTag::deriveTypeFromValue(key, attribute.value).map_err(message)?);
+                out.push(ReadTag::from_attribute(key, attr.value().clone()).map_err(message)?);
             }
             Some(out)
+        } else {
+            None
         };
         Ok(Self {
             reference_index,
@@ -306,7 +431,7 @@ impl CRAMCompressionRecord {
             bam_flags,
             cram_flags,
             template_size: record.getInferredInsertSize(),
-            name: record.getReadName().map(str::to_owned),
+            name,
             bases: if missing_sequence {
                 RecordBytes::new(bases)
             } else {
@@ -314,7 +439,7 @@ impl CRAMCompressionRecord {
             },
             qualities,
             cached_cigar: None,
-            tag_ids: Some(Arc::new(Mutex::new(MutableInt::new()))),
+            tag_ids: TagIds::default(),
             mate_flags,
             mate_start,
             mate_reference,
@@ -323,6 +448,28 @@ impl CRAMCompressionRecord {
             previous: None,
             normalized: false,
         })
+    }
+    // Equivalence: EQH-CRAM-POOL
+    /// Whether every later step of the writer accepts this record: its tags have an encoding, and
+    /// the name and the qualities are of a kind that no compressor refuses. False says nothing.
+    pub(crate) fn encodable(&self) -> bool {
+        let name = self.name.as_deref().unwrap_or_default().as_bytes();
+        let qualities = self.getQualityScores();
+        (1..=254).contains(&name.len())
+            && name.iter().all(|b| (b'!'..=b'~').contains(b))
+            && (!self.isForcePreserveQualityScores()
+                || qualities.len() == self.read_length as usize)
+            && (qualities.iter().all(|&q| q <= 93)
+                || qualities
+                    .iter()
+                    .all(|&q| q == Self::MISSING_QUALITY_SCORE as u8))
+            && self.tags.iter().flatten().all(ReadTag::encodable)
+            && self.getReadFeatures().iter().all(|feature| match feature {
+                Feature::Insertion(f) => f.getSequence().is_some(),
+                Feature::SoftClip(f) => f.getSequence().is_some(),
+                Feature::Bases(_) | Feature::Scores(_) => false,
+                _ => true,
+            })
     }
     /// Borrow the fields that a normalized record would expose to a mismatch
     /// counter. Reject any case where conversion can still fail, so the caller
@@ -359,19 +506,31 @@ impl CRAMCompressionRecord {
     pub fn toSAMRecord(
         &self,
         header: impl Into<Option<Arc<SAMFileHeader>>>,
-    ) -> Result<SAMRecord, String> {
+    ) -> io::Result<SAMRecord> {
+        self.clone().into_sam_record(header)
+    }
+    // Equivalence: EQH-CRAM-RECORDS
+    /// `toSAMRecord`, which moves the arrays, the CIGAR and the values of the tags.
+    pub(crate) fn into_sam_record(
+        self,
+        header: impl Into<Option<Arc<SAMFileHeader>>>,
+    ) -> io::Result<SAMRecord> {
         let header = header
             .into()
-            .ok_or("a valid sam header is required cannot be null.")?;
+            .ok_or_else(|| argument("a valid sam header is required cannot be null."))?;
         if !self.normalized {
-            return Err("record must be normalized to convert to SAMRecord".into());
+            return Err(argument(
+                "record must be normalized to convert to SAMRecord",
+            ));
         }
         let mut record = SAMRecord::new(header.clone());
-        record.setReadName(self.getReadName());
-        let mut flags = self.bam_flags & (COPIED_BITS | PAIRED_BITS);
+        let paired = self.isReadPaired();
+        let unmapped = self.isSegmentUnmapped();
+        record.setReadName(self.name.as_deref());
+        let flags = self.sam_flags();
         record
             .setReferenceIndex(self.reference_index)
-            .map_err(message)?;
+            .map_err(invalid)?;
         if self.reference_index == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
             record.setAlignmentStart(SAMRecord::NO_ALIGNMENT_START);
             record.setMappingQuality(SAMRecord::NO_MAPPING_QUALITY);
@@ -379,52 +538,58 @@ impl CRAMCompressionRecord {
             record.setAlignmentStart(self.alignment_start);
             record.setMappingQuality(self.mapping_quality);
         }
-        if self.isSegmentUnmapped() {
+        if unmapped {
             record.setCigarString(SAMRecord::NO_ALIGNMENT_CIGAR);
         } else {
-            let cigar = match &self.cached_cigar {
-                Some(c) => c.clone(),
+            let cigar = match self.cached_cigar {
+                Some(cigar) => cigar,
                 None => self.features.getCigarForReadFeatures(self.read_length)?,
             };
             record.setCigar(cigar);
         }
-        if self.isReadPaired() {
+        if paired {
             record
                 .setMateReferenceIndex(self.mate_reference)
-                .map_err(message)?;
+                .map_err(invalid)?;
             record.setMateAlignmentStart(self.mate_start.max(SAMRecord::NO_ALIGNMENT_START));
+        } else {
+            record
+                .setMateReferenceIndex(SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX)
+                .map_err(invalid)?;
+            record.setMateAlignmentStart(SAMRecord::NO_ALIGNMENT_START);
+        }
+        record.setFlags(flags);
+        record.setInferredInsertSize(self.template_size);
+        record.setSharedBuffers(self.bases, self.qualities);
+        for tag in self.tags.into_iter().flatten() {
+            let (key, value) = tag.into_key_and_value();
+            record.setAttribute(&*key, value).map_err(invalid)?;
+        }
+        if self.group != Self::NO_READGROUP_ID {
+            let groups = header.getReadGroups();
+            let rg = groups.get(self.group as usize).ok_or_else(|| {
+                let (group, length) = (self.group, groups.len());
+                let text = format!("Index {group} out of bounds for length {length}");
+                thrown::list_index(ErrorKind::InvalidData, text)
+            })?;
+            record
+                .setAttribute(SAMTag::RG, rg.getId().map(Value::from))
+                .map_err(invalid)?;
+        }
+        Ok(record)
+    }
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn sam_flags(&self) -> i32 {
+        let mut flags = self.bam_flags & (COPIED_BITS | PAIRED_BITS);
+        if self.isReadPaired() {
             if self.mate_flags & Self::MF_MATE_NEG_STRAND != 0 {
                 flags |= Flag::MATE_REVERSE_STRAND.intValue();
             }
             if self.mate_flags & Self::MF_MATE_UNMAPPED != 0 {
                 flags |= Flag::MATE_UNMAPPED.intValue();
             }
-        } else {
-            record
-                .setMateReferenceIndex(SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX)
-                .map_err(message)?;
-            record.setMateAlignmentStart(SAMRecord::NO_ALIGNMENT_START);
         }
-        record.setFlags(flags);
-        record.setInferredInsertSize(self.template_size);
-        record.setSharedBuffers(self.bases.clone(), self.qualities.clone());
-        if let Some(tags) = &self.tags {
-            for tag in tags {
-                record
-                    .setAttribute(tag.getKey(), tag.getValue().clone())
-                    .map_err(message)?;
-            }
-        }
-        if self.group != Self::NO_READGROUP_ID {
-            let groups = header.getReadGroups();
-            let rg = groups
-                .get(self.group as usize)
-                .ok_or_else(|| bounds(self.group, groups.len()))?;
-            record
-                .setAttribute(SAMTag::RG, rg.getId().map(Value::from))
-                .map_err(message)?;
-        }
-        Ok(record)
+        flags
     }
     /// Assign the default name on a standalone record. For linked segments,
     /// use assignReadNameInSlice to propagate it to both immediate neighbors.
@@ -433,7 +598,7 @@ impl CRAMCompressionRecord {
             self.name = Some(self.index.to_string());
         }
     }
-    pub fn assignReadNameInSlice(records: &mut [Self], index: usize) -> Result<(), String> {
+    pub fn assignReadNameInSlice(records: &mut [Self], index: usize) -> io::Result<()> {
         let current = segment(records, index)?;
         if current.name.is_some() {
             return Ok(());
@@ -455,8 +620,13 @@ impl CRAMCompressionRecord {
         self.normalized
     }
 
-    pub fn resolveQualityScores(&mut self) -> Result<(), String> {
+    // Equivalence: EQH-CRAM-RECORDS
+    pub fn resolveQualityScores(&mut self) -> io::Result<()> {
         if self.isForcePreserveQualityScores() {
+            let scores = self.getQualityScores();
+            if !scores.is_empty() && !scores.contains(&(Self::MISSING_QUALITY_SCORE as u8)) {
+                return Ok(());
+            }
             let missing = {
                 let mut scores = RecordBytes::edit(&mut self.qualities);
                 let mut missing = true;
@@ -473,7 +643,9 @@ impl CRAMCompressionRecord {
                 self.qualities = RecordBytes::new(Vec::new());
             }
         } else {
-            let n = usize::try_from(self.read_length).map_err(|_| self.read_length.to_string())?;
+            let n = usize::try_from(self.read_length).map_err(|_| {
+                thrown::negative_size(ErrorKind::InvalidData, self.read_length.to_string())
+            })?;
             let mut scores = vec![Self::DEFAULT_QUALITY_SCORE; n];
             let mut missing = true;
             for f in self.getReadFeatures() {
@@ -482,7 +654,7 @@ impl CRAMCompressionRecord {
                     Feature::BaseQualityScore(v) => v.getQualityScore(),
                     Feature::ReadBase(v) => v.getQualityScore(),
                     Feature::Scores(v) => {
-                        let src=v.getScores().ok_or("Cannot read the array length because the return value of \"htsjdk.samtools.cram.encoding.readfeatures.Scores.getScores()\" is null")?;
+                        let src=v.getScores().ok_or_else(|| thrown::null_pointer(ErrorKind::InvalidData, "Cannot read the array length because the return value of \"htsjdk.samtools.cram.encoding.readfeatures.Scores.getScores()\" is null"))?;
                         arraycopy(src, 0, &mut scores, p, src.len() as i32)?;
                         missing = false;
                         continue;
@@ -523,12 +695,12 @@ impl CRAMCompressionRecord {
         &mut self,
         region: Option<&CRAMReferenceRegion<'_>>,
         matrix: &SubstitutionMatrix,
-    ) -> Result<(), String> {
+    ) -> io::Result<()> {
         let bases = if self.isUnknownBases() || self.read_length == 0 {
             Vec::new()
         } else {
             Features::restoreReadBases(Some(self.getReadFeatures()),false,self.alignment_start,self.read_length,
-                region.ok_or("Cannot invoke \"htsjdk.samtools.cram.build.CRAMReferenceRegion.getRegionStart()\" because \"cramReferenceRegion\" is null")?,matrix)?
+                region.ok_or_else(|| thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"htsjdk.samtools.cram.build.CRAMReferenceRegion.getRegionStart()\" because \"cramReferenceRegion\" is null"))?,matrix)?
         };
         self.bases = RecordBytes::new(bases);
         Ok(())
@@ -537,7 +709,7 @@ impl CRAMCompressionRecord {
         &mut self,
         region: &CRAMReferenceRegion<'_>,
         matrix: &SubstitutionMatrix,
-    ) -> Result<(), String> {
+    ) -> io::Result<()> {
         // Only the last cF is consumed, even if duplicate tags were supplied.
         let mut suppressed = 0;
         if let Some(tags) = &mut self.tags {
@@ -567,11 +739,12 @@ impl CRAMCompressionRecord {
             let tags = self.tags.get_or_insert_with(|| Vec::with_capacity(2));
             if need_md {
                 if let Some(md) = decoded.mdString {
-                    tags.push(ReadTag::deriveTypeFromValue("MD", md).map_err(message)?);
+                    tags.push(ReadTag::from_attribute("MD", md.into()).map_err(invalid)?);
                 }
             }
             if need_nm && decoded.nmCount >= 0 {
-                tags.push(ReadTag::deriveTypeFromValue("NM", decoded.nmCount).map_err(message)?);
+                let nm = ReadTag::from_attribute("NM", decoded.nmCount.into());
+                tags.push(nm.map_err(invalid)?);
             }
         }
         Ok(())
@@ -579,7 +752,7 @@ impl CRAMCompressionRecord {
 
     /// Walk the forward links. Java objects are represented by slice slots,
     /// independent of sequential index and records-to-next-fragment distance.
-    pub fn restoreMateInfo(records: &mut [Self], first: usize) -> Result<(), String> {
+    pub fn restoreMateInfo(records: &mut [Self], first: usize) -> io::Result<()> {
         if segment(records, first)?.next.is_none() {
             return Ok(());
         }
@@ -587,7 +760,7 @@ impl CRAMCompressionRecord {
         let mut count = 0usize;
         while let Some(next) = records[current].next {
             if count == records.len() {
-                return Err("Cycle in CRAM segment links".into());
+                return Err(io::Error::other("Cycle in CRAM segment links"));
             }
             Self::set_next_mate(records, current, next)?;
             current = next;
@@ -599,7 +772,7 @@ impl CRAMCompressionRecord {
         records[current].template_size = length.wrapping_neg();
         Ok(())
     }
-    fn set_next_mate(records: &mut [Self], index: usize, next: usize) -> Result<(), String> {
+    fn set_next_mate(records: &mut [Self], index: usize, next: usize) -> io::Result<()> {
         let mate = segment(records, next)?;
         let reference = mate.reference_index;
         let start = if reference == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
@@ -635,7 +808,9 @@ impl CRAMCompressionRecord {
         self.distance = distance;
     }
     pub fn isPlaced(&self) -> bool {
-        self.isPlacedWithWarning(|warning| eprintln!("{warning}"))
+        self.isPlacedWithWarning(|message| {
+            Log::getInstance("CRAMCompressionRecord").warn([message])
+        })
     }
     pub fn isPlacedWithWarning(&self, warn: impl FnOnce(&str)) -> bool {
         let placed = self.alignment_start != SAMRecord::NO_ALIGNMENT_START;
@@ -713,10 +888,10 @@ impl CRAMCompressionRecord {
         self.mate_start
     }
     pub fn setTagIdsIndex(&mut self, value: impl Into<Option<Arc<Mutex<MutableInt>>>>) {
-        self.tag_ids = value.into();
+        self.tag_ids = TagIds(OnceLock::from(value.into()));
     }
     pub fn getTagIdsIndex(&self) -> Option<&Arc<Mutex<MutableInt>>> {
-        self.tag_ids.as_ref()
+        self.tag_ids.get()
     }
     pub fn getMateFlags(&self) -> i32 {
         self.mate_flags & 0xff
@@ -796,7 +971,7 @@ impl CRAMCompressionRecord {
     }
     fn tag_index(&self) -> Option<i32> {
         self.tag_ids
-            .as_ref()
+            .get()
             .map(|n| n.lock().unwrap_or_else(|e| e.into_inner()).value)
     }
 
@@ -842,8 +1017,8 @@ impl CRAMCompressionRecord {
             if !seen.insert((a, b)) {
                 continue;
             }
-            let first = segment(left, a)?;
-            let second = segment(right, b)?;
+            let first = segment(left, a).map_err(message)?;
+            let second = segment(right, b).map_err(message)?;
             if !first.same_fields(second) {
                 return Ok(false);
             }
@@ -859,7 +1034,7 @@ impl CRAMCompressionRecord {
     }
     fn hash_with_links(&self, next: i32, previous: i32) -> i32 {
         let tags = self.getTags().map_or(0, |tags| {
-            tags.iter().fold(1i32, |h, t| combine(h, t.hashCode()))
+            tags.iter().fold(1i32, |h, t| hash_step(h, t.hashCode()))
         });
         [
             self.read_length,
@@ -885,7 +1060,7 @@ impl CRAMCompressionRecord {
             previous,
         ]
         .into_iter()
-        .fold(self.alignment_start, combine)
+        .fold(self.alignment_start, hash_step)
     }
     /// Hash the individual record. For linked segments hashCodeInSlice
     /// includes the Java hashes of both neighbors.
@@ -901,7 +1076,7 @@ impl CRAMCompressionRecord {
             if hashes.contains_key(&i) {
                 continue;
             }
-            let rec = segment(records, i)?;
+            let rec = segment(records, i).map_err(message)?;
             if done {
                 let next = rec.next.map_or(0, |j| hashes[&j]);
                 let previous = rec.previous.map_or(0, |j| hashes[&j]);
@@ -927,32 +1102,31 @@ fn flag(flags: &mut i32, mask: i32, set: bool) {
         *flags &= !mask;
     }
 }
+fn argument(message: impl Into<String>) -> io::Error {
+    thrown::argument(ErrorKind::InvalidData, message)
+}
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, error)
+}
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn bounds(index: i32, len: usize) -> String {
-    format!("Index {index} out of bounds for length {len}")
-}
-fn segment(
-    records: &[CRAMCompressionRecord],
-    index: usize,
-) -> Result<&CRAMCompressionRecord, String> {
+fn segment(records: &[CRAMCompressionRecord], index: usize) -> io::Result<&CRAMCompressionRecord> {
     records
         .get(index)
-        .ok_or_else(|| format!("Index {index} out of bounds for length {}", records.len()))
-}
-fn combine(h: i32, x: i32) -> i32 {
-    h.wrapping_mul(31).wrapping_add(x)
+        .ok_or_else(|| bounds(index as i32, records.len()))
 }
 fn byte_hash(bytes: &[u8]) -> i32 {
-    bytes.iter().fold(1, |h, &b| combine(h, i32::from(b as i8)))
+    bytes
+        .iter()
+        .fold(1, |h, &b| hash_step(h, i32::from(b as i8)))
 }
-fn number(v: &Value) -> Result<i32, String> {
+fn number(v: &Value) -> io::Result<i32> {
     match v {
         Value::Float(n)=>Ok(*n as i32),
         _=>v.asInteger().map(|n|n as i32).ok_or_else(||{
             let name=v.className();
-            format!("class {name} cannot be cast to class java.lang.Number ({name} and java.lang.Number are in module java.base of loader 'bootstrap')")
+            thrown::cast(ErrorKind::InvalidData, format!("class {name} cannot be cast to class java.lang.Number ({name} and java.lang.Number are in module java.base of loader 'bootstrap')"))
         }),
     }
 }
@@ -960,12 +1134,13 @@ fn number(v: &Value) -> Result<i32, String> {
 // The SAM-side calculation checks stored MD/NM before they can be dropped.
 // In particular, a deletion cut short by the end of the reference contributes
 // a partial MD token but no edit count. Fused read restoration is different.
+// Equivalence: EQH-CRAM-MATCHES
 fn calculate_md_nm(
     cigar: &Cigar,
     read: &[u8],
     reference: &[u8],
     start: i32,
-) -> Result<(String, i32), String> {
+) -> io::Result<(String, i32)> {
     let mut rp = start.wrapping_sub(1);
     let mut pos = 0i32;
     let mut count = 0i32;
@@ -975,6 +1150,14 @@ fn calculate_md_nm(
         let n = elem.getLength();
         match elem.getOperator() {
             Op::M | Op::EQ | Op::X => {
+                // from_window has already validated every original byte
+                // against the 127-entry normalization table.
+                if exact_run(read, pos, reference, rp, n) {
+                    count = count.wrapping_add(n);
+                    pos = pos.wrapping_add(n);
+                    rp = rp.wrapping_add(n);
+                    continue;
+                }
                 for _ in 0..n {
                     if rp >= reference.len() as i32 {
                         break 'blocks;
@@ -990,7 +1173,7 @@ fn calculate_md_nm(
                             return Err(bounds(i32::from(symbol as i8), 127));
                         }
                     }
-                    if bases_equal(b, raw) || b == 0 {
+                    if b == raw || b == 0 || bases_equal(b, raw) {
                         count = count.wrapping_add(1);
                     } else {
                         let _ = write!(md, "{count}{}", char::from(raw));
@@ -1015,10 +1198,11 @@ fn calculate_md_nm(
                         break 'blocks;
                     }
                     if raw >= 128 {
-                        return Err(format!(
+                        let text = format!(
                             "Not a valid Unicode code point: 0x{:X}",
                             i32::from(raw as i8)
-                        ));
+                        );
+                        return Err(argument(text));
                     }
                     md.push(char::from(raw));
                     rp = rp.wrapping_add(1);

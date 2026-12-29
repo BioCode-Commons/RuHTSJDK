@@ -30,6 +30,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::rc::{Rc, Weak};
 
 type Link<V> = Option<IntervalTreeNode<V>>;
@@ -255,6 +256,34 @@ impl<V> IntervalTreeNode<V> {
     }
 }
 
+impl<V> NodeData<V> {
+    // Equivalence: EQH-OVERLAP-WALK
+    /// Pass each node of this subtree that overlaps the range to `visit`, in key order, until it
+    /// returns `Break`.
+    fn visit_overlappers<B>(
+        &self,
+        start: i32,
+        end: i32,
+        visit: &mut impl FnMut(&Self) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        if self.max_end < start {
+            return ControlFlow::Continue(());
+        }
+        let descend = |side: usize, visit: &mut _| match &self.children[side] {
+            Some(child) => child.0.borrow().visit_overlappers(start, end, visit),
+            None => ControlFlow::Continue(()),
+        };
+        descend(LEFT, visit)?;
+        if self.start > end {
+            return ControlFlow::Continue(());
+        }
+        if self.end >= start {
+            visit(self)?;
+        }
+        descend(RIGHT, visit)
+    }
+}
+
 impl<V: fmt::Display> fmt::Display for IntervalTreeNode<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let node = self.0.borrow();
@@ -441,6 +470,33 @@ impl<V> IntervalTree<V> {
     }
     pub fn overlappers(&self, start: i32, end: i32) -> IntervalTreeIterator<'_, V> {
         IntervalTreeIterator::overlap(self, start, end)
+    }
+
+    // Equivalence: EQH-OVERLAP-WALK
+    /// The values that [`Self::overlappers`] finds, in the same order, without a handle for each
+    /// node on the way. The callback must not change the tree.
+    pub(super) fn for_each_overlapper(&self, start: i32, end: i32, mut visit: impl FnMut(&V)) {
+        let _: ControlFlow<()> = self.visit_overlappers(start, end, |node| {
+            node.value.iter().for_each(&mut visit);
+            ControlFlow::Continue(())
+        });
+    }
+    // Equivalence: EQH-OVERLAP-WALK
+    /// Whether [`Self::minOverlapper`] finds a node.
+    pub(super) fn has_overlapper(&self, start: i32, end: i32) -> bool {
+        self.visit_overlappers(start, end, |_| ControlFlow::Break(()))
+            .is_break()
+    }
+    fn visit_overlappers<B>(
+        &self,
+        start: i32,
+        end: i32,
+        mut visit: impl FnMut(&NodeData<V>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        match &*self.root.borrow() {
+            Some(root) => root.0.borrow().visit_overlappers(start, end, &mut visit),
+            None => ControlFlow::Continue(()),
+        }
     }
 
     fn replace(&self, node: &IntervalTreeNode<V>, replacement: Link<V>) {
@@ -779,5 +835,43 @@ impl<V: Clone> Iterator for IntervalTreeValuesIterator<'_, V> {
     type Item = Option<V>;
     fn next(&mut self) -> Option<Self::Item> {
         self.nextOrError().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_without_handles_finds_the_overlappers_in_their_order() {
+        let mut seed = 5_u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..500 {
+            let tree = IntervalTree::new();
+            for i in 0..random(60) {
+                let (start, length) = (random(50) as i32, random(9) as i32);
+                if random(4) == 0 {
+                    tree.remove(start, start + length);
+                } else {
+                    tree.put(start, start + length, i).unwrap();
+                }
+            }
+            for _ in 0..40 {
+                let start = random(60) as i32 - 3;
+                let end = start + random(12) as i32 - 1;
+                let expected: Vec<_> = tree
+                    .overlappers(start, end)
+                    .filter_map(|node| node.getValue())
+                    .collect();
+                let mut found = Vec::new();
+                tree.for_each_overlapper(start, end, |&value| found.push(value));
+                assert_eq!(found, expected);
+                let any = tree.minOverlapper(start, end).is_some();
+                assert_eq!(tree.has_overlapper(start, end), any);
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@ use super::super::{
     structure::{Container, CramHeader},
 };
 use super::CramIO;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{util::RuntimeEOFException, SAMFileHeader};
 use std::{
     io::{self, ErrorKind},
@@ -68,10 +69,7 @@ impl<S: CramInput> CramContainerIterator<S> {
         header: Option<&CramHeader>,
     ) -> io::Result<Container> {
         let offset = input.getCount();
-        let header = header.ok_or_else(|| io::Error::new(
-            ErrorKind::BrokenPipe,
-            "Cannot invoke \"htsjdk.samtools.cram.structure.CramHeader.getCRAMVersion()\" because \"this.cramHeader\" is null",
-        ))?;
+        let header = header.ok_or_else(|| thrown::null_pointer(ErrorKind::BrokenPipe, "Cannot invoke \"htsjdk.samtools.cram.structure.CramHeader.getCRAMVersion()\" because \"this.cramHeader\" is null"))?;
         Container::fromInputStream(&header.getCRAMVersion(), input, offset)
     }
 
@@ -97,7 +95,7 @@ impl<S: CramInput> CramContainerIterator<S> {
     }
 
     pub fn remove(&mut self) -> io::Result<()> {
-        Err(io::Error::new(
+        Err(thrown::runtime(
             ErrorKind::Unsupported,
             "Read only iterator.",
         ))

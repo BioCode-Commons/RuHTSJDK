@@ -24,7 +24,7 @@ use super::{Interval, IntervalChrIndex, IntervalTreeIndex};
 use crate::htsjdk::{
     samtools::SAMSequenceDictionary,
     tribble::{
-        index::{Block, ChrIndex, IndexCreator, MutableIndex, TribbleIndexCreator},
+        index::{tabix::invalid, Block, ChrIndex, IndexCreator, MutableIndex, TribbleIndexCreator},
         Feature,
     },
 };
@@ -111,10 +111,7 @@ impl IndexCreator for IntervalIndexCreator {
         if self.feature_count >= self.features_per_interval || self.intervals.is_empty() {
             let start = feature.getStart();
             if start < 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Start must be greater than 0!",
-                ));
+                return Err(invalid("Start must be greater than 0!"));
             }
             self.intervals.push(MutableInterval {
                 start,

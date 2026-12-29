@@ -21,6 +21,7 @@
 //! followed by an ASCII space. EOF before a terminating line has code -1.
 #![allow(non_snake_case)]
 use super::super::{HttpError, StringUtil};
+use crate::htsjdk::samtools::util::java_trim;
 use std::io::{BufRead, Read};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +80,7 @@ impl FTPReply {
             if valid {
                 return Ok(Self {
                     code,
-                    reply: Some(chars.as_str().trim_matches(|c| c <= ' ').to_owned()),
+                    reply: Some(java_trim(chars.as_str()).to_owned()),
                 });
             }
         }

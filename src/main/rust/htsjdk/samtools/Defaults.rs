@@ -107,7 +107,8 @@ impl Defaults {
         let reference = get("reference_fasta").map(PathBuf::from);
         if let Some(path) = reference.as_ref() {
             let log = Log::getInstance("htsjdk.samtools.Defaults");
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            let absolute = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)
+                .unwrap_or_else(|_| path.clone());
             if path.exists() {
                 log.info([format!(
                     "Found file for property samjdk.reference_fasta: {} ",

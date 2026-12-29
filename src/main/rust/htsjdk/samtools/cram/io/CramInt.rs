@@ -1,9 +1,7 @@
 //! Fixed-width, little-endian integer I/O from HTSJDK 5.0.0.
 #![allow(non_snake_case)]
-use super::{
-    input_stream_utils::{invalid, next_buffer},
-    CramInput,
-};
+use super::{input_stream_utils::next_buffer, CramInput};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, Write};
 
 #[derive(Default, Debug)]
@@ -24,10 +22,12 @@ impl CramInt {
     }
     /// The array overload requires exactly four bytes.
     pub fn readInt32Bytes(data: &[u8]) -> io::Result<i32> {
-        Ok(i32::from_le_bytes(
-            data.try_into()
-                .map_err(|_| invalid("Expecting a 4-byte integer. "))?,
-        ))
+        Ok(i32::from_le_bytes(data.try_into().map_err(|_| {
+            thrown::argument(
+                std::io::ErrorKind::InvalidInput,
+                "Expecting a 4-byte integer. ",
+            )
+        })?))
     }
     /// ByteBuffer.get() consumes the available prefix before underflow.
     pub fn readInt32Buffer(buffer: &mut &[u8]) -> io::Result<i32> {

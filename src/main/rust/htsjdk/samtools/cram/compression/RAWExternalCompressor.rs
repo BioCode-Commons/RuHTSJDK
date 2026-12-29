@@ -50,6 +50,9 @@ impl ExternalCompressor for RAWExternalCompressor {
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::RAW)
     }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((Method::RAW, <dyn ExternalCompressor>::NO_COMPRESSION_ARG))
+    }
 }
 impl fmt::Display for RAWExternalCompressor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

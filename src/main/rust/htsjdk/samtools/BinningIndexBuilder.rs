@@ -56,6 +56,18 @@ impl BinningIndexBuilder {
             .and_then(Option::as_deref_mut)
     }
 
+    /// Replace the stored file pointers. `locate` keeps their order and the value -1.
+    pub(crate) fn relocate(&mut self, locate: impl Fn(i64) -> i64) {
+        for bin in self.bins.iter_mut().flatten() {
+            bin.relocate(&locate);
+        }
+        // A feature beyond the last window fails, but has been counted.
+        let used = (self.largest_index_seen + 1) as usize;
+        for offset in self.index.iter_mut().take(used) {
+            *offset = locate(*offset);
+        }
+    }
+
     const UNINITIALIZED_WINDOW: i64 = -1;
 
     /// Create an index for a reference of unknown length.

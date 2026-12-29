@@ -29,6 +29,11 @@ use std::io;
 pub trait LineReader {
     fn readLine(&mut self) -> io::Result<Option<String>>;
     fn close(&mut self);
+    /// Append the next bytes behind the last line. They come from the same requests as
+    /// those of `readLine`. False stands for the end of the input.
+    fn readMore(&mut self, _bytes: &mut Vec<u8>) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 impl<L: LineReader + ?Sized> LineReader for &mut L {

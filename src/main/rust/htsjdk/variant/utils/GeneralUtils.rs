@@ -26,6 +26,7 @@
 //! Collection operations and log-likelihood normalization for variant records.
 #![allow(non_snake_case)]
 
+use java_behavior::math;
 use std::{
     borrow::Cow,
     fmt::{self, Display, Write},
@@ -90,26 +91,17 @@ impl GeneralUtils {
     ) -> Result<Vec<f64>, GeneralUtilsError> {
         let max_value = Self::arrayMax(array)?;
         let mut normalized = Vec::with_capacity(array.len());
-        // Keep the original summation order. The platform log10 and pow
-        // can differ by one ULP from the reference even for short vectors.
+        // Keep the original summation order.
         let mut sum = 0.0;
         for &log in array {
-            let exponent = log - max_value;
-            // pxfm 0.1.30 loses the scale when the result is subnormal.
-            // Use the platform power function below the binary64 normal
-            // range. Preserve zeros from underflow for the log fallback.
-            let value = if exponent < -307.652_655_568_588_8 {
-                10.0_f64.powf(exponent)
-            } else {
-                pxfm::f_exp10(exponent)
-            };
+            let value = math::pow(10.0, log - max_value);
             normalized.push(value);
             sum += value;
         }
         for (probability, &log) in normalized.iter_mut().zip(array) {
             *probability /= sum;
             if takeLog10OfOutput {
-                *probability = pxfm::f_log10(*probability);
+                *probability = math::log10(*probability);
                 if *probability < Self::LOG10_P_OF_ZERO || probability.is_infinite() {
                     *probability = log - max_value;
                 }

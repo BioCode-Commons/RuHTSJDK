@@ -26,9 +26,9 @@
 #![allow(non_snake_case)]
 
 use super::util::ParsingUtils;
-use crate::htsjdk::samtools::util::FileExtensions;
+use crate::htsjdk::samtools::util::{FileExtensions, IOUtil};
 use std::{
-    env, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -66,14 +66,7 @@ impl Tribble {
 
 fn index_path(path: &Path, extension: &str) -> io::Result<PathBuf> {
     // Preserve relative "." and ".." components, as File.getAbsoluteFile does.
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else if path.as_os_str().is_empty() {
-        env::current_dir()?
-    } else {
-        env::current_dir()?.join(path)
-    };
-    let mut result = absolute.into_os_string();
+    let mut result = IOUtil::displayPath(path).into_os_string();
     result.push(extension);
     Ok(result.into())
 }

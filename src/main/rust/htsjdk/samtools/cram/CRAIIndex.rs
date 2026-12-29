@@ -7,8 +7,9 @@ use super::{
     BAIEntry, CRAIEntry, CRAMException,
 };
 use crate::htsjdk::samtools::{
-    seekablestream::SeekableMemoryStream, util::FileExtensions, CRAMBAIIndexer, CRAMCRAIIndexer,
-    SAMFileHeader, SAMSequenceDictionary, SortOrder,
+    seekablestream::SeekableMemoryStream,
+    util::{heap_limit, FileExtensions},
+    CRAMBAIIndexer, CRAMCRAIIndexer, SAMFileHeader, SAMSequenceDictionary, SortOrder,
 };
 use std::{
     fs::File,
@@ -73,7 +74,8 @@ impl CRAIIndex {
         index.entries.sort_by(|a, b| a.compareTo(b).cmp(&0));
         let mut header = SAMFileHeader::withSequenceDictionary(dictionary.clone());
         header.setSortOrder(SortOrder::coordinate);
-        let mut bytes = Vec::new();
+        // A wrong sequence number leaves 8 bytes for each contig before it.
+        let mut bytes = heap_limit::Memory::default();
         {
             let mut writer = CRAMBAIIndexer::new(&mut bytes, &header)?;
             for row in &index.entries {
@@ -83,7 +85,7 @@ impl CRAIIndex {
             }
             writer.finish()?;
         }
-        Ok(SeekableMemoryStream::new(bytes, "CRAI to BAI converter"))
+        Ok(SeekableMemoryStream::new(bytes.0, "CRAI to BAI converter"))
     }
 
     pub fn find(

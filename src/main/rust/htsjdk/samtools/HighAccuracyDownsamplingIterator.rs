@@ -28,18 +28,79 @@
 #![allow(non_snake_case)]
 
 use super::{
-    downsampling_iterator::{unsupported_remove, Counts},
-    util::{CloseableIterator, IteratorError, TupleElement},
-    ConstantMemoryDownsamplingIterator, DownsamplingIterator, SAMRecord,
+    downsampling_iterator::{illegal_argument, read_name, unsupported_remove, Counts},
+    util::{fast_hash::FastHashMap, CloseableIterator, IteratorError},
+    ConstantMemoryDownsamplingIterator, DownsamplingIterator, PackedRecords, RecordUnpacker,
+    SAMException, SAMRecord, ValidationStringency,
 };
-use std::{borrow::Borrow, collections::HashMap, vec::IntoIter};
+use java_behavior::hash_map::JavaHashMap;
+use std::borrow::Borrow;
 
 enum Input<I: Iterator> {
     Direct(I),
     Chained(ConstantMemoryDownsamplingIterator<I>),
 }
 
-pub struct HighAccuracyDownsamplingIterator<I: Iterator> {
+// Equivalence: EQH-PACKED-CHUNK
+/// Where the iterator keeps the records of a chunk until it returns them.
+pub trait RecordChunk<T>: Default {
+    fn push(&mut self, record: T);
+    /// The record with this number. Every record is taken at most once.
+    fn take(&mut self, number: usize) -> T;
+    fn clear(&mut self);
+}
+impl<T> RecordChunk<T> for Vec<Option<T>> {
+    fn push(&mut self, record: T) {
+        self.push(Some(record));
+    }
+    fn take(&mut self, number: usize) -> T {
+        self[number].take().expect("a record is taken once")
+    }
+    fn clear(&mut self) {
+        self.clear();
+    }
+}
+
+// Equivalence: EQH-PACKED-CHUNK
+/// The contents of the records in a few pieces of memory. Most records are discarded, so it is
+/// not worth keeping the allocations of each of them.
+#[derive(Default)]
+pub struct PackedChunk {
+    packed: PackedRecords,
+    unpacker: RecordUnpacker,
+    /// The records that are not packed.
+    whole: Vec<Option<SAMRecord>>,
+    /// Where each record is: whether it is packed, and its number there.
+    places: Vec<(bool, usize)>,
+}
+impl RecordChunk<SAMRecord> for PackedChunk {
+    fn push(&mut self, record: SAMRecord) {
+        // An unpacked record would repeat the warnings of its getters.
+        let warns = record.getValidationStringency() == ValidationStringency::LENIENT;
+        if !warns && self.packed.push(&record) {
+            self.places.push((true, self.packed.len() - 1));
+        } else {
+            self.places.push((false, self.whole.len()));
+            self.whole.push(Some(record));
+        }
+    }
+    fn take(&mut self, number: usize) -> SAMRecord {
+        match self.places[number] {
+            (true, place) => self.unpacker.unpack_owned(&self.packed, place),
+            (false, place) => self.whole.take(place),
+        }
+    }
+    fn clear(&mut self) {
+        self.packed.clear();
+        self.whole.clear();
+        self.places.clear();
+    }
+}
+
+pub struct HighAccuracyDownsamplingIterator<
+    I: Iterator,
+    C: RecordChunk<<I as Iterator>::Item> = Vec<Option<<I as Iterator>::Item>>,
+> {
     source: Input<I>,
     random: Shuffle,
     counts: Counts,
@@ -47,8 +108,12 @@ pub struct HighAccuracyDownsamplingIterator<I: Iterator> {
     total_templates: i64,
     kept_templates: i64,
     decisions: Decisions,
-    buffered: IntoIter<I::Item>,
-    ready: Option<Result<I::Item, &'static str>>,
+    /// The records of this chunk, and the place of the decision about each.
+    records: C,
+    places: Vec<usize>,
+    /// The number of the next record in the chunk.
+    cursor: usize,
+    ready: Option<Result<I::Item, SAMException>>,
 }
 
 impl<I> HighAccuracyDownsamplingIterator<I>
@@ -56,20 +121,31 @@ where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
 {
-    pub fn new(source: I, proportion: f64, seed: i32) -> Result<Self, &'static str> {
+    pub fn new(source: I, proportion: f64, seed: i32) -> Result<Self, SAMException> {
         Self::from_input(Input::Direct(source), proportion, seed)
     }
     pub(super) fn chained(
         source: ConstantMemoryDownsamplingIterator<I>,
         proportion: f64,
         seed: i32,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, SAMException> {
         let discarded = source.getDiscardedCount();
         let mut cursor = Self::from_input(Input::Chained(source), proportion, seed)?;
         cursor.counts.recordDiscardRecords(discarded);
         Ok(cursor)
     }
-    fn from_input(source: Input<I>, proportion: f64, seed: i32) -> Result<Self, &'static str> {
+}
+impl<I, C> HighAccuracyDownsamplingIterator<I, C>
+where
+    I: Iterator,
+    I::Item: Borrow<SAMRecord>,
+    C: RecordChunk<I::Item>,
+{
+    /// `new` with another place for the records.
+    pub(super) fn with_chunk(source: I, proportion: f64, seed: i32) -> Result<Self, SAMException> {
+        Self::from_input(Input::Direct(source), proportion, seed)
+    }
+    fn from_input(source: Input<I>, proportion: f64, seed: i32) -> Result<Self, SAMException> {
         Ok(Self {
             source,
             random: Shuffle::new(seed),
@@ -78,13 +154,17 @@ where
             total_templates: 0,
             kept_templates: 0,
             decisions: Decisions::default(),
-            buffered: Vec::new().into_iter(),
+            records: C::default(),
+            places: Vec::new(),
+            cursor: 0,
             ready: None,
         })
     }
-    pub fn setTargetAccuracy(&mut self, accuracy: f64) -> Result<&mut Self, &'static str> {
+    pub fn setTargetAccuracy(&mut self, accuracy: f64) -> Result<&mut Self, SAMException> {
         if accuracy >= 1.0 || accuracy <= 1.0 / f64::from(i32::MAX) {
-            return Err("Illegal value. Must be 1/MAX_INT < accuracy < 1");
+            return Err(illegal_argument(
+                "Illegal value. Must be 1/MAX_INT < accuracy < 1",
+            ));
         }
         self.target_accuracy = accuracy;
         Ok(self)
@@ -99,24 +179,45 @@ where
         }
     }
 
-    fn bufferNextChunkOfRecords(&mut self) -> Result<bool, &'static str> {
+    // Equivalence: EQH-PACKED-CHUNK
+    fn bufferNextChunkOfRecords(&mut self) -> Result<bool, SAMException> {
         let limit = (1.0 / self.target_accuracy).ceil() as i32;
-        let mut records = Vec::new();
+        self.records.clear();
+        self.places.clear();
+        self.cursor = 0;
+        // The new names of the chunk, one after the other, and where each ends.
+        let mut text = String::new();
         let mut new_names = Vec::new();
         if let Input::Chained(first) = &mut self.source {
             first.resetStatistics();
         }
         while new_names.len() < (limit as usize) {
             let next = match &mut self.source {
-                Input::Direct(input) => input.next(),
-                Input::Chained(input) => input.next().transpose()?,
+                Input::Direct(input) => Ok(input.next()),
+                Input::Chained(input) => input.next().transpose(),
             };
+            let named = next.and_then(|next| {
+                if let Some(item) = &next {
+                    read_name(item.borrow())?;
+                }
+                Ok(next)
+            });
+            let next = named.inspect_err(|_| {
+                // HTSJDK loses the records of a chunk that it could not complete, and has no
+                // decisions about their names.
+                self.records.clear();
+                self.places.clear();
+                self.decisions.forget(&split(&text, &new_names));
+            })?;
             let Some(item) = next else { break };
             let name = Borrow::<SAMRecord>::borrow(&item).getReadName();
-            if self.decisions.register(name) {
-                new_names.push(records.len());
+            let (place, new) = self.decisions.register(name);
+            if new {
+                text.push_str(name.unwrap_or_default());
+                new_names.push((place, name.map(|_| text.len())));
             }
-            records.push(item);
+            self.places.push(place);
+            self.records.push(item);
         }
         let mut proportion = self.counts.target;
         let mut discarded = 0;
@@ -128,30 +229,24 @@ where
         let keep = self.calculateTemplatesToKeep(templates, proportion);
         self.counts.recordDiscardRecords(discarded);
 
-        let names: Vec<_> = new_names
-            .iter()
-            .map(|&index| Borrow::<SAMRecord>::borrow(&records[index]).getReadName())
-            .collect();
-        let mut order = traversal_order(&names);
+        let mut order = traversal_order(&split(&text, &new_names));
         self.random.shuffle(&mut order);
         for &index in &order[(templates - keep) as usize..] {
-            self.decisions.keep(names[index]);
+            self.decisions.accepted[new_names[index].0] = true;
         }
         self.total_templates = self.total_templates.wrapping_add(i64::from(templates));
         self.kept_templates = self.kept_templates.wrapping_add(i64::from(keep));
-        self.buffered = records.into_iter();
-        Ok(!self.buffered.as_slice().is_empty())
+        Ok(!self.places.is_empty())
     }
 
-    fn advance(&mut self) -> Result<Option<I::Item>, &'static str> {
+    fn advance(&mut self) -> Result<Option<I::Item>, SAMException> {
         loop {
-            if let Some(item) = self.buffered.next() {
-                if self
-                    .decisions
-                    .accepts(Borrow::<SAMRecord>::borrow(&item).getReadName())
-                {
+            if let Some(&place) = self.places.get(self.cursor) {
+                let number = self.cursor;
+                self.cursor += 1;
+                if self.decisions.accepted[place] {
                     self.counts.recordAcceptedRecord();
-                    return Ok(Some(item));
+                    return Ok(Some(self.records.take(number)));
                 }
                 self.counts.recordDiscardedRecord();
             } else if !self.bufferNextChunkOfRecords()? {
@@ -161,12 +256,13 @@ where
     }
 }
 
-impl<I> Iterator for HighAccuracyDownsamplingIterator<I>
+impl<I, C> Iterator for HighAccuracyDownsamplingIterator<I, C>
 where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
+    C: RecordChunk<I::Item>,
 {
-    type Item = Result<I::Item, &'static str>;
+    type Item = Result<I::Item, SAMException>;
     fn next(&mut self) -> Option<Self::Item> {
         if !self.hasNext() {
             return None;
@@ -174,10 +270,11 @@ where
         self.nextRecord().transpose()
     }
 }
-impl<I> CloseableIterator for HighAccuracyDownsamplingIterator<I>
+impl<I, C> CloseableIterator for HighAccuracyDownsamplingIterator<I, C>
 where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
+    C: RecordChunk<I::Item>,
 {
     fn hasNext(&mut self) -> bool {
         if self.ready.is_none() {
@@ -190,18 +287,21 @@ where
         unsupported_remove()
     }
 }
-impl<I> DownsamplingIterator for HighAccuracyDownsamplingIterator<I>
+impl<I, C> DownsamplingIterator for HighAccuracyDownsamplingIterator<I, C>
 where
     I: Iterator,
     I::Item: Borrow<SAMRecord>,
+    C: RecordChunk<I::Item>,
 {
     type Record = I::Item;
     /// HTSJDK requires an initial hasNext() to populate the first record.
-    fn nextRecord(&mut self) -> Result<Option<Self::Record>, &'static str> {
-        let item = self
-            .ready
-            .take()
-            .ok_or("Call to next() when hasNext() == false")??;
+    fn nextRecord(&mut self) -> Result<Option<Self::Record>, SAMException> {
+        let item = self.ready.take().ok_or_else(|| {
+            SAMException::withClassName(
+                "java.util.NoSuchElementException",
+                "Call to next() when hasNext() == false",
+            )
+        })??;
         self.ready = self.advance()?.map(Ok);
         Ok(Some(item))
     }
@@ -222,43 +322,54 @@ where
     }
 }
 
+/// The place of the decision about a new name, and where the name ends in the text of the chunk.
+type NewName = (usize, Option<usize>);
+
+fn split<'a>(text: &'a str, names: &[NewName]) -> Vec<Option<&'a str>> {
+    let mut start = 0;
+    names
+        .iter()
+        .map(|&(_, end)| end.map(|end| &text[std::mem::replace(&mut start, end)..end]))
+        .collect()
+}
+
+// Equivalence: EQH-PACKED-CHUNK
 // Newly seen names start as discarded. All decisions for one batch can be
 // stored together because no following batch begins until this one drains.
 #[derive(Default)]
 struct Decisions {
-    by_name: HashMap<String, bool>,
-    no_name: Option<bool>,
+    /// The place in `accepted` of every name seen so far.
+    by_name: FastHashMap<String, usize>,
+    no_name: Option<usize>,
+    accepted: Vec<bool>,
 }
 impl Decisions {
-    fn register(&mut self, name: Option<&str>) -> bool {
-        if let Some(key) = name {
-            if self.by_name.contains_key(key) {
-                return false;
-            }
-            self.by_name.insert(key.to_owned(), false);
-            true
-        } else if self.no_name.is_none() {
-            self.no_name = Some(false);
-            true
-        } else {
-            false
-        }
-    }
-    fn keep(&mut self, name: Option<&str>) {
-        if let Some(key) = name {
-            if let Some(accepted) = self.by_name.get_mut(key) {
-                *accepted = true;
-            }
-        } else {
-            self.no_name = Some(true);
-        }
-    }
-    fn accepts(&self, name: Option<&str>) -> bool {
-        match name {
-            Some(key) => self.by_name.get(key).copied(),
+    /// The place of the decision about a name, and whether the name is new.
+    fn register(&mut self, name: Option<&str>) -> (usize, bool) {
+        let known = match name {
+            Some(name) => self.by_name.get(name).copied(),
             None => self.no_name,
+        };
+        if let Some(place) = known {
+            return (place, false);
         }
-        .unwrap_or(false)
+        let place = self.accepted.len();
+        self.accepted.push(false);
+        match name {
+            Some(name) => drop(self.by_name.insert(name.to_owned(), place)),
+            None => self.no_name = Some(place),
+        }
+        (place, true)
+    }
+    /// Take back the registration of the latest names.
+    fn forget(&mut self, latest: &[Option<&str>]) {
+        for name in latest {
+            match name {
+                Some(name) => drop(self.by_name.remove(*name)),
+                None => self.no_name = None,
+            }
+        }
+        self.accepted.truncate(self.accepted.len() - latest.len());
     }
 }
 
@@ -291,220 +402,209 @@ impl Shuffle {
     }
 }
 
-// HashSet uses HashMap.put, which appends to collision chains, grows after
-// the load exceeds 3/4, and may grow earlier on a ninth colliding key.
-struct Name<'a> {
-    key: Option<&'a str>,
-    hash: i32,
-}
-impl Name<'_> {
-    fn greater(&self, other: &Self) -> bool {
-        if self.hash != other.hash {
-            return self.hash > other.hash;
-        }
-        match (self.key, other.key) {
-            (Some(a), Some(b)) => a.encode_utf16().cmp(b.encode_utf16()).is_gt(),
-            (Some(_), None) => true,
-            _ => false,
-        }
+/// The places of distinct names in the order of a `java.util.HashSet` to which they were added.
+pub(crate) fn traversal_order(names: &[Option<&str>]) -> Vec<usize> {
+    let mut set = JavaHashMap::new();
+    for (place, &name) in names.iter().enumerate() {
+        set.put(name, place);
     }
+    set.into_iter().map(|(_, place)| place).collect()
 }
-pub(crate) fn traversal_order(keys: &[Option<&str>]) -> Vec<usize> {
-    if keys.len() <= 1 {
-        return (0..keys.len()).collect();
-    }
-    let entries: Vec<_> = keys
-        .iter()
-        .map(|&key| {
-            let h = key.javaHashCode();
-            Name {
-                key,
-                hash: h ^ ((h as u32 >> 16) as i32),
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::{
+        sam_binary_tag_and_value::SAMTagValue as Value, ChainedDownsamplingIterator, SAMFileHeader,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn packed_chunks_return_the_same_records() {
+        let header = Arc::new(SAMFileHeader::new());
+        let records: Vec<_> = (0..4_000)
+            .map(|i: usize| {
+                let mut record = SAMRecord::new(header.clone());
+                let name = (i % 1_000).to_string();
+                record.setReadName((!i.is_multiple_of(7)).then_some(name.as_str()));
+                record.setFlags(4);
+                record.setReadBases(vec![b"ACGT"[i % 4]; i % 50]);
+                record.setBaseQualities(vec![(i % 40) as u8; i % 50]);
+                record.setValidationStringency(match i % 3 {
+                    0 => ValidationStringency::LENIENT,
+                    1 => ValidationStringency::STRICT,
+                    _ => ValidationStringency::SILENT,
+                });
+                // A BAM file does not keep the class of the first one.
+                let value = [Value::Short(3), Value::Integer(i as i32)][i % 2].clone();
+                record.setAttribute("XI", value).unwrap();
+                record
+            })
+            .collect();
+        for (proportion, accuracy) in [
+            (0.0, 0.1),
+            (0.3, 0.1),
+            (0.3, 0.004),
+            (0.9, 0.5),
+            (1.0, 0.01),
+        ] {
+            let source = || records.iter().cloned();
+            let mut plain =
+                HighAccuracyDownsamplingIterator::new(source(), proportion, 17).unwrap();
+            let mut packed = HighAccuracyDownsamplingIterator::<_, PackedChunk>::with_chunk(
+                source(),
+                proportion,
+                17,
+            )
+            .unwrap();
+            plain.setTargetAccuracy(accuracy).unwrap();
+            packed.setTargetAccuracy(accuracy).unwrap();
+            let expected: Vec<_> = plain.by_ref().map(Result::unwrap).collect();
+            let found: Vec<_> = packed.by_ref().map(Result::unwrap).collect();
+            assert_eq!(expected.len(), found.len());
+            for (a, b) in expected.iter().zip(&found) {
+                assert!(a.equals(b).unwrap(), "{proportion} {accuracy}");
+                assert_eq!(a.getValidationStringency(), b.getValidationStringency());
+                assert_eq!(a.getSAMString().unwrap(), b.getSAMString().unwrap());
             }
-        })
-        .collect();
-    let mut bins = empty_bins(16);
-    for (i, name) in entries.iter().enumerate() {
-        let capacity = bins.len();
-        let bin = &mut bins[name.hash as usize & (capacity - 1)];
-        if let Some(tree) = &mut bin.tree {
-            let parent = tree.insert(i, &entries);
-            let pos = bin
-                .order
-                .iter()
-                .position(|&x| x == parent)
-                .expect("tree parent");
-            bin.order.insert(pos + 1, i);
-            bin.promote_root();
-        } else {
-            bin.order.push(i);
-            if bin.order.len() > 8 {
-                if capacity < 64 {
-                    bins = split_bins(bins, &entries);
-                } else {
-                    bin.treeify(&entries);
-                }
-            }
-        }
-        if i >= bins.len() / 4 * 3 && bins.len() < 1 << 30 {
-            bins = split_bins(bins, &entries);
+            assert_eq!(expected.is_empty(), proportion == 0.0);
+            assert_eq!(plain.getSeenCount(), 4_000);
+            assert_eq!(packed.getSeenCount(), 4_000);
+            assert_eq!(plain.getAcceptedCount(), packed.getAcceptedCount());
         }
     }
-    bins.into_iter().flat_map(|bin| bin.order).collect()
-}
 
-fn empty_bins(n: usize) -> Vec<Bin> {
-    std::iter::repeat_with(Bin::default).take(n).collect()
-}
-
-fn split_bins(old: Vec<Bin>, entries: &[Name<'_>]) -> Vec<Bin> {
-    let size = old.len();
-    let mut out = empty_bins(2 * size);
-    for (low, mut bin) in old.into_iter().enumerate() {
-        if bin.order.is_empty() {
-            continue;
-        }
-        let high = low + size;
-        for i in bin.order {
-            let slot = if entries[i].hash as usize & size == 0 {
-                low
-            } else {
-                high
-            };
-            out[slot].order.push(i);
-        }
-        if bin.tree.is_none() {
-            continue;
-        }
-        let split = !out[low].order.is_empty() && !out[high].order.is_empty();
-        for i in [low, high] {
-            if out[i].order.len() > 6 {
-                if split {
-                    out[i].treeify(entries);
-                } else {
-                    out[i].tree = bin.tree.take();
-                }
-            }
-        }
-    }
-    out
-}
-
-#[derive(Default)]
-struct Bin {
-    order: Vec<usize>,
-    tree: Option<Box<CollisionTree>>,
-}
-impl Bin {
-    fn treeify(&mut self, entries: &[Name<'_>]) {
-        let mut tree = CollisionTree {
-            links: vec![Link::default()],
-            root: 0,
-        };
-        for &id in &self.order {
-            tree.insert(id, entries);
-        }
-        self.tree = Some(Box::new(tree));
-        self.promote_root();
-    }
-    fn promote_root(&mut self) {
-        if let Some(tree) = &self.tree {
-            let root = tree.links[tree.root].id;
-            let pos = self
-                .order
-                .iter()
-                .position(|&i| i == root)
-                .expect("tree root");
-            self.order[..=pos].rotate_right(1);
-        }
-    }
-}
-
-// Tree bins still iterate linked entries, not sorted keys. Insertions put
-// each new key after its parent, then move the balanced root to the front.
-// Index zero denotes a black leaf.
-#[derive(Default)]
-struct Link {
-    id: usize,
-    up: usize,
-    next: [usize; 2],
-    red: bool,
-}
-struct CollisionTree {
-    links: Vec<Link>,
-    root: usize,
-}
-impl CollisionTree {
-    fn insert(&mut self, id: usize, entries: &[Name<'_>]) -> usize {
-        let mut up = 0;
-        let mut side = 0;
-        let mut at = self.root;
-        while at != 0 {
-            up = at;
-            side = usize::from(entries[id].greater(&entries[self.links[at].id]));
-            at = self.links[at].next[side];
-        }
-        let node = self.links.len();
-        self.links.push(Link {
-            id,
-            up,
-            next: [0; 2],
-            red: true,
+    #[test]
+    fn repeated_names_are_decided_like_in_htsjdk() {
+        let header = Arc::new(SAMFileHeader::new());
+        let records = (0..60).map(|i| {
+            let mut record = SAMRecord::new(header.clone());
+            let name = format!("r{}", i * 7 % 41 % 27);
+            record.setReadName((i % 13 != 5).then_some(name.as_str()));
+            record
         });
-        if up == 0 {
-            self.root = node;
-        } else {
-            self.links[up].next[side] = node;
+        // What HTSJDK 5.0.0 returns. The sign - is no name.
+        for (proportion, seed, expected) in [
+            (
+                0.3,
+                1,
+                "r7 - r22 r9 r9 r3 - r18 - r19 r13 r13 r7 r7 - r22 r9 r9 - r3",
+            ),
+            (
+                0.3,
+                2,
+                "r0 r8 r15 r23 r4 r4 r18 r19 r20 r0 r0 r8 r8 r15 r23",
+            ),
+            (
+                0.8,
+                1,
+                "r0 r7 r14 r21 - r15 r22 r2 r9 r2 r9 r16 r23 r3 - r24 r4 r11 r4 r11 r18 r5 \
+                 r12 r5 - r19 r26 r6 r13 r6 r13 r0 r7 r0 r7 r14 - r15 r22 r2 r9 r2 r9 r16 \
+                 r23 - r3",
+            ),
+            (
+                0.8,
+                2,
+                "r0 r7 r14 r21 r1 r1 r8 r15 r22 r9 r9 r16 r23 r3 r10 r10 r4 r11 r4 r11 r18 \
+                 r5 r12 r5 r19 r26 r6 r6 r20 r0 r7 r0 r7 r14 r1 r8 r1 r8 r15 r22 r9 r9 r16 \
+                 r23 r10 r3",
+            ),
+        ] {
+            let mut sampler = HighAccuracyDownsamplingIterator::<_, PackedChunk>::with_chunk(
+                records.clone(),
+                proportion,
+                seed,
+            )
+            .unwrap();
+            sampler.setTargetAccuracy(0.1).unwrap();
+            let found: Vec<_> = sampler
+                .map(|record| record.unwrap().getReadName().unwrap_or("-").to_owned())
+                .collect();
+            assert_eq!(found.join(" "), expected);
         }
-        self.balance(node);
-        self.links[up].id
     }
-    fn rotate(&mut self, old: usize, side: usize) {
-        let n = &mut self.links;
-        let top = n[old].next[side];
-        let inner = n[top].next[1 - side];
-        let parent = n[old].up;
-        n[old].next[side] = inner;
-        if inner != 0 {
-            n[inner].up = old;
-        }
-        n[top].up = parent;
-        if parent == 0 {
-            self.root = top;
-        } else {
-            let old_side = usize::from(n[parent].next[1] == old);
-            n[parent].next[old_side] = top;
-        }
-        n[top].next[1 - side] = old;
-        n[old].up = top;
-    }
-    fn balance(&mut self, mut node: usize) {
-        loop {
-            let parent = self.links[node].up;
-            if !self.links[parent].red {
-                break;
+
+    #[test]
+    fn a_chunk_is_lost_with_an_error_like_in_htsjdk() {
+        let header = Arc::new(SAMFileHeader::new());
+        let make = |name: Option<String>| {
+            let mut record = SAMRecord::new(header.clone());
+            record.setReadName(name.as_deref());
+            record.setFlags(4);
+            record
+        };
+        // The first stage fails at the record without a name. The names n0 to n3 are in the
+        // chunk that is lost, and come again after it.
+        let mut records: Vec<_> = (0..46)
+            .map(|i| make(Some(format!("a{}", i % 20))))
+            .collect();
+        records.extend((0..4).map(|i| make(Some(format!("n{i}")))));
+        records.push(make(None));
+        records.extend((0..30).map(|i| make(Some(format!("{}{}", ["n", "b"][i % 2], i % 15)))));
+        // What HTSJDK 5.0.0 returns. The sign ! is an exception, and - is no name.
+        for (proportion, seed, expected, seen, accepted) in [
+            (
+                0.5,
+                1,
+                "a1 a2 a4 a8 a9 a10 a11 a12 ! - n0 n2 b3 n4 b9 n14 b0 b2 b6 b8 b14",
+                50,
+                21,
+            ),
+            (
+                0.5,
+                2,
+                "a1 a4 a8 a9 a10 a11 a13 a14 a15 ! - b3 n4 b5 n6 b7 b13 n14 n1 n3 b4 n7 \
+                 n9",
+                52,
+                23,
+            ),
+            (
+                0.5,
+                3,
+                "a2 a3 a5 a6 a7 a11 a14 a15 a16 ! - n0 n2 b3 n4 b7 n10 n14 n1 n3 n5 n7 n9 \
+                 n11 b12",
+                53,
+                25,
+            ),
+            (
+                0.8,
+                1,
+                "a1 a2 a3 a4 a6 a8 a9 a10 a12 a13 a14 a15 a16 a17 a18 a19 a1 a2 a3 a4 a6 \
+                 a8 a9 a10 a12 a13 a14 a15 a16 a17 a18 a19 a1 a2 a3 a4 ! - n0 b1 n2 b3 n4 \
+                 b5 b7 b9 n10 b11 n12 b13 n14 b0 b2 n3 b4 n5 b6 b8 n11 b12 b14",
+                79,
+                61,
+            ),
+            (
+                0.8,
+                2,
+                "a0 a1 a4 a5 a8 a9 a10 a11 a13 ! - b3 n4 b5 n6 b7 n8 b9 n10 b13 n14 b0 n1 \
+                 b2 n3 b4 b6 n7 b8 n9 b12 n13",
+                46,
+                32,
+            ),
+            (
+                0.8,
+                3,
+                "a0 a2 a3 a4 a5 a6 a7 a8 a11 ! - n0 b1 n2 b3 n4 b5 b7 b9 b11 n14 b0 n1 b2 \
+                 n3 b4 n5 n7 n9 n11 b12",
+                44,
+                31,
+            ),
+        ] {
+            let source = records.iter().cloned();
+            let mut sampler = ChainedDownsamplingIterator::new(source, proportion, seed).unwrap();
+            sampler.setTargetAccuracy(0.1).unwrap();
+            let mut found = Vec::new();
+            while sampler.hasNext() {
+                found.push(match sampler.nextRecord() {
+                    Ok(record) => record.unwrap().getReadName().unwrap_or("-").to_owned(),
+                    Err(_) => "!".to_owned(),
+                });
             }
-            let grand = self.links[parent].up;
-            let side = usize::from(self.links[grand].next[1] == parent);
-            let uncle = self.links[grand].next[1 - side];
-            if self.links[uncle].red {
-                self.links[parent].red = false;
-                self.links[uncle].red = false;
-                self.links[grand].red = true;
-                node = grand;
-            } else {
-                let pivot = if self.links[parent].next[side] == node {
-                    parent
-                } else {
-                    self.rotate(parent, 1 - side);
-                    node
-                };
-                self.links[pivot].red = false;
-                self.links[grand].red = true;
-                self.rotate(grand, side);
-                break;
-            }
+            assert_eq!(found.join(" "), expected);
+            assert_eq!(sampler.getSeenCount(), seen);
+            assert_eq!(sampler.getAcceptedCount(), accepted);
         }
-        self.links[self.root].red = false;
     }
 }

@@ -103,6 +103,26 @@ impl TribbleException {
             TabixReaderFailure => "htsjdk.tribble.TribbleException$TabixReaderFailure",
         }
     }
+    /// The exception for an error that only kept its class and message, if it is one of these.
+    pub(crate) fn of_class(class: &str, message: Option<&str>) -> Option<Self> {
+        use TribbleExceptionKind::*;
+        let kinds = [
+            TribbleException,
+            InvalidDecodeLine,
+            InvalidHeader,
+            InternalCodecException,
+            UnableToCreateCorrectIndexType,
+            FeatureFileDoesntExist,
+            MalformedFeatureFile,
+            UnableToReadIndexFile,
+            CorruptedIndexFile,
+            TabixReaderFailure,
+        ];
+        kinds
+            .into_iter()
+            .map(|kind| Self::fromOptionalFields(kind, message, None, None))
+            .find(|e| e.getClassName() == class)
+    }
     pub fn setSource(&mut self, source: Option<&str>) {
         self.source_file = source.map(str::to_owned);
     }

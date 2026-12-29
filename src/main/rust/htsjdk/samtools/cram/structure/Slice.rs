@@ -26,6 +26,7 @@ use super::{
     AlignmentContext, AlignmentSpan, CRAMCodecModelContext, CRAMCompressionRecord as Record,
     CompressionHeader, CompressorCache, SliceBlocks, SliceBlocksReadStreams,
 };
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
         build::CRAMReferenceRegion,
@@ -35,12 +36,14 @@ use crate::htsjdk::samtools::{
         r#ref::ReferenceContext,
         BAIEntry, CRAIEntry, CRAMException,
     },
-    util::{BinaryCodec, SequenceUtil},
+    cram_ahead::SliceDigest,
+    util::{heap_limit, BinaryCodec, Log, SequenceUtil},
     BinaryTagCodec, SAMBinaryTagAndValue, SAMRecord, ValidationStringency,
 };
+use java_behavior::hash_map::JavaHashMap;
 use std::{
     cell::{Ref, RefCell, RefMut},
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fmt,
     io::{self, ErrorKind, Write},
     rc::Rc,
@@ -77,6 +80,69 @@ pub struct Slice {
     landmark: i32,
 }
 
+/// What a slice knows about its records.
+pub(crate) struct SliceOutline {
+    pub(crate) alignment: AlignmentContext,
+    pub(crate) md5: [u8; 16],
+    records: i32,
+    base_count: i32,
+    mapped: i32,
+    unmapped: i32,
+    unplaced: i32,
+}
+impl SliceOutline {
+    pub(crate) fn of(records: &[Record]) -> io::Result<Self> {
+        let mut reference = None;
+        let mut start = i32::MAX;
+        let mut end = SAMRecord::NO_ALIGNMENT_START;
+        let mut base_count = 0i32;
+        let (mut mapped, mut unmapped, mut unplaced) = (0, 0, 0);
+        for record in records {
+            base_count = base_count.wrapping_add(record.getReadLength());
+            let current = if record.isPlaced() {
+                let r = ReferenceContext::new(record.getReferenceIndex()).map_err(cram)?;
+                start = start.min(record.getAlignmentStart());
+                end = end.max(record.getAlignmentEnd());
+                if record.isSegmentUnmapped() {
+                    unmapped += 1;
+                } else {
+                    mapped += 1;
+                }
+                r
+            } else {
+                ReferenceContext::UNMAPPED_UNPLACED_CONTEXT
+            };
+            if record.getAlignmentStart() == SAMRecord::NO_ALIGNMENT_START {
+                unplaced += 1;
+            }
+            reference = Some(match reference {
+                Some(r) if r != current => ReferenceContext::MULTIPLE_REFERENCE_CONTEXT,
+                _ => current,
+            });
+        }
+        let reference = reference.unwrap_or(ReferenceContext::UNMAPPED_UNPLACED_CONTEXT);
+        let alignment = if reference.isMappedSingleRef() {
+            let span = end.wrapping_sub(start).wrapping_add(1);
+            AlignmentContext::validateAlignmentContext(true, reference, start, span)
+                .map_err(cram)?;
+            AlignmentContext::new(reference, start, span)
+        } else if reference.isUnmappedUnplaced() {
+            AlignmentContext::UNMAPPED_UNPLACED_CONTEXT
+        } else {
+            AlignmentContext::MULTIPLE_REFERENCE_CONTEXT
+        };
+        Ok(Self {
+            alignment,
+            md5: [0; 16],
+            records: records.len() as i32,
+            base_count,
+            mapped,
+            unmapped,
+            unplaced,
+        })
+    }
+}
+
 impl Slice {
     pub const UNINITIALIZED_INDEXING_PARAMETER: i32 = -1;
     pub const EMBEDDED_REFERENCE_ABSENT_CONTENT_ID: i32 = -1;
@@ -91,10 +157,13 @@ impl Slice {
     ) -> io::Result<Self> {
         let block = Block::read(version, input)?;
         if block.getContentType() != BlockContentType::MAPPED_SLICE {
-            return Err(invalid(format!(
-                "Slice Header Block expected, found:  {}",
-                block.getContentType()
-            )));
+            return Err(thrown::runtime(
+                ErrorKind::InvalidData,
+                format!(
+                    "Slice Header Block expected, found:  {}",
+                    block.getContentType()
+                ),
+            ));
         }
         let mut data = block.getRawContent()?;
         let reference = ReferenceContext::new(ITF8::readUnsignedITF8(&mut data)?).map_err(cram)?;
@@ -163,78 +232,63 @@ impl Slice {
         if global_counter < 0 {
             return Err(argument("record counter must be >= 0"));
         }
-        let mut reference = None;
-        let mut start = i32::MAX;
-        let mut end = SAMRecord::NO_ALIGNMENT_START;
-        let mut base_count = 0i32;
-        let (mut mapped, mut unmapped, mut unplaced) = (0, 0, 0);
-        for record in records.iter() {
-            base_count = base_count.wrapping_add(record.getReadLength());
-            let current = if record.isPlaced() {
-                let r = ReferenceContext::new(record.getReferenceIndex()).map_err(cram)?;
-                start = start.min(record.getAlignmentStart());
-                end = end.max(record.getAlignmentEnd());
-                if record.isSegmentUnmapped() {
-                    unmapped += 1;
-                } else {
-                    mapped += 1;
-                }
-                r
-            } else {
-                ReferenceContext::UNMAPPED_UNPLACED_CONTEXT
-            };
-            if record.getAlignmentStart() == SAMRecord::NO_ALIGNMENT_START {
-                unplaced += 1;
-            }
-            reference = Some(match reference {
-                Some(r) if r != current => ReferenceContext::MULTIPLE_REFERENCE_CONTEXT,
-                _ => current,
-            });
-        }
-        let reference = reference.unwrap_or(ReferenceContext::UNMAPPED_UNPLACED_CONTEXT);
-        let alignment = if reference.isMappedSingleRef() {
-            let span = end.wrapping_sub(start).wrapping_add(1);
-            AlignmentContext::validateAlignmentContext(true, reference, start, span)
-                .map_err(cram)?;
-            AlignmentContext::new(reference, start, span)
-        } else if reference.isUnmappedUnplaced() {
-            AlignmentContext::UNMAPPED_UNPLACED_CONTEXT
-        } else {
-            AlignmentContext::MULTIPLE_REFERENCE_CONTEXT
-        };
-        let mut context = CRAMCodecModelContext::new();
-        context.populateFromRecords(records);
-        link_mates(records);
+        let outline = SliceOutline::of(records)?;
+        let context = Self::prepare(records);
         let blocks = {
             let h = header
                 .try_borrow()
                 .map_err(|e| io::Error::new(ErrorKind::WouldBlock, e))?;
-            let mut writer = CramRecordWriter::new(&h, reference)?;
-            writer.writeToSliceBlocks(Some(&context), records, alignment.getAlignmentStart())?
+            let mut writer = CramRecordWriter::new(&h, outline.alignment.getReferenceContext())?;
+            let start = outline.alignment.getAlignmentStart();
+            writer.writeToSliceBlocks(Some(&context), records, start)?
         };
-        Ok(Self {
+        Ok(Self::fromOutline(
+            outline,
+            header,
+            blocks,
+            container_offset,
+            global_counter,
+        ))
+    }
+
+    /// The model of the qualities, and the links between mates in the records.
+    pub(crate) fn prepare(records: &mut [Record]) -> CRAMCodecModelContext {
+        let mut context = CRAMCodecModelContext::new();
+        context.populateFromRecords(records);
+        link_mates(records);
+        context
+    }
+
+    pub(crate) fn fromOutline(
+        outline: SliceOutline,
+        header: Header,
+        blocks: SliceBlocks,
+        container_offset: i64,
+        global_counter: i64,
+    ) -> Self {
+        Self {
             version: CramVersions::DEFAULT_CRAM_VERSION,
-            alignment,
-            records: records.len() as i32,
+            alignment: outline.alignment,
+            records: outline.records,
             counter: global_counter,
             block_count: 1 + blocks.getNumberOfExternalBlocks(),
             content_ids: None,
             embedded_id: Self::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID,
-            md5: [0; 16],
+            md5: outline.md5,
             tags: None,
             header,
             blocks,
             container_offset,
             slice_header: None,
             embedded: None,
-            base_count: i64::from(base_count),
-            mapped,
-            unmapped,
-            unplaced,
+            base_count: i64::from(outline.base_count),
+            mapped: outline.mapped,
+            unmapped: outline.unmapped,
+            unplaced: outline.unplaced,
             slice_offset: Self::UNINITIALIZED_INDEXING_PARAMETER,
             block_bytes: Self::UNINITIALIZED_INDEXING_PARAMETER,
             landmark: Self::UNINITIALIZED_INDEXING_PARAMETER,
-        })
+        }
     }
 
     pub fn getCramVersion(&self) -> CRAMVersion {
@@ -352,6 +406,34 @@ impl Slice {
         }
     }
 
+    // Equivalence: EQH-CRAM-AHEAD
+    /// Decompress only once. An unsuccessful attempt to pack has consumed
+    /// cursors, but has neither consulted the reference nor logged a warning.
+    pub(crate) fn read_payload(
+        &self,
+        cache: &mut CompressorCache,
+    ) -> io::Result<crate::htsjdk::samtools::cram_ahead::Payload> {
+        use crate::htsjdk::samtools::cram_ahead::{Payload, Plan};
+        let header = self
+            .header
+            .try_borrow()
+            .map_err(|e| io::Error::new(ErrorKind::WouldBlock, e))?;
+        let mut streams = SliceBlocksReadStreams::new(&self.blocks, cache)?;
+        if let Some(plan) = Plan::new(
+            &header,
+            self.alignment.getReferenceContext(),
+            self.alignment.getAlignmentStart(),
+            self.records,
+            self.counter,
+        ) {
+            if let Some(batch) = plan.read(&mut streams) {
+                return Ok(Payload::Records(batch));
+            }
+            streams.rewind()?;
+        }
+        Ok(Payload::Blocks(streams))
+    }
+
     pub fn deserializeCRAMRecords(
         &self,
         cache: &mut CompressorCache,
@@ -362,10 +444,20 @@ impl Slice {
             .try_borrow()
             .map_err(|e| io::Error::new(ErrorKind::WouldBlock, e))?;
         let mut streams = SliceBlocksReadStreams::new(&self.blocks, cache)?;
+        self.read_records(&header, &mut streams, stringency)
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn read_records(
+        &self,
+        header: &CompressionHeader,
+        streams: &mut SliceBlocksReadStreams,
+        stringency: ValidationStringency,
+    ) -> io::Result<Vec<Record>> {
         let mut reader = CramRecordReader::new(
-            &header,
+            header,
             self.alignment.getReferenceContext(),
-            &mut streams,
+            streams,
             stringency,
         )?;
         if self.records < 0 {
@@ -374,11 +466,21 @@ impl Slice {
         // Reserve a complete default slice, never an unbounded file count.
         let mut records = Vec::with_capacity(self.records.min(10_000) as usize);
         let mut start = self.alignment.getAlignmentStart();
+        // A few bytes can state many records or long reads. Java holds all of them at once: an
+        // object of more than 100 bytes for each record, and then its bases.
+        let mut bases = 0;
         for i in 0..self.records {
+            if i % (1 << 16) == 0 {
+                heap_limit::fits(100 * i as u64)?;
+            }
             let record = reader.readCRAMRecord(self.counter.wrapping_add(i64::from(i)), start)?;
             start = record.getAlignmentStart();
+            if !record.isUnknownBases() {
+                bases += record.getReadLength().max(0) as u64;
+            }
             records.push(record);
         }
+        heap_limit::fits(bases)?;
         Ok(records)
     }
     /// Recover mate links and names before restoring individual records.
@@ -388,34 +490,65 @@ impl Slice {
         records: &mut [Record],
         region: &mut CRAMReferenceRegion<'_>,
     ) -> io::Result<()> {
-        self.normalizeCRAMRecordsWithWarning(records, region, |message| eprintln!("{message}"))
+        self.normalizeCRAMRecordsWithWarning(records, region, |class, message| {
+            Log::getInstance(class).warn([message]);
+        })
     }
+    fn log(message: &str) {
+        Log::getInstance("Slice").warn([message]);
+    }
+    /// The callback gets the class that warns, `CRAMReferenceRegion` or `Slice`, and the message.
     pub fn normalizeCRAMRecordsWithWarning(
         &self,
         records: &mut [Record],
         region: &mut CRAMReferenceRegion<'_>,
-        mut warn: impl FnMut(&str),
+        mut warn: impl FnMut(&str, &str),
     ) -> io::Result<()> {
         let header = self
             .header
             .try_borrow()
             .map_err(|e| io::Error::new(ErrorKind::WouldBlock, e))?;
         let reference = self.alignment.getReferenceContext();
+        self.prepare_reference(&header, region, &mut warn)?;
+
+        Self::restore_mates(records, self.counter)?;
+        for record in records.iter_mut().filter(|r| !r.isSegmentUnmapped()) {
+            if header.isReferenceRequired() && reference.isMultiRef() && !record.isUnknownBases() {
+                Self::fetch_record(
+                    region,
+                    record.getReferenceIndex(),
+                    record.getAlignmentStart(),
+                    record.getAlignmentEnd(),
+                    &mut warn,
+                )?;
+            }
+            let matrix=header.getSubstitutionMatrix().ok_or_else(||thrown::null_pointer(ErrorKind::InvalidData, "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.base(byte, byte)\" because \"substitutionMatrix\" is null"))?;
+            record
+                .restoreBasesAndTags(region, matrix)
+                .map_err(invalid)?;
+        }
+        for record in records {
+            record.resolveQualityScores().map_err(invalid)?;
+            record.setIsNormalized();
+        }
+        Ok(())
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn prepare_reference(
+        &self,
+        header: &CompressionHeader,
+        region: &mut CRAMReferenceRegion<'_>,
+        mut warn: impl FnMut(&str, &str),
+    ) -> io::Result<()> {
+        let reference = self.alignment.getReferenceContext();
         let start = self.alignment.getAlignmentStart().wrapping_sub(1);
         if header.isReferenceRequired() {
             if reference.isMappedSingleRef() {
-                region.fetchRegion(
-                    reference.getReferenceContextID(),
-                    start,
-                    self.alignment.getAlignmentSpan(),
-                    &mut warn,
-                )?;
-                self.validateReferenceBasesWithWarning(region, &mut warn)?;
+                self.fetch_single(region, &mut warn)?;
             }
         } else if let Some(block) = self.getEmbeddedReferenceBlock() {
-            let data = block
-                .getUncompressedContent(&mut CompressorCache::new())?
-                .into_owned();
+            let data = CompressorCache::embedded(block)?;
             region
                 .setEmbeddedReferenceBases(
                     data,
@@ -425,6 +558,48 @@ impl Slice {
                 .map_err(invalid)?;
         }
 
+        Ok(())
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn fetch_record(
+        region: &mut CRAMReferenceRegion<'_>,
+        index: i32,
+        start: i32,
+        end: i32,
+        mut warn: impl FnMut(&str, &str),
+    ) -> io::Result<()> {
+        let start = start.wrapping_sub(1);
+        region.fetchRegion(index, start, end.wrapping_sub(start), |message| {
+            warn("CRAMReferenceRegion", message)
+        })
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn fetch_single(
+        &self,
+        region: &mut CRAMReferenceRegion<'_>,
+        mut warn: impl FnMut(&str, &str),
+    ) -> io::Result<()> {
+        let reference = self.alignment.getReferenceContext();
+        let start = self.alignment.getAlignmentStart().wrapping_sub(1);
+        region.fetchRegion(
+            reference.getReferenceContextID(),
+            start,
+            self.alignment.getAlignmentSpan(),
+            |message| warn("CRAMReferenceRegion", message),
+        )?;
+        let mut ahead = region.ahead.take();
+        let prediction = ahead.as_deref_mut().and_then(|reader| reader.take_digest());
+        self.validate_digest(region, |message| warn("Slice", message), prediction)?;
+        if let Some(reader) = ahead {
+            reader.predict_digests(region);
+        }
+        Ok(())
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn restore_mates(records: &mut [Record], counter: i64) -> io::Result<()> {
         for i in 0..records.len() {
             let record = &records[i];
             if record.isReadPaired() && !record.isDetached() && record.isHasMateDownStream() {
@@ -432,12 +607,12 @@ impl Slice {
                     .getSequentialIndex()
                     .wrapping_add(i64::from(record.getRecordsToNextFragment()))
                     .wrapping_add(1)
-                    .wrapping_sub(self.counter) as i32;
+                    .wrapping_sub(counter) as i32;
                 if next as usize >= records.len() {
-                    return Err(invalid(format!(
-                        "Index {next} out of bounds for length {}",
-                        records.len()
-                    )));
+                    return Err(thrown::list_index(
+                        ErrorKind::InvalidData,
+                        format!("Index {next} out of bounds for length {}", records.len()),
+                    ));
                 }
                 records[i].setNextSegment(Some(next as usize));
                 records[next as usize].setPreviousSegment(Some(i));
@@ -450,23 +625,6 @@ impl Slice {
         }
         for i in 0..records.len() {
             Record::assignReadNameInSlice(records, i).map_err(invalid)?;
-        }
-        for record in records.iter_mut().filter(|r| !r.isSegmentUnmapped()) {
-            if header.isReferenceRequired() && reference.isMultiRef() && !record.isUnknownBases() {
-                let start = record.getAlignmentStart().wrapping_sub(1);
-                let span = record.getAlignmentEnd().wrapping_sub(start);
-                region.fetchRegion(record.getReferenceIndex(), start, span, &mut warn)?;
-            }
-            let matrix=header.getSubstitutionMatrix().ok_or_else(||invalid(
-                "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.base(byte, byte)\" because \"substitutionMatrix\" is null"
-            ))?;
-            record
-                .restoreBasesAndTags(region, matrix)
-                .map_err(invalid)?;
-        }
-        for record in records {
-            record.resolveQualityScores().map_err(invalid)?;
-            record.setIsNormalized();
         }
         Ok(())
     }
@@ -530,27 +688,53 @@ impl Slice {
         Ok(())
     }
 
-    fn reference_digest(&self, region: &CRAMReferenceRegion<'_>) -> io::Result<[u8; 16]> {
+    // Equivalence: EQH-CRAM-AHEAD
+    fn reference_digest(
+        &self,
+        region: &CRAMReferenceRegion<'_>,
+        prediction: Option<SliceDigest>,
+    ) -> io::Result<[u8; 16]> {
         let bases = region.getCurrentReferenceBases().ok_or_else(|| {
-            invalid("Cannot read the array length because \"referenceBases\" is null")
+            thrown::null_pointer(
+                ErrorKind::InvalidData,
+                "Cannot read the array length because \"referenceBases\" is null",
+            )
         })?;
         let span = self.alignment.getAlignmentSpan().min(bases.len() as i32);
+        if let Some(prediction) = prediction {
+            if let Some(digest) = bases
+                .get(..span as usize)
+                .and_then(|actual| prediction.finish(actual))
+            {
+                return Ok(digest);
+            }
+        }
         SequenceUtil::calculateMD5(bases, 0, span).map_err(invalid)
     }
 
     pub fn validateReferenceBases(&self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
-        self.validateReferenceBasesWithWarning(region, |msg| eprintln!("{msg}"))
+        self.validateReferenceBasesWithWarning(region, Self::log)
     }
     pub fn validateReferenceBasesWithWarning(
         &self,
         region: &CRAMReferenceRegion<'_>,
         warn: impl FnOnce(&str),
     ) -> io::Result<()> {
+        self.validate_digest(region, warn, None)
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    fn validate_digest(
+        &self,
+        region: &CRAMReferenceRegion<'_>,
+        warn: impl FnOnce(&str),
+        prediction: Option<SliceDigest>,
+    ) -> io::Result<()> {
         if self.alignment.getReferenceContext().isMappedSingleRef()
             && self.getCompressionHeader().isReferenceRequired()
         {
             self.validate_span(region, warn)?;
-            if self.reference_digest(region)? != self.md5 {
+            if self.reference_digest(region, prediction)? != self.md5 {
                 // Both the upstream format and its final argument end with a period.
                 return Err(failure(format!(
                     "The MD5 for the reference failed to validate against the expected value {}. This indicates that the supplied reference is not the one originally used to create the CRAM..",
@@ -562,7 +746,7 @@ impl Slice {
     }
 
     pub fn setReferenceMD5(&mut self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
-        self.setReferenceMD5WithWarning(region, |msg| eprintln!("{msg}"))
+        self.setReferenceMD5WithWarning(region, Self::log)
     }
     pub fn setReferenceMD5WithWarning(
         &mut self,
@@ -575,7 +759,7 @@ impl Slice {
         {
             [0; 16]
         } else {
-            self.reference_digest(region)?
+            self.reference_digest(region, None)?
         };
         Ok(())
     }
@@ -609,12 +793,12 @@ impl Slice {
         stringency: ValidationStringency,
     ) -> io::Result<MultiRefAlignmentSpans> {
         if !self.alignment.getReferenceContext().isMultiRef() {
-            return Err(invalid(
+            return Err(thrown::state(
+                ErrorKind::InvalidData,
                 "can only create multiref span reader for multiref context slice",
             ));
         }
-        let mut spans = BTreeMap::new();
-        let mut order = SpanOrder::new();
+        let mut spans = JavaHashMap::new();
         for record in self.deserializeCRAMRecords(cache, stringency)? {
             let start = record.getAlignmentStart();
             let (reference, span) = if record.isSegmentUnmapped()
@@ -634,19 +818,11 @@ impl Slice {
                 };
                 (reference, span)
             };
-            order.before_merge();
-            spans
-                .entry(reference)
-                .and_modify(|old| *old = AlignmentSpan::combine(old, &span))
-                .or_insert_with(|| {
-                    order.insert(reference);
-                    span
-                });
+            spans.merge(reference, span, |old, new| {
+                Some(AlignmentSpan::combine(&old, &new))
+            });
         }
-        Ok(MultiRefAlignmentSpans {
-            keys: order.into_keys(),
-            spans,
-        })
+        Ok(MultiRefAlignmentSpans(spans))
     }
 
     pub fn getCRAIEntries(&self, cache: &mut CompressorCache) -> io::Result<Vec<CRAIEntry>> {
@@ -739,284 +915,23 @@ impl fmt::Display for Slice {
     }
 }
 
-/// Read-only index spans in HashMap.merge encounter order using stable
-/// native reference type hashes. Java enum hashes vary between processes,
-/// so compare spans across runtimes by reference ID.
+/// Read-only index spans in the iteration order of Java's map, for a stable
+/// native hash code of the reference type. Java enum hashes vary between
+/// processes, so compare spans across runtimes by reference ID.
 #[derive(Debug, Default)]
-pub struct MultiRefAlignmentSpans {
-    keys: Vec<ReferenceContext>,
-    spans: BTreeMap<ReferenceContext, AlignmentSpan>,
-}
+pub struct MultiRefAlignmentSpans(JavaHashMap<ReferenceContext, AlignmentSpan>);
 impl MultiRefAlignmentSpans {
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.0.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.0.is_empty()
     }
     pub fn get(&self, key: &ReferenceContext) -> Option<&AlignmentSpan> {
-        self.spans.get(key)
+        self.0.get(key)
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&ReferenceContext, &AlignmentSpan)> {
-        self.keys.iter().map(|key| (key, &self.spans[key]))
-    }
-}
-
-// HashMap.merge prepends ordinary keys, but switches to a red-black tree for
-// long chains. Tree insertion also splices each key after its parent in the
-// encounter list and moves the new root to the front. Keep this ordering
-// separate from the map used to accumulate the actual alignment spans.
-const NO_NODE: usize = usize::MAX;
-
-#[derive(Clone, Copy)]
-struct SpanBin {
-    head: usize,
-    count: usize,
-    tree: bool,
-}
-
-impl SpanBin {
-    const EMPTY: Self = Self {
-        head: NO_NODE,
-        count: 0,
-        tree: false,
-    };
-}
-
-struct SpanNode {
-    key: ReferenceContext,
-    hash: i32,
-    previous: usize,
-    next: usize,
-    parent: usize,
-    children: [usize; 2],
-    red: bool,
-}
-
-struct SpanOrder {
-    bins: Vec<SpanBin>,
-    nodes: Vec<SpanNode>,
-}
-
-impl SpanOrder {
-    fn new() -> Self {
-        Self {
-            bins: vec![SpanBin::EMPTY; 16],
-            nodes: Vec::new(),
-        }
-    }
-
-    fn before_merge(&mut self) {
-        // The load-factor check precedes lookup, even for a duplicate key.
-        if self.nodes.len() > self.bins.len() / 4 * 3 {
-            self.resize();
-        }
-    }
-
-    fn insert(&mut self, key: ReferenceContext) {
-        let code = key.hashCode();
-        let hash = code ^ ((code as u32 >> 16) as i32);
-        let slot = (hash as usize) & (self.bins.len() - 1);
-        let node = self.nodes.len();
-        self.nodes.push(SpanNode {
-            key,
-            hash,
-            previous: NO_NODE,
-            next: NO_NODE,
-            parent: NO_NODE,
-            children: [NO_NODE; 2],
-            red: false,
-        });
-        let head = self.bins[slot].head;
-        self.bins[slot].count += 1;
-        if self.bins[slot].tree {
-            let root = self.insert_tree(head, node, true);
-            self.move_root(slot, root);
-        } else {
-            self.prepend(slot, node);
-            // merge counts every non-matching node. Seven previous keys
-            // trigger a resize or treeification on insertion of the eighth.
-            if self.bins[slot].count >= 8 {
-                if self.bins.len() < 64 {
-                    self.resize();
-                } else {
-                    self.treeify(slot);
-                }
-            }
-        }
-    }
-
-    fn prepend(&mut self, slot: usize, node: usize) {
-        let head = self.bins[slot].head;
-        self.nodes[node].previous = NO_NODE;
-        self.nodes[node].next = head;
-        if head != NO_NODE {
-            self.nodes[head].previous = node;
-        }
-        self.bins[slot].head = node;
-    }
-
-    fn move_root(&mut self, slot: usize, root: usize) {
-        if self.bins[slot].head == root {
-            return;
-        }
-        let previous = self.nodes[root].previous;
-        let next = self.nodes[root].next;
-        self.nodes[previous].next = next;
-        if next != NO_NODE {
-            self.nodes[next].previous = previous;
-        }
-        self.prepend(slot, root);
-    }
-
-    fn resize(&mut self) {
-        let capacity = self.bins.len();
-        let old = std::mem::replace(&mut self.bins, vec![SpanBin::EMPTY; capacity * 2]);
-        for (slot, bin) in old.into_iter().enumerate() {
-            if bin.count == 0 {
-                continue;
-            }
-            // Split by the newly significant bit. Preserve order within each
-            // half, including the current root's place in the encounter list.
-            let mut tails = [NO_NODE; 2];
-            let mut i = bin.head;
-            while i != NO_NODE {
-                let next = self.nodes[i].next;
-                let side = usize::from(self.nodes[i].hash as usize & capacity != 0);
-                let dest = &mut self.bins[slot + side * capacity];
-                self.nodes[i].next = NO_NODE;
-                self.nodes[i].previous = tails[side];
-                if tails[side] == NO_NODE {
-                    dest.head = i;
-                } else {
-                    self.nodes[tails[side]].next = i;
-                }
-                dest.count += 1;
-                tails[side] = i;
-                i = next;
-            }
-            if bin.tree {
-                let split = !tails.contains(&NO_NODE);
-                for dest in [slot, slot + capacity] {
-                    if self.bins[dest].count > 6 {
-                        if split {
-                            self.treeify(dest);
-                        } else {
-                            // No redistribution. Keep the existing tree shape.
-                            self.bins[dest].tree = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn treeify(&mut self, slot: usize) {
-        self.bins[slot].tree = true;
-        let mut root = NO_NODE;
-        let mut node = self.bins[slot].head;
-        while node != NO_NODE {
-            root = self.insert_tree(root, node, false);
-            node = self.nodes[node].next;
-        }
-        self.move_root(slot, root);
-    }
-
-    fn insert_tree(&mut self, root: usize, node: usize, splice: bool) -> usize {
-        self.nodes[node].parent = NO_NODE;
-        self.nodes[node].children = [NO_NODE; 2];
-        self.nodes[node].red = root != NO_NODE;
-        if root == NO_NODE {
-            return node;
-        }
-        // ReferenceContext implements Comparable by integer reference ID.
-        // HashMap compares signed spread hashes before comparing the keys.
-        let key = (self.nodes[node].hash, self.nodes[node].key);
-        let mut parent = root;
-        loop {
-            let current = &self.nodes[parent];
-            let side = usize::from(key > (current.hash, current.key));
-            let child = current.children[side];
-            if child == NO_NODE {
-                self.nodes[parent].children[side] = node;
-                break;
-            }
-            parent = child;
-        }
-        self.nodes[node].parent = parent;
-        if splice {
-            let next = self.nodes[parent].next;
-            self.nodes[parent].next = node;
-            self.nodes[node].previous = parent;
-            self.nodes[node].next = next;
-            if next != NO_NODE {
-                self.nodes[next].previous = node;
-            }
-        }
-        self.balance(root, node)
-    }
-
-    fn balance(&mut self, mut root: usize, mut node: usize) -> usize {
-        loop {
-            let parent = self.nodes[node].parent;
-            if parent == NO_NODE || !self.nodes[parent].red {
-                break;
-            }
-            let grand = self.nodes[parent].parent;
-            let side = usize::from(self.nodes[grand].children[1] == parent);
-            let uncle = self.nodes[grand].children[1 - side];
-            if uncle != NO_NODE && self.nodes[uncle].red {
-                self.nodes[parent].red = false;
-                self.nodes[uncle].red = false;
-                self.nodes[grand].red = true;
-                node = grand;
-                continue;
-            }
-            let middle = if self.nodes[parent].children[side] == node {
-                parent
-            } else {
-                self.promote(&mut root, parent, 1 - side);
-                node
-            };
-            self.nodes[middle].red = false;
-            self.nodes[grand].red = true;
-            self.promote(&mut root, grand, side);
-            break;
-        }
-        self.nodes[root].red = false;
-        root
-    }
-
-    // Promote one child above its parent, preserving in-order traversal.
-    fn promote(&mut self, root: &mut usize, parent: usize, side: usize) {
-        let child = self.nodes[parent].children[side];
-        let middle = self.nodes[child].children[1 - side];
-        let grand = self.nodes[parent].parent;
-        self.nodes[parent].children[side] = middle;
-        if middle != NO_NODE {
-            self.nodes[middle].parent = parent;
-        }
-        self.nodes[child].parent = grand;
-        if grand == NO_NODE {
-            *root = child;
-        } else {
-            let old = usize::from(self.nodes[grand].children[1] == parent);
-            self.nodes[grand].children[old] = child;
-        }
-        self.nodes[child].children[1 - side] = parent;
-        self.nodes[parent].parent = child;
-    }
-
-    fn into_keys(self) -> Vec<ReferenceContext> {
-        let mut keys = Vec::with_capacity(self.nodes.len());
-        for bin in self.bins {
-            let mut i = bin.head;
-            while i != NO_NODE {
-                keys.push(self.nodes[i].key);
-                i = self.nodes[i].next;
-            }
-        }
-        keys
+        self.0.iter()
     }
 }
 
@@ -1069,9 +984,9 @@ fn cram(e: CRAMException) -> io::Error {
 fn failure(reason: impl Into<String>) -> io::Error {
     cram(CRAMException::withMessage(reason))
 }
-fn invalid(reason: impl ToString) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, reason.to_string())
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, error)
 }
 fn argument(reason: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, reason.into())
+    thrown::argument(ErrorKind::InvalidInput, reason)
 }

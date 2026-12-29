@@ -36,6 +36,7 @@ use crate::htsjdk::{
         vcf::VCFConstants,
     },
 };
+use java_behavior::math;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -331,7 +332,7 @@ impl GenotypeLikelihoods {
         let difference = value - best_other;
         if difference < 0.0 {
             let normalized = GeneralUtils::normalizeFromLog10(likelihoods)?;
-            Ok(pxfm::f_log10(1.0 - normalized[chosen as usize]))
+            Ok(math::log10(1.0 - normalized[chosen as usize]))
         } else {
             Ok(-difference)
         }

@@ -1,7 +1,8 @@
 //! Java CRC32 covers bytes delivered by reads. Skipping and resetting
 //! affect only the delegate, and reread bytes contribute again.
 #![allow(non_snake_case)]
-use super::{input_stream_utils::invalid, CramInput};
+use super::CramInput;
+use crate::htsjdk::samtools::cram::thrown;
 use crc32fast::Hasher;
 use std::io::{self, Read};
 
@@ -44,7 +45,7 @@ impl<S: CramInput> CRC32InputStream<S> {
         let bytes = data
             .get(offset as usize..)
             .and_then(|s| s.get(..length as usize))
-            .ok_or_else(|| invalid("ArrayIndexOutOfBoundsException"))?;
+            .ok_or_else(|| thrown::array_range(std::io::ErrorKind::InvalidInput))?;
         self.crc.update(bytes);
         Ok(())
     }

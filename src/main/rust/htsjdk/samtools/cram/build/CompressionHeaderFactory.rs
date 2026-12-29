@@ -21,6 +21,8 @@
 //! dictionary, tag descriptors and substitution matrix.
 #![allow(non_snake_case)]
 
+use super::container_job::{EncodedContainer, Plans};
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::{
         common::MutableInt,
@@ -35,13 +37,14 @@ use crate::htsjdk::samtools::{
             block::BlockCompressionMethod as Method, CRAMCompressionRecord as Record,
             CRAMEncodingStrategy as Strategy, CRAMReadFeature, CompressionHeader,
             CompressionHeaderEncodingMap as EncodingMap, CompressorCache, EncodingDescriptor,
-            ReadTag, SubstitutionMatrix,
+            ReadTag, SliceBlocks, SliceOutline, SubstitutionMatrix, WriterHeader,
         },
     },
     SAMTagValue as Value,
 };
+use java_behavior::hash_map::JavaHashSet;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::{self, ErrorKind},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -155,7 +158,7 @@ impl CompressionHeaderFactory {
                 Value::String(s) => Ok((s.encode_utf16().count() as i32).wrapping_add(1)),
                 _ => {
                     let class = value.className();
-                    Err(invalid(format!("class {class} cannot be cast to class java.lang.String ({class} and java.lang.String are in module java.base of loader 'bootstrap')")))
+                    Err(thrown::cast(ErrorKind::InvalidData, format!("class {class} cannot be cast to class java.lang.String ({class} and java.lang.String are in module java.base of loader 'bootstrap')")))
                 }
             },
             b'B' => {
@@ -165,10 +168,10 @@ impl CompressionHeaderFactory {
                     Value::IntArray(v) => (v.len(), 4),
                     Value::FloatArray(v) => (v.len(), 4),
                     _ => {
-                        return Err(invalid(format!(
-                            "Unknown tag array class: class {}",
-                            value.className()
-                        )))
+                        return Err(thrown::runtime(
+                            ErrorKind::InvalidData,
+                            format!("Unknown tag array class: class {}", value.className()),
+                        ))
                     }
                 };
                 Ok((length as i32).wrapping_mul(width).wrapping_add(5))
@@ -187,6 +190,47 @@ impl<M> CompressionHeaderFactory<M> {
             descriptors: BTreeMap::new(),
             scratch: Vec::new(),
         }
+    }
+
+    // Equivalence: EQH-CRAM-POOL
+    /// What a job computes instead of the compressors, if that is possible. `ahead` is the largest
+    /// number of slices that are settled before one of this job.
+    pub(super) fn plans(&self, ahead: i32) -> Option<Plans> {
+        self.map.plans(ahead)
+    }
+    pub(super) fn writer_header(&self, coordinate_sorted: bool) -> WriterHeader {
+        WriterHeader::of(&self.map, coordinate_sorted)
+    }
+
+    // Equivalence: EQH-CRAM-POOL
+    /// The header that `createCompressionHeader` makes for this container, and its slices with
+    /// the blocks that the compressors choose from the results of the job.
+    pub(super) fn adopt(
+        &mut self,
+        container: EncodedContainer,
+        coordinate_sorted: bool,
+    ) -> io::Result<(CompressionHeader, Vec<(SliceOutline, SliceBlocks)>)> {
+        let mut header =
+            CompressionHeader::withFlags(self.map.clone(), coordinate_sorted, true, true);
+        header.setTagIdDictionary(container.dictionary)?;
+        for (id, descriptor) in container.tags {
+            header.addTagEncoding(id, self.trial_compressor(id)?, descriptor)?;
+        }
+        header.setSubstitutionMatrix(container.matrix);
+        let mut slices = Vec::with_capacity(container.slices.len());
+        for mut slice in container.slices {
+            let ids = self.map.getExternalIDs().into_iter();
+            let blocks = ids.map(|id| match slice.external.remove(&id) {
+                Some(block) => {
+                    let plan = &container.plans[&id];
+                    self.map.settle(id, plan, block.raw_length, block.results)
+                }
+                None => self.map.createCompressedBlockForStream(None, id, &[]),
+            });
+            let blocks = blocks.collect::<io::Result<Vec<_>>>()?;
+            slices.push((slice.outline, SliceBlocks::new(slice.core, blocks)?));
+        }
+        Ok((header, slices))
     }
 
     pub fn getEncodingStrategy(&self) -> &Strategy<M> {
@@ -211,23 +255,12 @@ impl<M> CompressionHeaderFactory<M> {
             if let Some(descriptor) = self.descriptors.get(&id) {
                 header.addTagEncoding(id, compressor, descriptor.clone())?;
             } else {
-                let descriptor = self.descriptor(records, id)?;
+                let descriptor = descriptor(records, id, &mut self.scratch)?;
                 header.addTagEncoding(id, compressor, descriptor.clone())?;
                 self.descriptors.insert(id, descriptor);
             }
         }
-        let matrix = SubstitutionMatrix::fromSubstitutions(
-            records
-                .iter()
-                .flat_map(Record::getReadFeatures)
-                .filter_map(|feature| match feature {
-                    CRAMReadFeature::Substitution(s) => Some(s),
-                    _ => None,
-                }),
-        )
-        .map_err(invalid)?;
-        CompressionHeaderFactory::updateSubstitutionCodes(records, &matrix)?;
-        header.setSubstitutionMatrix(matrix);
+        header.setSubstitutionMatrix(substitution_matrix(records)?);
         // Java clears this cache only after every step succeeds. In particular
         // the next call can reuse a descriptor left by a failed construction.
         self.descriptors.clear();
@@ -248,55 +281,72 @@ impl<M> CompressionHeaderFactory<M> {
             return Ok(Rc::clone(codec));
         }
         let mut cache = CompressorCache::new();
-        let mut candidates = vec![
-            cache.getCompressorForMethod(Method::GZIP, self.strategy.getGZIPCompressionLevel())?,
-            cache.getCompressorForMethod(Method::RANSNx16, 0)?,
-        ];
-        if matches!(id.to_be_bytes(), [_, b'S' | b'X', b'A', _]) {
-            candidates.push(cache.getCompressorForMethod(
-                Method::BZIP2,
-                <dyn ExternalCompressor>::NO_COMPRESSION_ARG,
-            )?);
-        }
+        let codecs = tag_codecs(id, self.strategy.getGZIPCompressionLevel()).into_iter();
+        let candidates = codecs.map(|(method, arg)| cache.getCompressorForMethod(method, arg));
+        let candidates = candidates.collect::<io::Result<_>>()?;
         let trial: Compressor = Rc::new(TrialCompressor::new(candidates)?);
         self.trials.insert(id, Rc::clone(&trial));
         Ok(trial)
     }
+}
 
-    fn descriptor(&mut self, records: &[Record], id: i32) -> io::Result<EncodingDescriptor> {
-        match id as u8 {
-            b'A' | b'c' | b'C' => fixed_width(1, id),
-            b's' | b'S' => fixed_width(2, id),
-            b'I' | b'i' | b'f' => fixed_width(4, id),
-            b'Z' => ByteArrayStopEncoding::new(b'\t' as i8, id).toEncodingDescriptor(),
-            b'B' => {
-                self.scratch.clear();
-                let mut range = ByteSizeRange::default();
-                for tag in values(records, id) {
-                    range.observe(CompressionHeaderFactory::getTagValueByteSize(
-                        id as i8,
-                        tag.getValue(),
-                    )?);
-                    self.scratch
-                        .extend_from_slice(&tag.getValueAsByteArray().map_err(invalid)?);
-                }
-                if range.min == range.max {
-                    return fixed_width(range.min, id);
-                }
-                if range.min > 100 {
-                    let unused = CompressionHeaderFactory::getUnusedByte(&self.scratch);
-                    if unused > CompressionHeaderFactory::ALL_BYTES_USED {
-                        return ByteArrayStopEncoding::new(unused as i8, id).toEncodingDescriptor();
-                    }
-                }
-                ByteArrayLenEncoding::new(
-                    ExternalIntegerEncoding::new(id),
-                    ExternalByteArrayEncoding::new(id),
-                )
-                .toEncodingDescriptor()
+/// The arguments of `getCompressorForMethod` for the candidates of a tag.
+pub(super) fn tag_codecs(id: i32, gzip_level: i32) -> Vec<(Method, i32)> {
+    let mut codecs = vec![(Method::GZIP, gzip_level), (Method::RANSNx16, 0)];
+    if matches!(id.to_be_bytes(), [_, b'S' | b'X', b'A', _]) {
+        codecs.push((Method::BZIP2, <dyn ExternalCompressor>::NO_COMPRESSION_ARG));
+    }
+    codecs
+}
+
+/// The matrix for the substitutions of these records, which get their codes from it.
+pub(super) fn substitution_matrix(records: &mut [Record]) -> io::Result<SubstitutionMatrix> {
+    let features = records.iter().flat_map(Record::getReadFeatures);
+    let substitutions = features.filter_map(|feature| match feature {
+        CRAMReadFeature::Substitution(s) => Some(s),
+        _ => None,
+    });
+    let matrix = SubstitutionMatrix::fromSubstitutions(substitutions).map_err(invalid)?;
+    CompressionHeaderFactory::updateSubstitutionCodes(records, &matrix)?;
+    Ok(matrix)
+}
+
+pub(super) fn descriptor(
+    records: &[Record],
+    id: i32,
+    scratch: &mut Vec<u8>,
+) -> io::Result<EncodingDescriptor> {
+    match id as u8 {
+        b'A' | b'c' | b'C' => fixed_width(1, id),
+        b's' | b'S' => fixed_width(2, id),
+        b'I' | b'i' | b'f' => fixed_width(4, id),
+        b'Z' => ByteArrayStopEncoding::new(b'\t' as i8, id).toEncodingDescriptor(),
+        b'B' => {
+            scratch.clear();
+            let mut range = ByteSizeRange::default();
+            for tag in values(records, id) {
+                range.observe(CompressionHeaderFactory::getTagValueByteSize(
+                    id as i8,
+                    tag.getValue(),
+                )?);
+                scratch.extend_from_slice(&tag.getValueAsByteArray().map_err(invalid)?);
             }
-            _ => Err(unknown_type(id as i8)),
+            if range.min == range.max {
+                return fixed_width(range.min, id);
+            }
+            if range.min > 100 {
+                let unused = CompressionHeaderFactory::getUnusedByte(scratch);
+                if unused > CompressionHeaderFactory::ALL_BYTES_USED {
+                    return ByteArrayStopEncoding::new(unused as i8, id).toEncodingDescriptor();
+                }
+            }
+            ByteArrayLenEncoding::new(
+                ExternalIntegerEncoding::new(id),
+                ExternalByteArrayEncoding::new(id),
+            )
+            .toEncodingDescriptor()
         }
+        _ => Err(unknown_type(id as i8)),
     }
 }
 
@@ -316,44 +366,63 @@ fn values(records: &[Record], id: i32) -> impl Iterator<Item = &ReadTag> {
         .filter(move |tag| tag.keyType3BytesAsInt == id)
 }
 
-fn invalid(error: impl ToString) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, error.to_string())
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, error)
 }
 
 fn unknown_type(kind: i8) -> io::Error {
     let symbol = char::from_u32(kind as u16 as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
-    invalid(format!("Unknown tag type: {symbol}"))
+    thrown::argument(
+        ErrorKind::InvalidData,
+        format!("Unknown tag type: {symbol}"),
+    )
 }
+// Equivalence: EQH-CRAM-DICTIONARY
 /// Java's dictionary comparator uses length before signed byte order.
 /// Sorting each record's tags and assigning a shared MutableInt are visible
 /// effects even when a later encoding step rejects one of the values.
-fn tag_dictionary(records: &mut [Record]) -> io::Result<(Dictionary, Vec<i32>)> {
+pub(super) fn tag_dictionary(records: &mut [Record]) -> io::Result<(Dictionary, Vec<i32>)> {
     let mut rows = BTreeMap::new();
     rows.insert(
         (0, Vec::<i8>::new()),
         Arc::new(Mutex::new(MutableInt::new())),
     );
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
+    let mut ids = JavaHashSet::new();
+    // Only the first occurrence of each row needs permanent storage.
+    let mut key = (0, Vec::new());
     for record in records {
-        let mut row = Vec::new();
+        let row = &mut key.1;
+        row.clear();
         if let Some(tags) = record.getTagsMut() {
             tags.sort_by_key(|t| t.keyType3BytesAsInt);
             row.reserve(tags.len() * 3);
             for tag in tags {
-                let mut key = tag.keyType3Bytes.encode_utf16();
+                // Use the actual spelling, even if a caller has changed
+                // the public integer ID. Avoid formatting a temporary string.
+                let mut units = tag.getKey().encode_utf16();
+                let mut kind = [0; 2];
+                let mut tail = tag.getType().encode_utf16(&mut kind).iter();
                 for n in 0..3 {
-                    let unit = key.next().ok_or_else(|| {
-                        invalid(format!("Index {n} out of bounds for length {n}"))
-                    })?;
+                    let unit = units
+                        .next()
+                        .or_else(|| tail.next().copied())
+                        .ok_or_else(|| {
+                            thrown::array_index(
+                                ErrorKind::InvalidData,
+                                format!("Index {n} out of bounds for length {n}"),
+                            )
+                        })?;
                     row.push(unit as i8);
                 }
-                if seen.insert(tag.keyType3BytesAsInt) {
-                    ids.push(tag.keyType3BytesAsInt);
-                }
+                ids.add(tag.keyType3BytesAsInt);
             }
         }
-        let index = rows.entry((row.len(), row)).or_default();
+        key.0 = row.len();
+        let index = if let Some(index) = rows.get(&key) {
+            index
+        } else {
+            rows.entry(std::mem::take(&mut key)).or_default()
+        };
         index
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -372,16 +441,7 @@ fn tag_dictionary(records: &mut [Record]) -> io::Result<(Dictionary, Vec<i32>)> 
         );
     }
 
-    // A HashSet<Integer> enumerates ordinary bins in ascending bucket order.
-    // Preserve insertion order for ties. Iteration is visible if an invalid
-    // tag interrupts the registration of compressors in the shared map.
-    let mut capacity = 16;
-    while ids.len() > capacity / 4 * 3 {
-        capacity *= 2;
-    }
-    ids.sort_by_key(|&id| {
-        let hash = id as u32;
-        (hash ^ (hash >> 16)) as usize & (capacity - 1)
-    });
-    Ok((dictionary, ids))
+    // The order is visible if an invalid tag interrupts the registration of
+    // compressors in the shared map.
+    Ok((dictionary, ids.into_iter().collect()))
 }

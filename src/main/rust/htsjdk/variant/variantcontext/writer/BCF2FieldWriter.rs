@@ -27,13 +27,12 @@
 #![allow(non_snake_case)]
 
 use super::{
-    super::{Genotype, VariantAttribute as Value, VariantContext},
-    Accessor, BCF2Encoder, BCF2FieldEncoder, BCF2FieldEncoderKind, DPAccessor, GQAccessor,
-    IntGenotypeFieldAccessors,
+    super::{Genotype, Stored, VariantAttribute as Value, VariantContext},
+    Accessor, BCF2Encoder, BCF2FieldEncoder, BCF2FieldEncoderKind, IntGenotypeFieldAccessors,
 };
 use crate::htsjdk::variant::{
     bcf2::{BCF2Error as Error, BCF2Type as Type, BCF2Utils as Utils},
-    vcf::{VCFConstants as C, VCFHeader},
+    vcf::VCFHeader,
 };
 use std::{fmt, sync::Arc};
 
@@ -123,26 +122,12 @@ impl BCF2FieldWriter {
             )
         })
     }
-    // IGF writers only accept validated integer accessors. Keep scalar
-    // values on the stack and borrow AD/PL during each independent pass.
-    fn with_integers<T>(&self, g: &Genotype, visit: impl FnOnce(&[i32]) -> T) -> T {
-        let value = match self.getField() {
-            C::DEPTH_KEY => DPAccessor.getValue(g),
-            C::GENOTYPE_QUALITY_KEY => GQAccessor.getValue(g),
-            _ => {
-                let accessor = self.accessor.expect("validated integer field");
-                let data = accessor.getValues(g);
-                return visit(data.as_deref().unwrap_or_default());
-            }
-        };
-        if value == -1 {
-            visit(&[])
-        } else {
-            visit(&[value])
-        }
-    }
     fn genotype_value(&self, g: &Genotype) -> Value {
-        if self.kind == Kind::FTGenotypesWriter {
+        if let Some(accessor) = self.accessor {
+            accessor
+                .getValues(g)
+                .map_or(Value::Null, |values| Value::Integers(values.into_owned()))
+        } else if self.kind == Kind::FTGenotypesWriter {
             g.getFilters().map_or(Value::Null, Value::from)
         } else {
             g.getExtendedAttribute(self.getField())
@@ -183,7 +168,7 @@ impl BCF2FieldWriter {
             Kind::IGFGenotypesWriter => {
                 let mut ty = Type::INT8;
                 for g in vc.getGenotypes().getGenotypes()? {
-                    let sample_type = self.with_integers(g, Utils::determineIntegerTypeArray)?;
+                    let sample_type = self.field.getType(&self.genotype_value(g))?;
                     ty = Utils::maxIntegerType(ty, sample_type)?;
                     if ty == Type::INT32 {
                         break;
@@ -207,7 +192,14 @@ impl BCF2FieldWriter {
         }
         encoder.encodeType(self.width, self.encoding_type()?)
     }
+    // Equivalence: EQH-INFO-BCF
     pub fn site(&self, encoder: &mut BCF2Encoder, vc: &VariantContext) -> Result<(), Error> {
+        if self.field.kind() == BCF2FieldEncoderKind::StringOrCharacter {
+            let value = vc.getAttributes().get_stored(self.getField());
+            if let Some(value) = value.filter(|v| !matches!(v, Stored::Value(Value::Null))) {
+                return self.field.encode_site_text(encoder, value);
+            }
+        }
         let value = vc.getAttribute(self.getField()).unwrap_or(&Value::Null);
         let ty = self.field.getType(value)?;
         if matches!(value, Value::Null) {
@@ -225,22 +217,20 @@ impl BCF2FieldWriter {
         g: &Genotype,
     ) -> Result<(), Error> {
         let ty = self.encoding_type()?;
-        if self.kind == Kind::IGFGenotypesWriter {
-            return self.with_integers(g, |values| {
-                BCF2FieldEncoder::encode_int_slice(encoder, values, ty, self.width)
-            });
-        }
         if self.kind != Kind::GTWriter {
             return self
                 .field
                 .encodeValue(encoder, &self.genotype_value(g), ty, self.width);
         }
-        // Alleles are Rust values, so look them up by allele equality rather
-        // than Java's reference-identity fast path for the first two alleles.
+        // Alleles are Rust values, so look them up by equality. Java compares the first two
+        // by identity: a copy fails, but for the shared objects of single bases and symbols.
+        let copied = vc.getGenotypes().copied_alleles();
         for i in 0..self.width {
             if let Some(allele) = g.getAlleles().get(i as usize) {
                 let offset = vc.getAlleleIndex(allele);
-                if offset < 0 && !allele.isNoCall() {
+                let unknown = offset < 0 && !allele.isNoCall()
+                    || copied && offset <= 1 && allele.length() > 1 && !allele.isSymbolic();
+                if unknown {
                     return Err(Error::new(
                         "java.lang.IllegalStateException",
                         format!("BUG: Couldn't find allele offset for allele {allele}"),

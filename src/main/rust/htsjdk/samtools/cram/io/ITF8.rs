@@ -1,6 +1,7 @@
 //! HTSJDK 5.0.0 variable-length encoding of all 32 bits of a Java int.
 #![allow(non_snake_case)]
 use super::{input_stream_utils::next_buffer, CramInput};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind, Write};
 
 #[derive(Default, Debug)]
@@ -92,10 +93,7 @@ impl ITF8 {
         head.copy_from_slice(&data[..count]);
         *buffer = tail;
         if count != n {
-            return Err(io::Error::new(
-                ErrorKind::WriteZero,
-                "BufferOverflowException",
-            ));
+            return Err(thrown::overflow(ErrorKind::WriteZero));
         }
         Ok(n as i32 * 8)
     }

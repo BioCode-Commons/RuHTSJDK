@@ -3,8 +3,9 @@
 #![allow(non_snake_case)]
 use super::super::{CompressionUtils as U, ExternalCompressor};
 use super::{ByteModel, Constants, RangeCoder, RangeOrder, RangeParams as Params};
-use crate::htsjdk::samtools::cram::{
-    structure::block::BlockCompressionMethod as Method, CRAMException,
+use crate::htsjdk::samtools::{
+    cram::{structure::block::BlockCompressionMethod as Method, thrown, CRAMException},
+    util::heap_limit,
 };
 use std::io::{self, ErrorKind};
 
@@ -22,6 +23,18 @@ impl RangeDecode {
     /// Advance the remaining input slice as bytes are read, including on error.
     /// A standalone NOSZ stream has an implied size of zero.
     pub fn uncompressBuffer(&self, input: &mut &[u8]) -> io::Result<Vec<u8>> {
+        Self::decode_stream::<false>(input)
+    }
+
+    // See EQH-CRAM-AHEAD. A stripe can override its parent's implied
+    // length. Charge all children and parents before decoding them.
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn predict(mut input: &[u8]) -> io::Result<Vec<u8>> {
+        Self::decode_stream::<true>(&mut input)
+    }
+
+    fn decode_stream<const AHEAD: bool>(input: &mut &[u8]) -> io::Result<Vec<u8>> {
+        let mut left = 4 * 1024 * 1024usize;
         let mut stack = Vec::<Stripe>::new();
         let mut size = 0;
         loop {
@@ -31,6 +44,14 @@ impl RangeDecode {
                 let params = Params::new(i32::from(byte(input)?));
                 if !params.isNosz() {
                     size = U::readUint7(input)?;
+                }
+                if AHEAD {
+                    if stack.len() > 4 || size as usize > 2 * 1024 * 1024 {
+                        return Err(ErrorKind::Unsupported.into());
+                    }
+                    left = left
+                        .checked_sub(size as usize)
+                        .ok_or(ErrorKind::Unsupported)?;
                 }
                 if params.isStripe() {
                     let count = usize::from(byte(input)?);
@@ -51,7 +72,7 @@ impl RangeDecode {
                     }
                     U::allocateByteBuffer(size)?
                 } else {
-                    decode(input, params, size)?
+                    decode::<AHEAD>(input, params, size)?
                 }
             };
             loop {
@@ -73,13 +94,13 @@ impl RangeDecode {
 fn byte(input: &mut &[u8]) -> io::Result<u8> {
     let (&b, rest) = input
         .split_first()
-        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException"))?;
+        .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
     *input = rest;
     Ok(b)
 }
 
 fn bounds() -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, "IndexOutOfBoundsException")
+    thrown::index(ErrorKind::InvalidData)
 }
 
 struct Stripe {
@@ -110,7 +131,11 @@ impl Stripe {
     }
 }
 
-fn decode(input: &mut &[u8], params: Params, length: i32) -> io::Result<Vec<u8>> {
+fn decode<const AHEAD: bool>(
+    input: &mut &[u8],
+    params: Params,
+    length: i32,
+) -> io::Result<Vec<u8>> {
     let mut mapping = Vec::new();
     let size = if params.isPack() {
         let count = byte(input)?;
@@ -126,15 +151,18 @@ fn decode(input: &mut &[u8], params: Params, length: i32) -> io::Result<Vec<u8>>
     } else {
         length
     };
+    if AHEAD && size as usize > 2 * 1024 * 1024 {
+        return Err(ErrorKind::Unsupported.into());
+    }
     let data = if params.isCAT() {
         if size < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("newLimit < 0: ({size} < 0)"),
             ));
         }
         if size as usize > input.len() {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("newLimit > capacity: ({size} > {})", input.len()),
             ));
@@ -144,11 +172,15 @@ fn decode(input: &mut &[u8], params: Params, length: i32) -> io::Result<Vec<u8>>
         payload.to_vec()
     } else if params.isExternalCompression() {
         let payload = std::mem::take(input);
-        let compressor = <dyn ExternalCompressor>::getCompressorForMethod(
-            Method::BZIP2,
-            <dyn ExternalCompressor>::NO_COMPRESSION_ARG,
-        )?;
-        compressor.uncompress(payload)?.into_owned()
+        if AHEAD {
+            super::super::BZIP2ExternalCompressor::predict(payload, size as usize)?
+        } else {
+            let compressor = <dyn ExternalCompressor>::getCompressorForMethod(
+                Method::BZIP2,
+                <dyn ExternalCompressor>::NO_COMPRESSION_ARG,
+            )?;
+            compressor.uncompress(payload)?.into_owned()
+        }
     } else {
         arithmetic(input, params, size)?
     };
@@ -173,11 +205,12 @@ fn decode(input: &mut &[u8], params: Params, length: i32) -> io::Result<Vec<u8>>
 
 fn arithmetic(input: &mut &[u8], params: Params, size: i32) -> io::Result<Vec<u8>> {
     let size = usize::try_from(size).map_err(|_| {
-        io::Error::new(
+        thrown::argument(
             ErrorKind::InvalidInput,
             format!("capacity < 0: ({size} < 0)"),
         )
     })?;
+    heap_limit::check(size)?;
     let symbols = match byte(input)? {
         0 => Constants::NUMBER_OF_SYMBOLS,
         n => i32::from(n),

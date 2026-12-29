@@ -29,7 +29,8 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use super::{Genotype, LazyData};
-use crate::htsjdk::samtools::util::JavaComparable;
+use crate::htsjdk::samtools::util::{fast_hash::FastHashSet, JavaComparable};
+use java_behavior::object_sort::{sort_by, SortFailure};
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
@@ -47,13 +48,13 @@ pub enum GenotypesContextError {
     NullPointer(String),
     UnsupportedOperation(Option<String>),
     Decode {
-        class: String,
+        class: &'static str,
         message: Option<String>,
     },
 }
 use GenotypesContextError as Error;
 impl GenotypesContextError {
-    pub fn className(&self) -> &str {
+    pub fn className(&self) -> &'static str {
         match self {
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
             Self::IndexOutOfBounds(_) => "java.lang.IndexOutOfBoundsException",
@@ -114,28 +115,26 @@ struct State {
     items: Vec<Arc<Genotype>>,
     offsets: OnceLock<Offsets>,
     ordered: OnceLock<Arc<Vec<Option<String>>>>,
+    // The names are different, and `offsets` maps the name of each item to its place.
+    aligned: bool,
 }
 impl State {
     fn resolved(data: LazyData) -> Self {
-        let names: Vec<_> = data.sampleNamesInOrder.into_iter().map(Some).collect();
-        Self::with_shared_lookup(
-            data.genotypes,
-            Arc::new(data.sampleNameToOffset),
-            Arc::new(names),
-        )
-    }
-    fn with_shared_lookup(
-        items: Vec<Arc<Genotype>>,
-        named: Arc<HashMap<String, i32>>,
-        ordered: Arc<Vec<Option<String>>>,
-    ) -> Self {
+        let (named, ordered) = match data.shared {
+            Some(shared) => shared,
+            None => (
+                Arc::new(data.sampleNameToOffset),
+                Arc::new(data.sampleNamesInOrder.into_iter().map(Some).collect()),
+            ),
+        };
         Self {
-            items,
+            items: data.genotypes,
             offsets: OnceLock::from(Offsets {
                 named,
                 unnamed: None,
             }),
             ordered: OnceLock::from(ordered),
+            aligned: data.aligned,
         }
     }
     fn offsets(&self) -> &Offsets {
@@ -161,19 +160,20 @@ impl State {
     }
 }
 
-type SharedCalls = (
-    Vec<Arc<Genotype>>,
-    Arc<HashMap<String, i32>>,
-    Arc<Vec<Option<String>>>,
-);
-
 struct Pending {
     data: Arc<dyn Any + Send + Sync>,
-    parse: Box<dyn Fn() -> Result<State, Error> + Send>,
+    parse: Box<dyn Fn() -> Result<LazyData, Error> + Send>,
 }
+/// The FORMAT and sample columns of genotypes that a caller has changed. For the encoder they are
+/// text. Everything else, also a message with the record, sees decoded genotypes.
+struct ChangedText(Arc<String>);
+
 pub struct GenotypesContext {
     state: OnceLock<State>,
     pending: Mutex<Option<Pending>>,
+    // The parser and its input can go back with the batch that owns this context.
+    keep_input: bool,
+    copied_alleles: bool,
     max_ploidy: OnceLock<i32>,
     count: i32,
     immutable: AtomicBool,
@@ -197,11 +197,11 @@ pub(super) fn cache_before_decode<T: Default>(
     });
     failure.map_or(Ok(value), Err)
 }
+
 /// Java's InOrderIterator, keeping lookup lazy until a name is consumed.
 /// Unknown samples yield Ok(None), distinct from exhaustion of the iterator.
 pub struct InOrderIterator<'ctx, I> {
     context: &'ctx GenotypesContext,
-    lookup: Option<(&'ctx State, &'ctx Offsets)>,
     names: I,
 }
 
@@ -214,12 +214,10 @@ where
     }
 
     pub fn nextOrError(&mut self) -> Result<Option<&'ctx Arc<Genotype>>, Error> {
-        self.next().unwrap_or_else(|| {
-            Err(Error::Decode {
-                class: "java.util.NoSuchElementException".into(),
-                message: None,
-            })
-        })
+        self.next().unwrap_or(Err(Error::Decode {
+            class: "java.util.NoSuchElementException",
+            message: None,
+        }))
     }
 
     pub fn remove(&mut self) -> Result<(), Error> {
@@ -235,20 +233,7 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         // The source advances before the lookup, including on a failed lazy decode.
-        self.names.next().map(|name| {
-            // A shared context borrow prevents mutation while this iterator exists.
-            // Cache only a successful parse. The next name can retry a failed parse.
-            let (state, offsets) = match self.lookup {
-                Some(pair) => pair,
-                None => {
-                    let state = self.context.resolved()?;
-                    let pair = (state, state.offsets());
-                    self.lookup = Some(pair);
-                    pair
-                }
-            };
-            offsets.get(name).map(|i| state.item(i)).transpose()
-        })
+        self.names.next().map(|name| self.context.getBySample(name))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -281,6 +266,8 @@ impl Default for GenotypesContext {
 static EMPTY: GenotypesContext = GenotypesContext {
     state: OnceLock::new(),
     pending: Mutex::new(None),
+    keep_input: false,
+    copied_alleles: false,
     max_ploidy: OnceLock::new(),
     count: 0,
     immutable: AtomicBool::new(true),
@@ -293,6 +280,8 @@ impl GenotypesContext {
             count: state.items.len() as i32,
             state: OnceLock::from(state),
             pending: Mutex::new(None),
+            keep_input: false,
+            copied_alleles: false,
             max_ploidy: OnceLock::new(),
             immutable: AtomicBool::new(false),
         }
@@ -302,42 +291,11 @@ impl GenotypesContext {
         count: i32,
         parse: impl Fn() -> Result<LazyData, Error> + Send + 'static,
     ) -> Self {
-        Self::deferred_state(data, count, move || parse().map(State::resolved))
-    }
-    /// Keep the original typed payload available to readers and retries.
-    /// Only the decoded calls are specific to this record.
-    pub(crate) fn deferred_with_shared_lookup<D: Send + Sync + 'static>(
-        data: D,
-        count: i32,
-        named: Arc<HashMap<String, i32>>,
-        ordered: Arc<Vec<Option<String>>>,
-        parse: impl Fn(&D) -> Result<Vec<Arc<Genotype>>, Error> + Send + 'static,
-    ) -> Self {
-        Self::deferred_with_current_lookup(data, count, move |raw| {
-            Ok((parse(raw)?, named.clone(), ordered.clone()))
-        })
-    }
-    /// A text codec resolves its current header when it parses the calls.
-    /// Keep both lookups from that same parse, including after a retry.
-    pub(crate) fn deferred_with_current_lookup<D: Send + Sync + 'static>(
-        data: D,
-        count: i32,
-        parse: impl Fn(&D) -> Result<SharedCalls, Error> + Send + 'static,
-    ) -> Self {
-        let data = Arc::new(data);
-        Self::deferred_state(data.clone(), count, move || {
-            let (items, named, ordered) = parse(data.as_ref())?;
-            Ok(State::with_shared_lookup(items, named, ordered))
-        })
-    }
-    fn deferred_state(
-        data: Arc<dyn Any + Send + Sync>,
-        count: i32,
-        parse: impl Fn() -> Result<State, Error> + Send + 'static,
-    ) -> Self {
         Self {
             state: OnceLock::new(),
             max_ploidy: OnceLock::new(),
+            keep_input: false,
+            copied_alleles: false,
             pending: Mutex::new(Some(Pending {
                 data,
                 parse: Box::new(parse),
@@ -346,14 +304,49 @@ impl GenotypesContext {
             immutable: AtomicBool::new(false),
         }
     }
+    pub(super) fn with_text(
+        self: Arc<Self>,
+        text: Arc<String>,
+        change: impl Fn(&Genotype) -> Genotype + Send + 'static,
+    ) -> Self {
+        Self::deferred(Arc::new(ChangedText(text)), self.size(), move || {
+            let items = self.getGenotypes()?.iter();
+            let genotypes = items.map(|g| Arc::new(change(g))).collect();
+            self.getSampleNamesOrderedByName()?;
+            let state = self.resolved()?;
+            let names = Arc::clone(state.ordered.get().expect("ordered above"));
+            let lookup = (Arc::clone(&state.offsets().named), names);
+            Ok(LazyData::withSharedLookup(genotypes, lookup))
+        })
+    }
+    // Equivalence: EQH-VCF-AHEAD
+    pub(crate) fn keep_batch_input(&mut self) {
+        self.keep_input = true;
+    }
+
+    /// Says that these alleles are, in Java, other objects than the equal ones of the record. BCF2Writer
+    /// looks for the reference and the first alternate allele by identity, and then fails.
+    pub fn setCopiedAlleles(&mut self) {
+        self.copied_alleles = true;
+    }
+    pub(super) fn copied_alleles(&self) -> bool {
+        self.copied_alleles
+    }
+
     /// No parser is invoked by size, isEmpty, immutable or isLazyWithData.
     pub fn decode(&self) -> Result<(), Error> {
         if self.state.get().is_none() {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            // A concurrent decoder can have finished while we waited for the lock.
+            if self.state.get().is_some() {
+                return Ok(());
+            }
             if let Some(source) = pending.as_ref() {
-                let state = (source.parse)()?;
+                let state = State::resolved((source.parse)()?);
                 self.state.get_or_init(|| state);
-                *pending = None;
+                if !self.keep_input {
+                    *pending = None;
+                }
             } else {
                 self.state.get_or_init(State::default);
             }
@@ -370,22 +363,38 @@ impl GenotypesContext {
     fn writable(&mut self) -> Result<&mut State, Error> {
         self.checkImmutability()?;
         self.decode()?;
-        Ok(self
+        let state = self
             .state
             .get_mut()
-            .expect("successful decode initializes the context"))
+            .expect("successful decode initializes the context");
+        state.aligned = false;
+        Ok(state)
     }
     pub fn getUnparsedGenotypeData<D: Send + Sync + 'static>(&self) -> Option<Arc<D>> {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if self.state.get().is_some() {
+            return None;
+        }
         pending.as_ref()?.data.clone().downcast().ok()
     }
+    /// The FORMAT and sample columns if a VCF encoder can write them as they are
+    pub(crate) fn text_for_encoder(&self) -> Option<Arc<String>> {
+        let changed = || {
+            Some(Arc::clone(
+                &self.getUnparsedGenotypeData::<ChangedText>()?.0,
+            ))
+        };
+        self.getUnparsedGenotypeData::<String>().or_else(changed)
+    }
+    pub(super) fn is_changed_text(&self) -> bool {
+        self.getUnparsedGenotypeData::<ChangedText>().is_some()
+    }
     pub fn isLazyWithData(&self) -> bool {
-        self.state.get().is_none()
-            && self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
+        if self.state.get().is_some() {
+            return false;
+        }
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.is_some() && self.state.get().is_none()
     }
     pub fn create() -> Self {
         Self::fromGenotypes(Vec::with_capacity(10))
@@ -421,7 +430,15 @@ impl GenotypesContext {
         named: Arc<HashMap<String, i32>>,
         ordered: Arc<Vec<Option<String>>>,
     ) -> Self {
-        Self::loaded(State::with_shared_lookup(items, named, ordered))
+        Self::loaded(State {
+            items,
+            offsets: OnceLock::from(Offsets {
+                named,
+                unnamed: None,
+            }),
+            ordered: OnceLock::from(ordered),
+            aligned: true,
+        })
     }
     pub fn createWithLookup(
         genotypes: Vec<Arc<Genotype>>,
@@ -537,7 +554,30 @@ impl GenotypesContext {
         &self,
         sampleName: impl Into<Option<&'a str>>,
     ) -> Result<Option<&Arc<Genotype>>, Error> {
-        self.resolved()?.by_name(sampleName.into())
+        let state = self.resolved()?;
+        let name = sampleName.into();
+        // Few names are compared directly. The look-up table gives the last genotype with a
+        // name. It is not made if no later change can depend on it.
+        let plain = state.aligned || (state.offsets.get().is_none() && !self.isMutable());
+        if plain && state.items.len() <= 4 {
+            let mut items = state.items.iter().rev();
+            return Ok(items.find(|g| g.getSampleName() == name));
+        }
+        state.by_name(name)
+    }
+    /// All genotypes, if `getBySample` finds one for each of these different names and at
+    /// the position of the name.
+    pub(crate) fn in_order_of(&self, names: &[String]) -> Result<Option<&[Arc<Genotype>]>, Error> {
+        let state = self.resolved()?;
+        // Offsets that don't exist yet will be those of the items.
+        let sound = state.aligned || state.offsets.get().is_none();
+        let found = sound
+            && state.items.len() == names.len()
+            && names
+                .iter()
+                .zip(&state.items)
+                .all(|(name, g)| g.getSampleName() == Some(name));
+        Ok(found.then_some(state.items.as_slice()))
     }
     pub fn indexOf(&self, g: &Arc<Genotype>) -> Result<i32, Error> {
         Ok(self
@@ -719,7 +759,6 @@ impl GenotypesContext {
     {
         InOrderIterator {
             context: self,
-            lookup: None,
             names: samples.into_iter(),
         }
     }
@@ -780,7 +819,7 @@ impl GenotypesContext {
         &self,
         samples: impl IntoIterator<Item = S>,
     ) -> Result<Self, Error> {
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         let mut result = Vec::new();
         for s in samples {
             let key = s.as_ref();
@@ -822,89 +861,27 @@ impl GenotypesContext {
     }
 }
 
-// The normal path only needs UTF-16 ordering. When a name is null the
-// partially sorted prefix is observable on the second call. Reconstruct
-// the boundaries of completed runs in OpenJDK 17's natural-order sort.
-// Each completed range can use Rust's stable sort, since it contains no
-// nulls. The unfinished suffix keeps its original order.
+/// `Collections.sort(sampleNamesInOrder)`. A null name ends it, and the names then stay as the
+/// failed sort left them, which the next call shows. The message is not that of the JVM, which
+/// names a variable of its own.
 fn order_sample_names(names: &mut [Option<String>]) -> Result<(), Error> {
-    fn compare(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
-        a.as_deref()
-            .unwrap_or_default()
-            .javaCompareTo(b.as_deref().unwrap_or_default())
-            .cmp(&0)
-    }
-    fn null_comparable(site: &str) -> Error {
-        Error::NullPointer(format!(
-            "Cannot invoke \"java.lang.Comparable.compareTo(Object)\" because \"{site}\" is null"
-        ))
-    }
-    if names.len() < 2 {
+    if names.iter().all(Option::is_some) {
+        // The order of strings keeps the contract, so any stable sort gives the same result.
+        names.sort_by(|a, b| {
+            a.as_deref()
+                .zip(b.as_deref())
+                .map_or(std::cmp::Ordering::Equal, |(a, b)| {
+                    a.javaCompareTo(b).cmp(&0)
+                })
+        });
         return Ok(());
     }
-    let Some(first_null) = names.iter().position(Option::is_none) else {
-        names.sort_by(compare);
-        return Ok(());
+    let compare = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => Ok(a.as_str().javaCompareTo(b)),
+        _ => Err(Error::NullPointer("a sample name is null".into())),
     };
-
-    // For a natural run shorter than the minimum, binary insertion extends
-    // it. The minimum is the top five bits rounded up for any remainder.
-    let mut minimum = names.len();
-    let mut remainder = 0;
-    while minimum >= 32 {
-        remainder |= minimum & 1;
-        minimum >>= 1;
-    }
-    minimum += remainder;
-    let mut runs = Vec::new();
-    let mut start = 0;
-    while start < first_null {
-        if start + 1 == first_null {
-            return Err(null_comparable("a[runHi]"));
-        }
-        let descending = compare(&names[start + 1], &names[start]).is_lt();
-        let mut end = start + 2;
-        while end < first_null && compare(&names[end], &names[end - 1]).is_lt() == descending {
-            end += 1;
-        }
-        if end == first_null {
-            // The failing comparison precedes any descending-run reversal.
-            return Err(null_comparable("a[runHi]"));
-        }
-        end = end.max((start + minimum).min(names.len()));
-        names[start..end.min(first_null)].sort_by(compare);
-        if end > first_null {
-            return Err(null_comparable("pivot"));
-        }
-        runs.push((start, end));
-        while let Some(i) = next_run_merge(&runs) {
-            let left = runs[i].0;
-            let right = runs.remove(i + 1).1;
-            names[left..right].sort_by(compare);
-            runs[i].1 = right;
-        }
-        start = end;
-    }
-    match names.get(first_null + 1) {
-        // A singleton final run fails the initial comparison of its merge.
-        None => Err(null_comparable("key")),
-        Some(None) => Err(null_comparable("a[runHi]")),
-        Some(Some(_)) => Err(Error::NullPointer(
-            "Cannot read field \"value\" because \"anotherString\" is null".into(),
-        )),
-    }
-}
-
-// Collapse completed runs according to the natural-order sort's stack
-// invariant. No forced final collapse is needed before a null comparison.
-fn next_run_merge(runs: &[(usize, usize)]) -> Option<usize> {
-    let i = runs.len().checked_sub(2)?;
-    let size = |j: usize| runs[j].1 - runs[j].0;
-    if (i >= 1 && size(i - 1) <= size(i) + size(i + 1))
-        || (i >= 2 && size(i - 2) <= size(i - 1) + size(i))
-    {
-        Some(if size(i - 1) < size(i + 1) { i - 1 } else { i })
-    } else {
-        (size(i) <= size(i + 1)).then_some(i)
-    }
+    sort_by(names, compare).map_err(|failure| match failure {
+        SortFailure::Comparison(error) => error,
+        SortFailure::IllegalArgument(_) => unreachable!("strings have a total order"),
+    })
 }

@@ -23,8 +23,8 @@
  */
 
 //! Shared coordinate-ordered traversal for per-base pileups and block edges.
-//! Input is consumed lazily. Empty positions in a skipped region occupy no
-//! per-base storage, even for long reference skips in RNA alignments.
+//! Input is consumed lazily. Empty positions in a skipped region occupy next to
+//! no storage, even for long reference skips in RNA alignments.
 #![allow(non_snake_case, private_bounds)]
 
 use super::super::{
@@ -36,12 +36,12 @@ use super::super::{
     SAMSequenceRecord, SamReadIterator, SamReader, SamReaderError, SortOrder,
 };
 use super::{
-    CloseableIterator, Interval, IntervalList, IntervalListReferenceSequenceMask, IteratorError,
-    Locus, LocusComparator, LocusImpl, Log, OverlapDetector, ReferenceSequenceMask,
-    SamRecordIntervalIteratorFactory, SequenceListsDifferException, SequenceUtil,
-    WholeGenomeReferenceSequenceMask,
+    locus_slots::LocusSlots, CloseableIterator, Interval, IntervalList,
+    IntervalListReferenceSequenceMask, IteratorError, Locus, LocusComparator, LocusImpl, Log,
+    OverlapDetector, ReferenceSequenceMask, SamRecordIntervalIteratorFactory,
+    SequenceListsDifferException, SequenceUtil, WholeGenomeReferenceSequenceMask,
 };
-use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
+use std::{error::Error, fmt, sync::Arc};
 
 #[derive(Debug)]
 pub enum LocusIteratorError {
@@ -49,9 +49,11 @@ pub enum LocusIteratorError {
     Input(FilteringIteratorError),
     Dictionaries(SequenceListsDifferException),
     Index(String),
+    /// Java's list of loci cannot become this long.
+    Memory,
 }
 type Failure = LocusIteratorError;
-type LocusResult<T> = Result<T, Failure>;
+pub(super) type LocusResult<T> = Result<T, Failure>;
 impl LocusIteratorError {
     pub fn className(&self) -> &'static str {
         match self {
@@ -59,6 +61,7 @@ impl LocusIteratorError {
             Self::Input(e) => e.className(),
             Self::Dictionaries(e) => e.getClassName(),
             Self::Index(_) => "java.lang.IndexOutOfBoundsException",
+            Self::Memory => "java.lang.OutOfMemoryError",
         }
     }
     pub fn getMessage(&self) -> Option<String> {
@@ -67,6 +70,7 @@ impl LocusIteratorError {
             Self::Input(e) => e.getMessage(),
             Self::Dictionaries(e) => e.getMessage().map(str::to_owned),
             Self::Index(s) => Some(s.clone()),
+            Self::Memory => Some("Java heap space".into()),
         }
     }
     fn sam(message: impl Into<String>) -> Self {
@@ -116,7 +120,7 @@ impl Error for Failure {
             Self::Record(e) => Some(e),
             Self::Input(e) => Some(e),
             Self::Dictionaries(e) => Some(e),
-            Self::Index(_) => None,
+            Self::Index(_) | Self::Memory => None,
         }
     }
 }
@@ -126,12 +130,21 @@ impl Error for Failure {
 pub(super) trait LocusModel: Locus + Sized {
     const NAME: &'static str;
     const EDGE: bool;
+    /// Whether insertions and deletions can be accumulated.
+    const INDELS: bool;
+    /// State of the accumulation which belongs to no single locus.
+    type Shared;
     fn new_locus(sequence: Arc<SAMSequenceRecord>, position: i32) -> Self;
+    /// Forget the reads of a used locus, but keep the storage.
+    fn clear(&mut self);
+    /// Move a cleared locus. It then equals a new one.
+    fn move_to(&mut self, sequence: &Arc<SAMSequenceRecord>, position: i32);
     fn matching_depth(&self) -> i32;
     fn accumulate(
         span: &mut Accumulation<Self>,
         targets: &mut Targets,
-        reference: Arc<SAMSequenceRecord>,
+        shared: &mut Self::Shared,
+        reference: &Arc<SAMSequenceRecord>,
         record: &Arc<SAMRecord>,
         quality: i32,
         indels: bool,
@@ -145,13 +158,18 @@ pub(super) struct Targets {
     pub(super) cursor: usize,
 }
 
+// Equivalence: EQH-LOCUS-PAGES
 // The logical accumulator has a slot for every reference position in
-// [first,last]. Only non-empty slots are materialized.
+// [first,last]. Only non-empty slots are materialized, all of them inside this range.
 pub(super) struct Accumulation<K> {
     reference: Option<Arc<SAMSequenceRecord>>,
-    first: i32,
-    last: i32,
-    entries: BTreeMap<i32, K>,
+    /// The first and the last position. They go on behind the largest `i32`, where the
+    /// positions of Java's loci wrap around. `as i32` is Java's position.
+    first: i64,
+    last: i64,
+    entries: LocusSlots<K>,
+    /// Cleared loci whose storage serves again.
+    free: Vec<K>,
 }
 impl<K: LocusModel> Accumulation<K> {
     fn new() -> Self {
@@ -159,95 +177,191 @@ impl<K: LocusModel> Accumulation<K> {
             reference: None,
             first: 0,
             last: 0,
-            entries: BTreeMap::new(),
+            entries: LocusSlots::new(),
+            free: Vec::new(),
         }
     }
     pub(super) fn first(&self) -> Option<i32> {
-        self.reference.as_ref().map(|_| self.first)
+        self.reference.as_ref().map(|_| self.first as i32)
     }
     fn front(&self) -> Option<LocusImpl> {
         self.reference
             .as_ref()
-            .map(|r| LocusImpl::new(r.getSequenceIndex(), self.first))
+            .map(|r| LocusImpl::new(r.getSequenceIndex(), self.first as i32))
     }
     pub(super) fn extend(
         &mut self,
-        reference: Arc<SAMSequenceRecord>,
+        reference: &Arc<SAMSequenceRecord>,
         first: i32,
         last: i32,
         prepend: bool,
-    ) {
+    ) -> LocusResult<()> {
+        let length = last.wrapping_sub(first);
         if self.reference.is_none() {
-            if first <= last {
-                self.reference = Some(reference);
-                self.first = first;
-                self.last = last;
+            if length >= 0 {
+                self.reference = Some(Arc::clone(reference));
+                self.first = i64::from(first);
+                self.last = self.first + i64::from(length);
             }
-        } else {
-            if prepend {
-                self.first = first;
-            }
-            self.last = self.last.max(last);
+            return Ok(());
         }
+        if prepend {
+            self.first -= 1;
+        }
+        // Java's newLocusesCount, which is one less than the number of new loci
+        let index = first.wrapping_sub(self.first as i32);
+        let more = index.wrapping_add(length).wrapping_sub(self.size());
+        if more >= 0 {
+            if more >= i32::MAX - self.size() {
+                return Err(Failure::Memory);
+            }
+            self.last += i64::from(more) + 1;
+        }
+        Ok(())
     }
-    pub(super) fn at(&mut self, position: i32) -> LocusResult<&mut K> {
-        let index = position.wrapping_sub(self.first);
-        let size = if self.reference.is_none() {
+    /// The loop of EdgeReadIterator, which adds loci up to and including `end`
+    pub(super) fn extend_to(
+        &mut self,
+        reference: &Arc<SAMSequenceRecord>,
+        first: i32,
+        end: i32,
+    ) -> LocusResult<()> {
+        self.reference.get_or_insert_with(|| {
+            (self.first, self.last) = (first.into(), first.into());
+            Arc::clone(reference)
+        });
+        let next = (self.last as i32).wrapping_add(1);
+        if next <= end {
+            let last = self.last + i64::from(end) - i64::from(next) + 1;
+            // No position lies behind the largest one, so that Java's loop does not end.
+            if end == i32::MAX || last - self.first >= i64::from(i32::MAX) {
+                return Err(Failure::Memory);
+            }
+            self.last = last;
+        }
+        Ok(())
+    }
+    /// The number of slots from the first to the last position.
+    fn size(&self) -> i32 {
+        if self.reference.is_none() {
             0
         } else {
-            self.last.wrapping_sub(self.first).wrapping_add(1)
-        };
-        if index < 0 || index >= size {
-            return Err(Failure::Index(format!(
-                "Index {index} out of bounds for length {size}"
-            )));
+            (self.last - self.first + 1) as i32
         }
-        let reference = self
-            .reference
-            .as_ref()
-            .ok_or_else(|| Failure::state("Empty accumulator"))?;
-        Ok(self
-            .entries
-            .entry(position)
-            .or_insert_with(|| K::new_locus(reference.clone(), position)))
+    }
+    /// Where the loci at `length` positions from this one on are, if all of them have a slot
+    fn slots_at(&self, position: i32, length: i32) -> Option<i64> {
+        let index = position.wrapping_sub(self.first as i32);
+        let size = self.size();
+        (index >= 0 && index < size && length <= size - index)
+            .then_some(self.first + i64::from(index))
+    }
+    pub(super) fn at(&mut self, position: i32) -> LocusResult<&mut K> {
+        let (Some(reference), Some(place)) = (&self.reference, self.slots_at(position, 1)) else {
+            let origin = self.first().unwrap_or(position);
+            return Err(Failure::Index(format!(
+                "Index {} out of bounds for length {}",
+                position.wrapping_sub(origin),
+                self.size()
+            )));
+        };
+        let slots = self.entries.slots(place).ok_or(Failure::Memory)?;
+        Ok(slots[0].get_or_insert_with(|| new_or_used(self.free.pop(), reference, position)))
+    }
+    /// Call `add` with the loci at `length` positions and their distance from `position`, but pass
+    /// over the distances that `wanted` refuses.
+    /// The result is false, and nothing was done, if some position has no slot.
+    #[inline]
+    pub(super) fn for_each(
+        &mut self,
+        position: i32,
+        length: i32,
+        wanted: impl Fn(i32) -> bool,
+        mut add: impl FnMut(&mut K, i32),
+    ) -> LocusResult<bool> {
+        let (Some(reference), Some(place)) = (&self.reference, self.slots_at(position, length))
+        else {
+            return Ok(false);
+        };
+        let mut done = 0;
+        while done < length {
+            let place = place + i64::from(done);
+            let slots = self.entries.slots(place).ok_or(Failure::Memory)?;
+            for slot in slots.iter_mut().take((length - done) as usize) {
+                if wanted(done) {
+                    let locus = slot.get_or_insert_with(|| {
+                        new_or_used(self.free.pop(), reference, position.wrapping_add(done))
+                    });
+                    add(locus, done);
+                }
+                done += 1;
+            }
+        }
+        Ok(true)
+    }
+    fn recycle(&mut self, used: Option<K>) {
+        if let Some(mut locus) = used {
+            locus.clear();
+            self.free.push(locus);
+        }
     }
     fn remove_skipped(&mut self, stop: LocusImpl) {
         let Some(start) = self.front() else {
             return;
         };
-        if LocusComparator::new().compare(&start, &stop) >= 0 {
+        let order = LocusComparator::new().compare(&start, &stop);
+        if order >= 0 {
             return;
         }
-        let next = self
-            .entries
-            .first_key_value()
-            .map(|(&position, _)| position);
-        let boundary = if start.getSequenceIndex() == stop.getSequenceIndex() {
-            Some(stop.getPosition())
+        // The next locus with reads, but at most the stop if it is on this sequence.
+        let same = start.getSequenceIndex() == stop.getSequenceIndex();
+        let stop = self.first - i64::from(order);
+        let next = if same && stop <= self.last {
+            Some(self.entries.next_occupied(self.first, stop).unwrap_or(stop))
         } else {
-            None
+            self.entries.next_occupied(self.first, self.last)
         };
-        match next.into_iter().chain(boundary).min() {
-            Some(p) if p <= self.last => self.first = p,
-            _ => self.reference = None,
+        match next {
+            Some(next) => {
+                self.first = next;
+                self.entries.forget_before(next);
+            }
+            None => self.finish(),
         }
     }
+    fn finish(&mut self) {
+        self.reference = None;
+        self.entries.clear();
+    }
     fn pop(&mut self) -> Option<K> {
-        let item = self.entries.remove(&self.first);
+        let item = self.entries.take(self.first);
         if self.first == self.last {
-            self.reference = None;
+            self.finish();
         } else {
-            self.first = self.first.wrapping_add(1);
+            self.first += 1;
+            self.entries.forget_before(self.first);
         }
         item
     }
+    fn front_entry(&self) -> Option<&K> {
+        self.entries.get(self.first)
+    }
     fn at_limit(&self, limit: i32) -> bool {
-        self.reference.is_some()
-            && self
-                .entries
-                .get(&self.first)
-                .map_or(0, |k| k.matching_depth())
-                >= limit
+        self.reference.is_some() && self.front_entry().map_or(0, |k| k.matching_depth()) >= limit
+    }
+}
+
+fn new_or_used<K: LocusModel>(
+    used: Option<K>,
+    reference: &Arc<SAMSequenceRecord>,
+    position: i32,
+) -> K {
+    match used {
+        Some(mut locus) => {
+            locus.move_to(reference, position);
+            locus
+        }
+        None => K::new_locus(Arc::clone(reference), position),
     }
 }
 
@@ -284,20 +398,35 @@ impl Input<'_> {
     }
 }
 
+/// What became of the next record.
+enum Placed {
+    /// A locus before it comes first.
+    Later,
+    /// The record was accumulated or passed over.
+    Done,
+    /// The records from here on have no position.
+    NoReference,
+}
+
 /// Stateful traversal shared by SamLocusIterator and EdgeReadIterator.
 /// The reader is borrowed exclusively and the optional interval list is
 /// borrowed for the same traversal. Returned loci own their shared records.
-pub struct AbstractLocusIterator<'a, 'input, K> {
+pub struct AbstractLocusIterator<'a, 'input, K: LocusModel> {
     reader: Option<&'a mut dyn SamReader<'input>>,
     source: Option<Input<'a>>,
     filters: Option<Vec<Box<dyn SamRecordFilter + 'a>>>,
     targets: Targets,
+    pub(super) shared: K::Shared,
     mask: Option<IntervalListReferenceSequenceMask<'a>>,
     use_index: bool,
     reference: Option<Arc<SAMSequenceRecord>>,
     peek: Option<Arc<SAMRecord>>,
+    /// The position of `peek` once it is known that the loci before it come first.
+    stop: Option<LocusImpl>,
     accumulator: Accumulation<K>,
-    pending: Option<K>,
+    /// The locus to be returned next, or the one that is lent.
+    current: Option<K>,
+    lent: bool,
     deferred_error: Option<Failure>,
     quality: i32,
     mapping_quality: i32,
@@ -312,14 +441,20 @@ pub struct AbstractLocusIterator<'a, 'input, K> {
 }
 
 impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
-    pub fn new(reader: &'a mut dyn SamReader<'input>) -> LocusResult<Self> {
+    pub fn new(reader: &'a mut dyn SamReader<'input>) -> LocusResult<Self>
+    where
+        K::Shared: Default,
+    {
         let use_index = reader.hasIndex();
         Self::withOptions(reader, None, use_index)
     }
     pub fn withIntervals(
         reader: &'a mut dyn SamReader<'input>,
         list: &'a IntervalList,
-    ) -> LocusResult<Self> {
+    ) -> LocusResult<Self>
+    where
+        K::Shared: Default,
+    {
         let use_index = reader.hasIndex();
         Self::withOptions(reader, Some(list), use_index)
     }
@@ -327,6 +462,17 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
         reader: &'a mut dyn SamReader<'input>,
         list: Option<&'a IntervalList>,
         useIndex: bool,
+    ) -> LocusResult<Self>
+    where
+        K::Shared: Default,
+    {
+        Self::with_shared(reader, list, useIndex, K::Shared::default())
+    }
+    pub(super) fn with_shared(
+        reader: &'a mut dyn SamReader<'input>,
+        list: Option<&'a IntervalList>,
+        useIndex: bool,
+        shared: K::Shared,
     ) -> LocusResult<Self> {
         let header = reader
             .getFileHeader()
@@ -382,12 +528,15 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
                 detector,
                 cursor: 0,
             },
+            shared,
             mask,
             use_index: useIndex,
             reference: None,
             peek: None,
+            stop: None,
             accumulator: Accumulation::new(),
-            pending: None,
+            current: None,
+            lent: false,
             deferred_error: None,
             quality: i32::MIN,
             mapping_quality: i32::MIN,
@@ -464,12 +613,17 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
             .pull()?;
         Ok(())
     }
-    fn reference(&mut self, index: i32) -> LocusResult<Arc<SAMSequenceRecord>> {
-        if let Some(r) = &self.reference {
-            if r.getSequenceIndex() == index {
-                return Ok(r.clone());
-            }
+    fn reference(&mut self, index: i32) -> LocusResult<&Arc<SAMSequenceRecord>> {
+        if self
+            .reference
+            .as_ref()
+            .is_none_or(|r| r.getSequenceIndex() != index)
+        {
+            self.reference = Some(self.find_reference(index)?);
         }
+        Ok(self.reference.as_ref().expect("reference was found"))
+    }
+    fn find_reference(&self, index: i32) -> LocusResult<Arc<SAMSequenceRecord>> {
         let r = self
             .targets
             .header
@@ -480,9 +634,7 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
                     self.targets.header.getSequenceDictionary().size()
                 ))
             })?;
-        let sequence = Arc::new(r.clone());
-        self.reference = Some(sequence.clone());
-        Ok(sequence)
+        Ok(Arc::new(r.clone()))
     }
     fn with_mask<T>(&self, f: impl FnOnce(&dyn ReferenceSequenceMask) -> T) -> T {
         match &self.mask {
@@ -492,7 +644,9 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
             )),
         }
     }
-    fn next_uncovered(&mut self, stop: LocusImpl) -> LocusResult<Option<K>> {
+    // The methods from here to next_inner put a locus into `current` and return true, or they return
+    // false if they have none.
+    fn next_uncovered(&mut self, stop: LocusImpl) -> LocusResult<bool> {
         let max = self.with_mask(|m| m.getMaxSequenceIndex());
         while self.last_reference <= stop.getSequenceIndex() && self.last_reference <= max {
             let same = self.last_reference == stop.getSequenceIndex();
@@ -511,110 +665,154 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
                 self.last_position = 0;
             } else if !same || next < stop.getPosition() {
                 self.last_position = next;
-                return Ok(Some(K::new_locus(
-                    self.reference(self.last_reference)?,
-                    next,
-                )));
+                let used = self.accumulator.free.pop();
+                let reference = self.reference(self.last_reference)?;
+                self.current = Some(new_or_used(used, reference, next));
+                return Ok(true);
             } else {
                 break;
             }
         }
-        Ok(None)
+        Ok(false)
     }
-    fn emit_before(&mut self, stop: LocusImpl) -> LocusResult<Option<K>> {
+    fn emit_before(&mut self, stop: LocusImpl) -> LocusResult<bool> {
         self.accumulator.remove_skipped(stop);
         let Some(locus) = self.accumulator.front() else {
-            return Ok(None);
+            return Ok(false);
         };
         if LocusComparator::new().compare(&stop, &locus) <= 0 {
-            return Ok(None);
+            return Ok(false);
         }
-        if self.emit_uncovered {
-            if let Some(uncovered) = self.next_uncovered(locus)? {
-                return Ok(Some(uncovered));
-            }
+        if self.emit_uncovered && self.next_uncovered(locus)? {
+            return Ok(true);
         }
+        self.pop_locus(locus)
+    }
+    /// Take the first locus from the accumulator. It is returned if it is in the mask.
+    fn pop_locus(&mut self, locus: LocusImpl) -> LocusResult<bool> {
         let entry = self.accumulator.pop();
         let in_mask = self
             .with_mask(|m| m.get(locus.getSequenceIndex(), locus.getPosition()))
             .map_err(Failure::mask)?;
         self.last_reference = locus.getSequenceIndex();
         self.last_position = locus.getPosition();
-        Ok(if in_mask { entry } else { None })
+        if in_mask {
+            self.current = entry;
+        } else {
+            self.accumulator.recycle(entry);
+        }
+        Ok(self.current.is_some())
     }
-    fn make_room(&mut self, stop: LocusImpl) -> LocusResult<Option<K>> {
+    fn make_room(&mut self, stop: LocusImpl) -> LocusResult<bool> {
         while let Some(first) = self.accumulator.front() {
             if first.getSequenceIndex() == stop.getSequenceIndex()
                 && LocusComparator::new().compare(&first, &stop) >= -1
             {
                 break;
             }
-            if let Some(next) = self.emit_before(stop)? {
-                return Ok(Some(next));
+            if self.emit_before(stop)? {
+                return Ok(true);
             }
             if self.accumulator.first() == Some(first.getPosition()) {
                 return Err(Failure::sam("Stuck in infinite loop"));
             }
         }
-        Ok(None)
+        Ok(false)
     }
-    fn next_inner(&mut self) -> LocusResult<Option<K>> {
+    // Equivalence: EQH-LOCUS-PAGES
+    /// The usual case of [`Self::make_room`] in one step: the first locus of the accumulator
+    /// has reads, lies before the next record and follows the locus returned last. Then there is
+    /// nothing to skip and no uncovered position to return.
+    fn next_adjacent(&mut self) -> LocusResult<bool> {
+        let (Some(stop), Some(first)) = (self.stop, self.accumulator.front()) else {
+            return Ok(false);
+        };
+        let (index, position) = (first.getSequenceIndex(), first.getPosition());
+        if index != stop.getSequenceIndex()
+            || i64::from(position) >= i64::from(stop.getPosition()) - 1
+            || index != self.last_reference
+            || Some(position) != self.last_position.checked_add(1)
+            || self.accumulator.front_entry().is_none()
+        {
+            return Ok(false);
+        }
+        self.pop_locus(first)
+    }
+    /// Accumulate the next record, unless loci before it are still to be returned.
+    fn place(&mut self, record: &Arc<SAMRecord>) -> LocusResult<Placed> {
+        let index = record.getReferenceIndex()?;
+        if index == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
+            return Ok(Placed::NoReference);
+        }
+        if record.getReadUnmappedFlag()
+            || record.getMappingQuality() < self.mapping_quality
+            || (!self.include_non_pf && record.getReadFailsVendorQualityCheckFlag())
+        {
+            return Ok(Placed::Done);
+        }
+        let start = record.getAlignmentStart();
+        let stop = LocusImpl::new(index, start);
+        if self.make_room(stop)? {
+            self.stop = Some(stop);
+            return Ok(Placed::Later);
+        }
+        if let Some(front) = self.accumulator.front() {
+            if front.getSequenceIndex() != index || start.wrapping_sub(front.getPosition()) > 1 {
+                return Err(Failure::state(
+                    "Accumulator should be empty or aligned with current or previous SAMRecord",
+                ));
+            }
+        }
+        self.reference(index)?;
+        let reference = self.reference.as_ref().expect("reference was found");
+        if self.accumulator.at_limit(self.max_reads) {
+            if !self.warned {
+                self.warned = true;
+                Log::getInstance("AbstractLocusIterator").warn([format!(
+                    "We have encountered greater than {} reads at position {}:{} and will ignore the remaining reads at this position.  Note that further warnings will be suppressed.",
+                    self.max_reads,reference.getSequenceName().unwrap_or("null"),self.accumulator.first().unwrap_or(start)
+                )]);
+            }
+        } else {
+            K::accumulate(
+                &mut self.accumulator,
+                &mut self.targets,
+                &mut self.shared,
+                reference,
+                record,
+                self.quality,
+                self.indels,
+            )?;
+        }
+        Ok(Placed::Done)
+    }
+    fn next_inner(&mut self) -> LocusResult<bool> {
         if self.source.is_none() {
             self.iterator()?;
         }
+        if self.next_adjacent()? {
+            return Ok(true);
+        }
         while !self.finished {
-            let Some(record) = self.peek.clone() else {
+            let Some(record) = self.peek.take() else {
                 break;
             };
-            let index = record.getReferenceIndex()?;
-            if index == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
-                self.finished = true;
-                break;
-            }
-            if record.getReadUnmappedFlag()
-                || record.getMappingQuality() < self.mapping_quality
-                || (!self.include_non_pf && record.getReadFailsVendorQualityCheckFlag())
-            {
-                self.advance()?;
-                continue;
-            }
-            let start = record.getAlignmentStart();
-            if let Some(next) = self.make_room(LocusImpl::new(index, start))? {
-                return Ok(Some(next));
-            }
-            if let Some(front) = self.accumulator.front() {
-                if front.getSequenceIndex() != index || start.wrapping_sub(front.getPosition()) > 1
-                {
-                    return Err(Failure::state(
-                        "Accumulator should be empty or aligned with current or previous SAMRecord",
-                    ));
+            // The record stays the next one until it is accumulated or passed over.
+            let placed = self.place(&record);
+            self.peek = Some(record);
+            match placed? {
+                Placed::Later => return Ok(true),
+                Placed::Done => {
+                    self.stop = None;
+                    self.advance()?;
                 }
+                Placed::NoReference => self.finished = true,
             }
-            let reference = self.reference(index)?;
-            if self.accumulator.at_limit(self.max_reads) {
-                if !self.warned {
-                    self.warned = true;
-                    Log::getInstance("AbstractLocusIterator").warn([format!(
-                        "We have encountered greater than {} reads at position {}:{} and will ignore the remaining reads at this position.  Note that further warnings will be suppressed.",
-                        self.max_reads,reference.getSequenceName().unwrap_or("null"),self.accumulator.first().unwrap_or(start)
-                    )]);
-                }
-            } else {
-                K::accumulate(
-                    &mut self.accumulator,
-                    &mut self.targets,
-                    reference,
-                    &record,
-                    self.quality,
-                    self.indels,
-                )?;
-            }
-            self.advance()?;
         }
         let end = LocusImpl::new(i32::MAX, i32::MAX);
         while let Some(first) = self.accumulator.first() {
-            if let Some(next) = self.emit_before(end)? {
-                return Ok(Some(next));
+            if self.emit_before(end)? {
+                return Ok(true);
             }
             if self.accumulator.first() == Some(first) {
                 return Err(Failure::sam("Stuck in infinite loop"));
@@ -623,19 +821,59 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
         if self.emit_uncovered {
             let (index, end) = self.with_mask(|m| (m.getMaxSequenceIndex(), m.getMaxPosition()));
             let end = end.map_err(|e| SAMRecordError::NullPointer(e.into()))?;
-            return self.next_uncovered(LocusImpl::new(index, end.wrapping_add(1)));
+            let next = self.next_uncovered(LocusImpl::new(index, end.wrapping_add(1)))?;
+            if !next {
+                // HTSJDK's hasNext() looks at the mask before it reports the
+                // end. An interval at an impossible position can fail there.
+                self.has_remaining_mask_bases()?;
+            }
+            return Ok(next);
         }
-        Ok(None)
+        Ok(false)
+    }
+    fn has_remaining_mask_bases(&self) -> LocusResult<bool> {
+        if !self.emit_uncovered {
+            return Ok(false);
+        }
+        let max = self.with_mask(|m| m.getMaxSequenceIndex());
+        if self.last_reference != max {
+            return Ok(self.last_reference < max);
+        }
+        let next = self
+            .with_mask(|m| m.nextPosition(max, self.last_position))
+            .map_err(Failure::mask)?;
+        Ok(self.last_position < next)
     }
     /// Checked Java next(). Exhaustion returns None, just as HTSJDK returns null.
     pub fn nextLocus(&mut self) -> LocusResult<Option<K>> {
         if let Some(error) = self.deferred_error.take() {
             return Err(error);
         }
-        if self.pending.is_some() {
-            return Ok(self.pending.take());
+        self.end_loan();
+        if self.current.is_none() {
+            self.next_inner()?;
         }
-        self.next_inner()
+        Ok(self.current.take())
+    }
+    // Equivalence: EQH-LOCUS-PAGES
+    /// As [`Self::nextLocus`], but the iterator keeps the locus and its storage serves again.
+    pub fn lendLocus(&mut self) -> LocusResult<Option<&K>> {
+        if let Some(error) = self.deferred_error.take() {
+            return Err(error);
+        }
+        self.end_loan();
+        if self.current.is_none() {
+            self.next_inner()?;
+        }
+        self.lent = true;
+        Ok(self.current.as_ref())
+    }
+    fn end_loan(&mut self) {
+        if self.lent {
+            let used = self.current.take();
+            self.accumulator.recycle(used);
+            self.lent = false;
+        }
     }
     pub fn hasNext(&mut self) -> LocusResult<bool> {
         if let Some(error) = self.deferred_error.take() {
@@ -644,28 +882,17 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
         if self.source.is_none() {
             self.iterator()?;
         }
-        if self.pending.is_some() {
+        self.end_loan();
+        if self.current.is_some() {
             return Ok(true);
         }
-        if self.accumulator.first().is_none() && (self.finished || self.peek.is_none()) {
-            if !self.emit_uncovered {
-                return Ok(false);
-            }
-            let max = self.with_mask(|m| m.getMaxSequenceIndex());
-            if self.last_reference > max {
-                return Ok(false);
-            }
-            if self.last_reference == max
-                && self.last_position
-                    >= self
-                        .with_mask(|m| m.nextPosition(max, self.last_position))
-                        .map_err(Failure::mask)?
-            {
-                return Ok(false);
-            }
+        if self.accumulator.first().is_none()
+            && (self.finished || self.peek.is_none())
+            && !self.has_remaining_mask_bases()?
+        {
+            return Ok(false);
         }
-        self.pending = self.next_inner()?;
-        Ok(self.pending.is_some())
+        self.next_inner()
     }
     pub fn setSamFilters(&mut self, filters: Option<Vec<Box<dyn SamRecordFilter + 'a>>>) {
         self.filters = filters;
@@ -722,10 +949,11 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
         self.indels
     }
     pub fn setIncludeIndels(&mut self, value: bool) -> LocusResult<()> {
-        if K::EDGE && value != self.indels {
-            return Err(Failure::unsupported(
-                "Indels accumulation is not supported for EdgeReadIterator.",
-            ));
+        if !K::INDELS && value != self.indels {
+            return Err(Failure::unsupported(format!(
+                "Indels accumulation is not supported for {}.",
+                K::NAME
+            )));
         }
         self.indels = value;
         Ok(())

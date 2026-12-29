@@ -86,7 +86,7 @@ impl<T: Borrow<SAMRecord>> SAMSortOrderChecker<T> {
     pub fn getSortKey(&self, record: &SAMRecord) -> Result<Option<String>, SAMRecordError> {
         match self.order{
             Some(SortOrder::coordinate)=>Ok(Some(format!("{}:{}",record.getReferenceName(),record.getAlignmentStart()))),
-            Some(SortOrder::queryname)=>Ok(record.getReadName().map(str::to_owned)),
+            Some(SortOrder::queryname)=>Ok(record.tryGetReadName()?.map(str::to_owned)),
             Some(_)=>record.getSAMString().map(Some),
             None=>Err(SAMRecordError::NullPointer(
                 "Cannot invoke \"htsjdk.samtools.SAMFileHeader$SortOrder.ordinal()\" because \"this.sortOrder\" is null".into())),

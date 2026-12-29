@@ -10,7 +10,7 @@
  * <p/>
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY ErrorKind::InvalidData, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
  * ****************************************************************************
@@ -21,8 +21,13 @@
 //! lowercase reference symbol 'n'. The serializer retains trailing bytes.
 #![allow(non_snake_case)]
 use super::SubstitutionBase as Base;
-use crate::htsjdk::samtools::cram::encoding::readfeatures::Substitution;
-use std::fmt;
+use crate::htsjdk::samtools::cram::{encoding::readfeatures::Substitution, thrown};
+use java_behavior::object_sort::sort_by;
+use std::{
+    convert::Infallible,
+    fmt,
+    io::{self, ErrorKind},
+};
 
 const N: usize = Base::values().len();
 const CODES: usize = N - 1;
@@ -46,11 +51,14 @@ impl SubstitutionMatrix {
 
     /// Decode the first five bytes. When a malformed row repeats a code,
     /// the last symbol assigned to that code wins.
-    pub fn new(matrix: impl Into<Vec<u8>>) -> Result<Self, String> {
+    pub fn new(matrix: impl Into<Vec<u8>>) -> io::Result<Self> {
         let encoded = matrix.into();
         if encoded.len() < N {
             let n = encoded.len();
-            return Err(format!("Index {n} out of bounds for length {n}"));
+            return Err(thrown::array_index(
+                ErrorKind::InvalidData,
+                format!("Index {n} out of bounds for length {n}"),
+            ));
         }
         Ok(Self::unpack(encoded, false))
     }
@@ -84,7 +92,7 @@ impl SubstitutionMatrix {
     /// records. Positions and any previously assigned codes are ignored.
     pub fn fromSubstitutions<'a>(
         features: impl IntoIterator<Item = &'a Substitution>,
-    ) -> Result<Self, String> {
+    ) -> io::Result<Self> {
         Self::fromPairs(
             features
                 .into_iter()
@@ -92,11 +100,11 @@ impl SubstitutionMatrix {
         )
     }
     /// Each item is (reference byte, read byte), in that order.
-    pub fn fromPairs(pairs: impl IntoIterator<Item = (i8, i8)>) -> Result<Self, String> {
+    pub fn fromPairs(pairs: impl IntoIterator<Item = (i8, i8)>) -> io::Result<Self> {
         let mut counts = [[0i64; N]; N];
         for (reference, read) in pairs {
             if reference <= 0 || read <= 0 {
-                return Err(format!("CRAM: Attempt to generate a substitution code for invalid reference base with value '{reference}'"));
+                return Err(thrown::argument(ErrorKind::InvalidData, format!("CRAM: Attempt to generate a substitution code for invalid reference base with value '{reference}'")));
             }
             // Only the five uppercase rows and columns of the original
             // 128-by-128 count table are consulted during packing.
@@ -127,14 +135,17 @@ impl SubstitutionMatrix {
         }
         Self::unpack(packed, true)
     }
-    pub fn code(&self, reference: i8, read: i8) -> Result<i8, String> {
+    pub fn code(&self, reference: i8, read: i8) -> io::Result<i8> {
         if reference <= 0 || (reference as u8).is_ascii_lowercase() {
-            return Err(format!("CRAM: Attempt to generate a substitution code for invalid or lower case reference base '{}'",java_char(reference)));
+            return Err(thrown::argument(ErrorKind::InvalidData, format!("CRAM: Attempt to generate a substitution code for invalid or lower case reference base '{}'",java_char(reference))));
         }
         if read <= 0 {
-            return Err(format!(
+            return Err(thrown::argument(
+                ErrorKind::InvalidData,
+                format!(
                 "CRAM: Attempt to generate a substitution code for an invalid read base value '{}'",
                 java_char(read)
+            ),
             ));
         }
         Ok(match (Base::index_of(reference), Base::index_of(read)) {
@@ -149,24 +160,33 @@ impl SubstitutionMatrix {
         Base::index_of((reference as u8).to_ascii_uppercase() as i8)
             .map_or([0; CODES], |r| self.bases[r])
     }
-    pub fn base(&self, reference: i8, code: i8) -> Result<i8, String> {
+    pub fn base(&self, reference: i8, code: i8) -> io::Result<i8> {
         if reference <= 0 {
-            return Err(format!(
-                "CRAM: Attempt to generate a substitution code for invalid reference base '{}'",
-                java_char(reference)
+            return Err(thrown::argument(
+                ErrorKind::InvalidData,
+                format!(
+                    "CRAM: Attempt to generate a substitution code for invalid reference base '{}'",
+                    java_char(reference)
+                ),
             ));
         }
         if code < 0 {
-            return Err(format!(
-                "Index {code} out of bounds for length {}",
-                Self::SYMBOL_SPACE_SIZE
+            return Err(thrown::array_index(
+                ErrorKind::InvalidData,
+                format!(
+                    "Index {code} out of bounds for length {}",
+                    Self::SYMBOL_SPACE_SIZE
+                ),
             ));
         }
         let base = self.row(reference).get(code as usize).copied().unwrap_or(0);
         if base == 0 {
-            return Err(format!(
-                "CRAM: Attempt to retrieve a substitution base for invalid base '{}'",
-                java_char(reference)
+            return Err(thrown::argument(
+                ErrorKind::InvalidData,
+                format!(
+                    "CRAM: Attempt to retrieve a substitution base for invalid base '{}'",
+                    java_char(reference)
+                ),
             ));
         }
         Ok(base)
@@ -200,35 +220,15 @@ impl fmt::Display for SubstitutionMatrix {
     }
 }
 
-// The Java comparator narrows a long subtraction to int. Differences
-// outside the signed 32-bit range may violate total ordering. Preserve
-// the four-element object sort's run detection and stable binary insertion.
+// The comparator narrows the subtraction of two counts to int, so differences outside of its
+// range can contradict each other.
 fn rank(order: &mut [usize; CODES], counts: &[i64; N]) {
-    let before = |a: usize, b: usize| {
-        if counts[a] == counts[b] {
-            a < b
+    let compare = |&a: &usize, &b: &usize| -> Result<i32, Infallible> {
+        Ok(if counts[a] == counts[b] {
+            a as i32 - b as i32
         } else {
-            (counts[b].wrapping_sub(counts[a]) as i32) < 0
-        }
+            counts[b].wrapping_sub(counts[a]) as i32
+        })
     };
-    let descending = before(order[1], order[0]);
-    let mut run = 2;
-    while run < CODES && before(order[run], order[run - 1]) == descending {
-        run += 1;
-    }
-    if descending {
-        order[..run].reverse();
-    }
-    for i in run..CODES {
-        let (mut left, mut right) = (0, i);
-        while left < right {
-            let mid = (left + right) / 2;
-            if before(order[i], order[mid]) {
-                right = mid;
-            } else {
-                left = mid + 1;
-            }
-        }
-        order[left..=i].rotate_right(1);
-    }
+    sort_by(order, compare).expect("a sort of four elements merges no runs");
 }

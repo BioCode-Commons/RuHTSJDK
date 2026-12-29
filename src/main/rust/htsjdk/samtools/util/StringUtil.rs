@@ -26,8 +26,14 @@
 //! Byte conversions map the low eight bits of each unit, independent of UTF-8.
 #![allow(non_snake_case)]
 
+use java_behavior::math;
 use std::fmt::Display;
 use std::io::{self, Read};
+
+/// `String.trim`: without the characters up to the space at both ends.
+pub(crate) fn java_trim(text: &str) -> &str {
+    text.trim_matches(|c| c <= ' ')
+}
 
 pub struct StringUtil;
 
@@ -207,6 +213,24 @@ impl StringUtil {
     }
     pub fn intValuesToString<T: Display>(values: &[T]) -> String {
         Self::join(", ", values)
+    }
+    /// Append `value` in decimal, as `StringBuilder.append(long)` does.
+    pub(crate) fn append_number(text: &mut Vec<u8>, value: i64) {
+        let mut digits = [0; 20];
+        let mut at = digits.len();
+        let mut rest = value.unsigned_abs();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        if value < 0 {
+            text.push(b'-');
+        }
+        text.extend_from_slice(&digits[at..]);
     }
     pub fn bytesToString(bytes: &[u8]) -> String {
         if bytes.is_ascii() {
@@ -457,9 +481,9 @@ impl StringUtil {
         if bytes < 1024 {
             return format!("{bytes} B");
         }
-        let exponent = ((bytes as f64).ln() / 1024.0_f64.ln()) as i32;
+        let exponent = (math::log(bytes as f64) / math::log(1024.0)) as i32;
         let suffix = b"kMGTPE"[exponent as usize - 1] as char;
-        let value = bytes as f64 / 1024.0_f64.powi(exponent);
+        let value = bytes as f64 / math::pow(1024.0, f64::from(exponent));
         // Multiplying by ten can round a value just below a decimal midpoint
         // onto that midpoint. Compare the original value with the nearest
         // f64 for the exact decimal threshold (2n + 1) / 20 instead.

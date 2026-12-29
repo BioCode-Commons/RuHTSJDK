@@ -43,14 +43,14 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BCF2Error {
-    class: String,
+    class: &'static str,
     message: Option<String>,
 }
 use BCF2Error as Error;
 impl Error {
-    pub(crate) fn new(class: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(class: &'static str, message: impl Into<String>) -> Self {
         Self {
-            class: class.into(),
+            class,
             message: Some(message.into()),
         }
     }
@@ -63,8 +63,8 @@ impl Error {
     pub(crate) fn tribble(message: impl Into<String>) -> Self {
         TribbleException::new(message).into()
     }
-    pub fn className(&self) -> &str {
-        &self.class
+    pub fn className(&self) -> &'static str {
+        self.class
     }
     pub fn getMessage(&self) -> Option<&str> {
         self.message.as_deref()
@@ -84,7 +84,7 @@ impl From<io::Error> for Error {
 impl From<TribbleException> for Error {
     fn from(e: TribbleException) -> Self {
         Self {
-            class: e.getClassName().into(),
+            class: e.getClassName(),
             message: e.getMessageOption(),
         }
     }
@@ -194,7 +194,7 @@ impl BCF2Utils {
     /// Probe a new sidecar using exclusive creation. Never truncate an
     /// existing path to decide whether a shadow file could be created.
     pub fn shadowBCF(vcfFile: impl AsRef<Path>) -> Option<PathBuf> {
-        let path = std::path::absolute(vcfFile).ok()?;
+        let path = crate::htsjdk::samtools::util::IOUtil::absolutePath(vcfFile).ok()?;
         let value = path.to_str()?;
         if value.contains(FileExtensions::VCF) {
             return Some(

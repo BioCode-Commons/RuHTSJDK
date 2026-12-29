@@ -29,18 +29,21 @@
 
 use super::{
     index::{Block, Index, IndexFactory},
+    lines_ahead::{RecordsAhead, Start},
     readers::PositionalBufferedStream,
     util::ParsingUtils,
-    AbstractFeatureReader, CloseableTribbleIterator, EmptyIterator, FeatureCodec,
-    FeatureCodecHeader, FeatureReader, Tribble, TribbleException,
+    AbstractFeatureReader, BufferedScan, CloseableTribbleIterator, CodecSource, EmptyIterator,
+    FeatureCodec, FeatureCodecHeader, FeatureReader, Tribble, TribbleException,
 };
 use crate::htsjdk::samtools::util::{
-    CloseableIterator, FileExtensions, IteratorError, Locatable, RuntimeIOException,
+    input_warnings, CloseableIterator, FileExtensions, GzipReader, IteratorError, Locatable,
+    RuntimeIOException,
 };
-use flate2::read::MultiGzDecoder;
+use java_behavior::stream_buffering::{Available, BufferedInput, BUFFER_SIZE};
 use std::{
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
 };
 
 // Index also exposes generic serialization operations. Only the lookup
@@ -85,22 +88,61 @@ impl Read for Input<'_> {
     }
 }
 
-fn open(path: &str, header: bool) -> io::Result<Input<'static>> {
+/// The stream of `Files.newInputStream` over a pipe. A buffer above it that has
+/// too little for a request asks how much is available. A channel needs its
+/// position for that, so the reader fails there.
+struct ChannelOfPipe(File);
+
+impl Read for ChannelOfPipe {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes)
+    }
+}
+impl Available for ChannelOfPipe {
+    fn available(&mut self) -> io::Result<usize> {
+        Err(illegal_seek())
+    }
+}
+fn illegal_seek() -> io::Error {
+    io::Error::other("java.io.IOException: Illegal seek")
+}
+
+/// A compressed file as `readHeader` opens it, for one pass over the header and the records. A pipe
+/// is read to its end. A damaged place fails the whole request of the consumer in which it lies.
+pub(super) fn open_compressed(path: &str) -> io::Result<Box<dyn Read>> {
     let file = ParsingUtils::openInputStream(path)?;
+    let input = GzipReader::from_read(file, Some(Path::new(path)))?.joined(512_000);
+    let stream: Box<dyn Read> = Box::new(input);
+    let stream = PositionalBufferedStream::withBufferSize(stream, 512_000)?;
+    Ok(Box::new(Input(stream)))
+}
+fn open(path: &str, header: bool) -> io::Result<Input<'static>> {
     let compressed = AbstractFeatureReader::hasBlockCompressedExtension(path);
-    let stream: Box<dyn Read> = if compressed {
-        Box::new(MultiGzDecoder::new(BufReader::with_capacity(
-            if header { 8192 } else { 512_000 },
-            file,
-        )))
+    let pipe = ParsingUtils::is_pipe(path);
+    if pipe && !header {
+        if compressed {
+            // HTSJDK waits for ever if the pipe has a name, and fails later if not.
+            return Err(illegal_seek());
+        }
+        // As in HTSJDK. If all was read with the header, there are no records and no
+        // error. A named pipe waits here for another writer.
+        input_warnings::warn(
+            path,
+            "is a pipe, and is opened once for the header and once for the records. Records can be missing or cut in the output. Save the data in a regular file and use that.",
+        );
+    }
+    let file = ParsingUtils::openInputStream(path)?;
+    let size = if compressed && !header { 1000 } else { 512_000 };
+    let name = Some(Path::new(path));
+    let stream: Box<dyn Read> = if compressed && pipe {
+        let input = BufferedInput::new(ChannelOfPipe(file), BUFFER_SIZE)?;
+        Box::new(GzipReader::new(input, name)?)
+    } else if compressed {
+        Box::new(GzipReader::from_read(file, name)?.joined(size as usize))
     } else {
         Box::new(file)
     };
-    PositionalBufferedStream::withBufferSize(
-        stream,
-        if compressed && !header { 1000 } else { 512_000 },
-    )
-    .map(Input)
+    PositionalBufferedStream::withBufferSize(stream, size).map(Input)
 }
 
 pub struct TribbleIndexedFeatureReader<C: FeatureCodec> {
@@ -209,6 +251,23 @@ impl<C: FeatureCodec> TribbleIndexedFeatureReader<C> {
         Ok(())
     }
 
+    // Equivalence: EQH-VCF-AHEAD
+    fn scan(
+        &mut self,
+        start: Option<Start>,
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        let mut input = open(&self.path, false)?;
+        // Header parsing may initialize a stateful codec. Replaying readHeader
+        // here would reset it. Skip only the bytes recorded by the codec.
+        input.0.skip(self.header.getHeaderEnd())?;
+        Ok(Box::new(TribbleFeatureIterator::whole(
+            &self.path,
+            &mut self.codec,
+            input,
+            start,
+        )?))
+    }
+
     fn readHeader(&mut self) -> io::Result<FeatureCodecHeader<C::Header>> {
         let mut source = self.codec.makeSourceFromStream(open(&self.path, true)?)?;
         self.codec.readHeader(&mut source)
@@ -280,15 +339,21 @@ impl<C: FeatureCodec> FeatureReader for TribbleIndexedFeatureReader<C> {
     }
 
     fn iterator(&mut self) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
-        let mut input = open(&self.path, false)?;
-        // Header parsing may initialize a stateful codec. Replaying readHeader
-        // here would reset it. Skip only the bytes recorded by the codec.
-        input.0.skip(self.header.getHeaderEnd())?;
-        Ok(Box::new(TribbleFeatureIterator::whole(
-            &self.path,
-            &mut self.codec,
-            input,
-        )?))
+        self.scan(None)
+    }
+
+    // Equivalence: EQH-VCF-AHEAD
+    fn streamingIterator(
+        &mut self,
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        // A gzip refill can itself warn and register a file as already reported.
+        // Leave such refills at the ordinary line iterator's exact position.
+        if !self.codec.canDecodeAhead()
+            || AbstractFeatureReader::hasBlockCompressedExtension(&self.path)
+        {
+            return self.iterator();
+        }
+        self.scan(Start::for_file(&self.path))
     }
 
     fn close(&mut self) -> io::Result<()> {
@@ -337,10 +402,19 @@ pub struct TribbleFeatureIterator<'a, C: FeatureCodec> {
     query: Option<Query<'a>>,
     source: Option<C::Source<Input<'a>>>,
     current: Option<C::Record>,
+    /// None for a query, which must not use the pool, and for a pipe, which could block.
+    start: Option<Start>,
+    ahead: Option<Box<dyn RecordsAhead<C::Record>>>,
+    buffered: Option<BufferedScan<C, Input<'a>>>,
 }
 
 impl<'a, C: FeatureCodec> TribbleFeatureIterator<'a, C> {
-    fn whole(path: &'a str, codec: &'a mut C, input: Input<'a>) -> io::Result<Self> {
+    fn whole(
+        path: &'a str,
+        codec: &'a mut C,
+        input: Input<'a>,
+        start: Option<Start>,
+    ) -> io::Result<Self> {
         let source = Some(codec.makeSourceFromStream(input)?);
         let mut cursor = Self {
             path,
@@ -348,6 +422,9 @@ impl<'a, C: FeatureCodec> TribbleFeatureIterator<'a, C> {
             query: None,
             source,
             current: None,
+            start,
+            ahead: None,
+            buffered: None,
         };
         cursor.readNextRecord(None)?;
         Ok(cursor)
@@ -360,6 +437,9 @@ impl<'a, C: FeatureCodec> TribbleFeatureIterator<'a, C> {
             query: Some(query),
             source: None,
             current: None,
+            start: None,
+            ahead: None,
+            buffered: None,
         };
         cursor.advanceBlock()?;
         cursor.readNextRecord(None)?;
@@ -385,30 +465,15 @@ impl<'a, C: FeatureCodec> TribbleFeatureIterator<'a, C> {
         Ok(())
     }
 
+    // Equivalence: EQH-VCF-AHEAD
     fn readNextRecord(&mut self, previous: Option<&C::Record>) -> io::Result<()> {
+        if self.start.is_some() && self.readAhead(previous)? {
+            return Ok(());
+        }
         while let Some(source) = &mut self.source {
             if !self.codec.isDone(source)? {
-                let feature = self.codec.decode(source).map_err(|e| {
-                    AbstractFeatureReader::decodeError(self.path, e, || {
-                        let source = "LineIteratorImpl(SynchronousLineReader)";
-                        if let Some(last) = previous {
-                            format!(
-                                "Error parsing {source} just after record at: {}:{}-{}",
-                                last.getContig().unwrap_or("null"),
-                                last.getStart(),
-                                last.getEnd()
-                            )
-                        } else if let Some(q) = &self.query {
-                            format!(
-                                "Error parsing {source} at the first queried after {}:{}",
-                                q.alias.as_deref().unwrap_or(&q.chr),
-                                q.start
-                            )
-                        } else {
-                            format!("Error parsing {source} at the first record")
-                        }
-                    })
-                })?;
+                let feature = self.codec.decode(source);
+                let feature = feature.map_err(|e| self.failed(e, previous))?;
                 let Some(feature) = feature else { continue };
                 if let Some(q) = &self.query {
                     if feature.getStart() <= q.end
@@ -438,6 +503,62 @@ impl<'a, C: FeatureCodec> TribbleFeatureIterator<'a, C> {
         }
         Ok(())
     }
+
+    // Equivalence: EQH-VCF-AHEAD
+    /// The next record of a whole scan that goes on ahead. False if it doesn't, or not yet.
+    fn readAhead(&mut self, previous: Option<&C::Record>) -> io::Result<bool> {
+        let Some(source) = &mut self.source else {
+            return Ok(false);
+        };
+        if self.start.as_mut().is_some_and(Start::is_due) && !self.codec.isDone(source)? {
+            self.ahead = self.codec.recordsAhead(true);
+            self.buffered = self.codec.bufferedScan();
+        }
+        if let Some(next) = &mut self.buffered {
+            if self.codec.isDone(source)? {
+                return Ok(false);
+            }
+            // Without a record, the ordinary loop decodes it.
+            self.current = next(self.codec, source);
+            return Ok(self.current.is_some());
+        }
+        let Some(ahead) = &mut self.ahead else {
+            return Ok(false);
+        };
+        let next = loop {
+            match ahead.next(&mut |bytes| source.readMore(bytes), &|e, _| e) {
+                // A line without a record
+                Ok(Some(None)) => {}
+                Ok(next) => break next.flatten(),
+                Err(error) => return Err(self.failed(error, previous)),
+            }
+        };
+        self.current = next;
+        Ok(true)
+    }
+
+    #[cold]
+    fn failed(&self, error: io::Error, previous: Option<&C::Record>) -> io::Error {
+        AbstractFeatureReader::decodeError(self.path, error, || {
+            let source = "LineIteratorImpl(SynchronousLineReader)";
+            if let Some(last) = previous {
+                format!(
+                    "Error parsing {source} just after record at: {}:{}-{}",
+                    last.getContig().unwrap_or("null"),
+                    last.getStart(),
+                    last.getEnd()
+                )
+            } else if let Some(q) = &self.query {
+                format!(
+                    "Error parsing {source} at the first queried after {}:{}",
+                    q.alias.as_deref().unwrap_or(&q.chr),
+                    q.start
+                )
+            } else {
+                format!("Error parsing {source} at the first record")
+            }
+        })
+    }
 }
 
 impl<C: FeatureCodec> Iterator for TribbleFeatureIterator<'_, C> {
@@ -455,6 +576,9 @@ impl<C: FeatureCodec> CloseableIterator for TribbleFeatureIterator<'_, C> {
         self.current.is_some()
     }
     fn close(&mut self) {
+        self.ahead = None;
+        self.buffered = None;
+        self.start = None;
         if let Some(source) = &mut self.source {
             self.codec.close(source);
         }

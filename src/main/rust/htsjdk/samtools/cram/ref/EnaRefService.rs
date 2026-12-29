@@ -3,12 +3,11 @@
 //! the checksum syntax.
 #![allow(non_snake_case)]
 use super::GaveUpException;
+use crate::htsjdk::samtools::cram::thrown;
 use crate::htsjdk::samtools::{
     cram::io::{CramInput, InputStreamUtils},
-    util::{
-        HttpMethod, HttpRequest, HttpResponse, HttpTransport, Log, NativeHttpTransport,
-        TupleElement,
-    },
+    java_string_hash_order,
+    util::{HttpMethod, HttpRequest, HttpResponse, HttpTransport, Log, NativeHttpTransport},
     SAMException,
 };
 use std::{
@@ -50,17 +49,10 @@ fn header_fields(response: &HttpResponse) -> String {
         }
     }
     keys.push(None);
-    let mut size = 16;
-    while keys.len() > size * 3 / 4 {
-        size *= 2;
-    }
-    keys.sort_by_key(|key| {
-        let code = key.javaHashCode() as u32;
-        (code ^ (code >> 16)) as usize & (size - 1)
-    });
-    let fields = keys
+    let fields = java_string_hash_order(&keys)
         .into_iter()
-        .map(|key| {
+        .map(|i| {
+            let key = keys[i];
             if let Some(name) = key {
                 let values = response
                     .headers
@@ -135,7 +127,7 @@ impl<'a> EnaRefService<'a> {
         restBetweenTriesMs: i64,
     ) -> io::Result<Option<Vec<u8>>> {
         let md5 = md5.into().ok_or_else(|| {
-            io::Error::new(
+            thrown::null_pointer(
                 ErrorKind::InvalidInput,
                 "Expecting sequence md5 but got null.",
             )
@@ -146,7 +138,7 @@ impl<'a> EnaRefService<'a> {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         {
-            return Err(io::Error::new(
+            return Err(thrown::runtime(
                 ErrorKind::InvalidInput,
                 format!("Does not look like an md5 checksum: {md5}"),
             ));

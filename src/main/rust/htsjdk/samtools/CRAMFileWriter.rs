@@ -31,8 +31,10 @@ use super::{
     SAMWriterError, SAMWriterSink,
 };
 use std::{
+    cell::RefCell,
     io::{self, Write},
     ops::{Deref, DerefMut},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -50,9 +52,17 @@ pub struct CRAMFileWriter<'a, M = ()> {
 }
 
 fn writer_error(error: io::Error) -> SAMWriterError {
-    if error.get_ref().is_some_and(|e| e.is::<SAMException>())
-        || error.kind() == io::ErrorKind::InvalidData
+    if let Some(e) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<SAMRecordError>())
     {
+        return e.clone().into();
+    }
+    let named = error.get_ref().and_then(|e| e.downcast_ref());
+    if named.is_some_and(|e: &SAMException| e.getClassName() != SAMException::new().getClassName())
+    {
+        error.into()
+    } else if named.is_some() || error.kind() == io::ErrorKind::InvalidData {
         SAMRecordError::from(SAMAttributeError::Sam(error.to_string())).into()
     } else if error.kind() == io::ErrorKind::InvalidInput {
         SAMRecordError::IllegalArgument(error.to_string()).into()
@@ -218,6 +228,20 @@ impl<M> SAMWriterSink for CRAMOutput<'_, M> {
             .writeAlignmentOwned(alignment.clone())
             .map_err(writer_error)
     }
+    fn write_consumed(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+        let record = std::mem::replace(alignment, SAMRecord::new(None));
+        self.stream
+            .writeAlignmentOwned(record)
+            .map_err(writer_error)
+    }
+    fn settle(&mut self) -> Result<()> {
+        self.stream.settle().map_err(writer_error)
+    }
+    fn write_shared(&mut self, alignment: &Rc<RefCell<SAMRecord>>) -> Result<()> {
+        self.stream
+            .writeAlignment(alignment.clone())
+            .map_err(writer_error)
+    }
     fn writeHeader(&mut self, text: &str) -> Result<()> {
         let header = SAMTextHeaderCodec::new().decode(
             &mut BufferedLineReader::fromString(text),
@@ -248,6 +272,9 @@ impl<M> SAMFileWriter for CRAMFileWriter<'_, M> {
     fn addAlignment(&mut self, record: SAMRecord) -> Result<()> {
         self.writer.addAlignment(record)
     }
+    fn addAlignmentShared(&mut self, record: &Rc<RefCell<SAMRecord>>) -> Result<()> {
+        self.writer.add_shared(record)
+    }
     fn getFileHeader(&self) -> Option<&SAMFileHeader> {
         self.writer.getFileHeader()
     }
@@ -256,6 +283,9 @@ impl<M> SAMFileWriter for CRAMFileWriter<'_, M> {
     }
     fn setSortOrderChecking(&mut self, check: bool) -> Result<()> {
         self.writer.setSortOrderChecking(check)
+    }
+    fn settle(&mut self) -> Result<()> {
+        self.writer.settle()
     }
     fn close(&mut self) -> Result<()> {
         self.writer.close()

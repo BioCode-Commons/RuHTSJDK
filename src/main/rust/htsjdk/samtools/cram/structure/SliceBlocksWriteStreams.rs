@@ -11,6 +11,9 @@ use std::{
     io::{self, ErrorKind},
 };
 
+/// The data of the external blocks without compression, by content ID.
+pub(crate) type RawStreams = Vec<(i32, Vec<u8>)>;
+
 pub struct SliceBlocksWriteStreams<'a> {
     header: &'a CompressionHeader,
     core: DefaultBitOutputStream<Vec<u8>>,
@@ -43,6 +46,14 @@ impl<'a> SliceBlocksWriteStreams<'a> {
             streams = streams.withExternal(id, writer);
         }
         streams
+    }
+    /// Flush the partial core byte and give away the core block and the external buffers, in the
+    /// order of their content IDs.
+    pub(crate) fn into_streams(mut self) -> io::Result<(Block, RawStreams)> {
+        self.core.close()?;
+        let core = Block::createRawCoreDataBlock(std::mem::take(self.core.getMut()))?;
+        let external = self.external.into_iter();
+        Ok((core, external.map(|(id, w)| (id, w.into_bytes())).collect()))
     }
     /// Flush the partial core byte, then compress all external buffers in
     /// signed content-ID order. Flushing leaves the accumulated data intact.

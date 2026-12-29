@@ -1,0 +1,18 @@
+[package]
+name = "java-behavior"
+version = "0.1.0"
+edition = "2021"
+publish = false
+repository = "https://github.com/BioCode-Commons/RuHTSJDK"
+description = "Results of the Java SE 17 class library that its documentation leaves open, for native ports of Java programs"
+
+[lib]
+name = "java_behavior"
+
+# No dependencies: the package is shared by the library and by programs built on it.
+[dependencies]
+
+# The files of the units stay as delivered, whatever clippy thinks of their style.
+[lints.clippy]
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }

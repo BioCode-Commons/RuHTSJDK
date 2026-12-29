@@ -2,11 +2,13 @@
 //! Java's signed wrapping integer operations.
 #![allow(non_snake_case)]
 use super::Constants;
+use crate::htsjdk::samtools::cram::thrown;
+use java_behavior::math;
 use std::io::{self, ErrorKind};
 
 const SYMBOLS: usize = Constants::NUMBER_OF_SYMBOLS as usize;
 fn at(index: i32, size: usize) -> io::Error {
-    io::Error::new(
+    thrown::array_index(
         ErrorKind::InvalidInput,
         format!("Index {index} out of bounds for length {size}"),
     )
@@ -87,7 +89,8 @@ impl Utils {
         shift: i32,
     ) -> io::Result<()> {
         Self::contexts(freq, |row, count| {
-            let bits = ((f64::from(count).ln() / std::f64::consts::LN_2).ceil() as i32).min(shift);
+            let bits =
+                ((math::log(f64::from(count)) / std::f64::consts::LN_2).ceil() as i32).min(shift);
             Self::normaliseFrequenciesOrder0(row, if bits == 0 { 1 } else { bits })
         })
     }

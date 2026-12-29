@@ -22,6 +22,7 @@
 use super::super::CRAMCodec;
 use super::CoreCodec;
 use crate::htsjdk::samtools::cram::io::{BitInputStream, BitOutputStream};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 pub struct BetaIntegerCodec<'a> {
@@ -55,13 +56,13 @@ impl CRAMCodec<i32> for BetaIntegerCodec<'_> {
     fn write(&mut self, value: i32) -> io::Result<()> {
         let n = value.wrapping_add(self.offset);
         if n < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("Value {value} plus offset {} must be positive", self.offset),
             ));
         }
         if i64::from(n) >= self.limit {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!(
                     "Value {value} plus offset {} is greater than or equal to limit {}",

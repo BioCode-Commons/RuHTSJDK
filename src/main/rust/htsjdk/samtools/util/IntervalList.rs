@@ -32,11 +32,13 @@
 
 use super::{
     super::{
-        SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SAMTextHeaderCodec, SortOrder,
+        SAMException, SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SAMTextHeaderCodec,
+        SortOrder,
     },
     BufferedLineReader, FileExtensions, Interval, IntervalCoordinateComparator, IntervalListWriter,
     Locatable, OverlapDetector,
 };
+use crate::htsjdk::samtools::query_interval::sort_intervals;
 use crate::htsjdk::tribble::IntervalList::IntervalListCodec;
 use std::{
     collections::{HashMap, HashSet},
@@ -95,10 +97,13 @@ impl IntervalList {
         Ok(())
     }
 
-    pub fn sort(&mut self) {
+    /// Java may refuse a list with a negative position, because differences can overflow.
+    pub fn sort(&mut self) -> Result<(), String> {
         let cmp = IntervalCoordinateComparator::fromHeader(&self.header);
-        self.intervals.sort_by(|a, b| cmp.compare(a, b).cmp(&0));
+        let suspect = |i: &Interval| i.getStart().min(i.getEnd()) < 0;
+        sort_intervals(&mut self.intervals, suspect, |a, b| cmp.compare(a, b))?;
         self.header.setSortOrder(SortOrder::coordinate);
+        Ok(())
     }
 
     pub fn padded(&self, padding: i32) -> Result<Self, String> {
@@ -142,7 +147,7 @@ impl IntervalList {
 
     pub fn sorted(&self) -> Result<Self, String> {
         let mut result = Self::copyOf(self)?;
-        result.sort();
+        result.sort()?;
         Ok(result)
     }
 
@@ -166,7 +171,7 @@ impl IntervalList {
     }
 
     pub fn uniqueWithNames(&mut self, concatenate_names: bool) -> Result<(), String> {
-        self.sort();
+        self.sort()?;
         self.intervals = self.getUniqueIntervalsWithNames(concatenate_names)?;
         Ok(())
     }
@@ -185,7 +190,7 @@ impl IntervalList {
         concatenate_names: bool,
     ) -> Result<Vec<Interval>, String> {
         if self.header.getSortOrder() != SortOrder::coordinate {
-            self.sort();
+            self.sort()?;
         }
         self.getUniqueIntervalsWithOptions(true, concatenate_names, false)
     }
@@ -317,8 +322,11 @@ impl IntervalList {
 
     pub fn fromPath(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let input = super::IOUtil::openFileForReading(path).map_err(|e| {
-            io::Error::new(e.getCause().map_or(io::ErrorKind::Other, io::Error::kind), e)
+        let input = super::IOUtil::openFileForBufferedReading(path).map_err(|e| {
+            io::Error::new(
+                e.getCause().map_or(io::ErrorKind::Other, io::Error::kind),
+                e,
+            )
         })?;
         Self::fromReader(input)
     }
@@ -342,14 +350,14 @@ impl IntervalList {
     /// Consume SAM header lines first, preserving the first body line.
     /// A header-only file is valid. An empty file is not an interval list.
     pub fn fromReader(input: impl Read) -> io::Result<Self> {
-        let mut reader = BufferedLineReader::new(input);
+        let mut reader = BufferedLineReader::ofJava(input);
         let mut read = || {
-            reader
-                .readLine()
-                .map_err(|e| io::Error::new(
+            reader.readLine().map_err(|e| {
+                io::Error::new(
                     e.kind(),
-                    super::super::SAMException::withMessageAndCause("Error parsing interval list.", e),
-                ))
+                    SAMException::withMessageAndCause("Error parsing interval list.", e),
+                )
+            })
         };
         let mut text = String::with_capacity(4096);
         let mut line = read()?;
@@ -361,7 +369,10 @@ impl IntervalList {
         if text.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Interval list file must contain header. ",
+                super::IOUtilError::new(
+                    "java.lang.IllegalStateException",
+                    "Interval list file must contain header. ",
+                ),
             ));
         }
         let header = SAMTextHeaderCodec::new()
@@ -385,17 +396,23 @@ impl IntervalList {
     }
 
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let path = path.as_ref();
-        let mut writer = IntervalListWriter::withHeader(path, &self.header)?;
+        self.write_file(path.as_ref(), false)
+    }
+
+    /// Like write, opting into parallel gzip compression for large regular files.
+    pub fn writeBulk(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.write_file(path.as_ref(), true)
+    }
+
+    fn write_file(&self, path: &Path, bulk: bool) -> io::Result<()> {
+        let mut writer = IntervalListWriter::open(path, Some(&self.header), bulk)?;
         let failure = |e: io::Error| {
-            let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "Error writing out interval list to file: {}",
-                    path.display()
-                ),
-            )
+            let path = super::IOUtil::absolutePath(path).unwrap_or_else(|_| path.to_owned());
+            let message = format!(
+                "Error writing out interval list to file: {}",
+                path.display()
+            );
+            io::Error::new(e.kind(), SAMException::withMessageAndCause(message, e))
         };
         for interval in self {
             writer.write(interval).map_err(failure)?;
@@ -472,7 +489,9 @@ impl IntervalList {
     }
 
     pub fn concatenate(&self, other: &Self) -> Result<Self, String> {
-        Self::concatenateAll([self, other])
+        let mut result = self.empty_copy()?;
+        result.addOther(self)?.addOther(other)?;
+        Ok(result)
     }
 
     pub fn addOther(&mut self, other: &Self) -> Result<&mut Self, String> {
@@ -488,7 +507,10 @@ impl IntervalList {
             .next()
             .ok_or("Cannot combine empty collection of IntervalLists")?;
         let mut result = first.empty_copy()?;
-        result.addOther(first)?;
+        // HTSJDK takes the very header of the first list, so its sequences are
+        // equal to themselves even if an M5 is no number.
+        result.header.setSortOrder(SortOrder::unsorted);
+        result.addall(first.iterator().cloned())?;
         for list in iter {
             result.addOther(list)?;
         }
@@ -496,7 +518,7 @@ impl IntervalList {
     }
 
     pub fn union(&self, other: &Self) -> Result<Self, String> {
-        self.concatenate(other)?.uniqued()
+        Self::unionAll([self, other])
     }
 
     pub fn unionAll<'a>(lists: impl IntoIterator<Item = &'a Self>) -> Result<Self, String> {
@@ -687,7 +709,8 @@ impl<I: Iterator<Item = Interval>> Iterator for IntervalMergerIterator<I> {
             if current.overlaps(Some(&next))
                 || (self.combine_abutting && current.withinDistanceOf(Some(&next), 1))
             {
-                if self.enforce_same_strand && current.isNegativeStrand() != next.isNegativeStrand() {
+                if self.enforce_same_strand && current.isNegativeStrand() != next.isNegativeStrand()
+                {
                     // The JVM uses MutableFeature's process-specific identity
                     // here. Include the current span in the native diagnostic.
                     return Some(Err(format!(

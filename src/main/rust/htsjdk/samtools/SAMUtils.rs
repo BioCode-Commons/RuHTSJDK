@@ -32,22 +32,24 @@ use super::{
         build::CramIO,
         common::CramVersions,
         io::{CramInput, InputStreamUtils},
-        structure::{block::Block, CompressorCache, ContainerHeader},
+        structure::{block::Block, CompressorCache, Container, ContainerHeader},
     },
     seekablestream::{SeekablePathStream, SeekableStream},
     util::{
-        BinaryCodec, BufferedLineReader, CigarUtil, CoordMath, RuntimeEOFException, StringUtil,
+        BinaryCodec, BufferedLineReader, CigarUtil, CoordMath, GzipCodec, IOUtil,
+        RuntimeEOFException, StringUtil,
     },
     AlignmentBlock, BAMFileReader, BAMFileReaderError, Cigar, CigarOperator as Op,
-    DefaultSAMRecordFactory, GenomicIndexUtil, SAMAttributeError, SAMException, SAMFileHeader,
-    SAMFlag, SAMHeaderRecordComparator, SAMProgramRecord, SAMReadGroupRecord as Group, SAMRecord,
+    GenomicIndexUtil, SAMAttributeError, SAMException, SAMFileHeader, SAMFlag,
+    SAMHeaderRecordComparator, SAMProgramRecord, SAMReadGroupRecord as Group, SAMRecord,
     SAMRecordError, SAMSequenceRecord, SAMTag, SAMTagValue as Value, SAMTextHeaderCodec,
-    SAMTextReader, SAMValidationError as Validation, SAMValidationErrorType as Kind,
-    SamReaderError, SamStreams, TextCigarCodec, TextTagCodec, ValidationStringency as Policy,
+    SAMValidationError as Validation, SAMValidationErrorType as Kind, SamReader, SamReaderError,
+    SamReaderFactory, SamReaderFactoryError, SamStreams, TextCigarCodec, TextTagCodec,
+    ValidationStringency as Policy,
 };
-use flate2::read::MultiGzDecoder;
+use crate::throwable::is_io_exception;
 use md5::{Digest, Md5};
-use std::{borrow::Cow, error::Error, fmt, fs::File, io, path::Path, sync::Arc};
+use std::{borrow::Cow, error::Error, fmt, io, path::Path};
 
 #[derive(Debug)]
 pub enum SAMUtilsError {
@@ -75,6 +77,12 @@ impl SAMUtilsError {
     pub fn getMessage(&self) -> String {
         self.to_string()
     }
+    pub fn getMessageOrNull(&self) -> Option<String> {
+        match self {
+            Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
+            _ => Some(self.to_string()),
+        }
+    }
     pub fn getCause(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Sam(e) => e.getCause(),
@@ -97,8 +105,13 @@ impl SAMUtilsError {
             "Index {index} out of bounds for length {len}"
         )))
     }
+    // `catch (IOException)` wraps. Any other exception gets through as it is.
     fn eof(e: io::Error) -> Self {
-        Self::Eof(RuntimeEOFException::withCause(e))
+        if is_io_exception(&e) {
+            Self::Eof(RuntimeEOFException::withCause(e))
+        } else {
+            e.into()
+        }
     }
     fn offset(e: BAMFileReaderError) -> Self {
         match e {
@@ -137,6 +150,17 @@ impl From<SAMAttributeError> for SAMUtilsError {
 impl From<SamReaderError> for SAMUtilsError {
     fn from(e: SamReaderError) -> Self {
         Self::Reader(Box::new(e))
+    }
+}
+impl From<SamReaderFactoryError> for SAMUtilsError {
+    fn from(e: SamReaderFactoryError) -> Self {
+        match e {
+            SamReaderFactoryError::Reader(e) => Self::Reader(Box::new(e)),
+            SamReaderFactoryError::Runtime(message) => Self::Sam(SAMException::withClassName(
+                "java.lang.RuntimeException",
+                message,
+            )),
+        }
     }
 }
 impl From<BAMFileReaderError> for SAMUtilsError {
@@ -191,7 +215,8 @@ fn checked_length(length: i32) -> Result<usize> {
 }
 fn character(code: u16) -> Result<i32> {
     if !(33..=126).contains(&code) {
-        let ch = char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER);
+        // Java prints half of a surrogate pair as a question mark.
+        let ch = char::from_u32(u32::from(code)).unwrap_or('?');
         return Err(Failure::invalid(format!("Invalid fastq character: {ch}")));
     }
     Ok(i32::from(code) - 33)
@@ -283,6 +308,10 @@ impl SAMUtils {
         fastq
             .into()
             .map(|s| {
+                // Characters that are in range are single bytes.
+                if s.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Ok(s.bytes().map(|b| b - 33).collect());
+                }
                 s.encode_utf16()
                     .map(|ch| character(ch).map(|q| q as u8))
                     .collect::<Result<Vec<_>>>()
@@ -312,7 +341,7 @@ impl SAMUtils {
         policy: Policy,
     ) -> Result<()> {
         Self::processValidationErrorsWithWarnings(errors, index, policy, |message| {
-            eprintln!("{message}")
+            crate::err_println!("{message}")
         })
     }
     /// Set the number on every error even when STRICT reports only the first.
@@ -333,7 +362,9 @@ impl SAMUtils {
         Ok(())
     }
     pub fn processValidationError(error: &Validation, policy: Policy) -> Result<()> {
-        Self::processValidationErrorWithWarnings(error, policy, |message| eprintln!("{message}"))
+        Self::processValidationErrorWithWarnings(error, policy, |message| {
+            crate::err_println!("{message}")
+        })
     }
     pub fn processValidationErrorWithWarnings(
         error: &Validation,
@@ -351,39 +382,28 @@ impl SAMUtils {
     }
 
     /// Read only the header of a local SAM, gzipped SAM, BAM, or CRAM file.
-    /// No alignment or reference bases are needed to checksum read groups.
+    /// Neither alignments nor reference bases are read.
     pub fn calculateReadGroupRecordChecksum(
         input: impl AsRef<Path>,
-        _reference_fasta: Option<&Path>,
+        reference_fasta: Option<&Path>,
     ) -> Result<String> {
         let path = input.as_ref();
-        let mut probe = InputStreamUtils::fromSeekable(SeekablePathStream::new(path)?);
-        if SamStreams::isCRAMFile(&mut probe)? {
-            let header = read_cram_header(&mut probe)?;
-            return Ok(Self::calculateReadGroupRecordChecksumFromHeader(&header));
+        // This opens the reference, its index and its dictionary, which has to
+        // succeed even if nothing reads them.
+        let mut factory = SamReaderFactory::makeDefault();
+        factory.referenceSequenceNullable(reference_fasta)?;
+        if path.is_file() {
+            let mut probe = InputStreamUtils::fromSeekable(SeekablePathStream::new(path)?);
+            if SamStreams::isCRAMFile(&mut probe)? {
+                let header = read_cram_header(&mut probe, &path.to_string_lossy())?;
+                return Ok(Self::calculateReadGroupRecordChecksumFromHeader(&header));
+            }
         }
-        if SamStreams::isBAMFile(&mut probe)? {
-            let reader = BAMFileReader::new(path)?;
-            let header = reader
-                .getFileHeader()
-                .ok_or_else(|| Failure::sam("Missing BAM file header"))?;
-            return Ok(Self::calculateReadGroupRecordChecksumFromHeader(header));
-        }
-        let file = File::open(path)?;
-        let source: Box<dyn io::Read> = if SamStreams::isGzippedSAMFile(&mut probe)? {
-            Box::new(MultiGzDecoder::new(file))
-        } else {
-            Box::new(file)
-        };
-        let reader = SAMTextReader::withFile(
-            source,
-            path,
-            Policy::DEFAULT_STRINGENCY,
-            Arc::new(DefaultSAMRecordFactory::new()),
-        )?;
-        Ok(Self::calculateReadGroupRecordChecksumFromHeader(
-            reader.getFileHeader(),
-        ))
+        let reader = factory.open(path)?;
+        let header = reader
+            .getFileHeader()
+            .ok_or_else(|| Failure::sam("Missing SAM file header"))?;
+        Ok(Self::calculateReadGroupRecordChecksumFromHeader(header))
     }
 
     pub fn calculateReadGroupRecordChecksumFromHeader(header: &SAMFileHeader) -> String {
@@ -473,12 +493,12 @@ impl SAMUtils {
             .any(|e| e.getOperator().isAlignment())
     }
     pub fn recordMapsEntirelyBeyondEndOfReference(record: &SAMRecord) -> Result<bool> {
-        let header = record.getHeader().ok_or_else(|| {
-            Failure::sam(format!(
+        let Some(header) = record.getHeader() else {
+            return Err(Failure::sam(format!(
                 "A non-null SAMHeader is required to resolve the mapping position: {}",
-                record.getReadName().unwrap_or("null")
-            ))
-        })?;
+                record.tryGetReadName()?.unwrap_or("null")
+            )));
+        };
         let seq=header.getSequenceByIndex(record.getReferenceIndex()?).ok_or_else(||Failure::null("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMFileHeader.getSequence(int)\" is null"))?;
         Ok(seq.getSequenceLength() < record.getAlignmentStart())
     }
@@ -506,7 +526,9 @@ impl SAMUtils {
         BAMFileReader::findVirtualOffsetOfFirstRecord(file).map_err(Failure::offset)
     }
     pub fn findVirtualOffsetOfFirstRecordInBamPath(path: impl AsRef<Path>) -> Result<i64> {
-        let mut stream = SeekablePathStream::new(path).map_err(Failure::eof)?;
+        let path = path.as_ref();
+        let stream = SeekablePathStream::new(path).map_err(IOUtil::unopened(path));
+        let mut stream = stream.map_err(Failure::eof)?;
         Self::findVirtualOffsetOfFirstRecordInBamStream(&mut stream)
     }
     pub fn findVirtualOffsetOfFirstRecordInBamStream(
@@ -623,7 +645,7 @@ impl SAMUtils {
         number: i64,
         label: &str,
     ) -> Result<Option<Vec<Validation>>> {
-        let mut errors = cigar.isValid(record.getReadName(), number);
+        let mut errors = cigar.isValid(record.tryGetReadName()?, number);
         let index = reference_index.into().ok_or_else(|| {
             Failure::null(
                 "Cannot invoke \"java.lang.Integer.intValue()\" because \"referenceIndex\" is null",
@@ -657,7 +679,7 @@ impl SAMUtils {
                     .push(Validation::withRecordNumber(
                         kind,
                         Some(&message),
-                        record.getReadName(),
+                        record.tryGetReadName()?,
                         number,
                     ));
             }
@@ -707,7 +729,7 @@ impl SAMUtils {
         Ok(Some(vec![Validation::withRecordNumber(
             Kind::MATE_CIGAR_STRING_INVALID_PRESENCE,
             Some(message),
-            record.getReadName(),
+            record.tryGetReadName()?,
             number,
         )]))
     }
@@ -720,9 +742,9 @@ impl SAMUtils {
         Ok(match record.getStringAttribute(SAMTag::RG)? {
             Some(group) => Some(format!(
                 "{group}:{}",
-                record.getReadName().unwrap_or("null")
+                record.tryGetReadName()?.unwrap_or("null")
             )),
-            None => record.getReadName().map(str::to_owned),
+            None => record.tryGetReadName()?.map(str::to_owned),
         })
     }
     pub fn getNumOverlappingAlignedBasesToClip(record: &SAMRecord) -> Result<i32> {
@@ -884,7 +906,7 @@ impl SAMUtils {
         if reference.contains(',') {
             return Err(Failure::sam(format!(
                 "Reference name for record {} contains a comma character.",
-                record.getReadName().unwrap_or("null")
+                record.tryGetReadName()?.unwrap_or("null")
             )));
         }
         if record.getReadUnmappedFlag() {
@@ -999,7 +1021,7 @@ fn sa_integer(record: &SAMRecord, part: &str, field: &str, text: &str) -> Result
 // The CRAM SAM-header container contains a length-prefixed SAM text block.
 // CRAM 3 can include an additional padding block. CRAM 2.1 files can
 // understate the container length, so use the block's own size there.
-fn read_cram_header(input: &mut impl CramInput) -> Result<SAMFileHeader> {
+fn read_cram_header(input: &mut impl CramInput, name: &str) -> Result<SAMFileHeader> {
     let version = CramIO::readCramHeader(input)?.getCRAMVersion();
     let container = ContainerHeader::fromInputStream(&version, input)?;
     let block = if version.compatibleWith(&CramVersions::CRAM_v3) {
@@ -1015,7 +1037,9 @@ fn read_cram_header(input: &mut impl CramInput) -> Result<SAMFileHeader> {
     } else {
         Block::read(&version, input)?
     };
+    GzipCodec::takeShortMember();
     let content = block.getUncompressedContent(&mut CompressorCache::new())?;
+    Container::warn_about_short_data(Some(name));
     let eof = || io::Error::new(io::ErrorKind::UnexpectedEof, "java.io.EOFException");
     let prefix: [u8; 4] = content
         .get(..4)
@@ -1028,4 +1052,30 @@ fn read_cram_header(input: &mut impl CramInput) -> Result<SAMFileHeader> {
     Ok(SAMTextHeaderCodec::new()
         .decode(&mut reader, None)
         .map_err(SamReaderError::from)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualities_of_a_text_are_those_of_its_characters() {
+        let bytes = (0..=255u8).map(|b| format!("I{}!", char::from(b)));
+        let others = ["", "!~", "I \u{1d11e}", "\u{1d11e} ", "~\u{4e00}\u{e9}"];
+        for text in bytes.chain(others.map(str::to_owned)) {
+            let expected: Result<Vec<u8>> = text
+                .encode_utf16()
+                .map(|unit| character(unit).map(|score| score as u8))
+                .collect();
+            let actual = SAMUtils::fastqToPhred(text.as_str());
+            match (actual, expected) {
+                (Ok(actual), Ok(expected)) => assert_eq!(actual, Some(expected), "{text:?}"),
+                (Err(actual), Err(expected)) => {
+                    assert_eq!(actual.to_string(), expected.to_string(), "{text:?}");
+                }
+                (actual, _) => panic!("{text:?} {actual:?}"),
+            }
+        }
+        assert!(SAMUtils::fastqToPhred(None).unwrap().is_none());
+    }
 }

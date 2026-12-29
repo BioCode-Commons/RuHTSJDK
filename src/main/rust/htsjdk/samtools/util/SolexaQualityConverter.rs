@@ -24,6 +24,7 @@
 
 //! In-place quality conversion, preserving Java's signed byte indexing.
 #![allow(non_snake_case)]
+use java_behavior::math;
 use std::sync::LazyLock;
 
 pub struct SolexaQualityConverter {
@@ -42,8 +43,8 @@ impl SolexaQualityConverter {
                     if score < 0 {
                         return 0;
                     }
-                    let odds = 10_f64.powf(f64::from(score) / 10.0);
-                    (10.0 * (1.0 + odds).log10()).round() as u8
+                    let odds = math::pow(10.0, f64::from(score) / 10.0);
+                    (10.0 * math::log10(1.0 + odds)).round() as u8
                 }),
             });
         &INSTANCE

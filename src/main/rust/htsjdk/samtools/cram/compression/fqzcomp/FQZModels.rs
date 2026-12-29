@@ -14,18 +14,18 @@ pub struct FQZModels {
 }
 impl FQZModels {
     pub fn new(params: &FQZParams) -> io::Result<Self> {
-        let quality = vec![ByteModel::new(params.getMaxSymbol() + 1)?; 1 << 16];
-        Self::with_quality(params, quality)
+        Self::with_quality(
+            params,
+            vec![ByteModel::new(params.getMaxSymbol() + 1)?; 1 << 16],
+        )
     }
-
-    // Only the decoder uses an initially empty quality model. A context
-    // starts from an independent copy of the same model on its first use.
-    pub(super) fn for_decode(params: &FQZParams) -> io::Result<(Self, ByteModel)> {
-        let base = ByteModel::new(params.getMaxSymbol() + 1)?;
-        let quality = vec![ByteModel::new(0)?; 1 << 16];
-        Ok((Self::with_quality(params, quality)?, base))
+    // Equivalence: EQH-CRAM-CONTEXTS
+    // The block decoder only visits a subset of the 16-bit contexts.
+    // Keep the public constructor's fully materialized model array.
+    pub(super) fn for_block(params: &FQZParams) -> io::Result<Self> {
+        Self::with_quality(params, Vec::new())
     }
-
+    // Equivalence: EQH-CRAM-CONTEXTS
     fn with_quality(params: &FQZParams, quality: Vec<ByteModel>) -> io::Result<Self> {
         let length = vec![ByteModel::new(256)?; 4];
         let selector = if params.getMaxSelector() > 0 {

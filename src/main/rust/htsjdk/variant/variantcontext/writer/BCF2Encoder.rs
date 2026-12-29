@@ -242,7 +242,11 @@ impl BCF2Encoder {
                 let class = match arg {
                     Value::Integers(_) => "int[]",
                     Value::Doubles(_) => "double[]",
-                    _ => arg.java_class().rsplit('.').next().unwrap_or_default(),
+                    _ => arg
+                        .java_class()
+                        .rsplit(['.', '$'])
+                        .next()
+                        .unwrap_or_default(),
                 };
                 Err(Error::argument(format!(
                     "No native encoding for Object of type {class}"

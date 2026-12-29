@@ -29,6 +29,8 @@
 //! Rust `Display` emits the diagnostic used by I/O clients. `toString()`
 //! returns the Java exception class name followed by the diagnostic, if any.
 #![allow(non_snake_case)]
+use super::util::BinaryCodec;
+use crate::throwable::throwable;
 use std::{error::Error, fmt};
 
 pub(super) fn qualified(class: &str, message: Option<&str>) -> String {
@@ -41,29 +43,12 @@ pub(super) fn qualified(class: &str, message: Option<&str>) -> String {
 // Throwable(Throwable) captures the cause's Java toString() at construction,
 // including the class name even when the original message is null.
 fn cause_description(cause: &(dyn Error + 'static)) -> String {
-    macro_rules! native {
-        ($($ty:ty),*) => {
-            $(if let Some(e) = cause.downcast_ref::<$ty>() {
-                return e.toString();
-            })*
-        };
+    match (throwable(cause), cause.downcast_ref()) {
+        (Some(thrown), _) => thrown.toString(),
+        (None, Some(e)) => format!("java.io.IOException: {}", super::util::IOUtil::osReason(e)),
+        // A third-party Rust error need not have a corresponding Java class.
+        (None, None) => cause.to_string(),
     }
-    native!(
-        SAMException,
-        super::SAMFormatException,
-        super::FileTruncatedException,
-        super::cram::CRAMException,
-        super::util::htsget::HtsgetMalformedResponseException,
-        super::util::RuntimeScriptException,
-        super::util::RuntimeIOException,
-        super::util::RuntimeEOFException,
-        crate::htsjdk::tribble::TribbleException
-    );
-    if cause.is::<std::io::Error>() {
-        return format!("java.io.IOException: {cause}");
-    }
-    // A third-party Rust error need not have a corresponding Java class.
-    cause.to_string()
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +70,19 @@ impl SAMException {
     }
     pub fn withCause(cause: impl Error + Send + Sync + 'static) -> Self {
         Self::withMessageAndCause(cause_description(&cause), cause)
+    }
+    /// An unchecked exception that a method lets pass: its class and its message. It stays behind
+    /// this one with its cause. An `IOException` is wrapped.
+    pub(super) fn passing(error: std::io::Error) -> Self {
+        let known = BinaryCodec::read_exception(&error);
+        let Some((class, message)) = known.map(|e| (e.className(), e.getMessage())) else {
+            return Self::withCause(error);
+        };
+        Self {
+            class_name: Some(class),
+            message,
+            cause: Some(Box::new(error)),
+        }
     }
     /// Nullable form of the cause-only constructor.
     pub fn withOptionalCause(cause: Option<Box<dyn Error + Send + Sync>>) -> Self {
@@ -115,6 +113,27 @@ impl SAMException {
             ..Self::default()
         }
     }
+    /// An unchecked exception with no detail message.
+    pub(crate) fn classOnly(class: &'static str) -> Self {
+        Self {
+            class_name: Some(class),
+            ..Self::default()
+        }
+    }
+    /// An unchecked exception of another package, thrown through a reader.
+    pub(crate) fn withClassName(class: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some(class),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn ofClass(self, class: &'static str) -> Self {
+        Self {
+            class_name: Some(class),
+            ..self
+        }
+    }
     pub(crate) fn illegalArgument(message: impl Into<String>) -> Self {
         Self {
             class_name: Some("java.lang.IllegalArgumentException"),
@@ -131,6 +150,23 @@ impl SAMException {
     }
     pub fn getClassName(&self) -> &'static str {
         self.class_name.unwrap_or("htsjdk.samtools.SAMException")
+    }
+    /// The class, if it is not the one of the Rust type.
+    pub(super) fn foreign_class(&self) -> Option<&'static str> {
+        self.class_name
+    }
+    /// Whether `catch (SAMException e)` takes it. Other unchecked exceptions and errors of a
+    /// reader have this Rust type too.
+    pub(crate) fn is_sam_exception(&self) -> bool {
+        matches!(
+            self.getClassName(),
+            "htsjdk.samtools.SAMException"
+                | "htsjdk.samtools.SAMFormatException"
+                | "htsjdk.samtools.FileTruncatedException"
+                | "htsjdk.samtools.cram.CRAMException"
+                | "htsjdk.samtools.util.RuntimeEOFException"
+                | "htsjdk.samtools.util.RuntimeIOException"
+        )
     }
     pub fn toString(&self) -> String {
         qualified(self.getClassName(), self.getMessage())
@@ -154,7 +190,11 @@ impl SAMException {
 }
 impl fmt::Display for SAMException {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.getMessage().unwrap_or("SAMException"))
+        let class = || {
+            let name = self.class_name.unwrap_or("SAMException");
+            name.rsplit('.').next().unwrap_or(name)
+        };
+        f.write_str(self.getMessage().unwrap_or_else(class))
     }
 }
 impl Error for SAMException {
@@ -206,6 +246,9 @@ macro_rules! native_exception {
                 )
             }
             pub fn getClassName(&self) -> &'static str {
+                if let Some(class) = self.0.foreign_class() {
+                    return class;
+                }
                 match stringify!($name) {
                     "CRAMException" => concat!("htsjdk.samtools.cram.", stringify!($name)),
                     "HtsgetMalformedResponseException" => {
@@ -228,6 +271,13 @@ macro_rules! native_exception {
             }
             pub fn getCause(&self) -> Option<&(dyn std::error::Error + 'static)> {
                 self.0.getCause()
+            }
+        }
+        /// The same exception, with its class and cause, for a caller of either type.
+        impl From<$name> for $crate::htsjdk::samtools::SAMException {
+            fn from(exception: $name) -> Self {
+                let class = exception.getClassName();
+                exception.0.ofClass(class)
             }
         }
         impl std::fmt::Display for $name {

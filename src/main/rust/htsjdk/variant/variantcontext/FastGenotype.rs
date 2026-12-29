@@ -24,13 +24,14 @@
  */
 
 //! Concrete genotype storage shared by the builder and the Genotype API.
-//! Alleles and inline arrays are read-only. An existing extended attribute
+//! The allele list and inline arrays are read-only. An existing extended attribute
 //! map is shared with the builder unless a shallow copy was requested.
 #![allow(non_snake_case)]
 use super::{
     Allele, GenotypeError, GenotypeType, VariantAttribute, VariantAttributes, VariantContextError,
 };
-use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
+use java_behavior::hash_map::JavaHashMap;
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone, Debug)]
 pub struct FastGenotype {
@@ -43,6 +44,8 @@ pub struct FastGenotype {
     pub(super) pl: Option<Arc<[i32]>>,
     pub(super) filters: Option<Arc<str>>,
     pub(super) attributes: Option<Arc<RwLock<VariantAttributes>>>,
+    /// The initial capacity of the Java map, which decides about its order.
+    pub(super) capacity: u32,
     pub(super) kind: OnceLock<GenotypeType>,
 }
 
@@ -53,6 +56,10 @@ pub struct FastGenotype {
 pub struct ExtendedAttributesView(Option<Arc<RwLock<VariantAttributes>>>);
 
 impl ExtendedAttributesView {
+    fn read(&self) -> Option<RwLockReadGuard<'_, VariantAttributes>> {
+        Some(self.0.as_ref()?.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn write(&self) -> Result<RwLockWriteGuard<'_, VariantAttributes>, VariantContextError> {
         let map = self.0.as_ref().ok_or_else(|| {
             VariantContextError::without_message("java.lang.UnsupportedOperationException")
@@ -70,9 +77,7 @@ impl ExtendedAttributesView {
     }
 
     pub fn size(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |map| map.read().unwrap_or_else(|e| e.into_inner()).len())
+        self.read().map_or(0, |map| map.len())
     }
 
     pub fn isEmpty(&self) -> bool {
@@ -80,22 +85,13 @@ impl ExtendedAttributesView {
     }
 
     pub fn containsKey(&self, key: &str) -> bool {
-        self.0.as_ref().is_some_and(|map| {
-            map.read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(key)
-        })
+        self.read().is_some_and(|map| map.contains_key(key))
     }
 
     /// None denotes an absent key. Some(VariantAttribute::Null) denotes
     /// a present key whose value is the Java null object.
     pub fn get(&self, key: &str) -> Option<VariantAttribute> {
-        self.0
-            .as_ref()?
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+        self.read()?.get(key).cloned()
     }
 
     /// Return the previous value if the key was present.
@@ -119,9 +115,8 @@ impl ExtendedAttributesView {
 
     /// Obtain an owned copy for iteration without holding a lock.
     pub fn snapshot(&self) -> VariantAttributes {
-        self.0.as_ref().map_or_else(VariantAttributes::new, |map| {
-            map.read().unwrap_or_else(|e| e.into_inner()).clone()
-        })
+        self.read()
+            .map_or_else(VariantAttributes::new, |map| map.clone())
     }
 }
 
@@ -151,6 +146,7 @@ impl FastGenotype {
             filters: filters.filter(|s| !s.is_empty()).map(Arc::from),
             attributes: (!extendedAttributes.is_empty())
                 .then(|| Arc::new(RwLock::new(extendedAttributes))),
+            capacity: 16,
             kind: OnceLock::new(),
         }
     }
@@ -192,6 +188,24 @@ impl FastGenotype {
     /// changes made to the shared attribute map by the original builder.
     pub fn getExtendedAttributes(&self) -> VariantAttributes {
         self.withExtendedAttributes(Clone::clone)
+    }
+    /// The names of the extended attributes in the order of Java's map. Its initial capacity comes
+    /// from the number of FORMAT names, also of those without a value.
+    ///
+    /// This holds for a genotype of a codec and for a map that was filled name by name. A
+    /// `GenotypeBuilder` that copies a genotype can have another order in Java.
+    pub fn attribute_order(&self) -> Vec<String> {
+        let capacity = self.capacity.try_into().ok();
+        let map = capacity.map(JavaHashMap::with_initial_capacity);
+        let mut map = map
+            .and_then(Result::ok)
+            .expect("the capacity is an int of Java");
+        self.withExtendedAttributes(|attributes| {
+            for name in attributes.keys() {
+                map.put(name.to_owned(), ());
+            }
+        });
+        map.into_iter().map(|(name, ())| name).collect()
     }
     /// Borrow the current map for a single read, without allocating a snapshot.
     /// Do not re-enter the map while the callback holds the shared lock.

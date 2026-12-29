@@ -100,7 +100,7 @@ impl FileAppendStreamLRUCache {
                     e.kind(),
                     super::super::SAMException::withMessageAndCause(
                         format!("{}not found", file.display()),
-                        super::IOUtil::fileStreamOpenFailure(&file, e),
+                        super::IOUtil::fileNotFound(&file, &e),
                     ),
                 )
             })?;

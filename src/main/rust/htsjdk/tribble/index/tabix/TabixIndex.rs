@@ -30,8 +30,8 @@ use super::TabixFormat;
 use crate::htsjdk::{
     samtools::{
         util::{
-            file_uri, BlockCompressedInputStream, BlockCompressedOutputStream, StringUtil,
-            TupleElement,
+            file_uri, heap_limit, BlockCompressedInputStream, BlockCompressedOutputStream, IOUtil,
+            StringUtil, TupleElement,
         },
         Bin, BinningIndexContent, BinningIndexContentBinList, Chunk, GenomicIndexUtil, LinearIndex,
     },
@@ -73,7 +73,7 @@ impl TabixIndex {
         indices: Vec<Option<BinningIndexContent>>,
     ) -> io::Result<Self> {
         if names.len() != indices.len() {
-            return Err(argument("sequenceNames.size() != indices.length"));
+            return Err(super::invalid("sequenceNames.size() != indices.length"));
         }
         Ok(Self {
             format,
@@ -105,6 +105,7 @@ impl TabixIndex {
             )));
         }
         let n = length(input.readInt()?)?;
+        heap_limit::check_list(n as i32)?;
         let format = TabixFormat::withColumns(
             input.readInt()?,
             input.readInt()?,
@@ -114,6 +115,7 @@ impl TabixIndex {
             input.readInt()?,
         );
         let size = length(input.readInt()?)?;
+        heap_limit::check(size)?;
         // Read across native BGZF block boundaries without preallocating
         // an arbitrary name table size from an untrusted header.
         let mut block = Vec::new();
@@ -253,7 +255,7 @@ impl Index for TabixIndex {
         };
         let chunks = index
             .getChunksOverlapping(start, end)
-            .map_err(argument)?
+            .map_err(|error| argument(error.to_string()))?
             .unwrap_or_default();
         Ok(chunks
             .into_iter()
@@ -279,7 +281,8 @@ impl Index for TabixIndex {
         self == other
     }
     fn writePath(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        self.writeCompressed(File::create(path)?)
+        let path = path.as_ref();
+        self.writeCompressed(File::create(path).map_err(IOUtil::unopened(path))?)
     }
     fn writeBasedOnFeaturePath(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();

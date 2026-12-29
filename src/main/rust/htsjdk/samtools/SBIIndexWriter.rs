@@ -26,66 +26,32 @@
 //! is known, so memory use stays bounded even at granularity one.
 #![allow(non_snake_case)]
 
-use super::{util::BinaryCodec, SBIIndex, SBIIndexHeader};
+use super::{
+    util::{BinaryCodec, TempFile},
+    SBIIndex, SBIIndexHeader,
+};
+use crate::htsjdk::samtools::util::closed;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, BufWriter, ErrorKind, Seek, Write},
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
 
-fn closed() -> io::Error {
-    io::Error::new(ErrorKind::BrokenPipe, "Stream closed")
-}
-
-// On platforms that cannot unlink an open file the path guard outlives the
-// handle, including on early return or when a writer is abandoned.
-struct TempPath(PathBuf);
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn temporary_offsets() -> io::Result<(File, Option<TempPath>)> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let directory = std::env::temp_dir();
-    let process = std::process::id();
-    loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = directory.join(format!("offsets-{process}-{id}.headerless.sbi"));
-        match opts.open(&path) {
-            Ok(file) => {
-                #[cfg(unix)]
-                {
-                    fs::remove_file(path)?;
-                    return Ok((file, None));
-                }
-                #[cfg(not(unix))]
-                return Ok((file, Some(TempPath(path))));
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
+/// Unix removes the open file at once. Elsewhere the path has to outlive the handle.
+fn temporary_offsets() -> io::Result<(File, Option<TempFile>)> {
+    let name = |pid, id| format!("offsets-{pid}-{id}.headerless.sbi");
+    let (path, file) = TempFile::create(&std::env::temp_dir(), name).map_err(|(_, e)| e)?;
+    Ok((file, cfg!(not(unix)).then_some(path)))
 }
 
 pub struct SBIIndexWriter<W: Write> {
     output: Option<W>,
     granularity: i64,
     offsets: Option<BufWriter<File>>,
-    temp_path: Option<TempPath>,
+    temp_path: Option<TempFile>,
     previous: i64,
     records: i64,
     count: i64,

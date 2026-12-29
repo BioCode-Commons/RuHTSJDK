@@ -50,6 +50,14 @@ pub trait FeatureReader {
     }
 
     fn iterator(&mut self) -> io::Result<Box<dyn CloseableTribbleIterator<Self::Record> + '_>>;
+    /// A whole scan whose consumer usually releases each record as it advances.
+    /// The default also covers codecs that cannot decode independent batches.
+    fn streamingIterator(
+        &mut self,
+    ) -> io::Result<Box<dyn CloseableTribbleIterator<Self::Record> + '_>> {
+        self.iterator()
+    }
+
     fn close(&mut self) -> io::Result<()>;
 
     /// Fetch the names from the index, loading the index on first use if needed.

@@ -31,10 +31,12 @@
 #![allow(non_snake_case)]
 
 use super::{
-    buffered_line_reader::decode_utf8, zip::InflaterFactory,
+    block_compressed_input_stream::{read_all_members, read_members},
+    buffered_line_reader::decode_utf8,
+    zip::InflaterFactory,
     BlockCompressedFilePointerUtil as Pointer, BlockCompressedInputStream as Bgzf,
     BlockCompressedStreamConstants as Constants, BlockGunzipper, FileTermination, GZIIndex,
-    LocationAware,
+    LocationAware, RuntimeIOException,
 };
 use crate::htsjdk::samtools::{
     cram::io::CramInput,
@@ -63,6 +65,8 @@ struct FileInfo {
 struct Block {
     start: i64,
     next: i64,
+    /// The address behind the member.
+    end: i64,
     data: Vec<u8>,
     empty_member: bool,
     exception: Option<io::Error>,
@@ -88,6 +92,9 @@ impl Block {
         Self {
             start,
             next: input.getFilePointer(),
+            end: input
+                .member_end()
+                .unwrap_or(Pointer::getBlockAddress(start)),
             empty_member: data.is_empty() && exception.is_none() && input.is_empty_member(),
             data,
             exception,
@@ -136,10 +143,9 @@ impl Worker {
                             }
                         }
                         Request::Seek(position, ack) => {
-                            // The caller handles seeks within its current block. This
-                            // decoder may still hold an empty block from a discarded
-                            // read, so a cross-block seek must reload the member.
-                            let _ = ack.send(input.seek_with_cache(position, false));
+                            // The caller handles seeks within its current block, and
+                            // takes as many members as it needs.
+                            let _ = ack.send(input.restart_at(position));
                         }
                     }
                 }
@@ -200,7 +206,8 @@ struct State {
     depth: usize,
     file: Option<FileInfo>,
     current: Option<Block>,
-    pending_read_error: Option<io::Error>,
+    /// What stopped the last call of `Read::read`, if that has given some bytes.
+    pending: Option<io::Error>,
     offset: usize,
     closed: bool,
 }
@@ -214,7 +221,7 @@ impl State {
     }
     fn close(&mut self) -> io::Result<()> {
         self.closed = true;
-        self.pending_read_error = None;
+        self.pending = None;
         self.current = None;
         self.offset = 0;
         if let Some(worker) = self.worker.take() {
@@ -230,24 +237,20 @@ impl State {
             .as_ref()
             .is_some_and(|b| b.data.len() == self.offset)
     }
+    /// As in the synchronous stream.
     fn decoded_member(&mut self) -> io::Result<Option<(&[u8], &mut usize)>> {
         self.available()?;
-        let Some(block) = self.current.as_ref() else {
-            return Ok(None);
-        };
-        if block.data.is_empty() && !block.empty_member {
-            return Ok(None);
-        }
-        Ok(Some((block.data.as_slice(), &mut self.offset)))
+        let block = self.current.as_ref();
+        let block = block.filter(|b| !b.data.is_empty() || b.empty_member);
+        Ok(block.map(|b| (b.data.as_slice(), &mut self.offset)))
     }
-
     fn remaining(&self) -> &[u8] {
         self.current
             .as_ref()
             .map_or(&[], |b| &b.data[self.offset..])
     }
     fn available(&mut self) -> io::Result<usize> {
-        if let Some(error) = self.pending_read_error.take() {
+        if let Some(error) = self.pending.take() {
             return Err(error);
         }
         if self.closed {
@@ -265,14 +268,14 @@ impl State {
         }
         Ok(self.remaining().len())
     }
-    fn pointer(&self) -> i64 {
+    fn pointer(&self) -> Result<i64, String> {
         let Some(block) = self.current.as_ref() else {
-            return 0;
+            return Ok(0);
         };
         if self.offset > 0 && self.end() {
-            block.next
+            Ok(block.next)
         } else {
-            block.start | self.offset as i64
+            Pointer::makeFilePointer(Pointer::getBlockAddress(block.start), self.offset as i32)
         }
     }
     fn seek(&mut self, position: i64) -> io::Result<()> {
@@ -285,26 +288,27 @@ impl State {
         let start = position & !65535;
         let offset = Pointer::getBlockOffset(position) as usize;
         if self.current.as_ref().is_none_or(|b| b.start != start) {
-            self.worker()?.seek(start)?;
-            self.pending_read_error = None;
-            self.current = None;
+            self.worker()?.seek(Pointer::getBlockAddress(position))?;
+            self.pending = None;
+            let reuse = self.current.take().map_or_else(Vec::new, |b| b.data);
             self.offset = 0;
+            // As in HTSJDK, `available` goes on to the next member if this one has no data, and
+            // an error of this one is lost.
+            self.current = Some(self.worker()?.next(reuse)?);
             self.available()?;
         }
         let block = self.current.as_ref().ok_or_else(disconnected)?;
         let file = self.file.as_ref().ok_or_else(disconnected)?;
-        let next = Pointer::getBlockAddress(block.next);
-        let eof = block.data.is_empty()
-            || file.length.is_some_and(|length| {
-                length == next || length - next == Constants::EMPTY_GZIP_BLOCK.len() as i64
-            });
+        let eof = file.length.map_or(block.data.is_empty(), |length| {
+            length == block.end || length - block.end == Constants::EMPTY_GZIP_BLOCK.len() as i64
+        });
         if offset > block.data.len() || (offset == block.data.len() && !eof) {
-            return Err(io::Error::new(
+            return Err(RuntimeIOException::checked(
                 ErrorKind::InvalidInput,
                 format!("{}{position} for {}", Bgzf::INVALID_FILE_PTR_MSG, file.name),
             ));
         }
-        self.pending_read_error = None;
+        self.pending = None;
         self.offset = offset;
         Ok(())
     }
@@ -330,7 +334,7 @@ impl AsyncBlockCompressedInputStream {
                 depth,
                 file,
                 current: None,
-                pending_read_error: None,
+                pending: None,
                 offset: 0,
                 closed: false,
             }),
@@ -419,7 +423,12 @@ impl AsyncBlockCompressedInputStream {
     pub fn endOfBlock(&self) -> bool {
         self.state.borrow().end()
     }
+    /// Panics where [Self::tryFilePointer] returns an error.
     pub fn getFilePointer(&self) -> i64 {
+        self.tryFilePointer().unwrap_or_else(|e| panic!("{e}"))
+    }
+    /// See [Bgzf::tryFilePointer].
+    pub fn tryFilePointer(&self) -> Result<i64, String> {
         self.state.borrow().pointer()
     }
     pub fn getPosition(&self) -> i64 {
@@ -534,6 +543,9 @@ impl LocationAware for AsyncBlockCompressedInputStream {
     fn getPosition(&self) -> i64 {
         self.getFilePointer()
     }
+    fn tryPosition(&self) -> io::Result<i64> {
+        self.tryFilePointer().map_err(Bgzf::position_error)
+    }
 }
 impl CramInput for AsyncBlockCompressedInputStream {
     fn read_byte(&mut self) -> io::Result<i32> {
@@ -552,23 +564,70 @@ impl CramInput for AsyncBlockCompressedInputStream {
         self.close()
     }
 }
+/// The same reads as in the synchronous stream.
 impl Read for AsyncBlockCompressedInputStream {
     fn read_to_end(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
-        super::block_compressed_input_stream::read_all_members(
-            self.state.get_mut(),
-            dst,
-            State::decoded_member,
-        )
+        read_all_members(self.state.get_mut(), dst, State::decoded_member)
     }
 
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        super::block_compressed_input_stream::read_members(
+        read_members(
             self.state.get_mut(),
             dst,
             State::decoded_member,
-            |state, error| {
-                state.pending_read_error = Some(error);
-            },
+            |state, error| state.pending = Some(error),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htsjdk::samtools::{
+        seekablestream::SeekableMemoryStream, util::BlockCompressedOutputStream,
+    };
+
+    fn member(data: &[u8]) -> Vec<u8> {
+        if data.is_empty() {
+            return Constants::EMPTY_GZIP_BLOCK.to_vec();
+        }
+        let mut packed = Vec::new();
+        let mut out = BlockCompressedOutputStream::new(&mut packed, None).unwrap();
+        out.write(data).unwrap();
+        out.closeWithTerminator(false).unwrap();
+        drop(out);
+        packed
+    }
+
+    // A seek to an empty member goes on to the next one, and no further.
+    #[test]
+    fn seeks_to_adjacent_empty_members_agree_with_the_synchronous_reader() {
+        let mut file = Vec::new();
+        let mut addresses = Vec::new();
+        for data in ["", "", "ab", "", "", "", "cd", "", ""] {
+            addresses.push(file.len() as i64);
+            file.extend(member(data.as_bytes()));
+        }
+        addresses.push(file.len() as i64);
+        let open = || SeekableMemoryStream::new(file.clone(), "memory");
+        let positions = || (addresses.iter()).flat_map(|a| (0..4).map(move |i| (a << 16) + i));
+        for first in positions() {
+            for second in positions() {
+                let mut expected = Bgzf::fromSeekable(open());
+                let mut actual = AsyncBlockCompressedInputStream::fromSeekable(open());
+                for position in [first, second] {
+                    let text = |result: io::Result<()>| result.map_err(|e| e.to_string());
+                    let wanted = text(expected.seek(position));
+                    assert_eq!(text(actual.seek(position)), wanted, "{first} {second}");
+                    let wanted = (expected.getFilePointer(), expected.endOfBlock());
+                    let found = (actual.getFilePointer(), actual.endOfBlock());
+                    assert_eq!(found, wanted, "{first} {second}");
+                }
+                let mut rest = [Vec::new(), Vec::new()];
+                expected.read_to_end(&mut rest[0]).unwrap();
+                actual.read_to_end(&mut rest[1]).unwrap();
+                assert_eq!(rest[1], rest[0], "{first} {second}");
+            }
+        }
     }
 }

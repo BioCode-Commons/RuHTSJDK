@@ -33,9 +33,12 @@ pub struct FastLineReader<R: Read> {
 }
 
 impl<R: Read> FastLineReader<R> {
+    /// Each request has this size.
+    pub(crate) const BUFFER: usize = 512_000;
+
     pub fn new(input: R) -> io::Result<Self> {
         let mut reader = Self {
-            input: Some(BufReader::with_capacity(512_000, input)),
+            input: Some(BufReader::with_capacity(Self::BUFFER, input)),
             at_eof: false,
         };
         reader.ensureBufferNotEmpty()?;
@@ -70,9 +73,19 @@ impl<R: Read> FastLineReader<R> {
 
     pub fn skipNewlines(&mut self) -> io::Result<bool> {
         let mut skipped = false;
-        while self.atEoln()? {
-            self.input()?.consume(1);
-            skipped = true;
+        while self.ensureBufferNotEmpty()? {
+            let input = self.input()?;
+            let available = input.buffer();
+            let n = available
+                .iter()
+                .take_while(|&&b| matches!(b, b'\r' | b'\n'))
+                .count();
+            let more = n == available.len();
+            input.consume(n);
+            skipped |= n != 0;
+            if !more {
+                break;
+            }
         }
         Ok(skipped)
     }
@@ -98,6 +111,26 @@ impl<R: Read> FastLineReader<R> {
             .first()
             .copied()
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Cannot getByte() if EOF."))
+    }
+
+    // Equivalence: EQH-FASTA-SEQUENTIAL
+    /// `readToEndOfOutputBufferOrEoln` for a buffer that holds `limit` bytes and is filled
+    /// up to the end of `output`.
+    pub(crate) fn appendToEoln(&mut self, output: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+        while output.len() < limit && self.ensureBufferNotEmpty()? {
+            let input = self.input()?;
+            let src = input.buffer();
+            let src = &src[..src.len().min(limit - output.len())];
+            let end = memchr::memchr2(b'\r', b'\n', src);
+            let n = end.unwrap_or(src.len());
+            output.extend_from_slice(&src[..n]);
+            input.consume(n);
+            if end.is_some() {
+                break;
+            }
+        }
+        self.ensureBufferNotEmpty()?;
+        Ok(())
     }
 
     /// Copy at most the available space, leaving the terminator for skipNewlines.

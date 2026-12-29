@@ -175,8 +175,9 @@ impl SAMLineParser {
         self.parseLineAt(line, -1)
     }
     pub fn parseLineAt(&self, line: &str, lineNumber: i32) -> LineResult<SAMRecord> {
-        self.parseLineWithWarnings(line, lineNumber, |warning| eprintln!("{warning}"))
+        self.parseLineWithWarnings(line, lineNumber, |warning| crate::err_println!("{warning}"))
     }
+    // Equivalence: EQH-TEXT-LINES
     // Only the final renderer uses this path. Every tag must be in the
     // exact byte spelling and key order produced by the ordinary writer.
     // Keep the entire original line for file and line-number diagnostics.
@@ -192,7 +193,7 @@ impl SAMLineParser {
             parser: self,
             line,
             number,
-            warn: &mut |message| eprintln!("{message}"),
+            warn: &mut |message| crate::err_println!("{message}"),
         };
         // For a text-only record, validation consults RG after checking
         // placement. CG, arrays, duplicates and all non-scalar tags fell
@@ -204,6 +205,7 @@ impl SAMLineParser {
         Ok((record, Some((start, required))))
     }
 
+    // Equivalence: EQH-TEXT-LINES
     // A final, text-only consumer can reuse the original line when its
     // spelling and every validation outcome are determined by the fields
     // below. No user factory, source hook or custom flag syntax is involved.
@@ -211,7 +213,8 @@ impl SAMLineParser {
     pub(super) fn canonical_mapped_pair(&self, line: &str) -> Option<()> {
         use super::SAMFlag::*;
         fn decimal(field: &str) -> Option<i32> {
-            if field.starts_with('+') || field.starts_with("-0")
+            if field.starts_with('+')
+                || field.starts_with("-0")
                 || (field.starts_with('0') && field.len() > 1)
             {
                 return None;
@@ -224,8 +227,10 @@ impl SAMLineParser {
         }
         let (fields, group, _) = Self::canonical_text_tail(line)?;
         let [name, flags, reference, pos, mapq, cigar, mate, mpos, size, seq, qual] = fields;
-        if mate != "=" || matches!(reference, "*" | "=")
-            || name.len() > 254 || name == "*"
+        if mate != "="
+            || matches!(reference, "*" | "=")
+            || name.len() > 254
+            || name == "*"
             || !name.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
             || !reference.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -233,10 +238,15 @@ impl SAMLineParser {
         }
         // Both ends are primary, mapped, paired and on the same reference.
         let required = READ_PAIRED.intValue() | PROPER_PAIR.intValue();
-        let allowed = required | READ_REVERSE_STRAND.intValue() | MATE_REVERSE_STRAND.intValue()
-            | FIRST_OF_PAIR.intValue() | SECOND_OF_PAIR.intValue() | DUPLICATE_READ.intValue();
+        let allowed = required
+            | READ_REVERSE_STRAND.intValue()
+            | MATE_REVERSE_STRAND.intValue()
+            | FIRST_OF_PAIR.intValue()
+            | SECOND_OF_PAIR.intValue()
+            | DUPLICATE_READ.intValue();
         let flags = decimal(flags)?;
-        if flags & required != required || flags & !allowed != 0
+        if flags & required != required
+            || flags & !allowed != 0
             || FIRST_OF_PAIR.isSet(flags) == SECOND_OF_PAIR.isSet(flags)
             || READ_REVERSE_STRAND.isSet(flags) == MATE_REVERSE_STRAND.isSet(flags)
             || !(0..=255).contains(&decimal(mapq)?)
@@ -254,13 +264,16 @@ impl SAMLineParser {
         let pos = decimal(pos)?;
         let mate_pos = decimal(mpos)?;
         let len = decimal(cigar.strip_suffix('M')?)?;
-        if index < 0 || entry.getSequenceIndex() != index
+        if index < 0
+            || entry.getSequenceIndex() != index
             || entry.getSequenceName() != Some(reference)
             || !std::ptr::eq(self.header.getSequenceByIndex(index)?, entry)
             || !(1..=contig_len).contains(&mate_pos)
-            || pos <= 0 || !(1..=0x0fff_ffff).contains(&len)
+            || pos <= 0
+            || !(1..=0x0fff_ffff).contains(&len)
             || pos.checked_add(len - 1)? > contig_len
-            || len as usize != seq.len() || seq.len() != qual.len()
+            || len as usize != seq.len()
+            || seq.len() != qual.len()
         {
             return None;
         }
@@ -272,10 +285,13 @@ impl SAMLineParser {
         let bases = seq.bytes().fold(true, |ok, b| {
             ok & matches!(b, b'A' | b'C' | b'G' | b'T' | b'N')
         });
-        let scores = qual.bytes().fold(true, |ok, b| ok & (33..=126).contains(&b));
+        let scores = qual
+            .bytes()
+            .fold(true, |ok, b| ok & (33..=126).contains(&b));
         (bases && scores && qual != "*").then_some(())
     }
 
+    // Equivalence: EQH-TEXT-LINES
     fn canonical_text_tail(line: &str) -> Option<([&str; 11], Option<&str>, usize)> {
         let mut required = [""; 11];
         let mut tabs = memchr::memchr_iter(b'\t', line.as_bytes());
@@ -511,6 +527,7 @@ impl Line<'_> {
         r.setInferredInsertSize(isize);
         Ok(())
     }
+    // Equivalence: EQH-TEXT-FIELDS
     fn readData(&mut self, r: &mut SAMRecord, bases: &str, qualities: &str) -> LineResult<()> {
         if bases == SAMRecord::NULL_SEQUENCE_STRING {
             // The parser calls setReadBases for the sentinel. A factory can
@@ -524,27 +541,26 @@ impl Line<'_> {
             r.setReadBasesArray(bases.as_bytes().to_vec());
         } else {
             if !bases.bytes().all(|b| {
-                    matches!(
-                        b.to_ascii_uppercase(),
-                        b'A' | b'C'
-                            | b'M'
-                            | b'G'
-                            | b'R'
-                            | b'S'
-                            | b'V'
-                            | b'T'
-                            | b'W'
-                            | b'Y'
-                            | b'H'
-                            | b'K'
-                            | b'D'
-                            | b'B'
-                            | b'N'
-                            | b'.'
-                            | b'='
-                    )
-                })
-            {
+                matches!(
+                    b.to_ascii_uppercase(),
+                    b'A' | b'C'
+                        | b'M'
+                        | b'G'
+                        | b'R'
+                        | b'S'
+                        | b'V'
+                        | b'T'
+                        | b'W'
+                        | b'Y'
+                        | b'H'
+                        | b'K'
+                        | b'D'
+                        | b'B'
+                        | b'N'
+                        | b'.'
+                        | b'='
+                )
+            }) {
                 self.problem("Invalid character in read bases")?;
             }
             r.setReadString(bases);
@@ -568,6 +584,7 @@ impl Line<'_> {
         Ok(())
     }
 
+    // Equivalence: EQH-TEXT-FIELDS
     // Preflight and split short records once. Any empty field, final tab or
     // overflow of the scratch space goes through the original diagnostics.
     fn short_fields<'s>(text: &'s str, fields: &mut [&'s str; 24]) -> Option<usize> {
@@ -588,6 +605,7 @@ impl Line<'_> {
         Some(n + 1)
     }
 
+    // Equivalence: EQH-TEXT-FIELDS
     fn parse(&mut self) -> LineResult<SAMRecord> {
         const MAX_FIELDS: usize = 10_000;
         const REQUIRED: usize = 11;

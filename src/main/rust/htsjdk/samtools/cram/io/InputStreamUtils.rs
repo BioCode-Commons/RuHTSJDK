@@ -18,7 +18,7 @@
 
 //! Input adapters and complete reads for CRAM's stream-based primitives.
 #![allow(non_snake_case)]
-use crate::htsjdk::samtools::seekablestream::SeekableStream;
+use crate::htsjdk::samtools::{cram::thrown, seekablestream::SeekableStream, util::heap_limit};
 use std::io::{self, ErrorKind, Read};
 
 /// Java distinguishes single-byte reads from one-byte bulk reads, including
@@ -191,13 +191,13 @@ pub(super) fn invalid(msg: impl Into<String>) -> io::Error {
 pub(super) fn range(data: &mut [u8], offset: i32, length: i32) -> io::Result<&mut [u8]> {
     data.get_mut(offset as usize..)
         .and_then(|s| s.get_mut(..length as usize))
-        .ok_or_else(|| invalid("IndexOutOfBoundsException"))
+        .ok_or_else(|| thrown::index(ErrorKind::InvalidInput))
 }
 
 pub(super) fn next_buffer(input: &mut &[u8]) -> io::Result<i32> {
     let (&byte, tail) = input
         .split_first()
-        .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "BufferUnderflowException"))?;
+        .ok_or_else(|| thrown::underflow(ErrorKind::UnexpectedEof))?;
     *input = tail;
     Ok(i32::from(byte))
 }
@@ -240,8 +240,12 @@ impl InputStreamUtils {
         length: i32,
     ) -> io::Result<Vec<u8>> {
         if length < 0 {
-            return Err(invalid(length.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                length.to_string(),
+            ));
         }
+        heap_limit::check(length as usize)?;
         let mut bytes = vec![0; length as usize];
         Self::readFullyRange(input, &mut bytes, 0, length)?;
         Ok(bytes)
@@ -256,7 +260,7 @@ impl InputStreamUtils {
         length: i32,
     ) -> io::Result<()> {
         if length < 0 {
-            return Err(invalid("IndexOutOfBoundsException"));
+            return Err(thrown::index(ErrorKind::InvalidInput));
         }
         let mut received = 0;
         while received < length {

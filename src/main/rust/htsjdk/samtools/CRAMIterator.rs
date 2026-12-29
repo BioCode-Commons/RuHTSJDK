@@ -25,11 +25,11 @@ use super::{
             CramSpanContainerIterator,
         },
         io::{CramInput, InputStreamUtils},
-        r#ref::CRAMReferenceSource,
+        r#ref::{CRAMReferenceSource, ReferenceBases},
         structure::{CompressorCache, Container, CramHeader},
     },
     seekablestream::SeekableStream,
-    util::{CloseableIterator, IteratorError},
+    util::{CloseableIterator, GzipCodec, IteratorError},
     QueryInterval, SAMFileHeader, SAMRecord, SAMSequenceRecord, SAMUtils, SAMUtilsError,
     SamReadIterator, SamReaderError, SortOrder, ValidationStringency,
 };
@@ -53,6 +53,21 @@ impl SharedReference {
     }
 }
 impl CRAMReferenceSource for SharedReference {
+    fn regionError(&self, message: String) -> io::Error {
+        match self.0.try_borrow() {
+            Ok(source) => source.regionError(message),
+            Err(_) => io::Error::new(io::ErrorKind::InvalidData, message),
+        }
+    }
+    fn getReferenceSnapshot(
+        &mut self,
+        seq: &SAMSequenceRecord,
+    ) -> std::result::Result<Option<Arc<Vec<u8>>>, String> {
+        self.0
+            .try_borrow_mut()
+            .map_err(|_| "Reference source is already in use")?
+            .getReferenceSnapshot(seq)
+    }
     fn getReferenceBases(
         &mut self,
         seq: &SAMSequenceRecord,
@@ -73,6 +88,17 @@ impl CRAMReferenceSource for SharedReference {
             .try_borrow_mut()
             .map_err(|_| "Reference source is already in use")?
             .getReferenceBasesByRegion(seq, start, length)
+    }
+    fn regionBases(
+        &mut self,
+        seq: &SAMSequenceRecord,
+        start: i32,
+        length: i32,
+    ) -> std::result::Result<Option<ReferenceBases>, String> {
+        self.0
+            .try_borrow_mut()
+            .map_err(|_| "Reference source is already in use")?
+            .regionBases(seq, start, length)
     }
 }
 
@@ -125,6 +151,7 @@ impl<S: SeekableStream> Containers for CramSpanContainerIterator<S> {
 
 pub struct CRAMIterator<'a> {
     stream: Box<dyn Containers + 'a>,
+    ahead: Option<Box<super::cram_ahead::Ahead>>,
     header: CramHeader,
     sam: Arc<SAMFileHeader>,
     source: Reference<'a>,
@@ -132,21 +159,28 @@ pub struct CRAMIterator<'a> {
     cache: CompressorCache,
     intervals: Option<Vec<QueryInterval>>,
     policy: Option<ValidationStringency>,
-    records: Vec<SAMRecord>,
+    /// The records of `container`. Those that `nextRecord` returned are missing.
+    records: Vec<Option<SAMRecord>>,
+    /// Already normalized. These records have never been returned to a caller.
+    pending: Option<super::cram_ahead::Ready>,
+    container: Option<Container>,
     cursor: usize,
     number: i64,
     first: i64,
     reader: Option<Source>,
     done: bool,
     pending_error: Option<SamReaderError>,
+    /// For the warning about short data.
+    name: Option<String>,
 }
+
 impl<'a> CRAMIterator<'a> {
     pub fn new(
         input: impl CramInput + 'a,
         reference: &'a mut dyn CRAMReferenceSource,
         policy: impl Into<Option<ValidationStringency>>,
     ) -> Result<Self> {
-        Self::shared(input, Reference::borrowed(reference), policy.into())
+        Self::shared(input, Reference::borrowed(reference), policy.into(), None)
     }
     pub fn fromReader(
         input: impl Read + 'a,
@@ -159,23 +193,20 @@ impl<'a> CRAMIterator<'a> {
         input: impl CramInput + 'a,
         source: Reference<'a>,
         policy: Option<ValidationStringency>,
+        name: Option<String>,
     ) -> Result<Self> {
+        GzipCodec::takeShortMember();
         let stream = CramContainerIterator::new(input)?;
+        Container::warn_about_short_data(name.as_deref());
         let first = stream.getCount();
         let header = stream
             .getCramHeader()
             .expect("open container stream")
             .clone();
         let sam = stream.sharedSamFileHeader();
-        Ok(Self::init(
-            Box::new(stream),
-            header,
-            sam,
-            source,
-            policy,
-            first,
-            None,
-        ))
+        let mut iterator = Self::init(Box::new(stream), header, sam, source, policy, first, None);
+        iterator.name = name;
+        Ok(iterator)
     }
     pub fn fromFileSpan(
         input: impl SeekableStream + 'a,
@@ -190,6 +221,7 @@ impl<'a> CRAMIterator<'a> {
             policy.into(),
             intervals,
             coordinates,
+            None,
         )
     }
     pub(super) fn span(
@@ -198,13 +230,16 @@ impl<'a> CRAMIterator<'a> {
         policy: Option<ValidationStringency>,
         intervals: Option<&[QueryInterval]>,
         coordinates: &[i64],
+        name: Option<String>,
     ) -> Result<Self> {
+        GzipCodec::takeShortMember();
         let stream = CramSpanContainerIterator::fromFileSpan(input, coordinates)?;
+        Container::warn_about_short_data(name.as_deref());
         let header = stream.getCramHeader().expect("open span stream").clone();
         let sam = stream.sharedSamFileHeader();
         // The span iterator reads the seekable source directly, so the
         // separate counter allocated by the Java constructor stays at zero.
-        Ok(Self::init(
+        let mut iterator = Self::init(
             Box::new(stream),
             header,
             sam,
@@ -212,7 +247,9 @@ impl<'a> CRAMIterator<'a> {
             policy,
             0,
             intervals.map(<[_]>::to_vec),
-        ))
+        );
+        iterator.name = name;
+        Ok(iterator)
     }
     fn init(
         stream: Box<dyn Containers + 'a>,
@@ -225,6 +262,7 @@ impl<'a> CRAMIterator<'a> {
     ) -> Self {
         Self {
             stream,
+            ahead: None,
             header,
             sam,
             source,
@@ -233,13 +271,22 @@ impl<'a> CRAMIterator<'a> {
             intervals,
             policy,
             records: Vec::new(),
+            pending: None,
+            container: None,
             cursor: 0,
             number: 0,
             first,
             reader: None,
             done: false,
             pending_error: None,
+            name: None,
         }
+    }
+
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(super) fn read_ahead(&mut self, mut ahead: super::cram_ahead::Ahead) {
+        ahead.start(self.first, self.header.getCRAMVersion());
+        self.ahead = Some(Box::new(ahead));
     }
 
     fn containerMatchesQuery(&self, container: &Container) -> bool {
@@ -287,9 +334,22 @@ impl<'a> CRAMIterator<'a> {
         }
         false
     }
+    // Equivalence: EQH-CRAM-AHEAD
     fn fill(&mut self) -> Result<bool> {
         while !self.done && self.cursor >= self.records.len() {
-            let Some(container) = self.stream.take_container()? else {
+            if let Some(ready) = &mut self.pending {
+                if let Some(record) = ready.next(&self.sam)? {
+                    self.records.push(Some(record));
+                    break;
+                }
+                self.pending.take().unwrap().recycle();
+            }
+            if let Some(ahead) = &mut self.ahead {
+                ahead.fill();
+            }
+            let next = self.stream.take_container();
+            let decoded = self.ahead.as_mut().and_then(|ahead| ahead.take());
+            let Some(container) = next? else {
                 self.records.clear();
                 self.cursor = 0;
                 return Ok(false);
@@ -302,47 +362,100 @@ impl<'a> CRAMIterator<'a> {
             if !self.containerMatchesQuery(&container) {
                 continue;
             }
-            self.records = self
-                .source
-                .with(|source| {
-                    let mut region = CRAMReferenceRegion::resume(
-                        source,
-                        self.sam.getSequenceDictionary(),
-                        self.fragment.take(),
-                    );
-                    let decoded = container.getSAMRecords(
-                        self.policy.unwrap_or(ValidationStringency::SILENT),
-                        &mut region,
-                        &mut self.cache,
-                        self.sam.clone(),
-                    );
-                    self.fragment = Some(region.into_cache());
-                    decoded
-                })?
-                .map_err(|error| {
-                    // A missing required reference is a caller error. Neither
-                    // corrupt records nor ordinary I/O failures have this marker.
-                    if error.kind() == io::ErrorKind::InvalidInput {
-                        if let Some(super::SAMRecordError::IllegalArgument(message)) = error
-                            .get_ref()
-                            .and_then(|e| e.downcast_ref::<super::SAMRecordError>())
-                        {
-                            return SamReaderError::illegal_argument(message.clone());
-                        }
-                    }
-                    SamReaderError::Io(error)
-                })?;
+            let records = self.decode(&container, decoded, true)?;
+            if let Some(ready) = &self.pending {
+                self.records.clear();
+                self.records.reserve(ready.len());
+            } else {
+                self.records = records.into_iter().map(Some).collect();
+            }
+            self.container = Some(container);
             self.cursor = 0;
         }
         Ok(!self.done && self.cursor < self.records.len())
     }
 
+    // Equivalence: EQH-CRAM-RECORDS, EQH-CRAM-AHEAD
+    fn decode(
+        &mut self,
+        container: &Container,
+        ahead: Option<super::cram_ahead::Decoded>,
+        defer: bool,
+    ) -> Result<Vec<SAMRecord>> {
+        GzipCodec::takeShortMember();
+        let decoded = self.source.with(|source| {
+            let mut region = CRAMReferenceRegion::resume(
+                source,
+                self.sam.getSequenceDictionary(),
+                self.fragment.take(),
+            );
+            region.ahead = self.ahead.as_deref_mut();
+            let decoded = container.records(
+                self.policy.unwrap_or(ValidationStringency::SILENT),
+                &mut region,
+                &mut self.cache,
+                self.sam.clone(),
+                ahead,
+                defer.then_some(&mut self.pending),
+            );
+            self.fragment = Some(region.into_cache());
+            decoded
+        });
+        Container::warn_about_short_data(self.name.as_deref());
+        if let (true, Some(ahead)) = (!matches!(decoded, Ok(Ok(_))), &mut self.ahead) {
+            // Probably nobody asks for the slices behind an error.
+            ahead.forget_digests();
+        }
+        decoded?.map_err(|error| {
+            // A missing required reference is a caller error. Neither
+            // corrupt records nor ordinary I/O failures have this marker.
+            if error.kind() == io::ErrorKind::InvalidInput {
+                if let Some(super::SAMRecordError::IllegalArgument(message)) = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<super::SAMRecordError>())
+                {
+                    return SamReaderError::illegal_argument(message.clone());
+                }
+            }
+            SamReaderError::Io(error)
+        })
+    }
+    // Equivalence: EQH-CRAM-RECORDS, EQH-CRAM-AHEAD
+    /// Decode the container again if records are missing.
+    fn restore(&mut self) -> Result<()> {
+        if let Some(mut ready) = self.pending.take() {
+            while let Some(record) = ready.next(&self.sam)? {
+                self.records.push(Some(record));
+            }
+            ready.recycle();
+        }
+        if self.records.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        if let Some(container) = self.container.take() {
+            let fragment = self.fragment.clone();
+            let decoded = self.decode(&container, None, false);
+            self.container = Some(container);
+            if decoded.is_err() {
+                // A region that could not be read has its number, but the bases of another one.
+                self.fragment = fragment;
+            }
+            for (place, record) in self.records.iter_mut().zip(decoded?) {
+                place.get_or_insert(record);
+            }
+        }
+        Ok(())
+    }
+
+    // Equivalence: EQH-CRAM-RECORDS
+    /// It may have to decode the container again, which asks the reference source again.
     pub fn advanceToAlignmentInContainer(&mut self, reference: i32, position: i32) -> Result<bool> {
         if !self.hasNext()? {
             return Ok(false);
         }
+        self.restore()?;
         let mut i = 0;
-        for record in &self.records {
+        for record in self.records.iter().flatten() {
             // The Java counter skips records from other references. It
             // counts matching references, not positions in the full list.
             if reference != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX
@@ -374,7 +487,9 @@ impl<'a> CRAMIterator<'a> {
         if !self.hasNext()? {
             return Ok(None);
         }
-        let record = &mut self.records[self.cursor];
+        let Some(record) = &mut self.records[self.cursor] else {
+            unreachable!("only records before the cursor are missing")
+        };
         self.cursor += 1;
         if self.policy != Some(ValidationStringency::SILENT) {
             let mut errors = record.isValid()?;
@@ -392,10 +507,14 @@ impl<'a> CRAMIterator<'a> {
         }
         Ok(Some(record))
     }
+    // Equivalence: EQH-CRAM-RECORDS
     /// Return an owned record. Use nextRecordMut to retain changes if the
     /// same container is revisited with advanceToAlignmentInContainer.
     pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>> {
-        Ok(self.nextRecordMut()?.map(|record| record.clone()))
+        if self.nextRecordMut()?.is_none() {
+            return Ok(None);
+        }
+        Ok(self.records[self.cursor - 1].take())
     }
     pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
         Err(IteratorError::RuntimeException(
@@ -404,15 +523,18 @@ impl<'a> CRAMIterator<'a> {
     }
     pub fn close(&mut self) {
         self.records.clear();
+        self.pending = None;
+        self.container = None;
         self.done = true;
         self.pending_error = None;
+        self.ahead = None;
         self.stream.close();
     }
     pub fn getFirstContainerOffset(&self) -> i64 {
         self.first
     }
     pub fn assertSorted(&mut self, order: impl Into<Option<SortOrder>>) -> SamReadIterator<'_> {
-        let mut checked = SamReadIterator::new(self);
+        let mut checked = SamReadIterator::from_cram(self);
         checked.assertSorted(order);
         checked
     }
@@ -440,6 +562,8 @@ impl<'a> CRAMIterator<'a> {
 }
 impl Iterator for CRAMIterator<'_> {
     type Item = Result<SAMRecord>;
+    /// Ends after an I/O or decoding error. HTSJDK's iterator would go on with
+    /// the next container, as `nextRecord` does.
     fn next(&mut self) -> Option<Self::Item> {
         let result = self.nextRecord();
         if matches!(&result, Err(SamReaderError::Io(_))) {

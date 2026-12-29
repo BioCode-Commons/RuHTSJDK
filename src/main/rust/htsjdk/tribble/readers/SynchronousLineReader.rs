@@ -63,6 +63,10 @@ impl<R: Read> LineReader for SynchronousLineReader<R> {
     fn close(&mut self) {
         Self::close(self);
     }
+
+    fn readMore(&mut self, bytes: &mut Vec<u8>) -> io::Result<bool> {
+        self.reader.read_more(bytes)
+    }
 }
 
 impl<R: Read> fmt::Display for SynchronousLineReader<R> {

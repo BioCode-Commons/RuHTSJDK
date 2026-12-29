@@ -25,18 +25,19 @@
 //! Progress callbacks for alignment processing.
 #![allow(non_snake_case)]
 
-use super::super::SAMRecord;
+use super::super::{SAMRecord, SAMRecordError};
 
 pub trait ProgressLoggerInterface {
     fn recordPosition(&mut self, chrom: Option<&str>, position: i32) -> bool;
-    fn record(&mut self, record: &SAMRecord) -> bool;
+    /// An error if the name of the read cannot be read.
+    fn record(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError>;
     /// Every record is visited even if an earlier one triggered a report.
-    fn recordAll(&mut self, records: &[SAMRecord]) -> bool {
+    fn recordAll(&mut self, records: &[SAMRecord]) -> Result<bool, SAMRecordError> {
         let mut triggered = false;
         for record in records {
-            triggered |= self.record(record);
+            triggered |= self.record(record)?;
         }
-        triggered
+        Ok(triggered)
     }
     fn reset(&mut self) {}
 }

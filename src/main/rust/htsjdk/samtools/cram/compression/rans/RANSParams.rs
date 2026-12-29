@@ -1,5 +1,6 @@
 //! Common format flags and order of a CRAM rANS codec.
 #![allow(non_snake_case)]
+use crate::htsjdk::samtools::SAMException;
 
 pub trait RANSParams {
     fn getFormatFlags(&self) -> i32;
@@ -57,10 +58,14 @@ impl std::fmt::Display for RANSOrder {
     }
 }
 impl RANSOrder {
-    pub fn fromInt(order: i32) -> Result<Self, String> {
-        Self::values()
-            .get(order as usize)
-            .copied()
-            .ok_or_else(|| format!("Unknown rANS order: {order}"))
+    pub fn fromInt(order: i32) -> Result<Self, SAMException> {
+        let values = Self::values();
+        values.get(order as usize).copied().ok_or_else(|| {
+            let message = format!("Index {order} out of bounds for length {}", values.len());
+            let class = "java.lang.ArrayIndexOutOfBoundsException";
+            let cause = SAMException::withClassName(class, message);
+            SAMException::withMessageAndCause(format!("Unknown rANS order: {order}"), cause)
+                .ofClass("java.lang.IllegalArgumentException")
+        })
     }
 }

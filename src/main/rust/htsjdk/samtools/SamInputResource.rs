@@ -37,6 +37,7 @@
 use super::seekablestream::{
     SeekableFileStream, SeekablePathStream, SeekableStream, SeekableStreamFactory,
 };
+use super::util::IOUtil;
 use std::{
     fmt,
     fs::File,
@@ -121,7 +122,7 @@ fn known_url(value: &str) -> bool {
 
 fn file_url(path: &Path) -> Option<String> {
     use std::fmt::Write;
-    let path = std::env::current_dir().ok()?.join(path);
+    let path = super::util::IOUtil::absolutePath(path).ok()?;
     let mut result = String::from("file:");
     for &b in path.to_str()?.as_bytes() {
         if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b) {
@@ -282,12 +283,14 @@ impl<'a> InputResource<'a> {
         }
         self.seekable = Some(Cursor::Owned(if self.kind == InputResourceType::PATH {
             let stream = match &self.opener {
-                Some(open) => open(path)?,
-                None => SeekablePathStream::new(path)?,
-            };
+                Some(open) => open(path),
+                None => SeekablePathStream::new(path),
+            }
+            .map_err(|e| IOUtil::pathOpenFailure(path, e))?;
             Box::new(stream)
         } else {
-            Box::new(SeekableFileStream::new(path)?)
+            let stream = SeekableFileStream::new(path);
+            Box::new(stream.map_err(|e| IOUtil::fileStreamOpenFailure(path, e))?)
         }));
         Ok(())
     }
@@ -302,7 +305,7 @@ impl<'a> InputResource<'a> {
             self.open_seekable()?;
             if self.seekable.is_none() {
                 if let Some(path) = &self.path {
-                    self.input = Some(Input::Owned(Box::new(File::open(path)?)));
+                    self.input = Some(Input::Owned(Box::new(open_stream(path)?)));
                 }
             }
         }
@@ -349,6 +352,16 @@ impl<'a> InputResource<'a> {
             )),
         }
     }
+}
+/// `new FileInputStream(file)`, which refuses a directory.
+fn open_stream(path: &Path) -> io::Result<File> {
+    const EISDIR: i32 = 21;
+    File::open(path)
+        .and_then(|file| match file.metadata()?.is_dir() {
+            true => Err(io::Error::from_raw_os_error(EISDIR)),
+            false => Ok(file),
+        })
+        .map_err(|e| IOUtil::fileStreamOpenFailure(path, e))
 }
 impl Read for InputResource<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -401,7 +414,7 @@ impl<'a> SamInputResource<'a> {
         if known_url(value) {
             Self::ofUrl(value)
         } else {
-            Self::ofFile(value)
+            Self::ofFile(super::util::IOUtil::filePath(value))
         }
     }
     pub fn ofFile(path: impl Into<PathBuf>) -> Self {

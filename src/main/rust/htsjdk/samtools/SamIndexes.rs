@@ -7,7 +7,6 @@ use super::{
     util::{FileExtensions, RuntimeIOException},
     SAMSequenceDictionary,
 };
-use flate2::read::MultiGzDecoder;
 use std::{
     fmt,
     fs::File,
@@ -174,10 +173,10 @@ impl SamIndexes {
     fn detect(stream: &mut (impl SeekableStream + ?Sized)) -> io::Result<Option<Self>> {
         stream.seek(0)?;
         let mut buffered = SeekableBufferedStream::new(&mut *stream);
-        let gzip = Read::read(&mut MultiGzDecoder::new(&mut buffered), &mut [0u8]).is_ok();
+        let gzip = crate::htsjdk::samtools::util::is_gzip(BufReader::new(&mut buffered));
         buffered.seek(0)?;
         let kind = if gzip {
-            let mut decoded = MultiGzDecoder::new(buffered);
+            let mut decoded = crate::htsjdk::samtools::util::GzipReader::from_read(buffered, None)?;
             Some(if Self::CSI.starts_with_magic(&mut decoded)? {
                 Self::CSI
             } else {

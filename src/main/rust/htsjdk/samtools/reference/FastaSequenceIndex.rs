@@ -25,7 +25,7 @@
 //! Read, look up and write samtools faidx text indices in insertion order.
 #![allow(non_snake_case)]
 
-use super::FastaSequenceIndexEntry;
+use super::{super::SAMException, FastaSequenceIndexEntry};
 use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -290,14 +290,17 @@ fn parse_line(line: &str, terminated: bool, ordinal: i32) -> io::Result<FastaSeq
     if at_end && !terminated {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "No line found",
+            SAMException::withClassName("java.util.NoSuchElementException", "No line found"),
         ));
     }
     fn number<T: std::str::FromStr>(value: &str) -> io::Result<T> {
         value.parse().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("For input string: \"{value}\""),
+                SAMException::withClassName(
+                    "java.lang.NumberFormatException",
+                    format!("For input string: \"{value}\""),
+                ),
             )
         })
     }

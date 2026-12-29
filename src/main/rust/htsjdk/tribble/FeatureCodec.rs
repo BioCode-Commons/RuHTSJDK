@@ -21,7 +21,8 @@
 #![allow(non_snake_case)]
 
 use super::{
-    index::tabix::TabixFormat, AbstractFeatureCodec, Feature, FeatureCodecHeader, TribbleException,
+    index::tabix::TabixFormat, lines_ahead::RecordsAhead, AbstractFeatureCodec, Feature,
+    FeatureCodecHeader, TribbleException,
 };
 use crate::htsjdk::samtools::util::LocationAware;
 use std::io::{self, Read};
@@ -37,6 +38,10 @@ pub trait CodecSource<C: FeatureCodec>: Sized {
     }
     fn readSourceHeader(&mut self, codec: &mut C) -> io::Result<FeatureCodecHeader<C::Header>>;
     fn sourceDone(&mut self) -> io::Result<bool>;
+    /// Append the next bytes of a source of lines, for a scan that goes on ahead.
+    fn readMore(&mut self, _bytes: &mut Vec<u8>) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn closeSource(&mut self);
     fn defaultTabixFormat() -> Result<TabixFormat, TribbleException> {
         let name = std::any::type_name::<C>()
@@ -48,6 +53,12 @@ pub trait CodecSource<C: FeatureCodec>: Sized {
         )))
     }
 }
+
+/// A private scan cursor may return a record from bytes in the current
+/// buffer, or leave the source untouched for the ordinary decoder.
+pub type BufferedScan<C, R> = Box<
+    dyn FnMut(&mut C, &mut <C as FeatureCodec>::Source<R>) -> Option<<C as FeatureCodec>::Record>,
+>;
 
 pub trait FeatureCodec: Sized {
     type Record: Feature;
@@ -67,6 +78,21 @@ pub trait FeatureCodec: Sized {
 
     fn decode<S: CodecSource<Self>>(&mut self, source: &mut S) -> io::Result<Option<Self::Record>> {
         source.decodeRecord(self)
+    }
+
+    /// Whether this codec supports decoding independent batches of lines.
+    fn canDecodeAhead(&self) -> bool {
+        false
+    }
+
+    fn bufferedScan<R: Read>(&self) -> Option<BufferedScan<Self, R>> {
+        None
+    }
+
+    /// The records of the lines that follow, decoded ahead on the pool. `peeks` tells
+    /// that the source reads a line before it returns the one before.
+    fn recordsAhead(&self, _peeks: bool) -> Option<Box<dyn RecordsAhead<Self::Record>>> {
+        None
     }
 
     fn readHeader<S: CodecSource<Self>>(

@@ -89,7 +89,7 @@ impl BAMSBIIndexer {
         let mut writer = SBIIndexWriter::withGranularity(out, granularity)?;
         let mut size = [0; 4];
         loop {
-            let position = stream.getFilePointer();
+            let position = stream.filePointer()?;
             let step = InputStreamUtils::readFullyRange(stream, &mut size, 0, 4).and_then(|()| {
                 writer.processRecord(position)?;
                 InputStreamUtils::skipFully(stream, i64::from(i32::from_le_bytes(size)))

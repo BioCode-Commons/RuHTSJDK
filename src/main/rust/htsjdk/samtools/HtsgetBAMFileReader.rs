@@ -658,7 +658,7 @@ impl<S: Blocks> Response<S> {
                         ))
                         .into());
                     }
-                    eprintln!("Ignoring SAM validation error: {error}");
+                    crate::err_println!("Ignoring SAM validation error: {error}");
                 }
             }
         }

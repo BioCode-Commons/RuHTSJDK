@@ -116,6 +116,7 @@ impl SortingLongCollection {
             &self.values,
             &mut LongCodec,
             SpillFormat::PlainLongs,
+            &mut 0,
         )?);
         self.values.clear();
         Ok(())

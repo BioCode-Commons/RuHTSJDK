@@ -95,6 +95,9 @@ impl ExternalCompressor for RANS4x8ExternalCompressor {
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::RANS)
     }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((Method::RANS, self.order.ordinal()))
+    }
     fn comparison_arg(&self) -> Option<i32> {
         Some(self.order.ordinal())
     }

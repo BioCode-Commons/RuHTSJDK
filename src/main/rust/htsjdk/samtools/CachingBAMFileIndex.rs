@@ -113,8 +113,7 @@ impl<'a> CachingBAMFileIndex<'a> {
             return Ok(None);
         };
         Ok(content
-            .getChunksOverlapping(startPos, endPos)
-            .map_err(BAMIndexError::Index)?
+            .getChunksOverlapping(startPos, endPos)?
             .map(BAMFileSpan::fromChunks))
     }
     pub fn getBinsOverlapping(
@@ -159,7 +158,7 @@ impl<'a> CachingBAMFileIndex<'a> {
         Ok(Some(BAMFileSpan::fromChunks(Chunk::optimizeChunkList(
             &mut chunks,
             minimum,
-        ))))
+        )?)))
     }
 }
 impl BAMIndex for CachingBAMFileIndex<'_> {

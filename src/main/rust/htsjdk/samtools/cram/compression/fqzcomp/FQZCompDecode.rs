@@ -1,8 +1,14 @@
 //! FQZComp version 5 block decoding with per-record context updates.
 #![allow(non_snake_case)]
-use super::super::{range::RangeCoder, CompressionUtils};
+use super::super::{
+    range::{ByteModel, RangeCoder},
+    CompressionUtils,
+};
 use super::{FQZModels, FQZParam, FQZParams, FQZState, FQZUtils};
-use crate::htsjdk::samtools::cram::CRAMException;
+use crate::htsjdk::samtools::{
+    cram::{thrown, CRAMException},
+    util::heap_limit,
+};
 use std::io::{self, ErrorKind};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -19,7 +25,22 @@ impl FQZCompDecode {
     /// Advance the remaining buffer through all bytes consumed by the
     /// parameter table and the adaptive range coder.
     pub fn uncompressBuffer(data: &mut &[u8]) -> io::Result<Vec<u8>> {
+        Self::decode::<false>(data, 0)
+    }
+
+    // See EQH-CRAM-AHEAD. Never let a prediction allocate based on an
+    // unchecked size, or fill all 65536 contexts with large models.
+    // Equivalence: EQH-CRAM-AHEAD
+    pub(crate) fn predict(mut data: &[u8], expected: usize) -> io::Result<Vec<u8>> {
+        Self::decode::<true>(&mut data, expected)
+    }
+
+    fn decode<const AHEAD: bool>(data: &mut &[u8], expected: usize) -> io::Result<Vec<u8>> {
         let size = CompressionUtils::readUint7(data)?;
+        if AHEAD && size as usize != expected {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let mut model_bytes = 6 * 1024 * 1024usize;
         let version = FQZUtils::byte(data)?;
         if version != 5 {
             return Err(io::Error::new(
@@ -30,20 +51,26 @@ impl FQZCompDecode {
             ));
         }
         let mut params = FQZParams::new(data)?;
-        let (mut models, initial) = FQZModels::for_decode(&params)?;
+        let initial = ByteModel::new(params.getMaxSymbol() + 1)?;
+        let mut quality_models = vec![None; 1 << 16];
+        let mut models = FQZModels::for_block(&params)?;
         let mut state = FQZState::new();
         let mut coder = RangeCoder::new();
         coder.rangeDecodeStart(data)?;
         if size < 0 {
-            return Err(io::Error::new(
+            return Err(thrown::argument(
                 ErrorKind::InvalidInput,
                 format!("capacity < 0: ({size} < 0)"),
             ));
         }
+        heap_limit::check(size as usize)?;
         let mut output = Vec::with_capacity((size as usize).min(65536));
         let mut last = 0;
         while output.len() < size as usize {
             if state.getBases() == 0 {
+                if AHEAD && state.getReadOrdinal() >= 10000 {
+                    return Err(ErrorKind::Unsupported.into());
+                }
                 state.resizeArrays(state.getReadOrdinal());
                 state.setContext(0);
                 Self::decodeFQZNewRecord(data, &mut coder, &mut models, &mut params, &mut state)?;
@@ -66,11 +93,14 @@ impl FQZCompDecode {
                 state.getQualityLengthArrayMut()[ordinal - 1] = length;
                 last = state.getContext();
             }
-            let model = &mut models.getQualityMut()[last as usize];
-            if model.data.is_empty() {
-                *model = initial.clone();
+            if AHEAD && quality_models[last as usize].is_none() {
+                model_bytes = model_bytes
+                    .checked_sub(size_of_val(initial.data.as_ref()) + 32)
+                    .ok_or(ErrorKind::Unsupported)?;
             }
-            let quality = model.modelDecode(data, &mut coder)?;
+            let quality = quality_models[last as usize]
+                .get_or_insert_with(|| initial.clone())
+                .modelDecode(data, &mut coder)?;
             let block = &params.getFQZParamList()[state.getSelectorTable() as usize];
             let value = if block.isDoQmap() {
                 at(block.getQualityMap(), quality)?
@@ -110,9 +140,10 @@ impl FQZCompDecode {
         let reverse = params.getFQZFlags().doReverse();
         let blocks = params.getFQZParamListMut();
         let count = blocks.len();
-        let block = blocks
-            .get_mut(index as usize)
-            .ok_or_else(|| FQZUtils::bounds(index, count))?;
+        let block = blocks.get_mut(index as usize).ok_or_else(|| {
+            let text = format!("Index {index} out of bounds for length {count}");
+            thrown::list_index(ErrorKind::InvalidInput, text)
+        })?;
         let length = if block.getFixedLen() >= 0 {
             let mut bytes = [0; 4];
             for (slot, model) in bytes.iter_mut().zip(model.getLengthMut()) {
@@ -221,8 +252,9 @@ fn at<T: Copy>(array: &[T], index: i32) -> io::Result<T> {
         .ok_or_else(|| FQZUtils::bounds(index, array.len()))
 }
 fn bounds() -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, "IndexOutOfBoundsException")
+    thrown::index(ErrorKind::InvalidData)
 }
 fn null() -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, "NullPointerException")
+    let text = "Cannot invoke \"htsjdk.samtools.cram.compression.range.ByteModel.modelDecode(java.nio.ByteBuffer, htsjdk.samtools.cram.compression.range.RangeCoder)\" because the return value of \"htsjdk.samtools.cram.compression.fqzcomp.FQZModels.getSelector()\" is null";
+    thrown::null_pointer(ErrorKind::InvalidInput, text)
 }

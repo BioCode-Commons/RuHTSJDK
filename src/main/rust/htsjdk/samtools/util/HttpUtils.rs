@@ -8,7 +8,7 @@
 //! default restrictions on caller-supplied headers. URL user-info is never
 //! converted into an authorization header, including after a redirect.
 #![allow(non_snake_case)]
-use super::TupleElement;
+use crate::htsjdk::samtools::java_string_hash_order;
 use std::{
     fmt,
     io::{self, Read, Write},
@@ -759,7 +759,7 @@ impl HttpUtils {
         if let Err(error) =
             Self::printHeaderFieldsTo(url, &NativeHttpTransport, io::stdout().lock())
         {
-            eprintln!("{}: {error}", error.className());
+            crate::err_println!("{}: {error}", error.className());
         }
     }
     pub fn printHeaderFieldsTo(
@@ -770,8 +770,8 @@ impl HttpUtils {
         let mut request = HttpRequest::new(HttpMethod::Get, url);
         request.read_timeout = Some(Duration::from_millis(3000));
         let response = transport.execute(request)?;
-        // The status line is the null key. HttpURLConnection visits fields
-        // in reverse order when inserting them into its header map.
+        // getHeaderFields() has the order of a HashMap which received the names
+        // from the last field to the first, then null for the status line.
         let mut keys = Vec::new();
         for (name, _) in response.headers.iter().rev() {
             if !keys.contains(&Some(name.as_str())) {
@@ -779,15 +779,7 @@ impl HttpUtils {
             }
         }
         keys.push(None);
-        let mut size = 16;
-        while keys.len() > size * 3 / 4 {
-            size *= 2
-        }
-        keys.sort_by_key(|k| {
-            let h = k.javaHashCode() as u32;
-            (h ^ (h >> 16)) as usize & (size - 1)
-        });
-        for key in keys {
+        for key in java_string_hash_order(&keys).into_iter().map(|i| keys[i]) {
             if let Some(name) = key {
                 writeln!(
                     output,

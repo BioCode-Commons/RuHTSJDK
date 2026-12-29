@@ -26,7 +26,10 @@
 //! the same read, length, reference anchor and cached Java hash.
 #![allow(non_snake_case)]
 
-use super::{super::SAMRecord, AbstractRecordAndOffset};
+use super::{
+    super::{SAMRecord, SAMRecordError as Error},
+    AbstractRecordAndOffset,
+};
 use std::{
     fmt,
     ops::Deref,
@@ -128,23 +131,23 @@ impl EdgingRecordAndOffset {
 
     /// Java getBaseQuality(int position) validates the offset against the
     /// read's entire quality array, even outside the current block.
-    pub fn getBaseQualityAt(&self, position: i32) -> Result<i8, String> {
+    pub fn getBaseQualityAt(&self, position: i32) -> Result<i8, Error> {
         let offset = position
             .wrapping_sub(self.getRefPos())
             .wrapping_add(self.getOffset());
-        let qualities = self
-            .getBaseQualities()
-            .ok_or("Cannot read the array length because \"array\" is null")?;
+        let qualities = self.getBaseQualities()?.ok_or_else(|| {
+            Error::NullPointer("Cannot read the array length because \"array\" is null".into())
+        })?;
         self.validate_for(offset, qualities, "StartEdgingRecordAndOffset")?;
         Ok(qualities[offset as usize] as i8)
     }
 
-    pub fn hashCode(&self) -> Result<i32, String> {
+    pub fn hashCode(&self) -> Result<i32, Error> {
         let cached = self.block.hash.load(Ordering::Relaxed);
         if cached != 0 {
             return Ok(cached);
         }
-        let initial = self.getRecord().hashCode().map_err(|e| e.to_string())?;
+        let initial = self.getRecord().hashCode()?;
         let value = [self.getLength(), self.getOffset(), self.getRefPos()]
             .into_iter()
             .fold(initial, |h, v| h.wrapping_mul(31).wrapping_add(v));

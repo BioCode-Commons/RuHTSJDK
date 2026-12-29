@@ -19,7 +19,8 @@
 //! Bit reads refill on demand. Ordinary byte operations bypass buffered
 //! bits, as inherited DataInputStream operations do in HTSJDK.
 #![allow(non_snake_case)]
-use super::{input_stream_utils::invalid, BitInputStream, CramInput};
+use super::{BitInputStream, CramInput};
+use crate::htsjdk::samtools::{cram::thrown, util::RuntimeEOFException};
 use std::io::{self, ErrorKind, Read};
 
 pub struct DefaultBitInputStream<S> {
@@ -29,7 +30,10 @@ pub struct DefaultBitInputStream<S> {
 }
 
 fn eof() -> io::Error {
-    io::Error::new(ErrorKind::UnexpectedEof, "End of stream.")
+    io::Error::new(
+        ErrorKind::UnexpectedEof,
+        RuntimeEOFException::withMessage("End of stream."),
+    )
 }
 
 fn right_bits(n: i32, value: i32) -> i32 {
@@ -38,9 +42,21 @@ fn right_bits(n: i32, value: i32) -> i32 {
 
 fn mask(n: i32) -> io::Result<i64> {
     if !(0..=8).contains(&n) {
-        return Err(invalid(format!("Index {n} out of bounds for length 9")));
+        return Err(thrown::array_index(
+            ErrorKind::InvalidInput,
+            format!("Index {n} out of bounds for length 9"),
+        ));
     }
     Ok((1i64 << n) - 1)
+}
+
+impl DefaultBitInputStream<super::CRAMByteReader> {
+    // Equivalence: EQH-CRAM-AHEAD
+    /// The slice's private reader has never been marked.
+    pub(crate) fn rewind(&mut self) -> io::Result<()> {
+        self.reset();
+        self.input.reset_input()
+    }
 }
 
 impl<S: CramInput> DefaultBitInputStream<S> {
@@ -86,7 +102,8 @@ impl<S: CramInput> DefaultBitInputStream<S> {
 
     pub fn readLongBits(&mut self, mut n: i32) -> io::Result<i64> {
         if n > 64 {
-            return Err(invalid(
+            return Err(thrown::runtime(
+                ErrorKind::InvalidInput,
                 "More then 64 bits are requested in one read from bit stream.",
             ));
         }

@@ -33,7 +33,7 @@ use std::{
 pub struct TimeChannel;
 impl TimeChannel {
     pub fn main(args: &[String]) -> io::Result<()> {
-        Self::mainTo(args, io::stdout(), io::stderr())
+        Self::mainTo(args, io::stdout(), crate::system_err::SystemErr)
     }
 
     pub fn mainTo(args: &[String], mut out: impl Write, mut err: impl Write) -> io::Result<()> {

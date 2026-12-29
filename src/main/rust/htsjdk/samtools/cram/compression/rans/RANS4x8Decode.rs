@@ -2,7 +2,10 @@
 #![allow(non_snake_case)]
 use super::rans_decode::DecodingTables;
 use super::{Constants as C, RANSDecode, RANSOrder, Utils};
-use crate::htsjdk::samtools::cram::CRAMException;
+use crate::htsjdk::samtools::{
+    cram::{thrown, CRAMException},
+    util::heap_limit,
+};
 use std::io::{self, ErrorKind};
 
 const SIZE: usize = C::NUMBER_OF_SYMBOLS as usize;
@@ -11,7 +14,7 @@ const SHIFT: i32 = C::TOTAL_FREQ_SHIFT;
 
 #[derive(Default)]
 pub struct RANS4x8Decode {
-    tables: DecodingTables,
+    pub(crate) tables: DecodingTables,
 }
 impl RANS4x8Decode {
     pub fn new() -> Self {
@@ -19,6 +22,7 @@ impl RANS4x8Decode {
     }
     /// Decode one complete byte stream. The compressed length excludes the
     /// nine prefix bytes, including both little-endian length fields.
+    // Equivalence: EQH-CRAM-AHEAD
     pub fn uncompress(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
         if input.is_empty() {
             return Ok(Vec::new());
@@ -39,8 +43,12 @@ impl RANS4x8Decode {
         }
         let size = cursor.little()?;
         if size < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, size.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                size.to_string(),
+            ));
         }
+        heap_limit::check(size as usize)?;
         self.tables.resetDecoderState();
         match order {
             RANSOrder::ZERO => cursor.row(&mut self.tables, 0, false)?,
@@ -57,6 +65,25 @@ impl RANS4x8Decode {
             }
         }
 
+        // See EQH-CRAM-AHEAD
+        if let Some(written) = self.tables.written.as_deref() {
+            if size > 2 * 1024 * 1024 {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            self.decode_states(cursor, size, order, Some(written))
+        } else {
+            self.decode_states(cursor, size, order, None)
+        }
+    }
+
+    #[inline(always)]
+    fn decode_states(
+        &self,
+        mut cursor: Cursor<'_>,
+        size: i32,
+        order: RANSOrder,
+        written: Option<&[usize; SIZE]>,
+    ) -> io::Result<Vec<u8>> {
         let mut states = [0; 4];
         for state in &mut states {
             *state = i64::from(cursor.little()?);
@@ -70,12 +97,12 @@ impl RANS4x8Decode {
                 let (groups, tail) = out.as_chunks_mut::<4>();
                 for group in groups {
                     for (c, state) in group.iter_mut().zip(&mut states) {
-                        *c = self.advance(0, state, &mut cursor)?;
+                        *c = self.advance(0, state, &mut cursor, written)?;
                     }
                 }
                 // The final one to three symbols need only the lookup.
                 for (c, state) in tail.iter_mut().zip(states) {
-                    *c = self.lookup(0, state);
+                    *c = self.lookup(0, state, written)?;
                 }
             }
             RANSOrder::ONE => {
@@ -83,13 +110,14 @@ impl RANS4x8Decode {
                 let mut contexts = [0; 4];
                 for offset in 0..quarter {
                     for lane in 0..4 {
-                        let c = self.advance(contexts[lane], &mut states[lane], &mut cursor)?;
+                        let c =
+                            self.advance(contexts[lane], &mut states[lane], &mut cursor, written)?;
                         out[lane * quarter + offset] = c;
                         contexts[lane] = c as usize;
                     }
                 }
                 for c in &mut out[4 * quarter..] {
-                    *c = self.advance(contexts[3], &mut states[3], &mut cursor)?;
+                    *c = self.advance(contexts[3], &mut states[3], &mut cursor, written)?;
                     contexts[3] = *c as usize;
                 }
             }
@@ -97,12 +125,27 @@ impl RANS4x8Decode {
         Ok(out)
     }
     #[inline]
-    fn lookup(&self, context: usize, state: i64) -> u8 {
-        self.tables.lookup[context][Utils::RANSGetCumulativeFrequency(state, SHIFT) as usize]
+    fn lookup(
+        &self,
+        context: usize,
+        state: i64,
+        written: Option<&[usize; SIZE]>,
+    ) -> io::Result<u8> {
+        let index = Utils::RANSGetCumulativeFrequency(state, SHIFT) as usize;
+        if written.is_some_and(|prefix| index >= prefix[context]) {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(self.tables.lookup[context][index])
     }
     #[inline]
-    fn advance(&self, context: usize, state: &mut i64, cursor: &mut Cursor<'_>) -> io::Result<u8> {
-        let c = self.lookup(context, *state);
+    fn advance(
+        &self,
+        context: usize,
+        state: &mut i64,
+        cursor: &mut Cursor<'_>,
+        written: Option<&[usize; SIZE]>,
+    ) -> io::Result<u8> {
+        let c = self.lookup(context, *state, written)?;
         let next = self.tables.symbols[context][c as usize].advanceSymbolStep(*state, SHIFT);
         *state = Utils::RANSDecodeRenormalize4x8(next, cursor.input, &mut cursor.pos)
             .map_err(|e| io::Error::new(ErrorKind::UnexpectedEof, e))?;
@@ -116,7 +159,7 @@ impl RANSDecode for RANS4x8Decode {
 }
 
 fn bounds(index: usize, size: usize, kind: ErrorKind) -> io::Error {
-    io::Error::new(
+    thrown::array_index(
         kind,
         format!("Index {index} out of bounds for length {size}"),
     )
@@ -181,7 +224,7 @@ impl Cursor<'_> {
             tables.symbols[context][symbol].set(start as i32, freq as i32);
             let end = start + freq;
             if end > TOTAL {
-                return Err(io::Error::new(
+                return Err(thrown::array_index(
                     ErrorKind::InvalidData,
                     format!("Array index out of range: {end}"),
                 ));
@@ -192,6 +235,9 @@ impl Cursor<'_> {
             if symbol == 0 {
                 break;
             }
+        }
+        if let Some(written) = &mut tables.written {
+            written[context] = written[context].max(start);
         }
         Ok(())
     }

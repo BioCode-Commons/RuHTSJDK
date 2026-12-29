@@ -27,7 +27,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    tabix_index_creator::{invalid, PendingFeatures},
+    tabix_index_creator::{invalid, unchecked, PendingFeatures},
     TabixFormat, TabixIndex,
 };
 use crate::htsjdk::{
@@ -65,10 +65,13 @@ impl IndexCreator for AllRefsTabixIndexCreator<'_> {
         } else if advance && reference != self.current.wrapping_add(1) {
             return Err(invalid(format!("Sequence {} added out of order currentReferenceIndex: {}, referenceIndex:{reference}",name.unwrap_or("null"),self.current)));
         }
-        self.pending.add(reference, feature, file_position)?;
+        self.pending
+            .add(reference, feature, file_position, &|position| position)?;
         if advance {
-            let record=self.dictionary.getSequenceByIndex(reference).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(int)\" is null"))?;
-            self.pending.advance(reference, record.getSequenceLength());
+            let length = || {
+                Ok(self.dictionary.getSequenceByIndex(reference).ok_or_else(||unchecked("java.lang.NullPointerException", "Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(int)\" is null"))?.getSequenceLength())
+            };
+            self.pending.advance(reference, length)?;
             self.current = reference;
         }
         Ok(())

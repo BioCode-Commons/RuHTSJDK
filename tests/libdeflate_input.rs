@@ -62,3 +62,28 @@ fn checked_positions_preserve_existing_selection_on_invalid_cursor() {
     assert_eq!(copied.position(), 0);
     assert!(bound.deflate(&mut [0; 256]).unwrap() > 0);
 }
+
+#[test]
+fn inflater_resolves_heap_bytes_on_each_call_and_rejects_bad_ranges() {
+    let mut deflater = LibdeflateDeflater::new(5, false).unwrap();
+    let mut compressed = vec![0; 256];
+    let n = deflater.deflate(b"data", &mut compressed[3..]).unwrap();
+    let mut array = SAMRecordBuffer::new(compressed);
+    let mut heap = Cursor::new(array.clone());
+    heap.set_position(3);
+    let mut inflater = LibdeflateInflater::new(false);
+    let mut reader = inflater.javaInput();
+    let mut result = [0; 4];
+    reader.setInputBuffer(&mut heap, 3 + n).unwrap();
+    assert_eq!(heap.position(), (3 + n) as u64);
+    array.edit()[3] ^= 1;
+    assert!(reader.inflate(&mut result).is_err());
+    array.edit()[3] ^= 1;
+    assert_eq!(reader.inflate(&mut result).unwrap(), 4);
+    assert_eq!(&result, b"data");
+    reader.setInput(array, usize::MAX, 1);
+    assert_eq!(
+        reader.inflate(&mut result).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}

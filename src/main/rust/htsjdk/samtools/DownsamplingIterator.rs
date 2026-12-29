@@ -28,18 +28,18 @@
 
 use super::{
     util::{CloseableIterator, IteratorError},
-    SAMRecord,
+    SAMException, SAMRecord,
 };
 use std::borrow::Borrow;
 
 /// The Java next() entry point is nextRecord(). The Rust Iterator facade
 /// checks availability first, so it can be used directly in a for loop.
 pub trait DownsamplingIterator:
-    CloseableIterator<Item = Result<Self::Record, &'static str>>
+    CloseableIterator<Item = Result<Self::Record, SAMException>>
 {
     type Record: Borrow<SAMRecord>;
 
-    fn nextRecord(&mut self) -> Result<Option<Self::Record>, &'static str>;
+    fn nextRecord(&mut self) -> Result<Option<Self::Record>, SAMException>;
     fn getSeenCount(&self) -> i64;
     fn getAcceptedCount(&self) -> i64;
     fn getDiscardedCount(&self) -> i64 {
@@ -58,6 +58,17 @@ pub trait DownsamplingIterator:
     }
 }
 
+pub(super) fn illegal_argument(message: &str) -> SAMException {
+    SAMException::withClassName("java.lang.IllegalArgumentException", message)
+}
+
+/// `getReadName()`, which fails here for a name that lies outside its record.
+pub(super) fn read_name(record: &SAMRecord) -> Result<Option<&str>, SAMException> {
+    record
+        .tryGetReadName()
+        .map_err(|e| SAMException::withClassName(e.className(), e.to_string()))
+}
+
 pub(super) struct Counts {
     pub(super) target: f64,
     pub(super) accepted: i64,
@@ -65,12 +76,12 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    pub(super) fn new(target: f64) -> Result<Self, &'static str> {
+    pub(super) fn new(target: f64) -> Result<Self, SAMException> {
         if target < 0.0 {
-            return Err("targetProportion must be >= 0");
+            return Err(illegal_argument("targetProportion must be >= 0"));
         }
         if target > 1.0 {
-            return Err("targetProportion must be <= 1");
+            return Err(illegal_argument("targetProportion must be <= 1"));
         }
         Ok(Self {
             target,

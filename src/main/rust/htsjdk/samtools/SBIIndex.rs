@@ -30,16 +30,13 @@ use super::{
     util::{BinaryCodec, BlockCompressedFilePointerUtil as Pointer, FileExtensions},
     Chunk,
 };
+use crate::htsjdk::samtools::util::hash_step;
 use std::{
     fmt,
     fs::File,
     io::{self, BufReader, Read},
     path::Path,
 };
-
-fn hash_step(hash: i32, value: i32) -> i32 {
-    hash.wrapping_mul(31).wrapping_add(value)
-}
 
 fn hash_long(hash: i32, value: i64) -> i32 {
     hash_step(hash, (value ^ (value >> 32)) as i32)

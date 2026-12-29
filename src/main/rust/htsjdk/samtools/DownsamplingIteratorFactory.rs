@@ -28,9 +28,12 @@
 #![allow(non_snake_case)]
 
 use super::{
+    downsampling_iterator::illegal_argument,
+    high_accuracy_downsampling_iterator::{PackedChunk, RecordChunk},
     util::{CloseableIterator, IteratorError},
     ChainedDownsamplingIterator, ConstantMemoryDownsamplingIterator, DownsamplingIterator,
-    HighAccuracyDownsamplingIterator, SAMRecord, SamInputResource, SamReader, SamReaderFactory,
+    HighAccuracyDownsamplingIterator, SAMException, SAMRecord, SamInputResource, SamReadIterator,
+    SamReader, SamReaderError, SamReaderFactory,
 };
 use std::{
     borrow::Borrow,
@@ -44,8 +47,10 @@ use std::{
 };
 
 type Sampler<'a, T> =
-    Box<dyn DownsamplingIterator<Record = T, Item = Result<T, &'static str>> + 'a>;
-type Failure = Rc<RefCell<Option<String>>>;
+    Box<dyn DownsamplingIterator<Record = T, Item = Result<T, SAMException>> + 'a>;
+/// The error of a reader with its class, or a message without one.
+type RowError = Box<dyn std::error::Error>;
+type Failure = Rc<RefCell<Option<RowError>>>;
 
 pub struct DownsamplingIteratorFactory;
 
@@ -121,7 +126,7 @@ impl DownsamplingIteratorFactory {
         proportion: f64,
         accuracy: f64,
         seed: i32,
-    ) -> Result<Sampler<'a, T>, &'static str>
+    ) -> Result<Sampler<'a, T>, SAMException>
     where
         I: Iterator<Item = T> + 'a,
         T: Borrow<SAMRecord> + 'a,
@@ -135,22 +140,41 @@ impl DownsamplingIteratorFactory {
         proportion: f64,
         accuracy: f64,
         seed: i32,
-    ) -> Result<Sampler<'a, T>, &'static str>
+    ) -> Result<Sampler<'a, T>, SAMException>
     where
         I: Iterator<Item = T> + 'a,
         T: Borrow<SAMRecord> + 'a,
     {
-        let strategy = strategy.into().ok_or("strategy may not be null")?;
-        let input = iterator.ok_or("iterator may not be null")?;
+        Self::with_chunk::<_, _, Vec<Option<T>>>(iterator, strategy, proportion, accuracy, seed)
+    }
+
+    /// `make`, where HighAccuracy keeps its records in `C`.
+    fn with_chunk<'a, I, T, C>(
+        iterator: Option<I>,
+        strategy: impl Into<Option<DownsamplingStrategy>>,
+        proportion: f64,
+        accuracy: f64,
+        seed: i32,
+    ) -> Result<Sampler<'a, T>, SAMException>
+    where
+        I: Iterator<Item = T> + 'a,
+        T: Borrow<SAMRecord> + 'a,
+        C: RecordChunk<T> + 'a,
+    {
+        let strategy = strategy
+            .into()
+            .ok_or_else(|| illegal_argument("strategy may not be null"))?;
+        let input = iterator.ok_or_else(|| illegal_argument("iterator may not be null"))?;
         if proportion < 0.0 {
-            return Err("proportion must be greater than 0");
+            return Err(illegal_argument("proportion must be greater than 0"));
         }
         if proportion > 1.0 {
-            return Err("proportion must be less than 1");
+            return Err(illegal_argument("proportion must be less than 1"));
         }
         match strategy {
             DownsamplingStrategy::HighAccuracy => {
-                let mut it = HighAccuracyDownsamplingIterator::new(input, proportion, seed)?;
+                let mut it =
+                    HighAccuracyDownsamplingIterator::<_, C>::with_chunk(input, proportion, seed)?;
                 it.setTargetAccuracy(accuracy)?;
                 Ok(Box::new(it))
             }
@@ -171,9 +195,11 @@ impl DownsamplingIteratorFactory {
         proportion: f64,
         accuracy: f64,
         seed: i32,
-    ) -> Result<ReaderDownsamplingIterator<'a>, String> {
-        let iterator = reader.iterator().map_err(|e| e.to_string())?;
-        ReaderDownsamplingIterator::new(iterator, strategy.into(), proportion, accuracy, seed)
+    ) -> Result<ReaderDownsamplingIterator<'a>, RowError> {
+        let strategy = strategy.into();
+        let records = reader.iterator()?;
+        let rows = Rows { records, strategy };
+        ReaderDownsamplingIterator::new(rows, strategy, proportion, accuracy, seed)
     }
 
     pub fn makeFile(
@@ -182,7 +208,7 @@ impl DownsamplingIteratorFactory {
         proportion: f64,
         accuracy: f64,
         seed: i32,
-    ) -> Result<ReaderDownsamplingIterator<'static>, String> {
+    ) -> Result<ReaderDownsamplingIterator<'static>, RowError> {
         Self::makeFileNullable(Some(path.as_ref()), strategy, proportion, accuracy, seed)
     }
     pub fn makeFileNullable(
@@ -191,7 +217,7 @@ impl DownsamplingIteratorFactory {
         proportion: f64,
         accuracy: f64,
         seed: i32,
-    ) -> Result<ReaderDownsamplingIterator<'static>, String> {
+    ) -> Result<ReaderDownsamplingIterator<'static>, RowError> {
         let path = path.ok_or("Cannot check readability of null file.")?;
         let url = || {
             SamInputResource::ofPath(path).data().asUrl().map_or_else(
@@ -200,24 +226,22 @@ impl DownsamplingIteratorFactory {
             )
         };
         if !path.exists() {
-            return Err(format!("Cannot read non-existent file: {}", url()));
+            return Err(format!("Cannot read non-existent file: {}", url()).into());
         }
         if path.is_dir() {
-            return Err(format!(
-                "Cannot read file because it is a directory: {}",
-                url()
-            ));
+            return Err(format!("Cannot read file because it is a directory: {}", url()).into());
         }
         if File::open(path).is_err() {
-            return Err(format!("File exists but is not readable: {}", url()));
+            return Err(format!("File exists but is not readable: {}", url()).into());
         }
-        let rows = FileRows::open(path)?;
-        ReaderDownsamplingIterator::new(rows, strategy.into(), proportion, accuracy, seed)
+        let strategy = strategy.into();
+        let rows = FileRows::open(path, strategy)?;
+        ReaderDownsamplingIterator::new(rows, strategy, proportion, accuracy, seed)
     }
 }
 
-/// Adapter for fallible inputs. The existing sampler interface uses static
-/// diagnostics, whereas a reader may report a path, record number and text.
+/// Adapter for fallible inputs. A sampler reads plain records, whereas a
+/// reader may report a path, record number and text.
 /// tryHasNext exposes errors from lookahead. Iterator::next returns them as
 /// an error item. A failed reader stops the adapter.
 pub struct ReaderDownsamplingIterator<'a> {
@@ -227,13 +251,13 @@ pub struct ReaderDownsamplingIterator<'a> {
 }
 
 impl<'a> ReaderDownsamplingIterator<'a> {
-    fn new<E: fmt::Display>(
-        mut rows: impl Iterator<Item = Result<SAMRecord, E>> + 'a,
+    fn new<E: Into<RowError>>(
+        mut rows: impl Iterator<Item = Result<Row<E>, E>> + 'a,
         strategy: Option<DownsamplingStrategy>,
         proportion: f64,
         accuracy: f64,
         seed: i32,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RowError> {
         let failure = Failure::default();
         let status = failure.clone();
         let mut failed = false;
@@ -241,16 +265,23 @@ impl<'a> ReaderDownsamplingIterator<'a> {
             if failed {
                 return None;
             }
-            match rows.next()? {
-                Ok(record) => Some(record),
-                Err(error) => {
-                    *status.borrow_mut() = Some(error.to_string());
-                    failed = true;
-                    None
-                }
+            let (record, error) = match rows.next()? {
+                Ok(row) => (Some(row.record), row.behind),
+                Err(error) => (None, Some(error)),
+            };
+            if error.is_some() {
+                *status.borrow_mut() = error.map(Into::into);
+                failed = true;
             }
+            record
         });
-        let inner = DownsamplingIteratorFactory::make(input, strategy, proportion, accuracy, seed);
+        let inner = DownsamplingIteratorFactory::with_chunk::<_, _, PackedChunk>(
+            Some(input),
+            strategy,
+            proportion,
+            accuracy,
+            seed,
+        );
         if let Some(e) = failure.borrow_mut().take() {
             return Err(e);
         }
@@ -260,25 +291,25 @@ impl<'a> ReaderDownsamplingIterator<'a> {
             stopped: false,
         })
     }
-    fn check(&mut self) -> Result<(), String> {
+    fn check(&mut self) -> Result<(), RowError> {
         if let Some(error) = self.failure.borrow_mut().take() {
             self.stopped = true;
             return Err(error);
         }
         Ok(())
     }
-    pub fn tryHasNext(&mut self) -> Result<bool, String> {
+    pub fn tryHasNext(&mut self) -> Result<bool, RowError> {
         let has = !self.stopped && self.inner.hasNext();
         self.check()?;
         Ok(has)
     }
-    pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>, String> {
+    pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>, RowError> {
         if self.stopped {
             return Ok(None);
         }
         let next = self.inner.nextRecord();
         self.check()?;
-        next.map_err(str::to_owned)
+        Ok(next?)
     }
     pub fn getSeenCount(&self) -> i64 {
         self.inner.getSeenCount()
@@ -306,7 +337,7 @@ impl<'a> ReaderDownsamplingIterator<'a> {
     }
 }
 impl Iterator for ReaderDownsamplingIterator<'_> {
-    type Item = Result<SAMRecord, String>;
+    type Item = Result<SAMRecord, RowError>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.hasNext() {
             self.nextRecord().transpose()
@@ -327,12 +358,40 @@ impl CloseableIterator for ReaderDownsamplingIterator<'_> {
     }
 }
 
+struct Row<E> {
+    record: SAMRecord,
+    /// The error of the question whether another record follows.
+    behind: Option<E>,
+}
+
+// Equivalence: EQH-PACKED-CHUNK
+/// The records of a reader. HighAccuracy asks for another record as soon as it has one, before it
+/// sees that its chunk is full. If the question fails, HTSJDK loses the full chunk too.
+struct Rows<'r> {
+    records: SamReadIterator<'r>,
+    strategy: Option<DownsamplingStrategy>,
+}
+impl Iterator for Rows<'_> {
+    type Item = Result<Row<SamReaderError>, SamReaderError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let record = match self.records.next()? {
+            Ok(record) => record,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut behind = None;
+        if self.strategy == Some(DownsamplingStrategy::HighAccuracy) {
+            behind = self.records.try_has_next().err();
+        }
+        Some(Ok(Row { record, behind }))
+    }
+}
+
 struct FileRows {
-    records: Option<Receiver<Result<SAMRecord, String>>>,
+    records: Option<Receiver<Result<Row<String>, String>>>,
     worker: Option<JoinHandle<()>>,
 }
 impl FileRows {
-    fn open(path: &Path) -> Result<Self, String> {
+    fn open(path: &Path, strategy: Option<DownsamplingStrategy>) -> Result<Self, String> {
         let path = path.to_path_buf();
         let (send, records) = mpsc::sync_channel(32);
         let (ready, start) = mpsc::sync_channel(0);
@@ -344,14 +403,18 @@ impl FileRows {
                         .open(path)
                         .map_err(|e| e.to_string())?;
                     {
-                        let rows = reader.iterator().map_err(|e| e.to_string())?;
+                        let records = reader.iterator().map_err(|e| e.to_string())?;
                         if ready.send(Ok(())).is_err() {
                             return Ok(());
                         }
                         started = true;
-                        for item in rows {
-                            let failed = item.is_err();
-                            if send.send(item.map_err(|e| e.to_string())).is_err() || failed {
+                        for item in (Rows { records, strategy }) {
+                            let item = item.map_err(|e| e.to_string()).map(|row| Row {
+                                record: row.record,
+                                behind: row.behind.map(|e| e.to_string()),
+                            });
+                            let failed = !matches!(&item, Ok(row) if row.behind.is_none());
+                            if send.send(item).is_err() || failed {
                                 break;
                             }
                         }
@@ -375,7 +438,7 @@ impl FileRows {
     }
 }
 impl Iterator for FileRows {
-    type Item = Result<SAMRecord, String>;
+    type Item = Result<Row<String>, String>;
     fn next(&mut self) -> Option<Self::Item> {
         match self.records.as_ref()?.recv() {
             Ok(item) => Some(item),
@@ -399,6 +462,195 @@ impl Drop for FileRows {
         self.records = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DownsamplingStrategy::{Chained, ConstantMemory, HighAccuracy};
+    use super::*;
+    use crate::htsjdk::samtools::{
+        cram_file_reader::tests::cram, util::BlockCompressedOutputStream, ValidationStringency,
+    };
+
+    #[test]
+    fn a_full_chunk_is_lost_with_the_container_behind_it_like_in_htsjdk() {
+        // The third container breaks off. The last container of a file has 38 bytes.
+        let third = cram(20).len() - 38;
+        let file = &cram(50)[..third + 20];
+        // What HTSJDK 5.0.0 returns before its exception.
+        for (strategy, chunk, expected) in [
+            (HighAccuracy, 5, "r0 r1 r2 r3 r5 r6 r7 r8 r9 r10 r11 r12"),
+            (HighAccuracy, 10, "r0 r1 r2 r3 r4 r5 r6 r7"),
+            (HighAccuracy, 15, "r0 r1 r2 r3 r5 r6 r7 r9 r10 r11 r12 r13"),
+            (HighAccuracy, 20, ""),
+            (HighAccuracy, 25, ""),
+            (
+                ConstantMemory,
+                10,
+                "r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r12 r13 r14 r16 r17 r18",
+            ),
+            (Chained, 5, "r0 r1 r2 r3 r5 r6 r7 r8 r9 r10 r12 r13 r14"),
+            (Chained, 10, "r0 r1 r2 r3 r4 r5 r6 r7"),
+            (Chained, 15, "r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r12 r13 r14"),
+            (Chained, 20, ""),
+        ] {
+            let accuracy = 1.0 / f64::from(chunk);
+            let mut reader = SamReaderFactory::makeDefault()
+                .setValidationStringency(ValidationStringency::SILENT)
+                .openResource(SamInputResource::ofInputStream(file))
+                .unwrap();
+            let sampler =
+                DownsamplingIteratorFactory::makeReader(&mut reader, strategy, 0.9, accuracy, 1);
+            let mut found = Vec::new();
+            let mut failures = 0;
+            for record in sampler.unwrap() {
+                match record {
+                    Ok(record) => found.push(record.getReadName().unwrap().to_owned()),
+                    Err(_) => failures += 1,
+                }
+            }
+            let found = (found.join(" "), failures);
+            assert_eq!(found, (expected.to_owned(), 1), "{strategy} {chunk}");
+        }
+    }
+
+    /// A BAM file with the unmapped records r0, r1 and so on. One has a name of length 0.
+    fn bam(records: usize, damaged: usize) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut out = BlockCompressedOutputStream::new(&mut file, None).unwrap();
+        out.write(b"BAM\x01\0\0\0\0\0\0\0\0").unwrap();
+        for i in 0..records {
+            let name = if i == damaged {
+                String::new()
+            } else {
+                format!("r{i}\0")
+            };
+            let numbers = [
+                32 + name.len() as i32,
+                -1,
+                -1,
+                name.len() as i32 | 4680 << 16,
+                4 << 16,
+                0,
+                -1,
+                -1,
+                0,
+            ];
+            out.write(&numbers.map(i32::to_le_bytes).concat()).unwrap();
+            out.write(name.as_bytes()).unwrap();
+        }
+        out.close().unwrap();
+        drop(out);
+        file
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_read_fails_like_in_htsjdk() {
+        // What HTSJDK 5.0.0 returns for the records alone if the caller goes on after an exception,
+        // and the numbers of seen and accepted records. The sign ! is an exception, and ? is the
+        // record with the damaged name.
+        for (damaged, strategy, chunk, expected, seen, accepted) in [
+            (
+                0,
+                HighAccuracy,
+                5,
+                "! r1 r2 r3 r6 r7 r9 r10 r11 r13 r14 r16 r17 r18 r20 r21 r22 r25 r26 r27 r28 r30 \
+                 r31 r33 r35 r36 r37 r38",
+                39,
+                27,
+            ),
+            (0, ConstantMemory, 5, "not made", 0, 0),
+            (0, Chained, 5, "not made", 0, 0),
+            (
+                10,
+                HighAccuracy,
+                5,
+                "r1 r2 r3 r5 r6 r7 ! r11 r13 r14 r16 r17 r18 r20 r21 r22 r25 r26 r27 r28 r30 r31 \
+                 r33 r35 r36 r37 r38",
+                39,
+                27,
+            ),
+            (
+                10,
+                ConstantMemory,
+                10,
+                "r0 r1 r3 r5 r7 r8 ! ? r12 r14 r16 r17 r18 r19 r21 r22 r24 r26 r29 r30 r31 r33 \
+                 r35 r36 r37 r38 r39",
+                40,
+                27,
+            ),
+            (
+                10,
+                Chained,
+                5,
+                "r0 r1 r3 r5 ! ! r12 r14 r16 r17 r19 r21 r22 r24 r26 r29 r30 r31 r33 r35 r36 r39",
+                36,
+                21,
+            ),
+            (
+                10,
+                Chained,
+                10,
+                "! ! r12 r14 r16 r17 r18 r19 r21 r22 r24 r26 r29 r30 r31 r33 r35 r37 r38",
+                28,
+                17,
+            ),
+            (
+                27,
+                HighAccuracy,
+                10,
+                "r0 r2 r3 r4 r5 r6 r7 r11 r12 r13 r14 r16 r17 ! r28 r30 r31 r33 r35 r36 r37 r39",
+                32,
+                22,
+            ),
+            (
+                27,
+                Chained,
+                10,
+                "r0 r1 r3 r5 r7 r8 r9 r10 r12 ! ! r29 r30 r31 r33 r35 r37 r38",
+                27,
+                17,
+            ),
+        ] {
+            let file = bam(40, damaged);
+            let open = || {
+                let mut factory = SamReaderFactory::makeDefault();
+                factory.setValidationStringency(ValidationStringency::SILENT);
+                let input = SamInputResource::ofInputStream(&file[..]);
+                factory.openResource(input).unwrap()
+            };
+            let accuracy = 1.0 / f64::from(chunk);
+            let what = format!("{damaged} {strategy} {chunk}");
+            let sign = |record: Result<SAMRecord, String>| match record {
+                Ok(record) => record.getReadName().unwrap_or("?").to_owned(),
+                Err(error) => {
+                    assert!(error.contains("offset 0, count -1, length 0"), "{error}");
+                    "!".to_owned()
+                }
+            };
+
+            let mut reader = open();
+            let records = reader.iterator().unwrap().map(Result::unwrap);
+            let alone = DownsamplingIteratorFactory::make(records, strategy, 0.7, accuracy, 1);
+            let mut reader = open();
+            let whole =
+                DownsamplingIteratorFactory::makeReader(&mut reader, strategy, 0.7, accuracy, 1);
+            let (Ok(mut alone), Ok(whole)) = (alone, whole) else {
+                assert_eq!("not made", expected, "{what}");
+                continue;
+            };
+            let mut found = Vec::new();
+            while alone.hasNext() {
+                let record = alone.nextRecord().map(Option::unwrap);
+                found.push(sign(record.map_err(|e| e.to_string())));
+            }
+            assert_eq!(found.join(" "), expected, "{what}");
+            let counts = (alone.getSeenCount(), alone.getAcceptedCount());
+            assert_eq!(counts, (seen, accepted), "{what}");
+            let found: Vec<_> = whole.map(|r| sign(r.map_err(|e| e.to_string()))).collect();
+            assert_eq!(found.join(" "), expected, "{what}");
         }
     }
 }

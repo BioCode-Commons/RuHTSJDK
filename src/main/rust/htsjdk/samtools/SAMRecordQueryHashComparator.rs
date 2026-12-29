@@ -39,7 +39,7 @@ impl SAMRecordQueryHashComparator {
 
     fn compareHashes(a: &SAMRecord, b: &SAMRecord) -> Result<i32, SAMRecordError> {
         let hash = |r: &SAMRecord| {
-            r.getReadName().map(|q| Murmur3::new(42).hashUnencodedChars(q))
+            r.tryGetReadName()?.map(|q| Murmur3::new(42).hashUnencodedChars(q))
             .ok_or_else(||SAMRecordError::NullPointer("Cannot invoke \"java.lang.CharSequence.length()\" because \"input\" is null".into()))
         };
         Ok(hash(a)?.cmp(&hash(b)?) as i32)

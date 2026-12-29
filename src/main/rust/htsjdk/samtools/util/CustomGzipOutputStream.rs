@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 
 use flate2::{write::GzEncoder, Compression};
+use java_behavior::stream_buffering::DEFLATER_BUFFER_SIZE;
 use std::io::{self, Write};
 
 /// Bound individual compressed-output writes by the requested buffer size.
@@ -28,9 +29,8 @@ pub struct CustomGzipOutputStream<W: Write> {
 }
 
 impl<W: Write> CustomGzipOutputStream<W> {
-    /// Java's default DeflaterOutputStream buffer holds 512 bytes.
     pub fn new(output: W, compression_level: i32) -> io::Result<Self> {
-        Self::withBufferSize(output, 512, compression_level)
+        Self::withBufferSize(output, DEFLATER_BUFFER_SIZE as i32, compression_level)
     }
 
     pub fn withBufferSize(output: W, buffer_size: i32, compression_level: i32) -> io::Result<Self> {

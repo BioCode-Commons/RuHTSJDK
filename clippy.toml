@@ -1,0 +1,3 @@
+# A write to the standard error that fails must not end a program: see `system_err`.
+disallowed-methods = [{ path = "std::io::stderr", reason = "use `system_err::SystemErr`" }]
+disallowed-macros = [{ path = "std::dbg", reason = "it ends the program if the standard error is gone" }]

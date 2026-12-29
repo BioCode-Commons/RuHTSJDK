@@ -30,14 +30,16 @@
 #![allow(non_snake_case)]
 
 use super::{
-    abstract_sam_header_record::Attributes, util::BufferedLineReader, AbstractSAMHeaderRecord,
-    SAMProgramRecord, SAMReadGroupRecord, SAMSequenceDictionary, SAMSequenceRecord, SAMTag,
-    SAMTextHeaderCodec, SAMValidationError,
+    abstract_sam_header_record::Attributes,
+    util::{BufferedLineReader, Log},
+    AbstractSAMHeaderRecord, SAMProgramRecord, SAMReadGroupRecord, SAMSequenceDictionary,
+    SAMSequenceRecord, SAMTag, SAMTextHeaderCodec, SAMValidationError,
 };
 use crate::htsjdk::beta::plugin::HtsHeader;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 macro_rules! order {
@@ -90,7 +92,7 @@ impl SortOrder {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 struct IdLookup {
     positions: HashMap<String, usize>,
     missing: Option<usize>,
@@ -122,6 +124,8 @@ impl IdLookup {
 
 #[derive(Debug)]
 pub struct SAMFileHeader {
+    /// `getGroupOrder` has warned about the present tag of this header.
+    group_order_told: AtomicBool,
     attributes: Attributes,
     dictionary: SAMSequenceDictionary,
     groups: Vec<SAMReadGroupRecord>,
@@ -184,6 +188,7 @@ impl SAMFileHeader {
         let mut attributes = Attributes::default();
         attributes.set(Self::VERSION_TAG, Some(Self::CURRENT_VERSION));
         Self {
+            group_order_told: AtomicBool::new(false),
             attributes,
             dictionary,
             groups: Vec::new(),
@@ -217,6 +222,9 @@ impl SAMFileHeader {
             let value = value.ok_or("Name is null")?;
             self.setSortOrder(SortOrder::valueOf(value).unwrap_or(SortOrder::unknown));
         } else {
+            if key == Self::GROUP_ORDER_TAG {
+                *self.group_order_told.get_mut() = false;
+            }
             self.attributes.set(key, value);
         }
         Ok(())
@@ -265,7 +273,10 @@ impl SAMFileHeader {
         &self.groups
     }
     pub fn getReadGroup<'a>(&self, id: impl Into<Option<&'a str>>) -> Option<&SAMReadGroupRecord> {
-        self.groups.get(self.group_ids.get(id.into())?)
+        self.groups.get(self.groupIndex(id.into())?)
+    }
+    pub(super) fn groupIndex(&self, id: Option<&str>) -> Option<usize> {
+        self.group_ids.get(id)
     }
     pub fn getReadGroupMut<'a>(
         &mut self,
@@ -350,9 +361,19 @@ impl SAMFileHeader {
             .set(Self::SORT_ORDER_TAG, Some(order.name()));
     }
     pub fn getGroupOrder(&self) -> GroupOrder {
-        self.getAttribute(Self::GROUP_ORDER_TAG)
-            .and_then(|s| GroupOrder::valueOf(s).ok())
-            .unwrap_or(GroupOrder::none)
+        let Some(name) = self.getAttribute(Self::GROUP_ORDER_TAG) else {
+            return GroupOrder::none;
+        };
+        GroupOrder::valueOf(name).unwrap_or_else(|_| {
+            if !self.group_order_told.swap(true, Ordering::Relaxed) {
+                Log::getInstance("SAMFileHeader").warn([
+                    "Found non conforming header GO tag: ",
+                    name,
+                    ". Treating as 'none'.",
+                ]);
+            }
+            GroupOrder::none
+        })
     }
     pub fn setGroupOrder(&mut self, order: GroupOrder) {
         self.attributes
@@ -417,6 +438,21 @@ impl SAMFileHeader {
         SAMTextHeaderCodec::render(self, false)
     }
 
+    /// An exact copy, unlike the result of Java's clone. It serves where Java changes or passes on
+    /// the header itself.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            group_order_told: AtomicBool::new(false),
+            attributes: self.attributes.clone(),
+            dictionary: self.dictionary.clone(),
+            groups: self.groups.clone(),
+            programs: self.programs.clone(),
+            group_ids: self.group_ids.clone(),
+            program_ids: self.program_ids.clone(),
+            comments: self.comments.clone(),
+            errors: self.errors.clone(),
+        }
+    }
     /// Cloning in HTSJDK serializes and decodes with silent validation.
     /// It can fail for duplicate IDs and other malformed in-memory records.
     pub fn tryClone(&self) -> Result<Self, super::SAMHeaderError> {

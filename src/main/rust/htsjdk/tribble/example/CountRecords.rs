@@ -34,7 +34,6 @@ use crate::htsjdk::{
     },
 };
 use std::{
-    env,
     fs::File,
     io::{self, Write},
     path::Path,
@@ -54,9 +53,9 @@ impl CountRecords {
             )
         })?;
         if !Path::new(input).exists() {
-            eprintln!(
+            crate::err_println!(
                 "File {} doesnt' exist",
-                env::current_dir()?.join(input).display()
+                crate::htsjdk::samtools::util::IOUtil::displayPath(input).display()
             );
             return Ok(Self::printUsage());
         }
@@ -74,9 +73,9 @@ impl CountRecords {
     }
 
     pub fn printUsage() -> i32 {
-        eprintln!("Usage: java -jar CountRecords.jar <inputFile>");
-        eprintln!("    Where input can be of type: VCF (ends in .vcf or .VCF");
-        eprintln!("                                Bed (ends in .bed or .bed");
+        crate::err_println!("Usage: java -jar CountRecords.jar <inputFile>");
+        crate::err_println!("    Where input can be of type: VCF (ends in .vcf or .VCF");
+        crate::err_println!("                                Bed (ends in .bed or .bed");
         1
     }
 
@@ -85,7 +84,7 @@ impl CountRecords {
         codec: impl FactoryCodec,
         threshold: i32,
     ) -> io::Result<i64> {
-        Self::runWithIndexTo(input, codec, threshold, io::stderr())
+        Self::runWithIndexTo(input, codec, threshold, crate::system_err::SystemErr)
     }
 
     pub fn runWithIndexTo(
@@ -107,7 +106,7 @@ impl CountRecords {
             linear.optimizeWithThreshold(f64::from(threshold))?;
         }
         let count = (|| -> io::Result<i64> {
-            let path = env::current_dir()?.join(input);
+            let path = crate::htsjdk::samtools::util::IOUtil::absolutePath(input)?;
             let mut reader = AbstractFeatureReader::getFeatureReaderWithIndex(
                 &path.to_string_lossy(),
                 codec,
@@ -140,7 +139,7 @@ impl CountRecords {
         input: impl AsRef<Path>,
         codec: &mut impl FactoryCodec,
     ) -> io::Result<LoadedIndex> {
-        Self::loadIndexTo(input, codec, io::stderr())
+        Self::loadIndexTo(input, codec, crate::system_err::SystemErr)
     }
 
     pub fn loadIndexTo(

@@ -1,3 +1,6 @@
+[workspace]
+members = ["java-behavior"]
+
 [package]
 name = "ruhtsjdk"
 version = "0.1.0"
@@ -10,6 +13,7 @@ description = "Incremental native Rust port of HTSJDK for RuGATK and RuPicard"
 path = "src/main/rust/lib.rs"
 
 [dependencies]
+java-behavior = { path = "java-behavior" }
 ureq3 = { package = "ureq", version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 boa_gc = "0.22.0"
 boa_engine = { version = "0.22.0", default-features = false }
@@ -19,7 +23,6 @@ ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 base64 = "0.22.1"
 rustix = { version = "1.1", features = ["fs"] }
-pxfm = "0.1.30"
 sha1 = "0.10.6"
 sha2 = "0.10.9"
 bzip2 = "0.6.1"

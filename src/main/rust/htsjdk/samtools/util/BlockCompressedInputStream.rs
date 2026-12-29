@@ -22,24 +22,33 @@
  * THE SOFTWARE.
  */
 //! BGZF decompression with HTSJDK virtual offsets and block-aware reads.
+//!
+//! A stream can read members before its consumer asks for them, to inflate them
+//! on other threads ([`ReadAhead`]). The consumer gets the same bytes, positions
+//! and errors as without that, each at the same request.
 #![allow(non_snake_case)]
 
 use super::{
-    buffered_line_reader::decode_utf8, gzi_index::file_uri, zip::InflaterFactory,
+    buffered_line_reader::decode_utf8,
+    heap_limit, held_messages, input_warnings,
+    parallelism::{threads, Ordered},
+    zip::InflaterFactory,
     BlockCompressedFilePointerUtil as Pointer, BlockCompressedStreamConstants as C, BlockGunzipper,
-    GZIIndex, LocationAware, RuntimeIOException,
+    CharacterReads, GZIIndex, LocationAware, RuntimeIOException,
 };
 use crate::htsjdk::samtools::{
     cram::io::{CramInput, InputStreamUtils},
     seekablestream::{SeekableFileStream, SeekablePathStream, SeekableStream},
-    FileTruncatedException,
+    Defaults, FileTruncatedException, SAMException,
 };
+use java_behavior::stream_buffering::Available;
 use std::{
     cell::RefCell,
     fmt,
     fs::File,
     io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// Classification of the final BGZF member, without decompressing the file.
@@ -92,6 +101,12 @@ pub struct DecompressedBlock {
     bytes: Vec<u8>,
     compressed_size: i32,
     exception: Option<io::Error>,
+    /// Held for more than [`LARGEST_BUFFER`] bytes.
+    reserved: Option<heap_limit::Reserved>,
+    /// `bytes` ends early, in a line that the JVM has no memory for.
+    cut_line: bool,
+    /// The data were shorter than stated. In Java, those of the block before can follow.
+    short: bool,
 }
 
 impl DecompressedBlock {
@@ -101,6 +116,9 @@ impl DecompressedBlock {
             bytes,
             compressed_size,
             exception: None,
+            reserved: None,
+            cut_line: false,
+            short: false,
         }
     }
 
@@ -110,6 +128,9 @@ impl DecompressedBlock {
             bytes: Vec::new(),
             compressed_size,
             exception: Some(exception),
+            reserved: None,
+            cut_line: false,
+            short: false,
         }
     }
 
@@ -117,13 +138,14 @@ impl DecompressedBlock {
         self.address + i64::from(self.compressed_size)
     }
 
-    fn file_pointer(&self, offset: usize) -> i64 {
+    /// The virtual position behind `offset` bytes of the data.
+    fn file_pointer(&self, offset: usize) -> Result<i64, String> {
         let (address, within) = if offset > 0 && offset == self.bytes.len() {
             (self.next_address(), 0)
         } else {
             (self.address, offset as i32)
         };
-        Pointer::makeFilePointer(address, within).expect("BGZF address exceeds 48 bits")
+        Pointer::makeFilePointer(address, within)
     }
 }
 
@@ -163,13 +185,15 @@ impl Source<'_> {
     }
 }
 
-// The file cursor belongs exclusively to the reader. Workers only see
-// bounded, owned members and never invoke a caller's rejection callback.
+/// What the framing of a member tells. The compressed bytes of a `Member` are in
+/// `State::compressed`: its address, length and ISIZE.
 enum WireBlock {
     Ready(DecompressedBlock),
     Member(i64, usize, usize),
 }
 
+/// A member on its way through the pool. It owns its data, so that only the
+/// reader touches the file.
 #[derive(Default)]
 struct InflateJob {
     address: i64,
@@ -177,73 +201,78 @@ struct InflateJob {
     wire: Vec<u8>,
     bytes: Vec<u8>,
     exact: bool,
+    check_crc: bool,
+    _counted: Counted,
 }
 
-struct InflateLane {
-    submit: std::sync::mpsc::Sender<InflateJob>,
-    result: std::sync::mpsc::Receiver<InflateJob>,
-    worker: std::thread::JoinHandle<()>,
+/// The number of `InflateJob`s in the process. They hold up to 128 KiB each, and a
+/// merge can have hundreds of streams.
+static JOBS: AtomicUsize = AtomicUsize::new(0);
+struct Counted;
+impl Default for Counted {
+    fn default() -> Self {
+        JOBS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
 }
-
-#[derive(Default)]
-struct InflateQueue {
-    lanes: Vec<InflateLane>,
-    spare: Vec<InflateJob>,
-    first: usize,
-    pending: usize,
-    deferred: Option<io::Result<WireBlock>>,
-}
-
-impl Drop for InflateQueue {
+impl Drop for Counted {
     fn drop(&mut self) {
-        for InflateLane {
-            submit,
-            result,
-            worker,
-        } in self.lanes.drain(..)
-        {
-            drop(submit);
-            drop(result);
-            let _ = worker.join();
-        }
+        JOBS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-impl InflateQueue {
-    fn new(count: usize) -> Option<Box<Self>> {
-        let mut q = Box::<Self>::default();
-        for i in 0..count {
-            let (submit, input) = std::sync::mpsc::channel::<InflateJob>();
-            let (send, result) = std::sync::mpsc::channel();
-            let worker = std::thread::Builder::new()
-                .name(format!("bgzf-inflate-{i}"))
-                .spawn(move || {
-                    #[cfg(feature = "libdeflate")]
-                    let mut decoder = super::zip::LibdeflateInflater::new(true);
-                    while let Ok(mut job) = input.recv() {
-                        job.exact = false;
-                        #[cfg(feature = "libdeflate")]
-                        {
-                            let deflate = &job.wire
-                                [C::BLOCK_HEADER_LENGTH..job.length - C::BLOCK_FOOTER_LENGTH];
-                            job.exact = matches!(
-                                decoder.nativeBlock(deflate, &mut job.bytes),
-                                Some(Ok(n)) if n == job.bytes.len()
-                            );
-                        }
-                        if send.send(job).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .ok()?;
-            q.lanes.push(InflateLane {
-                submit,
-                result,
-                worker,
+// Equivalence: EQH-BLOCKS-AHEAD
+/// The members between the last one that the consumer got and the cursor of the
+/// file: first those in `jobs`, then `next`.
+#[derive(Default)]
+struct ReadAhead {
+    /// Whether to give members to the pool.
+    parallel: bool,
+    jobs: Ordered<InflateJob>,
+    /// A member that is not for the pool, or the end or an error in place of one.
+    next: Option<io::Result<WireBlock>>,
+    /// Buffers of finished jobs.
+    spare: Vec<InflateJob>,
+    /// The end of the last member that the consumer asked for, also if it was
+    /// damaged. The cursor would be here without reading ahead.
+    consumed: i64,
+}
+
+impl ReadAhead {
+    /// Every stream may have one job. The rest is for those that come first.
+    fn has_room(&self) -> bool {
+        let another = self.jobs.is_empty() || JOBS.load(Ordering::Relaxed) < 64 * threads();
+        !self.jobs.is_full() && (another || !self.spare.is_empty())
+    }
+}
+
+impl InflateJob {
+    /// Only libdeflate runs here, and only a complete member of the stated size
+    /// counts. The reader decodes everything else itself.
+    // Equivalence: EQH-VALIDATION-BATCHES
+    fn run(mut self) -> Self {
+        self.exact = false;
+        #[cfg(feature = "libdeflate")]
+        {
+            use super::zip::LibdeflateInflater;
+            thread_local! {
+                static DECODER: RefCell<LibdeflateInflater> =
+                    RefCell::new(LibdeflateInflater::new(true));
+            }
+            let deflate = &self.wire[C::BLOCK_HEADER_LENGTH..self.length - C::BLOCK_FOOTER_LENGTH];
+            self.exact = DECODER.with_borrow_mut(|decoder| {
+                matches!(decoder.nativeBlock(deflate, &mut self.bytes), Some(Ok(n)) if n == self.bytes.len())
             });
         }
-        Some(q)
+        // See EQH-VALIDATION-BATCHES
+        // A mismatch still runs the ordinary decoder on the reader: it
+        // owns the error, the current buffer and any short-member suffix.
+        if self.exact && self.check_crc {
+            let footer = self.length - C::BLOCK_FOOTER_LENGTH;
+            self.exact =
+                self.wire[footer..footer + 4] == crc32fast::hash(&self.bytes).to_le_bytes();
+        }
+        self
     }
 }
 
@@ -251,12 +280,43 @@ struct State<'a> {
     source: Source<'a>,
     gunzipper: BlockGunzipper,
     allow_inflate: bool,
-    inflate: Option<Box<InflateQueue>>,
+    validation_crc: bool,
+    native: bool,
+    ahead: ReadAhead,
     compressed: Vec<u8>,
     stream_offset: i64,
     current: Option<DecompressedBlock>,
-    pending_read_error: Option<io::Error>,
+    /// What stopped the last call of `Read::read`, if that has given some bytes.
+    pending: Option<io::Error>,
     offset: usize,
+    spare: Vec<u8>,
+    /// The data is text. All bytes behind an overstated ISIZE are zeros, and
+    /// become a part of one line.
+    lines: bool,
+    /// A bulk read that fails gives nothing, see [`BlockCompressedInputStream::failingWhole`].
+    whole: bool,
+    /// See `refuse_large_members`.
+    small: bool,
+    /// The last member had no content, as the one that ends a file.
+    last_empty: bool,
+    /// A block was `short`.
+    short: bool,
+    /// A block was cut or damaged, and nobody was told. HTSJDK does so with the block behind
+    /// the header of a BAM file.
+    dropped_error: bool,
+}
+
+/// Larger buffers are not kept for later blocks.
+const LARGEST_BUFFER: usize = 1 << 16;
+/// Zeros that a reader of lines gets before the memory runs out. They fill its
+/// buffers, so that it returns all lines in front.
+const START_OF_LINE: usize = 1 << 20;
+
+fn recycled(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.capacity() > LARGEST_BUFFER {
+        return Vec::new();
+    }
+    bytes
 }
 
 impl State<'_> {
@@ -266,25 +326,30 @@ impl State<'_> {
             .is_some_and(|b| b.bytes.len() == self.offset)
     }
 
+    fn at_end(&self) -> bool {
+        let current = self.current.as_ref();
+        current.is_some_and(|block| block.compressed_size == 0)
+    }
+
     fn available(&mut self) -> io::Result<usize> {
-        if let Some(error) = self.pending_read_error.take() {
+        if let Some(error) = self.pending.take() {
             return Err(error);
         }
         if self.current.is_none() || self.end_of_block() {
+            if self.current.as_ref().is_some_and(|b| b.cut_line) {
+                return Err(heap_limit::exhausted());
+            }
             self.load_block(true)?;
         }
         Ok(self.remaining().len())
     }
 
+    /// The current member and the place in it, or the next one behind its end. None at the end
+    /// of the input. An empty member is not the end.
     fn decoded_member(&mut self) -> io::Result<Option<(&[u8], &mut usize)>> {
         self.available()?;
-        let Some(block) = self.current.as_ref() else {
-            return Ok(None);
-        };
-        if block.compressed_size == 0 {
-            return Ok(None);
-        }
-        Ok(Some((block.bytes.as_slice(), &mut self.offset)))
+        let block = self.current.as_ref().filter(|b| b.compressed_size != 0);
+        Ok(block.map(|b| (b.bytes.as_slice(), &mut self.offset)))
     }
 
     fn remaining(&self) -> &[u8] {
@@ -293,40 +358,20 @@ impl State<'_> {
             .map_or(&[], |b| &b.bytes[self.offset..])
     }
 
-    fn advance(&mut self) -> io::Result<Option<io::Error>> {
+    fn load_block(&mut self, check_error: bool) -> io::Result<()> {
         let mut block = self.process_next_block()?;
         self.offset = 0;
+        self.short |= block.short;
         let error = block.exception.take();
+        if block.compressed_size > 0 {
+            self.last_empty = block.bytes.is_empty();
+        }
         self.current = Some(block);
-        Ok(error)
-    }
-
-    fn load_block(&mut self, check_error: bool) -> io::Result<()> {
-        if let (true, Some(error)) = (check_error, self.advance()?) {
+        self.dropped_error |= error.is_some() && !check_error;
+        if let (true, Some(error)) = (check_error, error) {
             return Err(error);
         }
         Ok(())
-    }
-
-    // StreamDecoder.inReady calls available between byte reads. Java
-    // treats a checked IOException here as not ready. A truncated body
-    // or failed inflation is a runtime error and must still propagate.
-    fn text_ready(&mut self) -> io::Result<bool> {
-        if let Some(error) = self.pending_read_error.take() {
-            return Err(error);
-        }
-        if self.current.is_none() || self.end_of_block() {
-            if let Some(error) = self.advance()? {
-                if error
-                    .get_ref()
-                    .is_some_and(|e| e.is::<FileTruncatedException>())
-                {
-                    return Err(error);
-                }
-                return Ok(false);
-            }
-        }
-        Ok(!self.remaining().is_empty())
     }
 
     fn read_member(&mut self) -> io::Result<WireBlock> {
@@ -348,7 +393,7 @@ impl State<'_> {
             return Ok(Ready(DecompressedBlock::withException(
                 address,
                 header as i32,
-                io::Error::new(
+                RuntimeIOException::checked(
                     ErrorKind::UnexpectedEof,
                     format!(
                         "{}{}",
@@ -363,7 +408,7 @@ impl State<'_> {
             return Ok(Ready(DecompressedBlock::withException(
                 address,
                 length as i32,
-                io::Error::new(
+                RuntimeIOException::checked(
                     ErrorKind::InvalidData,
                     format!(
                         "{}{length} for {}",
@@ -406,35 +451,72 @@ impl State<'_> {
                 )),
             ));
         }
-        // Valid BGZF blocks decode to at most 64 KiB. HTSJDK also attempts
-        // larger nonstandard members. A DEFLATE length/distance pair costs
-        // at least two bits and yields at most 258 bytes. Avoid allocating
-        // an impossible ISIZE from a damaged footer.
-        if size as usize > length * 1032 {
-            // A non-BGZF file can have an arbitrary apparent ISIZE. Preserve
-            // the gunzipper's first diagnostic without allocating that size.
-            BlockGunzipper::validate_header(&self.compressed[..length])?;
+        // HotSpot refuses arrays of the two largest sizes without trying.
+        if size > i32::MAX - 2 {
             return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                crate::htsjdk::samtools::SAMFormatException::withMessage(
-                    "Did not inflate expected amount",
+                ErrorKind::OutOfMemory,
+                SAMException::withClassName(
+                    "java.lang.OutOfMemoryError",
+                    "Requested array size exceeds VM limit",
                 ),
             ));
+        }
+        if self.small && size as usize > LARGEST_BUFFER {
+            return Err(ErrorKind::InvalidData.into());
         }
         Ok(WireBlock::Member(address, length, size as usize))
     }
 
+    /// Decode where HTSJDK does: in the array of the current block if it has
+    /// the right size, otherwise in a new one. If this fails, the current
+    /// block stays, and the next read continues behind the damaged member.
+    /// A size that the JVM has no memory for fails before the member is
+    /// decoded. Otherwise it is allocated only if the member is accepted.
+    #[allow(clippy::too_many_arguments)]
     fn inflate_serial(
         current: &mut Option<DecompressedBlock>,
+        spare: &mut Vec<u8>,
         gunzipper: &mut BlockGunzipper,
         wire: &[u8],
         address: i64,
         length: usize,
         size: usize,
+        lines: bool,
     ) -> io::Result<DecompressedBlock> {
-        let previous = current.take().map(|b| b.bytes).unwrap_or_default();
-        let bytes = gunzipper.unzip_owned(previous, &wire[..length], size)?;
-        Ok(DecompressedBlock::new(address, bytes, length as i32))
+        let mut block = DecompressedBlock::new(address, Vec::new(), length as i32);
+        let same_size = |old: &&mut DecompressedBlock| !old.cut_line && old.bytes.len() == size;
+        if let Some(old) = current.as_mut().filter(same_size) {
+            block.short = gunzipper.unzip(&mut old.bytes, wire, length)? < size;
+            block.bytes = std::mem::take(&mut old.bytes);
+            block.reserved = old.reserved.take();
+            return Ok(block);
+        }
+        if size > LARGEST_BUFFER {
+            block.reserved = Some(heap_limit::reserve(size)?);
+        }
+        let held = size.min(BlockGunzipper::largest(length));
+        if spare.capacity() < held {
+            heap_limit::zeroed(spare, held)?;
+        }
+        spare.resize(held, 0);
+        // What an earlier block left in the buffer matters only behind the
+        // data of a member with an overstated ISIZE.
+        if gunzipper.unzip(spare, wire, length)? < size {
+            block.short = true;
+            block.cut_line = lines && size > LARGEST_BUFFER && !heap_limit::holds_line(size);
+            let size = if block.cut_line {
+                size.min(held + START_OF_LINE)
+            } else {
+                size
+            };
+            heap_limit::zeroed(spare, size)?;
+            gunzipper.unzip(spare, wire, length)?;
+        }
+        block.bytes = std::mem::take(spare);
+        if let Some(old) = current {
+            *spare = recycled(std::mem::take(&mut old.bytes));
+        }
+        Ok(block)
     }
 
     fn finish_read(&mut self, member: WireBlock) -> io::Result<DecompressedBlock> {
@@ -442,74 +524,36 @@ impl State<'_> {
             WireBlock::Ready(block) => Ok(block),
             WireBlock::Member(address, length, size) => Self::inflate_serial(
                 &mut self.current,
+                &mut self.spare,
                 &mut self.gunzipper,
                 &self.compressed,
                 address,
                 length,
                 size,
+                self.lines,
             ),
         }
     }
 
+    // Equivalence: EQH-BLOCKS-AHEAD
+    /// The next member for the consumer.
     fn process_next_block(&mut self) -> io::Result<DecompressedBlock> {
-        let Some(mut queue) = self.inflate.take() else {
-            let member = self.read_member()?;
-            return self.finish_read(member);
+        if self.ahead.parallel {
+            self.inflate_ahead();
+        }
+        let Some(mut job) = self.ahead.jobs.take() else {
+            let next = self.ahead.next.take();
+            let member = next.unwrap_or_else(|| self.read_member());
+            self.ahead.consumed = self.stream_offset;
+            return self.finish_read(member?);
         };
-        let result = self.inflate_ahead(&mut queue);
-        self.inflate = Some(queue);
-        result
-    }
-
-    fn inflate_ahead(&mut self, q: &mut InflateQueue) -> io::Result<DecompressedBlock> {
-        // At most two members per lane. Stop scheduling at physical EOF,
-        // an empty member, a read error, or any non-standard framing.
-        while q.pending < q.lanes.len() * 2 && q.deferred.is_none() {
-            let member = self.read_member();
-            let (address, length, size) = match member {
-                Ok(WireBlock::Member(a, n, sz))
-                    if self.allow_inflate
-                        && (1..=65536).contains(&sz)
-                        && n > C::BLOCK_HEADER_LENGTH + C::BLOCK_FOOTER_LENGTH
-                        && self.compressed[..4] == C::GZIP_BLOCK_PREAMBLE[..4]
-                        && self.compressed[10..12] == C::GZIP_XLEN.to_le_bytes() =>
-                {
-                    (a, n, sz)
-                }
-                other => {
-                    q.deferred = Some(other);
-                    break;
-                }
-            };
-            let mut job = q.spare.pop().unwrap_or_default();
-            std::mem::swap(&mut job.wire, &mut self.compressed);
-            job.address = address;
-            job.length = length;
-            job.bytes.resize(size, 0);
-            let lane = (q.first + q.pending) % q.lanes.len();
-            if let Err(failed) = q.lanes[lane].submit.send(job) {
-                self.compressed = failed.0.wire;
-                self.allow_inflate = false;
-                q.deferred = Some(Ok(WireBlock::Member(address, length, size)));
-                break;
-            }
-            q.pending += 1;
-        }
-        if q.pending == 0 {
-            return self.finish_read(q.deferred.take().expect("empty read queue")?);
-        }
-        let mut job = q.lanes[q.first]
-            .result
-            .recv()
-            .map_err(|_| io::Error::other("BGZF worker disconnected"))?;
-        q.first = (q.first + 1) % q.lanes.len();
-        q.pending -= 1;
+        self.ahead.consumed = job.address + job.length as i64;
         // Fall back in order for bad DEFLATE or ISIZE. The serial path
-        // retains the preceding destination tail on an overstated ISIZE,
-        // checks CRCs and performs any rejection callback exactly once.
+        // decides what a damaged member yields, checks CRCs and performs any
+        // rejection callback exactly once.
         let result = if job.exact && self.allow_inflate {
             let old = self.current.take().map(|b| b.bytes).unwrap_or_default();
-            let bytes = std::mem::replace(&mut job.bytes, old);
+            let bytes = std::mem::replace(&mut job.bytes, recycled(old));
             Ok(DecompressedBlock::new(
                 job.address,
                 bytes,
@@ -518,28 +562,84 @@ impl State<'_> {
         } else {
             Self::inflate_serial(
                 &mut self.current,
+                &mut self.spare,
                 &mut self.gunzipper,
                 &job.wire,
                 job.address,
                 job.length,
                 job.bytes.len(),
+                self.lines,
             )
         };
-        q.spare.push(job);
+        self.ahead.spare.push(job);
         result
+    }
+
+    // Equivalence: EQH-BLOCKS-AHEAD
+    /// Fill the pool with members. Stop at the end of the file, an error, an
+    /// empty member and any framing that the serial decoder should judge.
+    fn inflate_ahead(&mut self) {
+        while self.ahead.next.is_none() && self.ahead.has_room() {
+            let (address, length, size) = match self.read_member() {
+                Ok(WireBlock::Member(address, length, size))
+                    if self.allow_inflate
+                        && (1..=65536).contains(&size)
+                        && length > C::BLOCK_HEADER_LENGTH + C::BLOCK_FOOTER_LENGTH
+                        && self.compressed[..4] == C::GZIP_BLOCK_PREAMBLE[..4]
+                        && self.compressed[10..12] == C::GZIP_XLEN.to_le_bytes()
+                        && !self.gunzipper.is_stricter(&self.compressed[..length]) =>
+                {
+                    (address, length, size)
+                }
+                other => {
+                    self.ahead.next = Some(other);
+                    return;
+                }
+            };
+            let mut job = self.ahead.spare.pop().unwrap_or_default();
+            std::mem::swap(&mut job.wire, &mut self.compressed);
+            job.check_crc = self.validation_crc;
+            job.address = address;
+            job.length = length;
+            job.bytes.resize(size, 0);
+            self.ahead.jobs.submit(move || job.run());
+        }
+    }
+
+    // Equivalence: EQH-BLOCKS-AHEAD
+    /// Forget what was read ahead. The caller has set the cursor.
+    fn stop_reading_ahead(&mut self) {
+        self.ahead = ReadAhead {
+            consumed: self.stream_offset,
+            ..ReadAhead::default()
+        };
     }
 
     fn eof(&self) -> io::Result<bool> {
         if let (Source::File(file), Some(block)) = (&self.source, &self.current) {
-            if self.inflate.is_some() {
-                let remaining = file.length()? - block.next_address();
-                return Ok(remaining == 0 || remaining == C::EMPTY_GZIP_BLOCK.len() as i64);
-            }
             return Ok(file.eof()?
                 || file.length()? - block.next_address() == C::EMPTY_GZIP_BLOCK.len() as i64);
         }
         Ok(false)
     }
+}
+
+/// The place behind all empty blocks that start at `at`. They hold nothing that could be missing.
+fn behind_empty_blocks(source: Option<&str>, mut at: i64, end: i64) -> i64 {
+    const LENGTH: i64 = C::EMPTY_GZIP_BLOCK.len() as i64;
+    // Another handle, so that the reader stays where it is
+    let path = source.map(Path::new).filter(|path| path.is_file());
+    let Some(Ok(file)) = path.map(std::fs::File::open) else {
+        return if end - at == LENGTH { end } else { at };
+    };
+    let mut file = io::BufReader::new(file);
+    let mut block = [0; LENGTH as usize];
+    if file.seek(io::SeekFrom::Start(at as u64)).is_ok() {
+        while file.read_exact(&mut block).is_ok() && block == C::EMPTY_GZIP_BLOCK {
+            at += LENGTH;
+        }
+    }
+    at
 }
 
 fn block_length(bytes: &[u8]) -> usize {
@@ -571,14 +671,52 @@ impl<'a> BlockCompressedInputStream<'a> {
                 source,
                 gunzipper: BlockGunzipper::withInflaterFactory(factory),
                 allow_inflate: factory.supports_parallel_inflate(),
-                inflate: None,
+                validation_crc: false,
+                native: factory.supports_parallel_inflate() && factory.rejectedBlock().is_none(),
+                ahead: ReadAhead::default(),
                 compressed: Vec::new(),
                 stream_offset: 0,
                 current: None,
-                pending_read_error: None,
+                pending: None,
                 offset: 0,
+                spare: Vec::new(),
+                lines: false,
+                whole: false,
+                small: false,
+                last_empty: false,
+                short: false,
+                dropped_error: false,
             }),
         }
+    }
+
+    /// For a thread that reads ahead of the reader whose errors count: fail at a member that states
+    /// more than BGZF allows, before its size takes a part of the heap.
+    pub(in crate::htsjdk::samtools) fn refuse_large_members(&mut self) {
+        self.state.get_mut().small = true;
+    }
+
+    /// For a reader of lines, which can run out of memory after it got a block
+    /// with an overstated ISIZE.
+    pub(in crate::htsjdk) fn forLines(mut self) -> Self {
+        self.state.get_mut().lines = true;
+        self
+    }
+
+    /// `available()` as a reader of characters above this stream sees it. It takes an IOException
+    /// for nothing available.
+    pub(in crate::htsjdk::samtools) fn available_to_text(&self) -> io::Result<usize> {
+        match self.available() {
+            Err(e) if RuntimeIOException::is_checked(&e) => Ok(0),
+            result => Ok(result?.max(0) as usize),
+        }
+    }
+
+    /// For a buffer that HTSJDK fills with `read(byte[], int, int)`. If such a request meets a
+    /// damaged member, all of it fails, and what it had copied by then is lost.
+    pub(in crate::htsjdk) fn failingWhole(mut self) -> Self {
+        self.state.get_mut().whole = true;
+        self
     }
 
     pub fn new(reader: impl Read + 'a) -> Self {
@@ -658,36 +796,32 @@ impl<'a> BlockCompressedInputStream<'a> {
     pub fn setCheckCrcs(&mut self, check: bool) {
         let state = self.state.get_mut();
         state.gunzipper.setCheckCrcs(check);
+        state.validation_crc = check;
         if check {
             state.allow_inflate = false;
         }
     }
 
-    /// Private opt-in for a disposable sequential local BAM iterator.
-    pub(in crate::htsjdk::samtools) fn start_inflate(&mut self, count: usize) -> bool {
+    // Equivalence: EQH-BLOCKS-AHEAD
+    /// From here to the next seek, inflate members on other threads before they are
+    /// needed. For a regular file only: reading ahead could block on another one.
+    pub(in crate::htsjdk) fn start_inflate(&mut self) {
         let state = self.state.get_mut();
-        if count == 0 || !state.allow_inflate || !matches!(state.source, Source::File(_)) {
-            return false;
-        }
-        if state.inflate.is_none() {
-            state.inflate = InflateQueue::new(count);
-        }
-        state.inflate.is_some()
+        state.ahead.parallel =
+            state.allow_inflate && matches!(state.source, Source::File(_)) && threads() > 1;
     }
 
-    /// Reproduce the JDK 17 InputStreamReader read boundaries for text.
-    /// A short bulk read can end at an empty BGZF member. The readiness
-    /// probe may consume the next member, then a later read can resume.
-    /// Never loop looking for data after a zero-byte bulk read.
-    pub(in crate::htsjdk::samtools) fn into_text_reader(self) -> impl Read + 'a {
-        BgzfText {
-            stream: self,
-            ready_fn: |r| r.state.get_mut().text_ready(),
-            read_fn: |r, bytes| r.readBuffer(bytes),
-            char_limit: crate::htsjdk::samtools::Defaults::NON_ZERO_BUFFER_SIZE as usize,
-            bytes: Vec::new(),
-            ready: 0,
+    // Equivalence: EQH-VALIDATION-BATCHES
+    // Called only for the full pass over a regular BAM, after CRC checks
+    // were enabled and before any member could have been submitted.
+    pub(in crate::htsjdk::samtools) fn start_validation(&mut self) -> bool {
+        let state = self.state.get_mut();
+        if !state.validation_crc || !state.native || !state.ahead.jobs.is_empty() {
+            return false;
         }
+        state.allow_inflate = true;
+        self.start_inflate();
+        true
     }
 
     /// Number of unread bytes in the current block. If exhausted, load one block.
@@ -695,12 +829,86 @@ impl<'a> BlockCompressedInputStream<'a> {
         Ok(self.state.borrow_mut().available()? as i32)
     }
 
+    /// Whether some data can depend on the block that was read before them.
+    pub(in crate::htsjdk::samtools) fn depends_on_order(&self) -> bool {
+        self.state.borrow().short
+    }
+
+    // Equivalence: EQH-CRAM-PIECES
+    /// What the system says about the open file, if there is one.
+    pub(in crate::htsjdk::samtools) fn file_metadata(&self) -> Option<std::fs::Metadata> {
+        match &self.state.borrow().source {
+            Source::File(file) => file.as_ref().file_metadata(),
+            _ => None,
+        }
+    }
+
+    /// Unread bytes of the current member. Never load another one.
+    pub(in crate::htsjdk::samtools) fn buffered(&self) -> usize {
+        self.state.borrow().remaining().len()
+    }
+
+    /// For a reader that takes the current position for the end of the data and
+    /// never asks again. HTSJDK says nothing if data are missing or left over.
+    /// The name is that of the regular file behind a stream. `cut`: the last
+    /// item was not complete. `limit`: where an index lets the reading end. What
+    /// lies behind it is not missing.
+    pub(in crate::htsjdk::samtools) fn warn_about_end(
+        &mut self,
+        name: Option<&str>,
+        cut: bool,
+        limit: Option<i64>,
+    ) {
+        let state = self.state.get_mut();
+        let next = state.current.as_ref().map(DecompressedBlock::next_address);
+        let more = match &state.source {
+            Source::File(file) => file.length().is_ok_and(|end| {
+                next.map(|at| behind_empty_blocks(file.getSource(), at, end))
+                    .is_some_and(|at| at < end && limit.is_none_or(|limit| at << 16 < limit))
+            }),
+            // Without a file, waiting for more could block for ever.
+            Source::Stream(_) if name.is_none() => false,
+            Source::Stream(_) => loop {
+                match state.available() {
+                    Ok(0) if state.at_end() => break false,
+                    Ok(0) => {}
+                    _ => break true,
+                }
+            },
+            Source::Closed => return,
+        };
+        let problem = if state.dropped_error {
+            "has a cut or damaged compressed block. Its reads are missing."
+        } else if cut {
+            "ends inside a record. It is probably truncated."
+        } else if more && limit.is_some() {
+            "has an empty compressed block in the middle. Records behind it are missing, although the index names them."
+        } else if more {
+            "goes on behind an empty compressed block. Nothing from there on was read."
+        } else if !state.last_empty {
+            "has no empty compressed block at its end. It is probably truncated."
+        } else {
+            return;
+        };
+        input_warnings::warn(name.unwrap_or_else(|| state.source.name()), problem);
+    }
+
+    /// Whether the last block was that behind the end of the input, and not an empty one before it.
+    pub(in crate::htsjdk::samtools) fn at_end(&self) -> bool {
+        self.state.borrow().at_end()
+    }
+
     pub(super) fn is_empty_member(&self) -> bool {
-        self.state
-            .borrow()
-            .current
-            .as_ref()
-            .is_some_and(|b| b.bytes.is_empty() && b.compressed_size > 0)
+        let state = self.state.borrow();
+        let current = state.current.as_ref();
+        current.is_some_and(|b| b.bytes.is_empty() && b.compressed_size > 0)
+    }
+
+    /// The address behind the current member.
+    pub(super) fn member_end(&self) -> Option<i64> {
+        let state = self.state.borrow();
+        let current = state.current.as_ref();
+        current.map(|b| b.address + b.compressed_size as i64)
     }
 
     pub fn endOfBlock(&self) -> bool {
@@ -723,8 +931,12 @@ impl<'a> BlockCompressedInputStream<'a> {
         &'b mut self,
         select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
     ) -> Option<(T, i64)> {
+        // If the end of the member has a pointer, so has every place in 64 KiB. Without one the
+        // ordinary path says so.
+        let block = self.state.get_mut().current.as_ref()?;
+        Pointer::makeFilePointer(block.next_address(), 0).ok()?;
         let (value, block, offset) = self.take_buffered_prefix(select)?;
-        Some((value, block.file_pointer(offset)))
+        Some((value, block.file_pointer(offset).ok()?))
     }
 
     fn take_buffered_prefix<'b, T>(
@@ -753,9 +965,9 @@ impl<'a> BlockCompressedInputStream<'a> {
             Source::Stream(stream) => stream.close_input()?,
             Source::Closed => {}
         }
-        state.inflate = None;
+        state.ahead = ReadAhead::default();
         state.source = Source::Closed;
-        state.pending_read_error = None;
+        state.pending = None;
         state.current = None;
         state.compressed = Vec::new();
         Ok(())
@@ -837,6 +1049,7 @@ impl<'a> BlockCompressedInputStream<'a> {
         self.seek_with_cache(position, true)
     }
 
+    // Equivalence: EQH-BLOCKS-AHEAD
     pub(super) fn seek_with_cache(&mut self, position: i64, reuse_current: bool) -> io::Result<()> {
         let state = self.state.get_mut();
         let file = match &mut state.source {
@@ -851,19 +1064,26 @@ impl<'a> BlockCompressedInputStream<'a> {
             .as_ref()
             .filter(|b| reuse_current && b.address == address);
         let available = if let Some(block) = cached {
-            block.bytes.len()
+            let available = block.bytes.len();
+            // Java leaves the file where it is.
+            if state.stream_offset != state.ahead.consumed {
+                file.seek(state.ahead.consumed)?;
+                state.stream_offset = state.ahead.consumed;
+            }
+            state.stop_reading_ahead();
+            available
         } else {
             file.seek(address)?;
-            state.pending_read_error = None;
-            state.inflate = None;
+            state.pending = None;
             state.stream_offset = address;
+            state.stop_reading_ahead();
             // Java's direct nextBlock call during seek bypasses the normal
             // deferred exception check before calling available().
             state.load_block(false)?;
             state.available()?
         };
         if within > available || (within == available && !state.eof()?) {
-            return Err(io::Error::new(
+            return Err(RuntimeIOException::checked(
                 ErrorKind::InvalidInput,
                 format!(
                     "{}{position} for {}",
@@ -872,9 +1092,42 @@ impl<'a> BlockCompressedInputStream<'a> {
                 ),
             ));
         }
-        state.pending_read_error = None;
+        state.pending = None;
         state.offset = within;
         Ok(())
+    }
+
+    /// Go to the member at `address`. The next request loads it, and this one only.
+    pub(super) fn restart_at(&mut self, address: i64) -> io::Result<()> {
+        let state = self.state.get_mut();
+        let file = match &mut state.source {
+            Source::Closed => return Err(io::Error::other(Self::CANNOT_SEEK_CLOSED_STREAM_MSG)),
+            Source::Stream(_) => return Err(io::Error::other(Self::CANNOT_SEEK_STREAM_MSG)),
+            Source::File(file) => file,
+        };
+        file.seek(address)?;
+        state.stream_offset = address;
+        state.stop_reading_ahead();
+        state.pending = None;
+        state.current = None;
+        state.offset = 0;
+        Ok(())
+    }
+
+    /// Seek like a caller that returned to the first block in between. It never
+    /// finds an empty block installed, whose data are those of the next block.
+    pub(in crate::htsjdk::samtools) fn seekAfresh(&mut self, position: i64) -> io::Result<()> {
+        let current = self.state.get_mut().current.as_ref();
+        let empty = current.is_some_and(|block| block.bytes.is_empty());
+        self.seek_with_cache(position, !empty)
+    }
+
+    /// Seek and load the block again, also if it is the current one.
+    pub(in crate::htsjdk::samtools) fn seekWithoutCache(
+        &mut self,
+        position: i64,
+    ) -> io::Result<()> {
+        self.seek_with_cache(position, false)
     }
 
     /// Convenience overload for an uncompressed byte offset in a .gzi index.
@@ -885,12 +1138,28 @@ impl<'a> BlockCompressedInputStream<'a> {
         self.seek(virtual_offset)
     }
 
+    /// Panics where [Self::tryFilePointer] returns an error.
     pub fn getFilePointer(&self) -> i64 {
+        self.tryFilePointer().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The message of Java's IllegalArgumentException if the position has no
+    /// virtual pointer, as in the part of a member behind its first 64 KiB.
+    pub fn tryFilePointer(&self) -> Result<i64, String> {
         let state = self.state.borrow();
-        let Some(block) = &state.current else {
-            return 0;
-        };
-        block.file_pointer(state.offset)
+        let block = state.current.as_ref();
+        block.map_or(Ok(0), |block| block.file_pointer(state.offset))
+    }
+
+    /// The position, or the exception itself.
+    pub(in crate::htsjdk) fn filePointer(&self) -> io::Result<i64> {
+        self.tryFilePointer().map_err(Self::position_error)
+    }
+    pub(super) fn position_error(message: String) -> io::Error {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            SAMException::withClassName("java.lang.IllegalArgumentException", message),
+        )
     }
 
     pub fn getPosition(&self) -> i64 {
@@ -932,7 +1201,14 @@ impl<'a> BlockCompressedInputStream<'a> {
 
     /// Both File and Path overloads accept a local path.
     pub fn checkTermination(path: impl AsRef<Path>) -> io::Result<FileTermination> {
-        Self::checkTerminationChannel(&mut File::open(path)?)
+        let mut file = File::open(path)?;
+        // A pipe or terminal has no size and cannot be positioned. HTSJDK sees
+        // zero bytes and does not try to read it.
+        let kind = file.metadata()?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Ok(FileTermination::DEFECTIVE);
+        }
+        Self::checkTerminationChannel(&mut file)
     }
 
     /// Restore the input position after successful classification.
@@ -955,10 +1231,10 @@ impl<'a> BlockCompressedInputStream<'a> {
         if Self::checkTermination(path)? == FileTermination::DEFECTIVE {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                format!(
+                SAMException::withMessage(format!(
                     "{} does not have a valid GZIP block at the end of the file.",
-                    file_uri(path)?
-                ),
+                    super::IOUtil::displayUri(path)
+                )),
             ));
         }
         Ok(())
@@ -998,6 +1274,9 @@ impl LocationAware for BlockCompressedInputStream<'_> {
     fn getPosition(&self) -> i64 {
         self.getFilePointer()
     }
+    fn tryPosition(&self) -> io::Result<i64> {
+        self.filePointer()
+    }
 }
 
 impl CramInput for BlockCompressedInputStream<'_> {
@@ -1022,9 +1301,10 @@ impl CramInput for BlockCompressedInputStream<'_> {
     }
 }
 
-// Like Java read(byte[], off, len), stop at the first empty member and
-// return any prefix copied in this call. Rust Read cannot report both a
-// byte count and an error, so surface a later failure on the next read.
+/// Like HTSJDK's `read(byte[], int, int)`, fill `dst` across members and stop at the first empty
+/// one. Rust's `Read` cannot return a count together with an error, and must not lose what it has
+/// copied. So the error waits for the next request. In Java such a request fails as a whole, see
+/// `readRange` and [`BlockCompressedInputStream::failingWhole`].
 pub(super) fn read_members<S>(
     state: &mut S,
     dst: &mut [u8],
@@ -1054,10 +1334,9 @@ pub(super) fn read_members<S>(
     Ok(copied)
 }
 
-// JDK 17 readAllBytes fills 8192-byte windows. An empty BGZF member
-// following a partial window makes readRange return a short positive count,
-// so the JDK retries. At the start of a read, it instead returns -1.
-// Append directly from decoded blocks and never retry a physical EOF.
+/// Java InputStream.readAllBytes (stream_buffering.md, I9) asks for 8192 bytes at a time,
+/// and for the rest after a short answer. An empty member ends the data if such a request starts
+/// at it. The bytes are appended without that detour, and the end of the input ends all of this.
 pub(super) fn read_all_members<S>(
     state: &mut S,
     dst: &mut Vec<u8>,
@@ -1089,130 +1368,175 @@ pub(super) fn read_all_members<S>(
     Ok(dst.len() - initial)
 }
 
+/// 0 stands for the -1 of HTSJDK. The next read goes on behind an empty member. Only a read that
+/// starts at one reports the end of the input.
 impl Read for BlockCompressedInputStream<'_> {
     fn read_to_end(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
         read_all_members(self.state.get_mut(), dst, State::decoded_member)
     }
 
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if self.state.get_mut().whole {
+            let length = i32::try_from(dst.len()).unwrap_or(i32::MAX);
+            return Ok(self.readRange(dst, 0, length)?.max(0) as usize);
+        }
         read_members(
             self.state.get_mut(),
             dst,
             State::decoded_member,
-            |state, error| {
-                state.pending_read_error = Some(error);
-            },
+            |state, error| state.pending = Some(error),
         )
     }
 }
 
-// The private adapter leaves binary reads unchanged. R is the original
-// reader type so FastqReader can retain its existing API and close handling.
-pub(in crate::htsjdk::samtools) struct BgzfText<R> {
-    stream: R,
-    ready_fn: fn(&mut R) -> io::Result<bool>,
-    read_fn: fn(&mut R, &mut [u8]) -> io::Result<i32>,
-    char_limit: usize,
-    // UTF-8 occupies up to three bytes per UTF-16 code unit. Keep
-    // both decoded excess bytes and the next decoder input here.
-    bytes: Vec<u8>,
-    ready: usize,
+/// Sequential text as Java's character readers see it through a BGZF stream.
+///
+/// They request 8 KiB at a time and go on until their buffer is full or
+/// `available()` is zero. This decides what a caller gets:
+/// - Lines in the buffer before a damaged member are lost if the same round of
+///   requests runs into the damage.
+/// - An empty member ends a round. It ends the input as well, for one attempt,
+///   if a request starts at it.
+/// - `available()` hides an IOException, but not other exceptions.
+///
+/// The end is not final. HTSJDK's readers behave like this after one:
+/// - SAMTextHeaderCodec looks at one character with `peek()`. If the input starts
+///   with an empty member, this is an end, and the header is empty. SAMTextReader
+///   then calls `readLine()`, which asks again and gets the data behind the empty
+///   member, or their error. So a header there becomes the first record.
+/// - `readLine()` returns what it has at an end. The next call asks again. After
+///   a call that has returned null SAMTextReader does not ask any more.
+/// - BAMRecordCodec takes an end at the length of a record for the end of the
+///   file. BAMFileReader does not ask again.
+/// - GZIPInputStream stays at its end.
+///
+/// So nothing may be taken from the input at an end, neither data nor an error.
+/// The search for lost data waits until the reader is dropped.
+pub(in crate::htsjdk::samtools) struct TextReads<'a> {
+    input: BlockCompressedInputStream<'a>,
+    name: Option<String>,
+    /// Since when requests meet an end.
+    ended: Option<held_messages::Place>,
 }
-impl<'a> BgzfText<BufReader<BlockCompressedInputStream<'a>>> {
-    pub(in crate::htsjdk::samtools) fn fastq(stream: BlockCompressedInputStream<'a>) -> Self {
-        Self {
-            // The outer BufReader owns the actual FASTQ line buffer.
-            stream: BufReader::with_capacity(0, stream),
-            ready_fn: |r| r.get_mut().state.get_mut().text_ready(),
-            read_fn: |r, bytes| r.get_mut().readBuffer(bytes),
-            char_limit: 8192,
-            bytes: Vec::new(),
-            ready: 0,
+impl<'a> TextReads<'a> {
+    pub(in crate::htsjdk::samtools) fn open(
+        input: BlockCompressedInputStream<'a>,
+        path: Option<&Path>,
+    ) -> CharacterReads<Self> {
+        let input = Self {
+            input: input.forLines(),
+            name: path
+                .filter(|p| p.is_file())
+                .map(|p| p.display().to_string()),
+            ended: None,
+        };
+        CharacterReads::new(input, Defaults::NON_ZERO_BUFFER_SIZE as usize)
+    }
+}
+impl Drop for TextReads<'_> {
+    fn drop(&mut self) {
+        if let Some(place) = self.ended.take() {
+            place.print_with(|| self.input.warn_about_end(self.name.as_deref(), false, None));
         }
     }
 }
+impl Read for TextReads<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.readBuffer(bytes);
+        if matches!(count, Ok(..=0)) {
+            self.ended.get_or_insert_with(held_messages::place);
+        } else {
+            self.ended = None;
+        }
+        Ok(count?.max(0) as usize)
+    }
+}
+impl Available for TextReads<'_> {
+    fn available(&mut self) -> io::Result<usize> {
+        self.input.available_to_text()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::super::BlockCompressedOutputStream;
+    use super::*;
+    use crate::htsjdk::samtools::seekablestream::ByteArraySeekableStream;
+    use std::io::Write;
 
-impl<R> BgzfText<R> {
-    pub(in crate::htsjdk::samtools) fn into_inner(self) -> R {
-        self.stream
+    fn size(member: u32) -> u32 {
+        (member * 7919 + 1) % 60000
     }
 
-    // Return raw bytes, UTF-16 units and whether another character
-    // would overflow the JDK reader's character buffer.
-    fn prefix(data: &[u8], room: usize) -> (usize, usize, bool) {
-        if data.is_ascii() {
-            let n = data.len().min(room);
-            return (n, n, n < data.len());
+    /// Members of many sizes and the addresses where they start.
+    fn members() -> (Vec<u8>, Vec<usize>) {
+        let (mut file, mut starts) = (Vec::new(), Vec::new());
+        let mut stream = BlockCompressedOutputStream::new(&mut file, None).unwrap();
+        for i in 0..60u32 {
+            starts.push((stream.getFilePointer() >> 16) as usize);
+            let bytes = (0..size(i)).map(|j| ((j * (i + 3)) >> 5) as u8);
+            stream.write_all(&bytes.collect::<Vec<_>>()).unwrap();
+            stream.flush().unwrap();
         }
-        let (mut n, mut units) = (0, 0);
-        for chunk in data.utf8_chunks() {
-            for c in chunk.valid().chars() {
-                if units + c.len_utf16() > room {
-                    return (n, units, true);
-                }
-                n += c.len_utf8();
-                units += c.len_utf16();
-            }
-            let bad = chunk.invalid();
-            if !bad.is_empty() {
-                // Leave an incomplete UTF-8 sequence for the next read.
-                if std::str::from_utf8(&data[n..]).is_err_and(|e| e.error_len().is_none()) {
-                    break;
-                }
-                if units == room {
-                    return (n, units, true);
-                }
-                n += bad.len();
-                units += 1;
-            }
-        }
-        (n, units, false)
+        stream.close().unwrap();
+        drop(stream);
+        (file, starts)
     }
-}
-impl<R> Read for BgzfText<R> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() || self.ready != 0 {
-            let n = output.len().min(self.ready);
-            output[..n].copy_from_slice(&self.bytes[..n]);
-            self.bytes.drain(..n);
-            self.ready -= n;
-            return Ok(n);
+
+    /// The length and the checksum of what a read gave, or its error, and the
+    /// position after it.
+    type Step = (Result<(i32, u32), String>, i64);
+
+    /// What a consumer sees that reads, seeks now and then, and asks again after
+    /// each end and each error.
+    fn trace(file: &[u8], ahead: bool) -> Vec<Step> {
+        let mut stream =
+            BlockCompressedInputStream::fromSeekable(ByteArraySeekableStream::new(file));
+        let (mut seen, mut ends) = (Vec::new(), 0);
+        let mut bytes = vec![0; 5000];
+        while ends < 4 {
+            if ahead {
+                stream.start_inflate();
+            }
+            let result = stream.readBuffer(&mut bytes);
+            ends += i32::from(!matches!(result, Ok(n) if n > 0));
+            let result = result.map(|n| (n, crc32fast::hash(&bytes[..n.max(0) as usize])));
+            seen.push((result.map_err(|e| e.to_string()), stream.getFilePointer()));
+            if seen.len() % 50 == 49 {
+                let result = stream.seek(seen[seen.len() - seen.len() % 3 - 1].1);
+                let result = result.map(|()| (0, 0)).map_err(|e| e.to_string());
+                seen.push((result, stream.getFilePointer()));
+            }
         }
-        let mut block = [0; 8192];
-        let mut len = self.bytes.len();
-        block[..len].copy_from_slice(&self.bytes);
-        self.bytes.clear();
-        let (mut written, mut chars) = (0, 0);
-        let mut eof = false;
-        loop {
-            let (n, units, full) = if eof {
-                (len, 0, true)
-            } else {
-                Self::prefix(&block[..len], self.char_limit - chars)
-            };
-            chars += units;
-            // Copy only bytes that spill past the output buffer
-            // into the small carry buffer. ASCII needs no allocation.
-            let copy = n.min(output.len() - written);
-            output[written..written + copy].copy_from_slice(&block[..copy]);
-            written += copy;
-            self.bytes.extend_from_slice(&block[copy..n]);
-            if full
-                || chars == self.char_limit
-                || (chars != 0 && !(self.ready_fn)(&mut self.stream)?)
-            {
-                self.ready = self.bytes.len();
-                self.bytes.extend_from_slice(&block[n..len]);
-                return Ok(written);
-            }
-            block.copy_within(n..len, 0);
-            len -= n;
-            let count = (self.read_fn)(&mut self.stream, &mut block[len..])?;
-            if count <= 0 {
-                eof = true;
-            } else {
-                len += count as usize;
-            }
+        seen
+    }
+
+    #[test]
+    fn reading_ahead_changes_nothing() {
+        let (file, starts) = members();
+        let (start, end) = (starts[40], starts[41]);
+        let mut files = vec![
+            file.clone(),
+            file[..start].to_vec(),
+            file[..end - 9].to_vec(),
+        ];
+        // An empty member, bad data, and an ISIZE that is too large or too small.
+        let mut empty = file.clone();
+        empty.splice(start..start, C::EMPTY_GZIP_BLOCK);
+        files.push(empty);
+        for (at, change) in [
+            ((start + end) / 2, 255),
+            (end - 4, 1),
+            (end - 3, 128),
+            (start, 1),
+        ] {
+            let mut damaged = file.clone();
+            damaged[at] ^= change;
+            files.push(damaged);
+        }
+        for (i, file) in files.iter().enumerate() {
+            let serial = trace(file, false);
+            assert!(serial.len() > 100);
+            assert!(serial == trace(file, true), "file {i}");
         }
     }
 }

@@ -24,3 +24,9 @@
 
 //! A script evaluation failure, with an optional diagnostic and native cause.
 super::super::sam_exception::native_exception!(RuntimeScriptException);
+impl RuntimeScriptException {
+    /// Another exception that ends a script, in the type that the filters return.
+    pub(crate) fn of_class(self, class: &'static str) -> Self {
+        Self(self.0.ofClass(class))
+    }
+}

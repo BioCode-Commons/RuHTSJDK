@@ -27,7 +27,7 @@
 #![allow(non_snake_case)]
 
 use super::LineReader;
-use crate::htsjdk::samtools::util::RuntimeIOException;
+use crate::{htsjdk::samtools::util::RuntimeIOException, throwable::is_io_exception};
 use std::{fmt, io, iter};
 
 pub struct TabixIteratorLineReader<I> {
@@ -53,7 +53,15 @@ impl<I: Iterator<Item = io::Result<String>>> TabixIteratorLineReader<I> {
             .as_mut()
             .and_then(Iterator::next)
             .transpose()
-            .map_err(|err| io::Error::new(err.kind(), RuntimeIOException::withCause(err)))
+            .map_err(|err| {
+                // Java catches IOException here. NumberFormatException and
+                // FileTruncatedException pass through unchanged.
+                if is_io_exception(&err) {
+                    io::Error::new(err.kind(), RuntimeIOException::withCause(err))
+                } else {
+                    err
+                }
+            })
     }
     pub fn close(&mut self) {}
     pub fn toString(&self) -> String {
@@ -74,5 +82,23 @@ impl<I: Iterator<Item = io::Result<String>>> LineReader for TabixIteratorLineRea
 impl<I> fmt::Display for TabixIteratorLineReader<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TabixIteratorLineReader")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_io_exception_is_wrapped() {
+        let unchecked = RuntimeIOException::withCause(io::Error::other("inner"));
+        let text = unchecked.to_string();
+        let errors = [io::Error::other("plain"), io::Error::other(unchecked)];
+        let mut reader = TabixIteratorLineReader::new(errors.into_iter().map(Err));
+        let wrapped = reader.readLine().unwrap_err();
+        assert!(wrapped.get_ref().unwrap().is::<RuntimeIOException>());
+        assert_ne!(wrapped.to_string(), "plain");
+        assert_eq!(reader.readLine().unwrap_err().to_string(), text);
+        assert_eq!(reader.readLine().unwrap(), None);
     }
 }

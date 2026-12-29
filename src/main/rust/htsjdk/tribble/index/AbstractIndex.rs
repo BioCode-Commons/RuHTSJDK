@@ -23,7 +23,7 @@
 
 use super::{Block, ChrIndex, Index, MutableIndex, TribbleIndexCreator};
 use crate::htsjdk::{
-    samtools::util::{absolute_path, file_uri, RuntimeIOException},
+    samtools::util::{file_uri, java17_decimal::formatFixed, RuntimeIOException},
     tribble::{
         util::{local_path, LittleEndianInputStream, LittleEndianOutputStream},
         Tribble, TribbleException,
@@ -112,7 +112,7 @@ impl<C: ChrIndex> AbstractIndex<C> {
     /// following symbolic links. File attributes are recorded at finalization.
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self {
-            indexed_path: Some(absolute_path(path.as_ref())?),
+            indexed_path: Some(crate::htsjdk::samtools::util::IOUtil::absolutePath(path)?),
             ..Self::default()
         })
     }
@@ -330,36 +330,8 @@ impl<C: ChrIndex> AbstractIndex<C> {
         }
         format!(
             "{total:12} blocks ({empty:12} empty ({}%))",
-            Self::two_decimals(100.0 * empty as f64 / total as f64)
+            formatFixed(100.0 * empty as f64 / total as f64, 2)
         )
-    }
-
-    // Java Formatter rounds a decimal representation halfway away from zero.
-    pub(super) fn two_decimals(value: f64) -> String {
-        if value.is_nan() {
-            return "NaN".into();
-        }
-        let sign = if value.is_sign_negative() { "-" } else { "" };
-        if value.is_infinite() {
-            return format!("{sign}Infinity");
-        }
-        let decimal = value.abs().to_string();
-        let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
-        let mut digits = fraction
-            .bytes()
-            .map(|b| u16::from(b - b'0'))
-            .chain(std::iter::repeat(0));
-        let cents = digits.next().unwrap() * 10
-            + digits.next().unwrap()
-            + u16::from(digits.next().unwrap() >= 5);
-        if cents == 100 {
-            format!(
-                "{sign}{}.00",
-                whole.parse::<u64>().expect("bounded index statistic") + 1
-            )
-        } else {
-            format!("{sign}{whole}.{cents:02}")
-        }
     }
 }
 

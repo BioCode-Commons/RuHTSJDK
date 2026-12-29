@@ -77,6 +77,12 @@ impl ExternalCompressor for FQZCompExternalCompressor {
     fn getMethod(&self) -> io::Result<Method> {
         Ok(Method::FQZCOMP)
     }
+    fn codec(&self) -> Option<(Method, i32)> {
+        Some((
+            Method::FQZCOMP,
+            <dyn ExternalCompressor>::NO_COMPRESSION_ARG,
+        ))
+    }
 }
 impl fmt::Display for FQZCompExternalCompressor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

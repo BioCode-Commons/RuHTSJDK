@@ -27,10 +27,12 @@
 #![allow(non_snake_case)]
 
 use super::{
-    seekablestream::SeekableStream, BAMFileConstants, BAMIndexContent, BAMIndexError as Error,
-    BAMIndexMetaData, Bin, BinningIndexContentBinList, CandidateBins, Chunk,
-    GenomicIndexUtil as Genomic, IndexFileBuffer, IndexStreamBuffer, LinearIndex,
-    MemoryMappedFileBuffer, RandomAccessFileBuffer, SAMException, SAMSequenceDictionary,
+    seekablestream::SeekableStream,
+    util::{heap_limit, input_warnings},
+    BAMFileConstants, BAMIndexContent, BAMIndexError as Error, BAMIndexMetaData, Bin,
+    BinningIndexContentBinList, CandidateBins, Chunk, GenomicIndexUtil as Genomic, IndexFileBuffer,
+    IndexStreamBuffer, LinearIndex, MemoryMappedFileBuffer, RandomAccessFileBuffer, SAMException,
+    SAMSequenceDictionary,
 };
 use std::{collections::HashMap, io, path::Path};
 
@@ -40,6 +42,7 @@ pub struct AbstractBAMFileIndex<'a> {
     buffer: Box<dyn IndexFileBuffer + 'a>,
     dictionary: Option<SAMSequenceDictionary>,
     references: i32,
+    source: String,
     // Cache only discovered addresses. An untrusted sequence count must not
     // cause an allocation proportional to a potentially corrupt length.
     offsets: HashMap<i32, i64>,
@@ -86,6 +89,7 @@ impl<'a> AbstractBAMFileIndex<'a> {
             buffer,
             dictionary: dictionary.cloned(),
             references: 0,
+            source: source.unwrap_or("The index").to_owned(),
             offsets: HashMap::new(),
         };
         index.verifyIndexMagicNumber(source)?;
@@ -204,6 +208,18 @@ impl<'a> AbstractBAMFileIndex<'a> {
         start: i32,
         end: i32,
     ) -> Result<Option<BAMIndexContent>> {
+        self.read_content(reference, start, end, true)
+    }
+    // Equivalence: EQH-INDEX-WINDOW
+    /// As [`Self::query`]. The bins outside the region have no chunks in either case. They are
+    /// checked and then left out if `all_bins` is false, which spares an allocation for each.
+    pub(super) fn read_content(
+        &mut self,
+        reference: i32,
+        start: i32,
+        end: i32,
+        all_bins: bool,
+    ) -> Result<Option<BAMIndexContent>> {
         if reference >= self.getNumberOfReferences()? {
             return Ok(None);
         }
@@ -224,10 +240,12 @@ impl<'a> AbstractBAMFileIndex<'a> {
             let number = self.readInteger()?;
             let n = self.readInteger()?;
             let mut chunks = Vec::new();
-            if region.get(number).map_err(Error::BitIndex)? {
+            let overlaps = region.get(number).map_err(Error::BitIndex)?;
+            if overlaps {
                 if n < 0 {
                     return Err(Error::IllegalArgument(format!("Illegal Capacity: {n}")));
                 }
+                heap_limit::check_list(n)?;
                 self.readChunks(n, &mut chunks)?;
             } else if number == Genomic::MAX_BINS {
                 self.readChunks(n, &mut meta)?;
@@ -236,14 +254,16 @@ impl<'a> AbstractBAMFileIndex<'a> {
             } else {
                 self.skipItems(n, 16)?;
             }
-            let mut bin = Bin::new(reference, number);
-            bin.setChunkList(Some(chunks));
             let slot = bins.get_mut(number as usize).ok_or_else(|| {
                 Error::Index(format!(
                     "Index {number} out of bounds for length {capacity}"
                 ))
             })?;
-            *slot = Some(Box::new(bin));
+            if overlaps || all_bins {
+                let mut bin = Bin::new(reference, number);
+                bin.setChunkList(Some(chunks));
+                *slot = Some(Box::new(bin));
+            }
         }
         let n = self.readInteger()?;
         let first = LinearIndex::convertToLinearIndexOffset(start);
@@ -258,6 +278,7 @@ impl<'a> AbstractBAMFileIndex<'a> {
             if length < 0 {
                 return Err(Error::NegativeArraySize(length));
             }
+            heap_limit::check_longs(length)?;
             self.skipItems(first, 8)?;
             entries.reserve((length as usize).min(4096));
             for _ in first..=last {
@@ -289,7 +310,11 @@ impl<'a> AbstractBAMFileIndex<'a> {
         Genomic::regionToBins(start, end)
     }
     #[deprecated(note = "Use Chunk::optimizeChunkList")]
-    pub fn optimizeChunkList(&self, chunks: &mut [Chunk], minimumOffset: i64) -> Vec<Chunk> {
+    pub fn optimizeChunkList(
+        &self,
+        chunks: &mut [Chunk],
+        minimumOffset: i64,
+    ) -> Result<Vec<Chunk>> {
         Chunk::optimizeChunkList(chunks, minimumOffset)
     }
 
@@ -322,14 +347,12 @@ impl<'a> AbstractBAMFileIndex<'a> {
         }
         Ok(())
     }
+    /// HTSJDK multiplies in an int, and goes backwards for a negative number of bytes.
     fn skipItems(&mut self, count: i32, width: i32) -> Result<()> {
-        let total = count
-            .checked_mul(width)
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| {
-                Error::IllegalArgument(format!("Invalid BAM index entry count: {count}"))
-            })?;
-        self.skipBytes(total)
+        if count.checked_mul(width).is_none_or(|n| n < 0) {
+            damaged_count(&self.source);
+        }
+        self.skipBytes(count.wrapping_mul(width))
     }
     fn skipBins(&mut self) -> Result<()> {
         let count = self.readInteger()?;
@@ -397,4 +420,12 @@ impl<'a> AbstractBAMFileIndex<'a> {
         self.offsets.clear();
         Ok(())
     }
+}
+
+/// Picard says nothing about such an index.
+pub(super) fn damaged_count(source: &str) {
+    input_warnings::warn(
+        source,
+        "has an impossible number of entries. It is probably damaged, and records can be missing.",
+    );
 }

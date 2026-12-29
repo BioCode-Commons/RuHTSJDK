@@ -26,6 +26,7 @@
 #![allow(non_snake_case)]
 
 use super::{Interval, IntervalTree, IntervalTreeIterator, Locatable};
+use java_behavior::hash_map::{string_hash_code, JavaHashMap};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -35,16 +36,8 @@ static NEXT_ID: AtomicI32 = AtomicI32::new(1);
 
 struct Sequence<V> {
     name: Option<String>,
-    hash: i32,
     identity: i32,
     tree: IntervalTree<V>,
-}
-
-impl<V> Sequence<V> {
-    fn bucket(&self, capacity: usize) -> usize {
-        let hash = self.hash as u32;
-        (hash ^ (hash >> 16)) as usize & (capacity - 1)
-    }
 }
 
 /// Exact keys use only the contig and inclusive start and end. New keys
@@ -53,7 +46,8 @@ pub struct IntervalTreeMap<V> {
     indices: HashMap<String, usize>,
     unnamed: Option<usize>,
     sequences: Vec<Sequence<V>>,
-    buckets: Vec<usize>,
+    /// The places in `sequences` in the iteration order of Java's map.
+    order: JavaHashMap<Option<String>, usize>,
 }
 
 impl<V> Default for IntervalTreeMap<V> {
@@ -68,7 +62,7 @@ impl<V> IntervalTreeMap<V> {
             indices: HashMap::new(),
             unnamed: None,
             sequences: Vec::new(),
-            buckets: vec![0; 16],
+            order: JavaHashMap::new(),
         }
     }
 
@@ -97,28 +91,13 @@ impl<V> IntervalTreeMap<V> {
         } else {
             self.unnamed = Some(id);
         }
-        let hash = name
-            .unwrap_or_default()
-            .encode_utf16()
-            .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)));
-        let sequence = Sequence {
-            name: name.map(str::to_owned),
-            hash,
+        let name = name.map(str::to_owned);
+        self.order.put(name.clone(), id);
+        self.sequences.push(Sequence {
+            name,
             identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             tree: IntervalTree::new(),
-        };
-        let capacity = self.buckets.len();
-        let bucket = sequence.bucket(capacity);
-        self.sequences.push(sequence);
-        self.buckets[bucket] += 1;
-        // Java HashMap doubles at a 0.75 load or on a long collision chain
-        // below its minimum treeification capacity.
-        if self.sequences.len() > capacity * 3 / 4 || (capacity < 64 && self.buckets[bucket] > 8) {
-            self.buckets = vec![0; 2 * capacity];
-            for sequence in &self.sequences {
-                self.buckets[sequence.bucket(2 * capacity)] += 1;
-            }
-        }
+        });
         &self.sequences[id].tree
     }
 
@@ -126,7 +105,7 @@ impl<V> IntervalTreeMap<V> {
         self.indices.clear();
         self.unnamed = None;
         self.sequences.clear();
-        self.buckets.fill(0);
+        self.order.clear();
     }
 
     pub fn containsKey(&self, key: &Interval) -> bool {
@@ -141,9 +120,10 @@ impl<V> IntervalTreeMap<V> {
 
     /// Identity hashes cannot be reproduced numerically across JVM processes.
     pub fn hashCode(&self) -> i32 {
-        self.sequences
-            .iter()
-            .fold(0i32, |sum, s| sum.wrapping_add(s.hash ^ s.identity))
+        self.sequences.iter().fold(0i32, |sum, s| {
+            let name = s.name.as_deref().unwrap_or_default();
+            sum.wrapping_add(string_hash_code(name.encode_utf16()) ^ s.identity)
+        })
     }
 
     pub fn isEmpty(&self) -> bool {
@@ -219,11 +199,14 @@ impl<V: Clone> IntervalTreeMap<V> {
             .collect()
     }
 
-    /// Visit references by Java HashMap bucket order with insertion order
-    /// within ordinary chains, and intervals by start then end within each tree.
+    /// Visit references in the order of Java's map, and intervals by start then end within
+    /// each tree.
     pub fn entrySet(&self) -> IntervalTreeMapIterator<'_, V> {
-        let mut order: Vec<_> = self.sequences.iter().collect();
-        order.sort_by_key(|s| s.bucket(self.buckets.len()));
+        let order: Vec<_> = self
+            .order
+            .iter()
+            .map(|(_, &place)| &self.sequences[place])
+            .collect();
         let mut entries = IntervalTreeMapIterator {
             sequences: order.into_iter(),
             current: None,

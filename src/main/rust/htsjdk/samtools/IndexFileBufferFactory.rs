@@ -8,7 +8,6 @@ use super::{
     CompressedIndexFileBuffer, IndexFileBuffer, IndexStreamBuffer, MemoryMappedFileBuffer,
     RandomAccessFileBuffer,
 };
-use flate2::bufread::GzDecoder;
 use std::{
     io::{self, BufReader, Read},
     path::Path,
@@ -64,7 +63,7 @@ impl IndexFileBufferFactory {
         let compressed = {
             let reader = BufReader::with_capacity(512, Probe(&mut stream));
             // A successfully decoded empty member also counts as gzip.
-            GzDecoder::new(reader).read(&mut [0]).is_ok()
+            crate::htsjdk::samtools::util::is_gzip(reader)
         };
         stream
             .reset()

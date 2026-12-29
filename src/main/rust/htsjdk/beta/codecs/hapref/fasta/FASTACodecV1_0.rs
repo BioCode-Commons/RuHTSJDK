@@ -14,10 +14,8 @@ use crate::htsjdk::{
         },
     },
     io::IOPath,
-    samtools::util::{BlockCompressedStreamConstants, FileExtensions, IOUtil},
+    samtools::util::{BlockCompressedStreamConstants, FileExtensions},
 };
-use flate2::bufread::MultiGzDecoder;
-use std::io::Read;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FASTACodecV1_0;
@@ -33,34 +31,6 @@ impl FASTACodecV1_0 {
             "htsjdk.beta.exception.HtsjdkUnsupportedOperationException",
             message,
         )
-    }
-
-    // A failed gzip probe falls back to the first raw byte. A valid but empty
-    // gzip member is EOF. Match the 512-byte read-ahead of GZIPInputStream
-    // following its variable-length header for ordinary gzip and BGZF prefixes.
-    fn first_byte(stream: &mut SignatureStream) -> i32 {
-        stream.mark(IOUtil::GZIP_HEADER_READ_LENGTH);
-        let mut byte = [0u8; 1];
-        let (remaining, result) = {
-            let mut decoder = MultiGzDecoder::new(&mut *stream);
-            (decoder.get_ref().available(), decoder.read(&mut byte))
-        };
-        match result {
-            Err(_) => {
-                stream.reset();
-                stream.readByte()
-            }
-            Ok(count) => {
-                let consumed = remaining.saturating_sub(stream.available());
-                let extra = (512 - consumed % 512) % 512;
-                SignatureStream::skip(stream, extra as i64);
-                if count == 0 {
-                    -1
-                } else {
-                    i32::from(byte[0])
-                }
-            }
-        }
     }
 }
 
@@ -89,8 +59,14 @@ impl HtsCodec<HaploidReferenceDecoderOptions, HaploidReferenceEncoderOptions> fo
         stream: &mut SignatureStream,
         source: &str,
     ) -> Result<bool, Error> {
-        let ch = Self::first_byte(stream);
-        if ch == -1 {
+        let mut first = [0];
+        let read = stream.read_decompressed(&mut first).map_err(|e| {
+            Error::io(
+                format!("Failure reading signature from stream for {source}"),
+                e,
+            )
+        })?;
+        if read == 0 {
             return Err(Error::new(
                 "htsjdk.beta.exception.HtsjdkIOException",
                 format!(
@@ -99,7 +75,7 @@ impl HtsCodec<HaploidReferenceDecoderOptions, HaploidReferenceEncoderOptions> fo
                 ),
             ));
         }
-        Ok(ch == i32::from(b'>'))
+        Ok(first == *b">")
     }
     fn canDecodeURI(&self, path: &dyn IOPath) -> Result<bool, Error> {
         for extension in FileExtensions::FASTA {

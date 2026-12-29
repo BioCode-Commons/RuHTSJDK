@@ -1,11 +1,14 @@
 //! Legacy CRAM encoding parameters. The Java constructors log a warning for
 //! each encoding and codec instance, including invalid codec configurations.
 #![allow(non_snake_case)]
-use crate::htsjdk::samtools::cram::{io::ITF8, structure::EncodingID};
+use crate::htsjdk::samtools::{
+    cram::{io::ITF8, structure::EncodingID},
+    util::Log,
+};
 use std::{cell::Cell, fmt, io};
 
 fn log_warning(class: &str, message: &str) {
-    eprintln!("WARNING\t{class}\t{message}");
+    Log::getInstance(class).warn([message]);
 }
 type WarningHandler = fn(&str, &str);
 thread_local! {

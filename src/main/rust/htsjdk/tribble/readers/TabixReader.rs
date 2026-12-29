@@ -31,8 +31,11 @@ use crate::htsjdk::{
     samtools::{
         cram::io::CramInput,
         seekablestream::{SeekableBufferedStream, SeekableFileStream, SeekableStream},
-        util::{BlockCompressedInputStream, FileExtensions},
-        GenomicIndexUtil,
+        util::{
+            decode_utf8, heap_limit, input_warnings, BlockCompressedInputStream, FileExtensions,
+            FormatUtil,
+        },
+        GenomicIndexUtil, SAMException,
     },
     tribble::{
         index::tabix::TabixFormat,
@@ -51,6 +54,8 @@ use std::{
 struct ReferenceIndex {
     bins: HashMap<i32, Vec<TPair64>>,
     linear: Vec<i64>,
+    /// How many entries `linear` should have. Those that the index lacks are 0.
+    linear_length: usize,
 }
 
 struct Index {
@@ -63,15 +68,25 @@ pub struct TabixReader<'a> {
     file_path: String,
     input: BlockCompressedInputStream<'a>,
     index: Index,
+    /// The name of an index that ends too early, until a query has warned of it.
+    cut_index: Option<String>,
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
+fn substring_error(begin: usize, end: i32, length: usize) -> io::Error {
+    unchecked(
+        "java.lang.StringIndexOutOfBoundsException",
+        format!("begin {begin}, end {end}, length {length}"),
+    )
+}
+
+fn unchecked(class: &'static str, message: impl Into<String>) -> io::Error {
+    io::Error::other(SAMException::withClassName(class, message.into()))
 }
 
 fn number(s: &str) -> io::Result<i32> {
-    s.parse()
-        .map_err(|_| invalid(format!("For input string: \"{s}\"")))
+    FormatUtil::new()
+        .parseInt(s)
+        .map_err(|message| unchecked("java.lang.NumberFormatException", message))
 }
 
 fn open(path: &str) -> io::Result<SeekableFileStream> {
@@ -126,7 +141,7 @@ impl<'a> TabixReader<'a> {
             &default_index
         };
         let index = SeekableBufferedStream::withBufferSize(open(path)?, 128000)?;
-        Self::fromStreams(file_path, stream, index)
+        Self::fromNamedStreams(file_path, stream, path, index)
     }
 
     pub fn fromSeekableWithWrapper(
@@ -145,14 +160,26 @@ impl<'a> TabixReader<'a> {
         stream: impl SeekableStream + 'a,
         index_stream: impl SeekableStream,
     ) -> io::Result<Self> {
-        let input = BlockCompressedInputStream::fromSeekable(stream);
+        let index_path = ParsingUtils::appendToPath(file_path, FileExtensions::TABIX_INDEX);
+        Self::fromNamedStreams(file_path, stream, &index_path, index_stream)
+    }
+
+    /// `index_path` is for the warning about an index that ends too early.
+    pub fn fromNamedStreams(
+        file_path: &str,
+        stream: impl SeekableStream + 'a,
+        index_path: &str,
+        index_stream: impl SeekableStream,
+    ) -> io::Result<Self> {
+        let input = BlockCompressedInputStream::fromSeekable(stream).forLines();
         let mut raw = BlockCompressedInputStream::fromSeekable(index_stream);
-        let index = Index::read(&mut raw)?;
+        let (index, cut) = Index::read(&mut raw)?;
         raw.close()?;
         Ok(Self {
             file_path: file_path.to_owned(),
             input,
             index,
+            cut_index: cut.then(|| index_path.to_owned()),
         })
     }
 
@@ -208,12 +235,11 @@ impl<'a> TabixReader<'a> {
             let end = hyphen.unwrap_or(region.len());
             let start = pos + 1;
             let s = region.get(start..end).ok_or_else(|| {
-                invalid(format!(
-                    "Range [{}, {}) out of bounds for length {}",
+                substring_error(
                     region[..start].encode_utf16().count(),
-                    region[..end].encode_utf16().count(),
-                    region.encode_utf16().count()
-                ))
+                    region[..end].encode_utf16().count() as i32,
+                    region.encode_utf16().count(),
+                )
             })?;
             number(s)?.wrapping_sub(1)
         } else {
@@ -229,6 +255,13 @@ impl<'a> TabixReader<'a> {
 
     /// Numeric query. Unknown references and empty ranges return an exhausted iterator.
     pub fn query(&mut self, tid: i32, beg: i32, end: i32) -> TabixIterator<'_, 'a> {
+        if let Some(index) = self.cut_index.take() {
+            // HTSJDK says nothing, and a query finds no record of the contigs that are missing.
+            input_warnings::warn(
+                &index,
+                "ends before its last entry. It is probably truncated, and records can be missing.",
+            );
+        }
         let chunks = self
             .index
             .sequences
@@ -272,70 +305,110 @@ impl fmt::Display for TabixReader<'_> {
     }
 }
 
-impl Index {
-    fn read(input: &mut BlockCompressedInputStream<'_>) -> io::Result<Self> {
-        // The structural decoder requires complete fields and grows its
-        // collections as entries arrive. This prevents a truncated file
-        // from fabricating arbitrarily many entries from EOF padding.
-        fn int(input: &mut impl Read) -> io::Result<i32> {
-            let mut field = [0; 4];
-            input.read_exact(&mut field)?;
-            Ok(i32::from_le_bytes(field))
-        }
-        fn long(input: &mut impl Read) -> io::Result<i64> {
-            let mut field = [0; 8];
-            input.read_exact(&mut field)?;
-            Ok(i64::from_le_bytes(field))
-        }
-        fn count(input: &mut impl Read) -> io::Result<i32> {
-            let n = int(input)?;
-            if n < 0 {
-                Err(invalid(n.to_string()))
-            } else {
-                Ok(n)
-            }
-        }
+/// The fields of an index. HTSJDK reads zeros behind its end, and goes on.
+pub(crate) struct TabixFields<'i, 'a> {
+    input: &'i mut BlockCompressedInputStream<'a>,
+    /// The last field was not complete.
+    pub(crate) ended: bool,
+}
 
-        input.read_exact(&mut [0; 4])?;
-        let references = count(input)?;
+impl<'i, 'a> TabixFields<'i, 'a> {
+    pub(crate) fn new(input: &'i mut BlockCompressedInputStream<'a>) -> Self {
+        Self {
+            input,
+            ended: false,
+        }
+    }
+
+    fn bytes<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        self.ended |= self.input.readBuffer(&mut bytes)? < N as i32;
+        Ok(bytes)
+    }
+
+    pub(crate) fn int(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.bytes()?))
+    }
+
+    fn long(&mut self) -> io::Result<i64> {
+        Ok(i64::from_le_bytes(self.bytes()?))
+    }
+
+    /// The length of an array with elements of `size` bytes.
+    fn length(&mut self, size: usize) -> io::Result<usize> {
+        let n = self.int()?;
+        let length = usize::try_from(n)
+            .map_err(|_| unchecked("java.lang.NegativeArraySizeException", n.to_string()))?;
+        heap_limit::check(length)?;
+        heap_limit::check(length.saturating_mul(size).min(i32::MAX as usize - 2))?;
+        Ok(length)
+    }
+
+    /// The names of the contigs, with their lengths in bytes. Bytes that are missing are zeros,
+    /// and each zero ends a name. The number is that of the empty names at the end.
+    pub(crate) fn names(&mut self) -> io::Result<(Vec<(String, i32)>, usize)> {
+        let length = self.length(1)?;
+        // Grow only for bytes actually present in the compressed input.
+        let mut bytes = Vec::new();
+        (&mut *self.input)
+            .take(length as u64)
+            .read_to_end(&mut bytes)?;
+        let missing = length - bytes.len();
+        self.ended |= missing > 0;
+        if missing > 0 {
+            bytes.push(0);
+        }
+        let names = bytes
+            .split_inclusive(|&b| b == 0)
+            .filter_map(|field| field.strip_suffix(&[0]))
+            .map(|name| (decode_utf8(name.to_vec()), name.len() as i32))
+            .collect();
+        Ok((names, missing.saturating_sub(1)))
+    }
+}
+
+impl Index {
+    fn read(input: &mut BlockCompressedInputStream<'_>) -> io::Result<(Self, bool)> {
+        let mut input = TabixFields::new(input);
+        input.int()?;
+        let references = input.length(4)?;
         let format = TabixFormat::withColumns(
-            int(input)?,
-            int(input)?,
-            int(input)?,
-            int(input)?,
-            int(input)? as u16,
-            int(input)?,
+            input.int()?,
+            input.int()?,
+            input.int()?,
+            input.int()?,
+            input.int()? as u16,
+            input.int()?,
         );
+        let (list, empty) = input.names()?;
+        let count = list.len() + empty;
+        if count > references {
+            return Err(unchecked(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                format!("Index {references} out of bounds for length {references}"),
+            ));
+        }
         let mut names = HashMap::new();
-        for (i, (name, _)) in TabixUtils::read_names(input)?.into_iter().enumerate() {
-            if i >= references as usize {
-                return Err(invalid(format!(
-                    "Index {i} out of bounds for length {references}"
-                )));
-            }
+        for (i, (name, _)) in list.into_iter().enumerate() {
             names.insert(name, i as i32);
         }
+        if empty > 0 {
+            names.insert(String::new(), count as i32 - 1);
+        }
+        // Contigs behind the end of the index have no entries.
         let mut sequences = Vec::new();
         for _ in 0..references {
-            let mut reference = ReferenceIndex::default();
-            for _ in 0..count(input)? {
-                let bin = int(input)?;
-                let mut chunks = Vec::new();
-                for _ in 0..count(input)? {
-                    chunks.push(TPair64::new(long(input)?, long(input)?));
-                }
-                reference.bins.insert(bin, chunks);
+            if input.ended {
+                break;
             }
-            for _ in 0..count(input)? {
-                reference.linear.push(long(input)?);
-            }
-            sequences.push(reference);
+            sequences.push(ReferenceIndex::read(&mut input)?);
         }
-        Ok(Self {
+        let index = Self {
             format,
             names,
             sequences,
-        })
+        };
+        Ok((index, input.ended))
     }
 
     fn chr2tid(&self, chr: &str) -> i32 {
@@ -410,9 +483,7 @@ impl Index {
                         if fields.peek().is_none() {
                             let len = record.encode_utf16().count();
                             let start = len - field.encode_utf16().count();
-                            return Err(invalid(format!(
-                                "Range [{start}, -1) out of bounds for length {len}"
-                            )));
+                            return Err(substring_error(start, -1, len));
                         }
                         let mut length = 0_i32;
                         let mut start = 0;
@@ -453,16 +524,51 @@ impl Index {
 }
 
 impl ReferenceIndex {
+    fn read(input: &mut TabixFields<'_, '_>) -> io::Result<Self> {
+        let mut reference = Self::default();
+        let bins = input.int()?;
+        if bins < 0 {
+            return Err(unchecked(
+                "java.lang.IllegalArgumentException",
+                format!("Illegal initial capacity: {bins}"),
+            ));
+        }
+        for _ in 0..bins {
+            if input.ended {
+                // All further bins have the number 0 and no chunks.
+                reference.bins.insert(0, Vec::new());
+                break;
+            }
+            let bin = input.int()?;
+            let length = input.length(4)?;
+            let mut chunks = Vec::new();
+            for _ in 0..length {
+                // Chunks of zeros are never searched.
+                if input.ended {
+                    break;
+                }
+                chunks.push(TPair64::new(input.long()?, input.long()?));
+            }
+            reference.bins.insert(bin, chunks);
+        }
+        reference.linear_length = input.length(8)?;
+        while reference.linear.len() < reference.linear_length && !input.ended {
+            reference.linear.push(input.long()?);
+        }
+        Ok(reference)
+    }
+
+    /// The entry of a window, or the last one for a window behind them.
+    fn minimum_offset(&self, window: usize) -> i64 {
+        let last = self.linear_length.saturating_sub(1);
+        self.linear.get(window.min(last)).copied().unwrap_or(0)
+    }
+
     fn query(&self, beg: i32, end: i32) -> Vec<TPair64> {
         if beg < 0 || end <= beg {
             return Vec::new();
         }
-        let min_offset = self
-            .linear
-            .get((beg >> 14) as usize)
-            .or_else(|| self.linear.last())
-            .copied()
-            .unwrap_or(0);
+        let min_offset = self.minimum_offset((beg >> 14) as usize);
         let mut chunks = Vec::new();
         let mut collect = |bin| {
             if let Some(items) = self.bins.get(&bin) {
@@ -543,7 +649,7 @@ impl TabixIterator<'_, '_> {
                 };
                 if self.next_chunk == 0 || self.chunks[self.next_chunk - 1].v != chunk.u {
                     self.input.seek(chunk.u)?;
-                    self.current = self.input.getFilePointer();
+                    self.current = self.input.filePointer()?;
                 }
                 self.next_chunk += 1;
             }
@@ -561,7 +667,7 @@ impl TabixIterator<'_, '_> {
                 self.current = current;
                 Cow::Borrowed(line)
             } else if let Some(line) = TabixReader::readLineFrom(self.input)? {
-                self.current = self.input.getFilePointer();
+                self.current = self.input.filePointer()?;
                 Cow::Owned(line)
             } else {
                 break;

@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use super::rans_encode::{Counts, EncodingTables};
 use super::{Constants as C, RANS4x8Params, RANSEncode, RANSOrder, Utils};
+use crate::htsjdk::samtools::cram::thrown;
 use std::io::{self, ErrorKind};
 
 const PREFIX: usize = C::RANS_4x8_PREFIX_BYTE_LENGTH as usize;
@@ -28,7 +29,10 @@ impl RANS4x8Encode {
         })?;
         let maximum = len.wrapping_add(len / 4).wrapping_add(64);
         if maximum < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, maximum.to_string()));
+            return Err(thrown::negative_size(
+                ErrorKind::InvalidInput,
+                maximum.to_string(),
+            ));
         }
         let order = if len < 4 {
             RANSOrder::ZERO
@@ -88,7 +92,7 @@ impl RANS4x8Encode {
         }
         // The backwards writer places the four final states before the payload.
         if pos < 16 {
-            return Err(io::Error::new(
+            return Err(thrown::array_index(
                 ErrorKind::WriteZero,
                 format!("Index -1 out of bounds for length {maximum}"),
             ));

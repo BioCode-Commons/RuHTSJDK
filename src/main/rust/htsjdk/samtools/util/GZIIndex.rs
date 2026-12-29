@@ -27,8 +27,9 @@
 
 use super::{
     BlockCompressedFilePointerUtil as Pointer, BlockCompressedInputStream,
-    BlockCompressedStreamConstants, FileExtensions,
+    BlockCompressedStreamConstants, FileExtensions, RuntimeIOException,
 };
+use crate::htsjdk::samtools::SAMException;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -182,7 +183,7 @@ impl GZIIndex {
     pub fn loadIndex(index_path: impl AsRef<Path>) -> io::Result<Self> {
         let path = index_path.as_ref();
         let input = BufReader::new(File::open(path)?);
-        let source = file_uri(path)?;
+        let source = super::IOUtil::displayUri(path);
         Self::loadIndexFrom(Some(&source), input)
     }
 
@@ -190,7 +191,7 @@ impl GZIIndex {
     /// avoid allocating the entire declared length on a truncated input.
     pub fn loadIndexFrom(source: Option<&str>, mut input: impl Read) -> io::Result<Self> {
         let corrupt = |message: &str| {
-            io::Error::new(
+            RuntimeIOException::checked(
                 io::ErrorKind::InvalidData,
                 format!(
                     "Corrupted index file: {message} ({})",
@@ -214,7 +215,10 @@ impl GZIIndex {
         if count < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Illegal Capacity: {count}"),
+                SAMException::withClassName(
+                    "java.lang.IllegalArgumentException",
+                    format!("Illegal Capacity: {count}"),
+                ),
             ));
         }
         let mut entries: Vec<IndexEntry> = Vec::new();
@@ -279,7 +283,7 @@ impl GZIIndex {
                 .advance(i64::from(n))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             if stream.endOfBlock() {
-                let address = Pointer::getBlockAddress(stream.getFilePointer());
+                let address = Pointer::getBlockAddress(stream.filePointer()?);
                 entries.push(
                     IndexEntry::new(address, offset.value())
                         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?,
@@ -339,37 +343,9 @@ impl GZIIndex {
     }
 }
 
-/// Java's UnixPath.toAbsolutePath preserves explicit "." components.
-/// Their spelling is part of the feature URI recorded in a Tribble header.
-pub(crate) fn absolute_path(path: &Path) -> io::Result<std::path::PathBuf> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        if path
-            .as_os_str()
-            .as_bytes()
-            .split(|c| *c == b'/')
-            .any(|p| p == b".")
-        {
-            let absolute = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                std::env::current_dir()?.join(path)
-            };
-            let mut bytes = absolute.into_os_string().into_vec();
-            bytes.dedup_by(|a, b| *a == b'/' && *b == b'/');
-            if bytes.len() > 1 && bytes.last() == Some(&b'/') {
-                bytes.pop();
-            }
-            return Ok(std::ffi::OsString::from_vec(bytes).into());
-        }
-    }
-    std::path::absolute(path)
-}
-
 pub(crate) fn file_uri(path: &Path) -> io::Result<String> {
     use std::fmt::Write;
-    let path = absolute_path(path)?;
+    let path = crate::htsjdk::samtools::util::IOUtil::absolutePath(path)?;
     let mut uri = String::from(if cfg!(windows) { "file:///" } else { "file://" });
     for &byte in path.as_os_str().as_encoded_bytes() {
         if cfg!(windows) && byte == b'\\' {
@@ -379,6 +355,9 @@ pub(crate) fn file_uri(path: &Path) -> io::Result<String> {
         } else {
             let _ = write!(uri, "%{byte:02X}");
         }
+    }
+    if !uri.ends_with('/') && path.is_dir() {
+        uri.push('/');
     }
     Ok(uri)
 }

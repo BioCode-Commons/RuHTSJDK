@@ -34,7 +34,10 @@ use super::{
 };
 use crate::htsjdk::{
     beta::plugin::HtsHeader,
-    samtools::{util::JavaComparable, SAMSequenceDictionary},
+    samtools::{
+        util::{fast_hash::FastHashMap, JavaComparable},
+        SAMSequenceDictionary,
+    },
     tribble::TribbleException,
     variant::variantcontext::VariantContextComparator,
 };
@@ -203,7 +206,7 @@ enum Group {
 }
 #[derive(Debug, Clone, Default)]
 struct Lookup {
-    by_name: HashMap<String, usize>,
+    by_name: FastHashMap<String, usize>,
     in_order: Vec<usize>,
 }
 impl Lookup {
@@ -225,7 +228,7 @@ impl Lookup {
 pub struct VCFHeader {
     version: Option<Version>,
     lines: Vec<VCFMetadataLine>,
-    indexes: HashMap<Group, Lookup>,
+    indexes: FastHashMap<Group, Lookup>,
     samples: Vec<String>,
     sorted: bool,
     ordered: Option<Vec<String>>,
@@ -259,7 +262,7 @@ impl VCFHeader {
         let mut header = Self {
             version: None,
             lines: Vec::new(),
-            indexes: HashMap::new(),
+            indexes: FastHashMap::default(),
             samples: Vec::new(),
             sorted: true,
             ordered: None,

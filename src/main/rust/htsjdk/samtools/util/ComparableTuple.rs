@@ -18,6 +18,14 @@ impl<T: JavaComparable + ?Sized> JavaComparable for &T {
 
 impl JavaComparable for str {
     fn javaCompareTo(&self, other: &Self) -> i32 {
+        // Up to the first different byte the strings are equal. If both bytes there are
+        // ASCII, they are whole characters and the first different UTF-16 units.
+        let (left, right) = (self.as_bytes(), other.as_bytes());
+        match left.iter().zip(right).find(|(a, b)| a != b) {
+            Some((a, b)) if (a | b).is_ascii() => return i32::from(*a) - i32::from(*b),
+            None if left.len() == right.len() => return 0,
+            _ => {}
+        }
         for (left, right) in self.encode_utf16().zip(other.encode_utf16()) {
             if left != right {
                 return i32::from(left) - i32::from(right);
