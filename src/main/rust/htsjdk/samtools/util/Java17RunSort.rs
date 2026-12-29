@@ -1,4 +1,4 @@
-//! Sequential object sorting for JDK 17 compatibility.
+//! Object sorting for JDK 17 compatibility.
 //!
 //! A wrapping comparison can be non-transitive, so run detection, the order
 //! of operands, binary-search midpoints and even galloping affect the result.
@@ -11,7 +11,104 @@ const GALLOP: usize = 7;
 
 pub(super) fn sort<T>(
     items: &mut [T],
+    parallelism: usize,
     comparator: &impl Fn(&T, &T) -> i32,
+) -> Result<(), SortingError> {
+    by_index(items, parallelism, |rows, i, j| {
+        comparator(&rows[i], &rows[j])
+    })
+}
+
+pub(super) fn sort_cached<T>(
+    items: &mut [T],
+    parallelism: usize,
+    comparator: &impl Fn(&T, &T) -> i32,
+    append: fn(&T, &mut Vec<u8>) -> bool,
+) -> Result<(), SortingError> {
+    // A contiguous table avoids one allocation and one pointer per name.
+    // Drop the entire table if even one record needs the ordinary path.
+    let mut starts = Vec::with_capacity(items.len() + 1);
+    let mut bytes = Vec::with_capacity(items.len().saturating_mul(24));
+    starts.push(0u32);
+    for item in items.iter() {
+        if !append(item, &mut bytes) || bytes.len() > u32::MAX as usize {
+            return sort(items, parallelism, comparator);
+        }
+        starts.push(bytes.len() as u32);
+    }
+    let key = |i: usize| &bytes[starts[i] as usize..starts[i + 1] as usize];
+    let compare = |a: u32, b: u32| key(a as usize).cmp(key(b as usize)) as i32;
+    let mut order: Vec<u32> = (0..items.len() as u32).collect();
+    if parallelism <= 1 || order.len() <= MIN_GRANULARITY {
+        leaf(&mut order, &compare)?;
+    } else {
+        let grain = (order.len() / parallelism / 4).max(MIN_GRANULARITY);
+        let mut temp = vec![0; order.len()];
+        keyed_quarters(
+            &mut order,
+            &mut temp,
+            grain,
+            parallelism.saturating_add(1),
+            &compare,
+        )?;
+    }
+    move_rows(items, &mut order);
+    Ok(())
+}
+
+// Only compact immutable keys and disjoint index ranges cross threads.
+// The codec, callbacks and the records themselves stay with their owner.
+fn both(
+    budget: usize,
+    left: impl FnOnce(usize) -> Result<(), SortingError> + Send,
+    right: impl FnOnce(usize) -> Result<(), SortingError>,
+) -> Result<(), SortingError> {
+    if budget < 2 {
+        left(1)?;
+        return right(1);
+    }
+    std::thread::scope(|scope| {
+        let a = scope.spawn(move || left(budget / 2));
+        let b = right(budget - budget / 2);
+        a.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+        b
+    })
+}
+
+fn keyed_quarters(
+    order: &mut [u32],
+    temp: &mut [u32],
+    grain: usize,
+    budget: usize,
+    cmp: &(impl Fn(u32, u32) -> i32 + Sync),
+) -> Result<(), SortingError> {
+    if budget < 2 || order.len() < 32768 || order.len() <= grain {
+        return quarters(order, temp, grain, cmp);
+    }
+    let half = order.len() / 2;
+    let q = half / 2;
+    let (l, r) = order.split_at_mut(half);
+    let (a, b) = temp.split_at_mut(half);
+    let part = |run: &mut [u32], scratch: &mut [u32], n| {
+        let (x, y) = run.split_at_mut(q);
+        let (u, v) = scratch.split_at_mut(q);
+        both(
+            n,
+            |p| keyed_quarters(x, u, grain, p, cmp),
+            |p| keyed_quarters(y, v, grain, p, cmp),
+        )?;
+        split_merge(x, y, scratch, grain, cmp);
+        Ok(())
+    };
+    both(budget, |n| part(l, a, n), |n| part(r, b, n))?;
+    split_merge(a, b, order, grain, cmp);
+    Ok(())
+}
+
+fn by_index<T>(
+    items: &mut [T],
+    parallelism: usize,
+    comparator: impl Fn(&[T], usize, usize) -> i32,
 ) -> Result<(), SortingError> {
     if items.len() < 2 {
         return Ok(());
@@ -19,28 +116,20 @@ pub(super) fn sort<T>(
     // SortingCollection caps each run at i32::MAX entries. Work on indices
     // to support non-Clone records and leave them untouched on rejection.
     let mut order: Vec<u32> = (0..items.len() as u32).collect();
-    let compare = |a: u32, b: u32| comparator(&items[a as usize], &items[b as usize]);
-    let mut runs = Runs {
-        lengths: Vec::new(),
-        scratch: Vec::new(),
-        threshold: GALLOP,
-    };
-    let mut start = 0;
-    let mut minimum = order.len();
-    let mut round_up = false;
-    while minimum >= MIN_MERGE {
-        round_up |= !minimum.is_multiple_of(2);
-        minimum /= 2;
+    let compare = |a: u32, b: u32| comparator(items, a as usize, b as usize);
+    if parallelism <= 1 || order.len() <= MIN_GRANULARITY {
+        leaf(&mut order, &compare)?;
+    } else {
+        let grain = (order.len() / parallelism / 4).max(MIN_GRANULARITY);
+        let mut temp = vec![0; order.len()];
+        quarters(&mut order, &mut temp, grain, &compare)?;
     }
-    minimum += usize::from(round_up);
-    while start < order.len() {
-        let length = next_run(&mut order[start..], minimum, &compare);
-        runs.lengths.push(length);
-        start += length;
-        runs.collapse(&mut order[..start], &compare, false)?;
-    }
-    runs.collapse(&mut order, &compare, true)?;
 
+    move_rows(items, &mut order);
+    Ok(())
+}
+
+fn move_rows<T>(items: &mut [T], order: &mut [u32]) {
     // Follow the destination-to-source cycles, marking each completed slot
     // as a fixed point. This only moves records after every comparison passed.
     for start in 0..items.len() {
@@ -55,7 +144,114 @@ pub(super) fn sort<T>(
             at = source;
         }
     }
+}
+
+// JDK 17 uses the same cutoff for object-sort leaves and for the
+// independent merge tasks. Splits at tied pivots are observable even
+// with a total comparator.
+const MIN_GRANULARITY: usize = 8192;
+
+fn lower_bound(other: &[u32], pivot: u32, cmp: &impl Fn(u32, u32) -> i32) -> usize {
+    let (mut lo, mut hi) = (0, other.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if cmp(pivot, other[mid]) <= 0 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+fn split_merge(
+    left: &[u32],
+    right: &[u32],
+    out: &mut [u32],
+    grain: usize,
+    cmp: &impl Fn(u32, u32) -> i32,
+) {
+    debug_assert_eq!(left.len() + right.len(), out.len());
+    if left.len().max(right.len()) > grain {
+        // Both branches use a lower bound even when the pivot comes
+        // from the right run. Preserve operand order for legacy comparators.
+        let (l, r) = if left.len() >= right.len() {
+            let mid = left.len() / 2;
+            (mid, lower_bound(right, left[mid], cmp))
+        } else {
+            let mid = right.len() / 2;
+            (lower_bound(left, right[mid], cmp), mid)
+        };
+        let (a, b) = out.split_at_mut(l + r);
+        split_merge(&left[..l], &right[..r], a, grain, cmp);
+        split_merge(&left[l..], &right[r..], b, grain, cmp);
+        return;
+    }
+
+    let (mut a, mut b) = (0, 0);
+    while a < left.len() && b < right.len() {
+        if cmp(left[a], right[b]) <= 0 {
+            out[a + b] = left[a];
+            a += 1;
+        } else {
+            out[a + b] = right[b];
+            b += 1;
+        }
+    }
+    out[a + b..].copy_from_slice(if a < left.len() {
+        &left[a..]
+    } else {
+        &right[b..]
+    });
+}
+
+fn quarters(
+    order: &mut [u32],
+    temp: &mut [u32],
+    grain: usize,
+    cmp: &impl Fn(u32, u32) -> i32,
+) -> Result<(), SortingError> {
+    if order.len() <= grain {
+        return leaf(order, cmp);
+    }
+    let half = order.len() / 2;
+    let quarter = half / 2;
+    // The third run has exactly the same length as the first. All
+    // remaining elements on the right belong to the fourth run.
+    let (l, r) = order.split_at_mut(half);
+    let (a, b) = temp.split_at_mut(half);
+    for (part, dest) in [(l, &mut *a), (r, &mut *b)] {
+        let (first, second) = part.split_at_mut(quarter);
+        let (x, y) = dest.split_at_mut(quarter);
+        quarters(first, x, grain, cmp)?;
+        quarters(second, y, grain, cmp)?;
+        split_merge(first, second, dest, grain, cmp);
+    }
+    split_merge(a, b, order, grain, cmp);
     Ok(())
+}
+
+fn leaf(order: &mut [u32], compare: &impl Fn(u32, u32) -> i32) -> Result<(), SortingError> {
+    let mut runs = Runs {
+        lengths: Vec::new(),
+        scratch: Vec::new(),
+        threshold: GALLOP,
+    };
+    let mut start = 0;
+    let mut minimum = order.len();
+    let mut round_up = false;
+    while minimum >= MIN_MERGE {
+        round_up |= !minimum.is_multiple_of(2);
+        minimum /= 2;
+    }
+    minimum += usize::from(round_up);
+    while start < order.len() {
+        let length = next_run(&mut order[start..], minimum, compare);
+        runs.lengths.push(length);
+        start += length;
+        runs.collapse(&mut order[..start], compare, false)?;
+    }
+    runs.collapse(order, compare, true)
 }
 
 fn next_run(a: &mut [u32], minimum: usize, cmp: &impl Fn(u32, u32) -> i32) -> usize {

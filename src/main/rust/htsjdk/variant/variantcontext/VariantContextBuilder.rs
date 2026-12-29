@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 #[derive(Debug)]
 pub struct VariantContextBuilder {
     pub(super) source: Option<String>,
-    pub(super) contig: Option<String>,
+    pub(super) contig: Option<Arc<str>>,
     pub(super) start: i64,
     pub(super) stop: i64,
     pub(super) alleles: Option<Vec<Allele>>,
@@ -103,7 +103,7 @@ impl VariantContextBuilder {
     ) -> Self {
         let mut b = Self::new();
         b.source = Some(source.into());
-        b.contig = Some(contig.into());
+        b.contig = Some(Arc::from(Into::<String>::into(contig)));
         b.start = start;
         b.stop = stop;
         b.alleles(alleles);
@@ -116,7 +116,7 @@ impl VariantContextBuilder {
     pub fn fromVariant(parent: &VariantContext) -> Self {
         let mut b = Self::new();
         b.source = parent.getSource().map(str::to_owned);
-        b.contig = Some(parent.getContig().to_owned());
+        b.contig = Some(Arc::clone(&parent.contig));
         b.start = i64::from(parent.getStart());
         b.stop = i64::from(parent.getEnd());
         b.id = Some(parent.getID().to_owned());
@@ -126,7 +126,12 @@ impl VariantContextBuilder {
         b.alleles = Some(parent.getAlleles().to_vec());
         b.set_attributes(parent.getAttributes().clone(), parent.info_order.clone());
         if parent.filtersWereApplied() {
-            b.filters(&parent.filter_order);
+            b.set_filters(
+                parent
+                    .filter_values()
+                    .map(|f| f.map(str::to_owned))
+                    .collect(),
+            );
         }
         b
     }
@@ -572,7 +577,11 @@ impl VariantContextBuilder {
         self.chr(contig).start(start).stop(stop)
     }
     pub fn chr<'a>(&mut self, contig: impl Into<Option<&'a str>>) -> &mut Self {
-        self.contig = contig.into().map(str::to_owned);
+        self.contig = contig.into().map(Arc::from);
+        self
+    }
+    pub(crate) fn shared_chr(&mut self, contig: Arc<str>) -> &mut Self {
+        self.contig = Some(contig);
         self
     }
     pub fn start(&mut self, start: i64) -> &mut Self {
@@ -775,6 +784,7 @@ impl VariantContextBuilder {
             attributes,
             filters,
             immutable_pass: self.immutable_pass,
+            record_filter_capacity: 0,
         })
     }
 }
@@ -791,6 +801,7 @@ pub struct SharedVariantContext {
     attributes: Arc<Mutex<InfoMap>>,
     filters: Arc<Mutex<FilterSet>>,
     immutable_pass: bool,
+    record_filter_capacity: u32,
 }
 
 impl SharedVariantContext {
@@ -805,11 +816,8 @@ impl SharedVariantContext {
             VariantContextBuilder::order_buckets(&mut record.info_order, info.capacity);
         }
         let filters = locked(&self.filters);
-        record.filter_order = filters
-            .iter()
-            .flatten()
-            .map(|f| f.as_deref().unwrap_or("null").to_owned())
-            .collect();
+        (record.filter_order, record.null_filter) =
+            VariantContext::collect_filters(filters.iter().flatten());
         let names = filters
             .as_ref()
             .map(|_| record.filter_order.iter().cloned().collect());
@@ -910,11 +918,29 @@ impl SharedVariantContext {
             ));
         }
         names.push(Some(name.to_owned()));
+        if !self.record.filtersWereApplied() {
+            order_record_filters(names, &mut self.record_filter_capacity);
+        }
         if builder.filter_link.ptr_eq(&Arc::downgrade(&self.filters)) {
             builder.filters.clone_from(&filters);
         }
         Ok(())
     }
+}
+
+// CommonInfo.addFilter creates a HashSet for a previously unfiltered site.
+// A builder-supplied LinkedHashSet, including an empty one, retains insertion order.
+fn order_record_filters(names: &mut [Option<String>], capacity: &mut u32) {
+    if *capacity == 0 {
+        *capacity = 16;
+    }
+    if *capacity < (1 << 30) && names.len() * 4 > *capacity as usize * 3 {
+        *capacity *= 2;
+    }
+    names.sort_by_key(|name| {
+        let hash = name.as_deref().map_or(0, |s| s.javaHashCode() as u32);
+        (hash ^ (hash >> 16)) & (*capacity - 1)
+    });
 }
 
 /// A short-lived mutable view of a builder's INFO map. Use the borrowed
@@ -962,16 +988,20 @@ impl VariantBuilderAttributes<'_> {
 /// getFiltersMaybeNull() set. No lock is held between method calls.
 pub struct VariantBuilderFilters<'a> {
     builder: &'a mut VariantContextBuilder,
-    record: Option<&'a SharedVariantContext>,
+    record: Option<&'a mut SharedVariantContext>,
 }
 
 impl VariantBuilderFilters<'_> {
     fn update<T>(&mut self, f: impl FnOnce(&mut Vec<Option<String>>) -> T) -> T {
-        if let Some(record) = self.record {
+        if let Some(record) = self.record.as_deref_mut() {
             let mut filters = locked(&record.filters);
-            let result = f(filters
+            let names = filters
                 .as_mut()
-                .expect("filter view requires an applied set"));
+                .expect("filter view requires an applied set");
+            let result = f(names);
+            if !record.record.filtersWereApplied() {
+                order_record_filters(names, &mut record.record_filter_capacity);
+            }
             if self
                 .builder
                 .filter_link
@@ -996,6 +1026,7 @@ impl VariantBuilderFilters<'_> {
     pub fn add<'a>(&mut self, name: impl Into<Option<&'a str>>) -> Result<bool, Error> {
         if self
             .record
+            .as_deref()
             .map_or(self.builder.immutable_pass, |record| record.immutable_pass)
         {
             return Err(Error::without_message(

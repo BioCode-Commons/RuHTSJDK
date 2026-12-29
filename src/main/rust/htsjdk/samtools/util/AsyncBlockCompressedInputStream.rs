@@ -71,10 +71,10 @@ impl Block {
     /// Read exactly one member through the synchronous decoder. Consuming
     /// its last byte advances the decoder to the next virtual block address.
     fn read_from(input: &mut Bgzf<'_>, mut data: Vec<u8>) -> Self {
-        let mut start = input.getFilePointer();
+        let available = input.available();
+        let start = input.getFilePointer();
         let result = (|| -> io::Result<()> {
-            let size = input.available()? as usize;
-            start = input.getFilePointer();
+            let size = available? as usize;
             data.resize(size, 0);
             if size != 0 {
                 Read::read_exact(input, &mut data)?;
@@ -85,10 +85,17 @@ impl Block {
         if exception.is_some() {
             data.clear();
         }
+        // For an empty member the visible pointer stays at its start, but
+        // seek validation must account for its compressed length.
+        let empty_end = if data.is_empty() && exception.is_none() {
+            input.empty_member_end()
+        } else {
+            None
+        };
         Self {
             start,
-            next: input.getFilePointer(),
-            empty_member: data.is_empty() && exception.is_none() && input.is_empty_member(),
+            next: empty_end.map_or_else(|| input.getFilePointer(), |end| end << 16),
+            empty_member: empty_end.is_some(),
             data,
             exception,
         }
@@ -139,7 +146,8 @@ impl Worker {
                             // The caller handles seeks within its current block. This
                             // decoder may still hold an empty block from a discarded
                             // read, so a cross-block seek must reload the member.
-                            let _ = ack.send(input.seek_with_cache(position, false));
+                            let _ = ack
+                                .send(input.load_seek_member(Pointer::getBlockAddress(position)));
                         }
                     }
                 }
@@ -294,7 +302,7 @@ impl State {
         let block = self.current.as_ref().ok_or_else(disconnected)?;
         let file = self.file.as_ref().ok_or_else(disconnected)?;
         let next = Pointer::getBlockAddress(block.next);
-        let eof = block.data.is_empty()
+        let eof = (block.data.is_empty() && !block.empty_member)
             || file.length.is_some_and(|length| {
                 length == next || length - next == Constants::EMPTY_GZIP_BLOCK.len() as i64
             });

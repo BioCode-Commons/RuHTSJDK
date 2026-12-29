@@ -36,7 +36,7 @@ use super::{
 };
 use crate::htsjdk::{
     samtools::{
-        util::{BlockCompressedInputStream, IOUtil, TupleElement},
+        util::{BlockCompressedInputStream, FormatUtil, IOUtil, TupleElement},
         Defaults,
     },
     tribble::{
@@ -156,6 +156,9 @@ struct SampleLookup {
 
 #[derive(Default)]
 struct ParserState {
+    // Per-codec interning retains the same immutable string across
+    // successive records and header changes, without global state.
+    strings: HashSet<Arc<str>>,
     header: Option<Arc<VCFHeader>>,
     version: Option<Version>,
     line: i32,
@@ -492,6 +495,9 @@ impl AbstractVCFCodec {
         Err(codec_error(Error::header("We never saw the required CHROM header line (starting with one #) for the input VCF file")))
     }
 
+    pub fn getCachedString(&self, text: &str) -> Arc<str> {
+        self.position().cached_string(text)
+    }
     pub fn parseFilters(&self, field: &str) -> Result<Option<Vec<String>>, Error> {
         parse_filters(field, self.legacy, self.position().line)
     }
@@ -545,7 +551,7 @@ impl AbstractVCFCodec {
             TribbleException::new("VCF Header cannot be null when decoding a record")
         })?;
         let mut parts = [""; 9];
-        let (n, line_no) = {
+        let (n, line_no, contig) = {
             let mut state = self.position();
             if state.fields.is_empty() {
                 state
@@ -564,11 +570,11 @@ impl AbstractVCFCodec {
                 return Err(TribbleException::new(format!("Line {}: there aren't enough columns for line {line} (we expected 9 tokens, and saw {n} )",state.line)).into());
             }
             state.line = state.line.wrapping_add(1);
-            (length, state.line)
+            (length, state.line, state.cached_string(parts[0]))
         };
         let mut builder = VariantContextBuilder::new();
-        builder.source(self.getName()).chr(parts[0]);
-        let pos = parts[1].parse::<i32>().map_err(|_| {
+        builder.source(self.getName()).shared_chr(Arc::clone(&contig));
+        let pos = parse_integer(parts[1]).map_err(|_| {
             Error::malformed(
                 line_no,
                 format!(
@@ -611,8 +617,8 @@ impl AbstractVCFCodec {
         let (attributes, info_keys) = self.parse_info(parts[7], line_no, header)?;
         let stop = if let Some(value) = attributes.get(C::END_KEY) {
             let parsed = match value {
-                Value::String(text) => text.parse::<i32>(),
-                other => other.to_string().parse::<i32>(),
+                Value::String(text) => parse_integer(text),
+                other => parse_integer(&other.to_string()),
             };
             parsed.map_err(|_| {
                 Error::malformed(line_no, "the END value in the INFO field is not valid")
@@ -629,7 +635,6 @@ impl AbstractVCFCodec {
             if header.samplesWereAlreadySorted() {
                 let legacy = self.legacy;
                 let state = self.state.clone();
-                let contig = parts[0].to_owned();
                 let calls = alleles.clone();
                 let lazy = GenotypesContext::deferred_with_current_lookup(
                     parts[8].to_owned(),
@@ -770,7 +775,7 @@ impl AbstractVCFCodec {
         if index == C::EMPTY_ALLELE {
             return Ok(Allele::NO_CALL);
         }
-        let i = index.parse::<i32>().map_err(|_| {
+        let i = parse_integer(index).map_err(|_| {
             TribbleException::internalCodecException(format!(
                 "The following invalid GT allele index was encountered in the file: {index}"
             ))
@@ -939,6 +944,14 @@ fn parse_filters(field: &str, legacy: bool, line: i32) -> Result<Option<Vec<Stri
 }
 
 impl ParserState {
+    fn cached_string(&mut self, text: &str) -> Arc<str> {
+        if let Some(existing) = self.strings.get(text) {
+            return Arc::clone(existing);
+        }
+        let stored = Arc::<str>::from(text);
+        self.strings.insert(Arc::clone(&stored));
+        stored
+    }
     // Called only after genotype_calls has validated this same header.
     // setVCFHeader resets the cache without changing older decoded records.
     fn sample_lookup(&mut self) -> &SampleLookup {
@@ -1118,7 +1131,7 @@ impl ParserState {
                             }
                         }
                         C::DEPTH_KEY => {
-                            let depth = value.parse::<i32>().map_err(|_| {
+                            let depth = parse_integer(value).map_err(|_| {
                                 Error::new(
                                     "java.lang.NumberFormatException",
                                     format!("For input string: \"{value}\""),
@@ -1176,10 +1189,19 @@ impl ParserState {
         Ok((header, calls))
     }
 }
+// Integer.parseInt accepts decimal digits from the BMP. Use the
+// standard parser for ordinary ASCII and the shared Java-compatible
+// parser on fallback. Keep each caller's distinct error behavior.
+#[inline]
+fn parse_integer(text: &str) -> Result<i32, String> {
+    text.parse::<i32>()
+        .or_else(|_| FormatUtil::new().parseInt(text))
+}
+
 fn decode_ints<'a>(value: &str, out: &'a mut Vec<i32>) -> Option<&'a [i32]> {
     out.clear();
     for part in value.split(',') {
-        out.push(part.parse::<i32>().ok()?);
+        out.push(parse_integer(part).ok()?);
     }
     Some(out.as_slice())
 }

@@ -359,10 +359,34 @@ impl VCFEncoder {
             }
             .into());
         }
-        for filter in &vc.filter_order {
-            if !header.hasFilterLine(filter) {
-                self.check_missing(vc, filter, "FILTER")?;
+        let mut null = None;
+        for (i, filter) in vc.filter_values().enumerate() {
+            if let Some(name) = filter {
+                if !header.hasFilterLine(name) {
+                    self.check_missing(vc, name, "FILTER")?;
+                }
+            } else {
+                self.check_missing(vc, "null", "FILTER")?;
+                null = Some(i);
             }
+        }
+        // With missing header entries allowed, Java still fails when it
+        // sorts or joins a null filter. Keep the already-written prefix.
+        if let Some(index) = null {
+            return Err(Error::null(if vc.filter_order.len() == 1 {
+                r#"Cannot invoke "Object.toString()" because the return value of "java.util.Iterator.next()" is null"#
+            } else if index == 0 {
+                r#"Cannot read field "value" because "anotherString" is null"#
+            } else if index > 2 && !vc.filter_order[..index].windows(2).all(|pair| {
+                let descending = vc.filter_order[0].javaCompareTo(&vc.filter_order[1]) > 0;
+                (pair[0].javaCompareTo(&pair[1]) > 0) == descending
+            }) {
+                // The initial ordered run ended before this entry, so the
+                // short-array insertion sort is the first to encounter null.
+                r#"Cannot invoke "java.lang.Comparable.compareTo(Object)" because "pivot" is null"#
+            } else {
+                r#"Cannot invoke "java.lang.Comparable.compareTo(Object)" because "a[runHi]" is null"#
+            }));
         }
         let mut filters = vc.filter_order.clone();
         filters.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));

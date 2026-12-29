@@ -27,6 +27,7 @@
 //! installed without writing it. Call close to observe pending write errors.
 #![allow(non_snake_case)]
 use super::super::{VariantAttribute, VariantContext};
+use super::VCFRecordBatch;
 use crate::htsjdk::variant::vcf::{BCFCopyReader, VCFCallBlock, VCFHeader, VCFPlainSite, VCFStreamRecord};
 use std::io;
 
@@ -35,6 +36,16 @@ pub trait VariantContextWriter {
     fn close(&mut self) -> io::Result<()>;
     fn checkError(&self) -> bool;
     fn add(&mut self, vc: VariantContext) -> io::Result<()>;
+    /// Create a private staging buffer tied to the installed VCF header.
+    /// Only ordered, synchronous text writers implement this operation.
+    #[doc(hidden)]
+    fn newVCFBatch(&self) -> Option<VCFRecordBatch> {
+        None
+    }
+    #[doc(hidden)]
+    fn addVCFBatch(&mut self, _batch: &VCFRecordBatch) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Copy with ordinary decoded records unless the writer can prove
     /// that both site values and lazy sample bytes are reusable.
     #[doc(hidden)]
@@ -118,6 +129,12 @@ macro_rules! forward_writer {
             }
             fn add(&mut self, vc: VariantContext) -> io::Result<()> {
                 (**self).add(vc)
+            }
+            fn newVCFBatch(&self) -> Option<VCFRecordBatch> {
+                (**self).newVCFBatch()
+            }
+            fn addVCFBatch(&mut self, batch: &VCFRecordBatch) -> io::Result<()> {
+                (**self).addVCFBatch(batch)
             }
             fn copyBCF(&mut self, input: BCFCopyReader) -> io::Result<()> {
                 (**self).copyBCF(input)

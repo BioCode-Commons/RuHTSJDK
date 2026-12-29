@@ -31,7 +31,7 @@
 use super::{RemoteURLHelper, URLHelper, URLHelperFactory, URLInputStream};
 use crate::htsjdk::samtools::{
     seekablestream::SeekableStreamFactory,
-    util::{HttpError, JavaComparable, StringUtil},
+    util::{FormatUtil, HttpError, JavaComparable, StringUtil},
 };
 use std::{
     fmt::Display,
@@ -87,6 +87,25 @@ impl Color {
         }
         Ok(Self(channels.map(|c| c as u8)))
     }
+}
+
+// Integer.parseInt also accepts an ASCII sign at the start of a pair.
+// Leave signs and all other ASCII validation to from_str_radix below.
+#[cold]
+fn normalize_hex(hex: &str) -> Option<[u8; 6]> {
+    let mut bytes = [0; 6];
+    let mut chars = hex.chars();
+    for byte in &mut bytes {
+        let c = chars.next()?;
+        *byte = if c.is_ascii() {
+            c as u8
+        } else if c.is_numeric() || matches!(c, 'Ａ'..='Ｆ' | 'ａ'..='ｆ') {
+            *b"0123456789abcdef".get(usize::from(StringUtil::fromHexDigit(c).ok()?))?
+        } else {
+            return None;
+        };
+    }
+    chars.next().is_none().then_some(bytes)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -309,7 +328,15 @@ impl ParsingUtils {
                 let Some(token) = fields.next() else {
                     return Err(format!("Index {i} out of bounds for length {i}"));
                 };
-                let Ok(number) = token.parse::<i32>() else {
+                // A bad token falls back to black. Skip formatting a parse
+                // error for obvious non-digits on the Unicode path.
+                let Some(number) = (if token.is_ascii() {
+                    token.parse().ok()
+                } else if token.chars().all(|c| c.is_ascii() || c.is_numeric()) {
+                    FormatUtil::new().parseInt(token).ok()
+                } else {
+                    None
+                }) else {
                     return Ok(Color::default());
                 };
                 *channel = number;
@@ -340,7 +367,19 @@ impl ParsingUtils {
                 _ => return Ok(Color::default()),
             }
         };
-        if hex.len() != 6 || !hex.is_ascii() {
+        // Java parses pairs of UTF-16 code units with Integer.parseInt.
+        // Keep the common ASCII path allocation-free. A supplementary
+        // character can never form a valid digit in this overload.
+        let normalized;
+        let hex = if hex.is_ascii() {
+            hex
+        } else if let Some(text) = normalize_hex(hex) {
+            normalized = text;
+            std::str::from_utf8(&normalized).expect("ASCII hex digits")
+        } else {
+            return Ok(Color::default());
+        };
+        if hex.len() != 6 {
             return Ok(Color::default());
         }
         let mut channels = [0; 3];

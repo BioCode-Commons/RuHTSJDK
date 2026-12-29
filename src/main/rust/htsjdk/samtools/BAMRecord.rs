@@ -618,7 +618,23 @@ impl BAMRecord {
     }
 
     fn defer_checked<const READ_END: bool>(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
-        if self.stale || self.cigar_decoded || self.attributes_decoded || self.read_length < 0 {
+        if self.cigar_decoded {
+            return Ok(false);
+        }
+        self.check_payload::<READ_END>(arrays, opaque_tags)
+    }
+
+    // An indexed BAM copy has already decoded the CIGAR. Reuse the same
+    // structural checks as the spill reader before skipping field allocation.
+    pub(super) fn index_fields_for_copy(&mut self) -> Result<&SAMRecord> {
+        if !self.check_payload::<false>(true, false)? {
+            self.decodeAll()?;
+        }
+        Ok(&self.record)
+    }
+
+    fn check_payload<const READ_END: bool>(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
+        if self.stale || self.attributes_decoded || self.read_length < 0 {
             return Ok(false);
         }
         self.getReadName()?;

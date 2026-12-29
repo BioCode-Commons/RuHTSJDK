@@ -27,7 +27,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    super::{Genotype, VariantAttribute as Value, VariantContext},
+    super::{Allele, Genotype, VariantAttribute as Value, VariantContext},
     Accessor, BCF2Encoder, BCF2FieldEncoder, BCF2FieldEncoderKind, DPAccessor, GQAccessor,
     IntGenotypeFieldAccessors,
 };
@@ -49,6 +49,58 @@ pub enum BCF2FieldWriterKind {
 }
 use BCF2FieldWriterKind as Kind;
 
+#[derive(Default)]
+struct GenotypeAlleles {
+    reference: Option<Allele>,
+    first_alt: Option<Allele>,
+    later_alts: Vec<Allele>,
+}
+
+impl GenotypeAlleles {
+    fn build(&mut self, vc: &VariantContext) {
+        self.reference = Some(vc.getReference().clone());
+        self.first_alt = vc.getAlleles().get(1).cloned();
+        // GTWriter only refreshes its additional allele map on sites
+        // with at least two alternates.
+        if vc.getNAlleles() > 2 {
+            self.later_alts.clear();
+            self.later_alts.extend_from_slice(&vc.getAlleles()[2..]);
+        }
+    }
+
+    fn offset(&self, allele: &Allele) -> Result<i32, Error> {
+        // GTWriter uses == for these three objects. Only later
+        // alternates use equality of allele values.
+        if self
+            .reference
+            .as_ref()
+            .is_some_and(|r| allele.same_instance(r))
+        {
+            return Ok(0);
+        }
+        if self
+            .first_alt
+            .as_ref()
+            .is_some_and(|a| allele.same_instance(a))
+        {
+            return Ok(1);
+        }
+        if allele.same_instance(&Allele::NO_CALL) {
+            return Ok(-1);
+        }
+        self.later_alts
+            .iter()
+            .rposition(|a| a == allele)
+            .map(|i| i as i32 + 2)
+            .ok_or_else(|| {
+                Error::new(
+                    "java.lang.IllegalStateException",
+                    format!("BUG: Couldn't find allele offset for allele {allele}"),
+                )
+            })
+    }
+}
+
 pub struct BCF2FieldWriter {
     header: Arc<VCFHeader>,
     field: BCF2FieldEncoder,
@@ -56,6 +108,7 @@ pub struct BCF2FieldWriter {
     accessor: Option<&'static dyn Accessor>,
     width: i32,
     ty: Option<Type>,
+    gt: Option<Box<GenotypeAlleles>>,
 }
 
 impl fmt::Display for BCF2FieldWriter {
@@ -97,6 +150,7 @@ impl BCF2FieldWriter {
             field,
             kind,
             accessor,
+            gt: (kind == Kind::GTWriter).then(Box::default),
             width,
         })
     }
@@ -167,6 +221,7 @@ impl BCF2FieldWriter {
                     )));
                 }
                 self.ty = Some(Type::INT8);
+                self.gt.as_mut().expect("GT writer").build(vc);
                 self.width = vc.getMaxPloidy(2)?;
             }
             Kind::IntegerTypeGenotypesWriter => {
@@ -221,7 +276,7 @@ impl BCF2FieldWriter {
     pub fn addGenotype(
         &self,
         encoder: &mut BCF2Encoder,
-        vc: &VariantContext,
+        _vc: &VariantContext,
         g: &Genotype,
     ) -> Result<(), Error> {
         let ty = self.encoding_type()?;
@@ -235,17 +290,10 @@ impl BCF2FieldWriter {
                 .field
                 .encodeValue(encoder, &self.genotype_value(g), ty, self.width);
         }
-        // Alleles are Rust values, so look them up by allele equality rather
-        // than Java's reference-identity fast path for the first two alleles.
+        let gt = self.gt.as_ref().expect("GT writer");
         for i in 0..self.width {
             if let Some(allele) = g.getAlleles().get(i as usize) {
-                let offset = vc.getAlleleIndex(allele);
-                if offset < 0 && !allele.isNoCall() {
-                    return Err(Error::new(
-                        "java.lang.IllegalStateException",
-                        format!("BUG: Couldn't find allele offset for allele {allele}"),
-                    ));
-                }
+                let offset = gt.offset(allele)?;
                 let encoded = ((offset + 1) << 1) | i32::from(g.isPhased() && i != 0);
                 encoder.encodeRawBytes(encoded, ty)?;
             } else {

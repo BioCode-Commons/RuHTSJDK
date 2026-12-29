@@ -98,6 +98,11 @@ impl<K: Clone + Eq + Hash, V, F: ResourceLimitedMapFunctor<K, V>> ResourceLimite
         Some(&mut self.entries[newest].value)
     }
 
+    /// Borrow the most recently accessed value without changing access order.
+    pub(super) fn newest_mut(&mut self) -> Option<&mut V> {
+        Some(&mut self.entries[self.newest?].value)
+    }
+
     /// Explicit removal transfers the value without running the finalizer.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let slot = *self.indices.get(key)?;

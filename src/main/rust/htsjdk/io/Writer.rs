@@ -41,6 +41,29 @@ impl WriterError {
     pub fn getCause(&self) -> Option<&Self> {
         self.cause.as_deref()
     }
+    /// JDK 17 ForkJoinTask recreates a worker's exception when a different
+    /// thread calls get(). Prefer the public Throwable constructor. With
+    /// only a no-arg constructor the copied exception has no message.
+    /// Keep opaque caller-defined failures intact.
+    pub(super) fn into_relayed_failure(self) -> Self {
+        let message = match self.class {
+            "java.lang.IllegalArgumentException"
+            | "java.lang.IllegalStateException"
+            | "java.lang.RuntimeException"
+            | "java.lang.UnsupportedOperationException"
+            | "htsjdk.samtools.SAMException"
+            | "htsjdk.samtools.util.RuntimeIOException" => Some(self.qualifiedMessage()),
+            "java.lang.NullPointerException"
+            | "java.lang.IndexOutOfBoundsException"
+            | "java.lang.NumberFormatException" => None,
+            _ => return self,
+        };
+        Self {
+            class: self.class,
+            message,
+            cause: Some(Arc::new(self)),
+        }
+    }
     pub fn qualifiedMessage(&self) -> String {
         self.message.as_ref().map_or_else(
             || self.class.into(),

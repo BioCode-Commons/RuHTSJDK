@@ -178,16 +178,26 @@ variant_enum!(
 use VariantType as Type;
 use VariantValidation as Check;
 
+// At most one null and one literal "null" can occur in a filter set.
+// Keep ordinary records compact and resolve the ambiguity only on that path.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum NullFilter {
+    Absent,
+    First,
+    Last,
+}
+
 #[derive(Debug, Clone)]
 pub struct VariantContext {
     common: CommonInfo,
-    contig: String,
+    pub(super) contig: Arc<str>,
     start: i64,
     stop: i64,
     id: String,
     alleles: Arc<[Allele]>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     pub(crate) filter_order: Vec<String>,
+    pub(super) null_filter: NullFilter,
     pub(super) info_order: Vec<String>,
     fully_decoded: bool,
     types: [OnceLock<Type>; 2],
@@ -317,12 +327,7 @@ impl VariantContext {
             b.id.clone().filter(|s| !s.is_empty()).ok_or_else(|| {
                 Error::argument("ID field cannot be the null or the empty string")
             })?;
-        let filter_order: Vec<_> = b
-            .filters
-            .iter()
-            .flatten()
-            .map(|f| f.clone().unwrap_or_else(|| "null".to_owned()))
-            .collect();
+        let (filter_order, null_filter) = Self::collect_filters(b.filters.iter().flatten());
         let filters = b
             .filters
             .as_ref()
@@ -379,6 +384,7 @@ impl VariantContext {
             alleles: Arc::from(alleles),
             genotypes: b.genotypes.clone(),
             filter_order,
+            null_filter,
             info_order,
             fully_decoded: b.fully_decoded,
             types: Default::default(),
@@ -448,8 +454,10 @@ impl VariantContext {
         self.validateStop()?;
         self.validate_genotypes()?;
         if self.filtersWereApplied() {
-            for filter in &self.filter_order {
-                Self::validate_filter(filter)?;
+            for filter in self.filter_values() {
+                let name =
+                    filter.ok_or_else(|| Error::state("'null' is not a valid filter string."))?;
+                Self::validate_filter(name)?;
             }
         }
         Ok(self)
@@ -465,6 +473,7 @@ impl VariantContext {
     ) -> Result<Self, Error> {
         let check = self.filtersWereApplied() || filters.is_some();
         self.filter_order.clear();
+        self.null_filter = NullFilter::Absent;
         let applied = filters.map(|names| {
             let mut unique = HashSet::with_capacity(names.len());
             for name in names {
@@ -513,6 +522,36 @@ impl VariantContext {
     /// The order seen by HTSJDK callers iterating getAttributes().entrySet().
     pub fn attributeKeysInIterationOrder(&self) -> &[String] {
         &self.info_order
+    }
+    pub(super) fn collect_filters<'a>(
+        names: impl Iterator<Item = &'a Option<String>>,
+    ) -> (Vec<String>, NullFilter) {
+        let mut null = NullFilter::Absent;
+        let mut ordered = Vec::with_capacity(names.size_hint().0);
+        for name in names {
+            if let Some(name) = name {
+                ordered.push(name.clone());
+            } else {
+                null = if ordered.iter().any(|s| s == "null") {
+                    NullFilter::Last
+                } else {
+                    NullFilter::First
+                };
+                ordered.push("null".to_owned());
+            }
+        }
+        (ordered, null)
+    }
+    pub(crate) fn filter_values(&self) -> impl Iterator<Item = Option<&str>> {
+        let null = match self.null_filter {
+            NullFilter::Absent => None,
+            NullFilter::First => self.filter_order.iter().position(|s| s == "null"),
+            NullFilter::Last => self.filter_order.iter().rposition(|s| s == "null"),
+        };
+        self.filter_order
+            .iter()
+            .enumerate()
+            .map(move |(i, name)| (Some(i) != null).then_some(name.as_str()))
     }
     /// Applied filters in the reader's order, before VCFEncoder sorting.
     pub fn filtersInIterationOrder(&self) -> &[String] {
@@ -811,13 +850,31 @@ impl VariantContext {
             pl |= g.hasPL();
             ft |= g.isFiltered();
         }
-        for (present, key) in [
-            (gq, C::GENOTYPE_QUALITY_KEY),
-            (dp, C::DEPTH_KEY),
+        // The five standard keys are already in Java String order.
+        // If no extended attributes are present we can emit them without
+        // hashing them, sorting the result, or shifting it to prepend GT.
+        let standard = [
             (ad, C::GENOTYPE_ALLELE_DEPTHS),
-            (pl, C::GENOTYPE_PL_KEY),
+            (dp, C::DEPTH_KEY),
             (ft, C::GENOTYPE_FILTER_KEY),
-        ] {
+            (gq, C::GENOTYPE_QUALITY_KEY),
+            (pl, C::GENOTYPE_PL_KEY),
+        ];
+        if keys.is_empty() {
+            let count = standard.iter().filter(|(present, _)| *present).count();
+            let gt = saw_gt || (count == 0 && header.hasGenotypingData());
+            let mut sorted = Vec::with_capacity(count + usize::from(gt));
+            if gt {
+                sorted.push(C::GENOTYPE_KEY.to_owned());
+            }
+            for (present, key) in standard {
+                if present {
+                    sorted.push(key.to_owned());
+                }
+            }
+            return Ok(sorted);
+        }
+        for (present, key) in standard {
             if present {
                 keys.insert(key.to_owned());
             }

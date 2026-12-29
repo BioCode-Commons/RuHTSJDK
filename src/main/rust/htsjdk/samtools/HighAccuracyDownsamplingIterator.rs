@@ -101,15 +101,27 @@ where
 
     fn bufferNextChunkOfRecords(&mut self) -> Result<bool, &'static str> {
         let limit = (1.0 / self.target_accuracy).ceil() as i32;
-        let mut records = Vec::new();
-        let mut new_names = Vec::new();
+        let mut records: Vec<I::Item> = Vec::new();
+        let mut new_names: Vec<usize> = Vec::new();
         if let Input::Chained(first) = &mut self.source {
             first.resetStatistics();
         }
         while new_names.len() < (limit as usize) {
             let next = match &mut self.source {
                 Input::Direct(input) => input.next(),
-                Input::Chained(input) => input.next().transpose()?,
+                Input::Chained(input) => match input.next().transpose() {
+                    Ok(item) => item,
+                    Err(error) => {
+                        // Java keeps novel names local until the chunk is complete.
+                        // A retry must not inherit rejections from an aborted chunk.
+                        for index in new_names {
+                            self.decisions.unregister(
+                                Borrow::<SAMRecord>::borrow(&records[index]).getReadName(),
+                            );
+                        }
+                        return Err(error);
+                    }
+                },
             };
             let Some(item) = next else { break };
             let name = Borrow::<SAMRecord>::borrow(&item).getReadName();
@@ -242,6 +254,13 @@ impl Decisions {
             true
         } else {
             false
+        }
+    }
+    fn unregister(&mut self, name: Option<&str>) {
+        if let Some(key) = name {
+            self.by_name.remove(key);
+        } else {
+            self.no_name = None;
         }
     }
     fn keep(&mut self, name: Option<&str>) {

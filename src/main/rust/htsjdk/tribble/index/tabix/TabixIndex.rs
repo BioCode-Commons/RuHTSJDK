@@ -83,19 +83,26 @@ impl TabixIndex {
     }
     pub fn fromFile(file: impl AsRef<Path>) -> io::Result<Self> {
         let mut input = BlockCompressedInputStream::fromFile(file)?;
-        let result = Self::fromInputStream(&mut input);
+        let result = Self::read_index(&mut input, true);
         input.close()?;
         result
     }
     pub fn fromPath(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut input = BlockCompressedInputStream::new(File::open(path)?);
-        let result = Self::fromInputStream(&mut input);
+        let result = Self::read_index(&mut input, true);
         input.close()?;
         result
     }
     /// Pass a borrowed decompressed reader to keep the stream available.
     /// The optional trailing unmapped-count field is left unread.
     pub fn fromInputStream(source: impl Read) -> io::Result<Self> {
+        Self::read_index(source, false)
+    }
+
+    pub(in crate::htsjdk::tribble::index) fn read_index(
+        source: impl Read,
+        buffered: bool,
+    ) -> io::Result<Self> {
         let mut input = LittleEndianInputStream::new(source);
         if input.readInt()? != Self::MAGIC_NUMBER {
             // Upstream reports the expected magic number.
@@ -114,10 +121,21 @@ impl TabixIndex {
             input.readInt()?,
         );
         let size = length(input.readInt()?)?;
-        // Read across native BGZF block boundaries without preallocating
-        // an arbitrary name table size from an untrusted header.
-        let mut block = Vec::new();
-        (&mut input).take(size as u64).read_to_end(&mut block)?;
+        let block = if buffered {
+            // The file and factory constructors supply a buffered stream.
+            // Fill across internal boundaries without trusting the declared
+            // size for an up-front allocation.
+            let mut bytes = Vec::new();
+            (&mut input).take(size as u64).read_to_end(&mut bytes)?;
+            bytes
+        } else {
+            // Java calls read(nameBlock) once, even for an empty name table.
+            // A short read leaves the remaining bytes on the caller's stream.
+            let mut bytes = vec![0; size];
+            let count = input.readBuffer(&mut bytes)?;
+            bytes.truncate(count.max(0) as usize);
+            bytes
+        };
         if block.len() != size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -155,7 +173,8 @@ impl TabixIndex {
         if count == 0 {
             return Ok(None);
         }
-        let mut bins: Vec<Option<Bin>> = Vec::new();
+        let mut bins: Vec<Option<Box<Bin>>> = Vec::new();
+        let mut extra = std::collections::BTreeMap::new();
         for _ in 0..count {
             let number = input.readInt()?;
             let chunks_count = input.readInt()?;
@@ -169,25 +188,29 @@ impl TabixIndex {
             if number < 0 {
                 return Err(invalid(format!(
                     "Index {number} out of bounds for length {}",
-                    bins.len()
+                    extra
+                        .last_key_value()
+                        .map_or(bins.len(), |(&key, _)| key as usize + 1)
                 )));
             }
-            // A TBI index uses the fixed BAI hierarchy and its metadata bin.
-            if number > GenomicIndexUtil::MAX_BINS {
-                return Err(invalid(format!("Invalid Tabix bin number {number}")));
-            }
-            let position = number as usize;
-            if position >= bins.len() {
-                bins.resize_with(position + 1, || None);
-            }
-            if bins[position].is_some() {
+            let mut bin = Box::new(Bin::new(reference, number));
+            bin.setChunkList(Some(chunks));
+            // Java retains bins outside the usual hierarchy, including the
+            // duplicate check, even though a region query cannot select them.
+            let prev = if number > GenomicIndexUtil::MAX_BINS {
+                extra.insert(number, bin)
+            } else {
+                let slot = number as usize;
+                if slot >= bins.len() {
+                    bins.resize_with(slot + 1, || None);
+                }
+                bins[slot].replace(bin)
+            };
+            if prev.is_some() {
                 return Err(invalid(format!(
                     "Bin {number} appears more than once in file"
                 )));
             }
-            let mut bin = Bin::new(reference, number);
-            bin.setChunkList(Some(chunks));
-            bins[position] = Some(bin);
         }
         let mut entries = Vec::new();
         for _ in 0..length(input.readInt()?)? {
@@ -195,7 +218,7 @@ impl TabixIndex {
         }
         Ok(Some(BinningIndexContent::new(
             reference,
-            BinningIndexContentBinList::new(bins, count.max(0)),
+            BinningIndexContentBinList::from_tabix(bins, extra, count.max(0)),
             LinearIndex::new(reference, 0, entries),
         )))
     }

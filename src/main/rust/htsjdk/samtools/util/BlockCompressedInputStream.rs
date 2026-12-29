@@ -695,12 +695,13 @@ impl<'a> BlockCompressedInputStream<'a> {
         Ok(self.state.borrow_mut().available()? as i32)
     }
 
-    pub(super) fn is_empty_member(&self) -> bool {
+    pub(super) fn empty_member_end(&self) -> Option<i64> {
         self.state
             .borrow()
             .current
             .as_ref()
-            .is_some_and(|b| b.bytes.is_empty() && b.compressed_size > 0)
+            .filter(|b| b.bytes.is_empty() && b.compressed_size > 0)
+            .map(DecompressedBlock::next_address)
     }
 
     pub fn endOfBlock(&self) -> bool {
@@ -861,36 +862,40 @@ impl<'a> BlockCompressedInputStream<'a> {
         Ok(Some(decode_utf8(line)))
     }
 
-    /// Seek by a compressed block address in bits 16..63 and an offset in bits 0..15.
-    pub fn seek(&mut self, position: i64) -> io::Result<()> {
-        self.seek_with_cache(position, true)
-    }
-
-    pub(super) fn seek_with_cache(&mut self, position: i64, reuse_current: bool) -> io::Result<()> {
+    /// Load the member for a cross-block seek without consuming a second
+    /// member or validating the offset. Both readers call available() exactly
+    /// once after this step, then validate against the foreground block.
+    pub(super) fn load_seek_member(&mut self, address: i64) -> io::Result<()> {
         let state = self.state.get_mut();
-        let file = match &mut state.source {
+        match &mut state.source {
             Source::Closed => return Err(io::Error::other(Self::CANNOT_SEEK_CLOSED_STREAM_MSG)),
             Source::Stream(_) => return Err(io::Error::other(Self::CANNOT_SEEK_STREAM_MSG)),
-            Source::File(file) => file,
-        };
+            Source::File(file) => file.seek(address)?,
+        }
+        state.pending_read_error = None;
+        state.inflate = None;
+        state.stream_offset = address;
+        // Java's direct nextBlock call during seek bypasses the normal
+        // deferred exception check before calling available().
+        state.load_block(false)
+    }
+
+    /// Seek by a compressed block address in bits 16..63 and an offset in bits 0..15.
+    pub fn seek(&mut self, position: i64) -> io::Result<()> {
         let address = Pointer::getBlockAddress(position);
         let within = Pointer::getBlockOffset(position) as usize;
+        let state = self.state.get_mut();
         let cached = state
             .current
             .as_ref()
-            .filter(|b| reuse_current && b.address == address);
+            .filter(|b| matches!(state.source, Source::File(_)) && b.address == address);
         let available = if let Some(block) = cached {
             block.bytes.len()
         } else {
-            file.seek(address)?;
-            state.pending_read_error = None;
-            state.inflate = None;
-            state.stream_offset = address;
-            // Java's direct nextBlock call during seek bypasses the normal
-            // deferred exception check before calling available().
-            state.load_block(false)?;
-            state.available()?
+            self.load_seek_member(address)?;
+            self.state.get_mut().available()?
         };
+        let state = self.state.get_mut();
         if within > available || (within == available && !state.eof()?) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,

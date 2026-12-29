@@ -301,7 +301,7 @@ impl BCF2Codec {
             self.decoder.setRecordBytes(bytes);
             return Ok(());
         }
-        self.decoder.readNextBlock(size, input)
+        self.decoder.read_file_block(size, input)
     }
     pub fn decodeLoc<R: Read>(
         &mut self,
@@ -370,8 +370,12 @@ impl BCF2Codec {
             let allele = if let Some(base) = self.decoder.take_literal_base() {
                 Allele::createByte(base, index == 0)
             } else {
-                let text = self.string()?;
-                Allele::createOptional(text.as_deref().map(str::as_bytes), index == 0)
+                // BCF2Codec calls Allele.create(String, boolean). A null string
+                // fails at getBytes(), before the byte-array overload runs.
+                let text = self.string()?.ok_or_else(|| {
+                    Error::null("Cannot invoke \"String.getBytes()\" because \"bases\" is null")
+                })?;
+                Allele::create(text, index == 0)
             }
             .map_err(|e| Error::new(e.className(), e.getMessage()))?;
             alleles.push(allele);

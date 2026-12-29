@@ -35,6 +35,41 @@ impl SAMRecordQueryNameComparator {
         Self
     }
 
+    /// Append the complete bytewise key for a conventional SAM query name
+    /// comparison. A declined record requires the original comparator for
+    /// the whole run, including malformed pairs or non-integer hit indices.
+    pub fn appendSortKey(record: &SAMRecord, bytes: &mut Vec<u8>) -> bool {
+        let Some(name) = record
+            .getReadName()
+            .filter(|s| s.is_ascii() && !s.as_bytes().contains(&0))
+        else {
+            return false;
+        };
+        let rank = if !record.getReadPairedFlag() {
+            2
+        } else {
+            match (record.getFirstOfPairFlag(), record.getSecondOfPairFlag()) {
+                (Ok(true), Ok(false)) => 0,
+                (Ok(false), Ok(true)) => 1,
+                _ => return false,
+            }
+        };
+        let Some(hi) = record.projected_hit_index() else {
+            return false;
+        };
+        let flags = (u8::from(record.getReadNegativeStrandFlag()) << 2)
+            | (u8::from(record.isSecondaryAlignment()) << 1)
+            | u8::from(record.getSupplementaryAlignmentFlag());
+        bytes.extend_from_slice(name.as_bytes());
+        // A zero terminator preserves proper prefixes. Missing HI values
+        // sort before any present value, including the most negative i32.
+        bytes.extend_from_slice(&[0, rank, flags]);
+        if let Some(hi) = hi {
+            bytes.extend_from_slice(&((hi as u32) ^ (1 << 31)).to_be_bytes());
+        }
+        true
+    }
+
     pub fn compareReadNames(a: &str, b: &str) -> i32 {
         // Keep the exact Java difference for public comparator callers.
         if a == b {

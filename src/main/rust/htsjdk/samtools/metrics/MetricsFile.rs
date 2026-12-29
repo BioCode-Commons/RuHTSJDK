@@ -32,7 +32,8 @@
 
 use super::{Header, MetricBase, MetricField, StringHeader, VersionHeader};
 use crate::htsjdk::samtools::util::{
-    BufferedLineReader, FormatType, FormatUtil, FormatValue, Histogram, HistogramKey, StringUtil,
+    BufferedLineReader, FormatType, FormatUtil, FormatValue, Histogram, HistogramKey, IOUtil,
+    StringUtil,
 };
 use crate::htsjdk::samtools::SAMException;
 use flate2::read::MultiGzDecoder;
@@ -175,13 +176,19 @@ impl MetricSchema {
         &self,
         line: &str,
         indices: &[usize],
+        declaration_order: bool,
         formatter: &FormatUtil,
     ) -> io::Result<MetricBase> {
-        let mut fields: Vec<_> = self
-            .columns
-            .iter()
-            .map(|c| MetricField::new(&c.name, c.initial.clone()))
-            .collect();
+        // Complete rows in declaration order need no cloned defaults.
+        // Reordered, partial or repeated columns retain assignment semantics.
+        let mut fields: Vec<_> = if declaration_order {
+            Vec::with_capacity(self.columns.len())
+        } else {
+            self.columns
+                .iter()
+                .map(|c| MetricField::new(&c.name, c.initial.clone()))
+                .collect()
+        };
         let mut values = line.split('\t');
         for (i, &index) in indices.iter().enumerate() {
             let raw = values
@@ -203,7 +210,11 @@ impl MetricSchema {
                     column.name, self.class
                 )));
             }
-            fields[index].value = value;
+            if declaration_order {
+                fields.push(MetricField::new(&column.name, value));
+            } else {
+                fields[index].value = value;
+            }
         }
         Ok(MetricBase::withFields(&self.class, fields))
     }
@@ -373,9 +384,9 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     /// An incompatible row returns InvalidInput with a SAMException carrying
     /// the Java IllegalArgumentException class. See [MetricBase::withInheritedFields].
     pub fn writeFile(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let path = path.as_ref();
-        let file = File::create(path).map_err(|e| {
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let path = IOUtil::java_file(path.as_ref());
+        let file = File::create(&path).map_err(|e| {
+            let absolute = IOUtil::file_absolute_path(&path);
             io::Error::new(
                 e.kind(),
                 format!("Could not write metrics to file: {}", absolute.display()),
@@ -448,11 +459,8 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                                     row.getClassName()
                                 ))
                             })?;
-                        let value = formatter.format(&source.value);
                         remaining -= 1;
-                        let text = StringUtil::assertCharactersNotInString(&value, &['\t', '\n'])
-                            .map_err(argument)?;
-                        write_cell(out, text, remaining == 0)?;
+                        write_metric(out, &formatter, &source.value, remaining == 0)?;
                     }
                 }
             }
@@ -595,7 +603,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
             let schema = resolve(class, |name| {
                 self.schemas.iter().find(|schema| schema.class == name)
             })
-            .ok_or_else(|| invalid(format!("Could not locate class with name {class}")))?;
+            .ok_or_else(|| missing_class(class, "locate"))?;
             let names = read_line()?.ok_or_else(missing_labels)?;
             let names = split(&names);
             self.column_labels
@@ -615,13 +623,14 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                         })?,
                 );
             }
+            let declaration_order = indices.iter().copied().eq(0..schema.columns.len());
             line = read_line()?;
             while let Some(raw) = line.as_deref() {
                 if trim(raw).is_empty() {
                     break;
                 }
                 self.metrics
-                    .push(schema.read_row(raw, &indices, &formatter)?);
+                    .push(schema.read_row(raw, &indices, declaration_order, &formatter)?);
                 line = read_line()?;
             }
         }
@@ -638,7 +647,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
         {
             let class = trim(record.split('\t').next().unwrap_or_default());
             if resolve(class, |name| (name == K::className()).then_some(())).is_none() {
-                return Err(invalid(format!("Could not load class with name {class}")));
+                return Err(missing_class(class, "load"));
             }
             let labels = read_line()?.ok_or_else(missing_labels)?;
             let labels = split(&labels);
@@ -848,6 +857,20 @@ impl<W: Write> Write for MetricWriter<W> {
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
+fn missing_class(class: &str, verb: &str) -> io::Error {
+    // After a failed exact lookup Java tries package aliases starting
+    // at the final dot. For an unqualified name substring(-1) fails
+    // before a class-not-found diagnostic can be returned. Header
+    // parsing catches that exception separately and keeps its own error.
+    if !class.contains('.') {
+        let len = class.encode_utf16().count();
+        return io::Error::new(
+            io::ErrorKind::InvalidData,
+            SAMException::stringIndexOutOfBounds(format!("begin -1, end {len}, length {len}")),
+        );
+    }
+    invalid(format!("Could not {verb} class with name {class}"))
+}
 fn missing_labels() -> io::Error {
     invalid("Cannot invoke \"String.split(String)\" because the return value of \"java.io.BufferedReader.readLine()\" is null")
 }
@@ -865,6 +888,39 @@ fn split(text: &str) -> Vec<&str> {
 fn checked(text: &str) -> io::Result<&str> {
     StringUtil::assertCharactersNotInString(text, &['\t', '\n']).map_err(invalid)
 }
+// FormatUtil writes integer fields as ordinary decimal integers and returns
+// the original text for strings, objects and enum names. Avoid creating a
+// temporary String per such cell. Preserve validation before emitting text.
+fn write_metric(
+    out: &mut impl Write,
+    formatter: &FormatUtil,
+    value: &FormatValue,
+    last: bool,
+) -> io::Result<()> {
+    use FormatValue as V;
+    match value {
+        V::Short(v) => write!(out, "{v}")?,
+        V::Int(v) => write!(out, "{v}")?,
+        V::Long(v) => write!(out, "{v}")?,
+        _ => {
+            let owned;
+            let text = match value {
+                V::String(s) | V::Object(s) | V::Enum(s) => s.as_str(),
+                V::Null => "",
+                V::Boolean(v) => formatter.formatBoolean(*v),
+                _ => {
+                    owned = formatter.format(value);
+                    &owned
+                }
+            };
+            let checked =
+                StringUtil::assertCharactersNotInString(text, &['\t', '\n']).map_err(argument)?;
+            out.write_all(checked.as_bytes())?;
+        }
+    }
+    out.write_all(if last { b"\n" } else { b"\t" })
+}
+
 fn write_cell(out: &mut impl Write, text: &str, last: bool) -> io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.write_all(if last { b"\n" } else { b"\t" })

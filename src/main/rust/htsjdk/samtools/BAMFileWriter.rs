@@ -40,7 +40,7 @@ use super::{
 use std::{
     io::{self, Write},
     ops::{Deref, DerefMut},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -157,14 +157,38 @@ impl<'a> BAMFileWriter<'a> {
         level: i32,
         factory: DeflaterFactory,
     ) -> Result<Self> {
-        let filename = file
-            .map(std::path::absolute)
-            .transpose()?
-            .map(|s| s.to_string_lossy().into_owned());
+        let filename = file.map(Self::getPathString).transpose()?;
         Ok(Self::wrap(
             Bgzf::withDeflaterFactory(output, file, level, factory).map_err(open_error)?,
             filename,
         ))
+    }
+    // File.getAbsolutePath preserves dot components. Resolving or
+    // canonicalizing them changes the file name reported by this writer.
+    fn getPathString(path: &Path) -> io::Result<String> {
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            let mut absolute = std::env::current_dir()?;
+            if !path.as_os_str().is_empty() {
+                absolute.push(path);
+            }
+            absolute
+        };
+        let name = path.to_string_lossy();
+        #[cfg(unix)]
+        if name.contains("//") || (name.len() > 1 && name.ends_with('/')) {
+            let mut normalized = String::new();
+            for part in name.split('/').filter(|part| !part.is_empty()) {
+                normalized.push('/');
+                normalized.push_str(part);
+            }
+            if normalized.is_empty() {
+                normalized.push('/');
+            }
+            return Ok(normalized);
+        }
+        Ok(name.into_owned())
     }
     pub fn withFilename(
         output: impl Write + 'a,
@@ -182,7 +206,7 @@ impl<'a> BAMFileWriter<'a> {
     }
     pub fn fromFileWithCompressionLevel(path: impl AsRef<Path>, level: i32) -> Result<Self> {
         let path = path.as_ref();
-        let filename = std::path::absolute(path)?.to_string_lossy().into_owned();
+        let filename = Self::getPathString(path)?;
         Ok(Self::wrap(
             Bgzf::createWithCompressionLevel(path, level).map_err(open_error)?,
             Some(filename),
@@ -190,7 +214,7 @@ impl<'a> BAMFileWriter<'a> {
     }
 
     /// Factory file targets report the URI used by the HTSJDK Path overload.
-    /// Set this only after the local BAI path has been resolved.
+    /// Install the encoded URI before resolving a sidecar index.
     pub(super) fn setOutputResource(&mut self, uri: String) {
         self.writer.getWriter().filename = Some(uri);
     }
@@ -361,7 +385,15 @@ impl<'a> BAMFileWriter<'a> {
         let name = self.writer.getFilename().ok_or_else(|| {
             sam_error("Not creating BAM index since we don't have an output file name")
         })?;
-        let path = PathBuf::from(format!("{}.bai", name.strip_suffix(".bam").unwrap_or(name)));
+        let index = self.createBamIndex(name)?;
+        self.writer.getWriter().index = Some(index);
+        Ok(())
+    }
+
+    fn createBamIndex(&self, name: &str) -> Result<BAMIndexer<'static>> {
+        let base = name.strip_suffix(".bam").unwrap_or(name);
+        let path = super::util::IOUtil::getPath(&format!("{base}.bai"))
+            .map_err(|cause| index_error("Not creating BAM index", cause))?;
         let header = self
             .writer
             .getFileHeader()
@@ -374,10 +406,8 @@ impl<'a> BAMFileWriter<'a> {
                 )),
             ));
         }
-        let index = BAMIndexer::fromFile(path, header)
-            .map_err(|cause| index_error("Not creating BAM index", cause))?;
-        self.writer.getWriter().index = Some(index);
-        Ok(())
+        BAMIndexer::fromFile(path, header)
+            .map_err(|cause| index_error("Not creating BAM index", cause))
     }
 
     /// Rebind the reference indices before output. A sorted collection retains
@@ -394,6 +424,35 @@ impl<'a> BAMFileWriter<'a> {
         alignment.setHeader(header)?;
         self.writeBAMAlignment(&mut alignment)
     }
+    // BamConverter owns the record and never exposes its output file source.
+    // Pass the exact virtual offsets directly to the indexer. A failure still
+    // materializes the complete record for the standard Java diagnostic.
+    pub(super) fn write_converted_bam(&mut self, mut row: BAMRecord) -> Result<()> {
+        let out = self.writer.getWriter();
+        let start = out.index.as_ref().map(|_| out.stream.getFilePointer());
+        if let Err(error) = out.codec.encode_bam_borrowed(&mut row, &mut out.stream.record_writer()) {
+            if out.index.take().is_some() {
+                return Err(index_error(
+                    format!("Exception when processing alignment for BAM index {}", row.getSAMString()?),
+                    error,
+                ));
+            }
+            return Err(error.into());
+        }
+        if let (Some(index), Some(start)) = (&mut out.index, start) {
+            let chunk = Chunk::new(start, out.stream.getFilePointer());
+            let fields = row.index_fields_for_copy()?;
+            if let Err(error) = index.process_with_chunk(fields, Some(chunk), None) {
+                out.index = None;
+                return Err(index_error(
+                    format!("Exception when processing alignment for BAM index {}", row.getSAMString()?),
+                    error,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn writeBAMAlignment(&mut self, alignment: &mut BAMRecord) -> Result<()> {
         let out = self.writer.getWriter();
         let start = out.stream.getFilePointer();

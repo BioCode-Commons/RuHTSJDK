@@ -302,6 +302,24 @@ impl Write for SpillOutput<'_> {
     }
 }
 
+// A bounded hand-off for private mate-sort runs. Keep record validation
+// and encoding on the caller and overlap only compression and file I/O.
+const SPILL_CHUNK: usize = 128 * 1024;
+struct SpillChunks(mpsc::SyncSender<Vec<u8>>);
+impl Write for SpillChunks {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(SPILL_CHUNK);
+        self.0
+            .send(data[..n].to_vec())
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        // The caller flushes the real stream after joining the worker.
+        Ok(())
+    }
+}
+
 impl Spill {
     fn create(directory: &Path, format: SpillFormat) -> io::Result<(Self, File)> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -335,6 +353,16 @@ impl Spill {
         codec: &mut C,
         format: SpillFormat,
     ) -> io::Result<Self> {
+        Self::write_run(directories, records, codec, format, false)
+    }
+
+    fn write_run<'a, T: 'a, C: SortingCollectionCodec<T>>(
+        directories: &[PathBuf],
+        records: impl IntoIterator<Item = &'a T>,
+        codec: &mut C,
+        format: SpillFormat,
+        pipeline: bool,
+    ) -> io::Result<Self> {
         let (last, choices) = directories.split_last().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -365,6 +393,43 @@ impl Spill {
             }
         };
         codec.setOutputStream(&mut stream)?;
+        let mut records = records.into_iter();
+        if pipeline {
+            thread::scope(|scope| -> io::Result<()> {
+                let (send, receive) = mpsc::sync_channel::<Vec<u8>>(1);
+                let output = &mut stream;
+                let worker = thread::Builder::new()
+                    .name("bam-sort-write".into())
+                    .spawn_scoped(scope, move || -> io::Result<()> {
+                        for block in receive {
+                            output.write_all(&block)?;
+                        }
+                        Ok(())
+                    });
+                let Ok(worker) = worker else {
+                    // No input has been consumed. Continue synchronously.
+                    return Ok(());
+                };
+                let encoded = (|| -> io::Result<()> {
+                    let mut chunks = BufWriter::with_capacity(SPILL_CHUNK, SpillChunks(send));
+                    for record in records.by_ref() {
+                        codec.encode(record, &mut chunks)?;
+                    }
+                    chunks.flush()
+                })();
+                // Keep the same BinaryCodec diagnostic and underlying
+                // file error as a synchronous private BAM spill.
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    .map_err(|error| {
+                        io::Error::other(super::super::BAMRecordError::Io(
+                            super::BinaryCodec::borrowed_write_error(error),
+                        ))
+                    })?;
+                encoded
+            })?;
+        }
         for record in records {
             codec.encode(record, &mut stream)?;
         }
@@ -482,10 +547,33 @@ impl<T, C: SortingCollectionCodec<T>> RunSource<T, C> {
         }
     }
 }
+// SortingCollection uses PeekIterator over FileRecordIterator. Peeking the
+// heap key consumes the current record and advances the codec once, even
+// when the first record is the last one. A caller merging raw runs supplies
+// its own peek, and SortingLongCollection has no such wrapper.
+enum Lookahead<T> {
+    Direct,
+    Peeked(Option<T>),
+}
+
 struct Run<T, C> {
     id: usize,
     head: T,
     source: RunSource<T, C>,
+    lookahead: Lookahead<T>,
+}
+
+impl<T, C: SortingCollectionCodec<T>> Run<T, C> {
+    fn advance(&mut self) -> io::Result<Option<T>> {
+        match &mut self.lookahead {
+            Lookahead::Direct => self.source.read(),
+            Lookahead::Peeked(None) => Ok(None),
+            Lookahead::Peeked(current) => {
+                let next = self.source.read()?;
+                Ok(std::mem::replace(current, next))
+            }
+        }
+    }
 }
 
 /// A min-heap avoids requiring Ord or materializing all records to merge.
@@ -509,6 +597,24 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
         reader: Option<&RunReader<T>>,
         check_singletons: bool,
     ) -> io::Result<Self> {
+        Self::open_with_count::<true>(
+            files,
+            prototype,
+            compare,
+            reader,
+            check_singletons,
+            files.len(),
+        )
+    }
+
+    fn open_with_count<const PEEK: bool>(
+        files: &[Spill],
+        prototype: &C,
+        compare: &impl Fn(&T, &T) -> i32,
+        reader: Option<&RunReader<T>>,
+        check_singletons: bool,
+        run_count: usize,
+    ) -> io::Result<Self> {
         let mut heap = Vec::with_capacity(files.len());
         // A small number of substantial runs can overlap independent
         // decompression with merging. A large fan-in stays synchronous.
@@ -517,7 +623,7 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
             cpus >= 3 && files.len() <= cpus.saturating_sub(1).min(6)
         });
         // Bound aggregate buffering even with many spill files.
-        let capacity = ((64 * 1024 * 1024 / files.len().max(1)).min(BUFFER_SIZE as usize)) as i32;
+        let capacity = ((64 * 1024 * 1024 / run_count.max(1)).min(BUFFER_SIZE as usize)) as i32;
         for (id, file) in files.iter().enumerate() {
             let input = File::open(&file.0).map_err(|e| spill_error(&file.0, e))?;
             let mut stream = match file.1 {
@@ -538,12 +644,22 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
                 }
             };
             if let Some(head) = source.read()? {
+                let lookahead = if PEEK && matches!(file.1, SpillFormat::Temporary) {
+                    Lookahead::Peeked(source.read()?)
+                } else {
+                    Lookahead::Direct
+                };
                 // The first key inserted into an empty Java TreeMap is
                 // compared to itself. For query order this can access HI.
                 if check_singletons && heap.is_empty() {
                     compare(&head, &head);
                 }
-                heap.push(Run { id, head, source });
+                heap.push(Run {
+                    id,
+                    head,
+                    source,
+                    lookahead,
+                });
             }
         }
         let mut merge = Self { heap, check_singletons };
@@ -583,7 +699,7 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
             .heap
             .first_mut()
             .ok_or(SortingError::NoSuchElementException)?;
-        let result = match first.source.read() {
+        let result = match first.advance() {
             Ok(Some(next)) => {
                 // Polling the only run leaves the tree empty before reinsertion.
                 if check_next {
@@ -619,6 +735,8 @@ fn apply_order<T>(rows: &mut [T], mut sources: Vec<usize>) {
     }
 }
 
+type SortKey<T> = fn(&T, &mut Vec<u8>) -> bool;
+
 /// Records are stored in RAM until the next add would exceed the threshold.
 /// Each iterator borrows the collection exclusively. Drop it before creating
 /// another iterator or cleaning up. Non-destructive in-memory reads clone T.
@@ -635,7 +753,8 @@ pub struct SortingCollection<T, C, F> {
     destructive: bool,
     consumed: bool,
     sample: bool,
-    java17_run_sort: bool,
+    java17_parallelism: usize,
+    sort_key: Option<SortKey<T>>,
     custom_sort: Option<fn(&mut [T], &F)>,
     run_order: Option<RunOrder<T>>,
     run_reader: Option<RunReader<T>>,
@@ -722,7 +841,8 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             destructive: true,
             consumed: false,
             sample,
-            java17_run_sort: false,
+            java17_parallelism: 0,
+            sort_key: None,
             custom_sort: None,
             run_order: None,
             run_reader: None,
@@ -814,7 +934,30 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
     /// spill files can give different orders for non-transitive comparisons.
     #[must_use]
     pub fn withJava17RunSort(mut self) -> Self {
-        self.java17_run_sort = true;
+        self.java17_parallelism = 1;
+        self
+    }
+
+    /// Match the run partitioning and tie order of JDK 17 Arrays.parallelSort.
+    /// Pass the common pool parallelism (usually available processors minus
+    /// one). Values below two select the sequential order. Comparison callbacks
+    /// stay on the invoking thread, allowing non-Sync records and comparators.
+    /// The order of calls across independent partitions may differ from Java.
+    #[must_use]
+    pub fn withJava17RunSortForParallelism(mut self, parallelism: usize) -> Self {
+        self.java17_parallelism = parallelism.max(1);
+        self
+    }
+
+    /// Cache a complete bytewise key for each Java-compatible run. The
+    /// appender must only append to the buffer. Comparing two keys must
+    /// agree with the full comparator, including equality. Return false to
+    /// decline caching for the whole run. Only the keys and their indices
+    /// may be used on other threads. The records stay on the calling thread.
+    /// Use only with pure comparators and immutable keys.
+    #[must_use]
+    pub fn withJava17SortKey(mut self, append: fn(&T, &mut Vec<u8>) -> bool) -> Self {
+        self.sort_key = Some(append);
         self
     }
 
@@ -901,8 +1044,13 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
     fn sorted_sources(&mut self) -> Result<Option<Vec<usize>>, SortingError> {
         let records = self.records.make_contiguous();
         let compare = &self.compare;
-        if self.java17_run_sort {
-            return java17_run_sort::sort(records, compare).map(|()| None);
+        if self.java17_parallelism != 0 {
+            if let Some(key) = self.sort_key.filter(|_| records.len() >= 256) {
+                return java17_run_sort::sort_cached(records, self.java17_parallelism, compare, key)
+                    .map(|()| None);
+            }
+            return java17_run_sort::sort(records, self.java17_parallelism, compare)
+                .map(|()| None);
         }
         if let Some(order) = self.run_order.and_then(|project| project(records)) {
             return Ok(Some(order));
@@ -930,7 +1078,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             .into());
         }
         let projected =
-            if self.java17_run_sort || self.run_order.is_some() || self.custom_sort.is_some() {
+            if self.java17_parallelism != 0 || self.run_order.is_some() || self.custom_sort.is_some() {
                 None
             } else {
                 let rows = self.records.make_contiguous();
@@ -954,11 +1102,17 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         // index without physically permuting the records first.
         let result = check().and_then(|()| {
             let in_order = (0..rows.len()).map(|i| &rows[order.as_ref().map_or(i, |v| v[i])]);
-            Spill::write(
+            // Only the private SAM mate codec opts in to run prefetch.
+            // Its stream-independent encoder preserves record order.
+            let pipeline = self.run_reader.is_some()
+                && rows.len() >= 32_768
+                && thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
+            Spill::write_run(
                 &self.directories,
                 in_order,
                 &mut self.codec,
                 SpillFormat::Temporary,
+                pipeline,
             )
             .map_err(|error| E::from(SortingError::from(error)))
         });
@@ -1029,6 +1183,50 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             self.started = true;
         }
         Ok(true)
+    }
+
+    /// Finish adding records and expose each sorted disk run separately.
+    ///
+    /// Use this when a caller's merge order or codec lookahead is observable.
+    /// Runs open lazily in spill order and read synchronously, with the same
+    /// aggregate buffer budget as a regular merge. Each iterator holds one
+    /// decoded record ahead. An empty outer iterator means all records stayed
+    /// in memory and should be read with the ordinary iterator.
+    pub fn spill_run_iterators(
+        &mut self,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<SortingCollectionIterator<'_, T, C, F>, SortingError>> + '_,
+        SortingError,
+    >
+    where
+        T: Clone,
+    {
+        if self.cleaned {
+            return Err(SortingError::IllegalStateException(Some(
+                "Cannot call iterator() after cleanup() was called.",
+            )));
+        }
+        self.doneAdding()?;
+        let n = self.files.len();
+        if n != 0 {
+            self.started = true;
+        }
+        let codec = &self.codec;
+        let compare = &self.compare;
+        Ok(self.files.iter().map(move |file| {
+            let merge = Merge::open_with_count::<false>(
+                std::slice::from_ref(file),
+                codec,
+                compare,
+                None,
+                false,
+                n,
+            )?;
+            Ok(SortingCollectionIterator {
+                source: Source::Disk(merge),
+                compare,
+            })
+        }))
     }
 
     pub fn iterator(&mut self) -> Result<SortingCollectionIterator<'_, T, C, F>, SortingError>

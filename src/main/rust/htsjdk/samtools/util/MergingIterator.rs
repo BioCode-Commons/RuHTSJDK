@@ -98,9 +98,9 @@ where
         Ok(merge)
     }
 
-    fn less(&self, a: usize, b: usize) -> bool {
+    fn compare_at(&self, a: usize, b: usize) -> i32 {
         // Only iterators with a non-null lookahead enter the heap.
-        (self.compare)(self.queue[a].peek().unwrap(), self.queue[b].peek().unwrap()) < 0
+        (self.compare)(self.queue[a].peek().unwrap(), self.queue[b].peek().unwrap())
     }
 
     fn offer(&mut self, mut source: PeekableIterator<I>) {
@@ -108,38 +108,47 @@ where
             source.close();
             return;
         }
-        let mut i = self.queue.len();
-        self.queue.push(source);
-        while i > 0 {
-            let parent = (i - 1) / 2;
-            if !self.less(i, parent) {
+        // Compare before committing the new head. If a user comparator
+        // fails, the source must not be visible on the next call.
+        let mut target = self.queue.len();
+        while target > 0 {
+            let parent = (target - 1) / 2;
+            if (self.compare)(source.peek().unwrap(), self.queue[parent].peek().unwrap()) >= 0 {
                 break;
             }
+            target = parent;
+        }
+        let mut i = self.queue.len();
+        self.queue.push(source);
+        while i > target {
+            let parent = (i - 1) / 2;
             self.queue.swap(i, parent);
             i = parent;
         }
     }
 
     fn poll(&mut self) -> Option<PeekableIterator<I>> {
+        // PriorityQueue removes the tail before comparing its replacement
+        // with a child. A failed first comparison still leaves the head.
+        let tail = self.queue.pop()?;
         if self.queue.is_empty() {
-            return None;
+            return Some(tail);
         }
-        let top = self.queue.swap_remove(0);
         let mut i = 0;
         // As in PriorityQueue, choose the left child on a tie and never
         // move a replacement below a child with an equal key.
         while i < self.queue.len() / 2 {
             let mut child = i * 2 + 1;
-            if child + 1 < self.queue.len() && self.less(child + 1, child) {
+            if child + 1 < self.queue.len() && self.compare_at(child, child + 1) > 0 {
                 child += 1;
             }
-            if !self.less(child, i) {
+            if (self.compare)(tail.peek().unwrap(), self.queue[child].peek().unwrap()) <= 0 {
                 break;
             }
             self.queue.swap(i, child);
             i = child;
         }
-        Some(top)
+        Some(std::mem::replace(&mut self.queue[i], tail))
     }
 
     pub fn hasNext(&self) -> bool {
@@ -173,8 +182,11 @@ where
     }
 
     pub fn close(&mut self) {
-        while let Some(mut input) = self.poll() {
+        // The Java queue iterator closes the current head before it removes
+        // it. Keep the head available if the source fails during close.
+        while let Some(input) = self.queue.first_mut() {
             input.close();
+            self.poll();
         }
     }
 }

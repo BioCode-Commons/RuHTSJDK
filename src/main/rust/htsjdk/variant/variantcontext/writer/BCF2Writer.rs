@@ -188,10 +188,14 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
         }
         Ok(None)
     }
-    fn encode_refs<'a>(&mut self, strings: impl IntoIterator<Item = &'a str>) -> Result<(), Error> {
+    fn encode_refs<'a>(
+        &mut self,
+        strings: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Result<(), Error> {
         let mut offsets = Vec::new();
         for key in strings {
-            let offset = self.dictionary.get(key).ok_or_else(|| {
+            let offset = key.and_then(|name| self.dictionary.get(name)).ok_or_else(|| {
+                let key = key.unwrap_or("null");
                 state(format!(
                     "Format error: could not find string {key} in header as required by BCF"
                 ))
@@ -246,9 +250,9 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
             self.encoder.encodeTypedString(allele.getDisplayBases())?;
         }
         if vc.isFiltered() {
-            self.encode_refs(vc.filter_order.iter().map(String::as_str))?;
+            self.encode_refs(vc.filter_values())?;
         } else if vc.filtersWereApplied() {
-            self.encode_refs([C::PASSES_FILTERS_v4])?;
+            self.encode_refs([Some(C::PASSES_FILTERS_v4)])?;
         } else {
             self.encoder.encodeTypedMissing(Type::INT8)?;
         }

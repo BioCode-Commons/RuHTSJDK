@@ -84,7 +84,7 @@ impl<'a> SAMTextReader<'a> {
         factory: Factory,
     ) -> Result<Self> {
         let mut reader = Self::new(input, policy, factory)?;
-        reader.file = Some(file.into());
+        reader.file = Some(super::util::IOUtil::java_file(&file.into()));
         Ok(reader)
     }
     pub fn enableFileSource(&mut self, reader: Option<Identity>, enabled: bool) {
@@ -232,11 +232,10 @@ impl SAMTextRecordIterator<'_, '_> {
                 (self.reader.input.as_mut(), self.reader.line.as_deref())
             {
                 if self.parser.canonical_mapped_pair(line).is_some() {
-                    // Consume before advancing and return only after the
-                    // original read-ahead succeeds, just as in advance().
-                    let line = self.reader.line.take().expect("checked pending line");
-                    self.reader.line = input.readLine()?;
-                    return Ok(line);
+                    // Commit the replacement only after a successful read.
+                    let next = input.readLine()?;
+                    return Ok(std::mem::replace(&mut self.reader.line, next)
+                        .expect("checked pending line"));
                 }
             }
         }
@@ -328,7 +327,16 @@ impl SAMTextRecordIterator<'_, '_> {
         };
         // The finally block in RecordIterator.next advances even if a strict
         // parse failed. A caller can catch that error and continue reading.
-        self.reader.line = input.readLine()?;
+        match input.readLine() {
+            Ok(next) => self.reader.line = next,
+            Err(error) => {
+                // Java assigns mCurrentLine only after readLine succeeds.
+                // A failed advance overrides any parser error, but the
+                // current line must still be available for a caller retry.
+                self.reader.line = Some(line);
+                return Err(error.into());
+            }
+        }
         let (record, tail) = result?;
         // Reuse the parsed column boundaries only after advancing the input,
         // preserving the precedence of read errors over any getter failure.

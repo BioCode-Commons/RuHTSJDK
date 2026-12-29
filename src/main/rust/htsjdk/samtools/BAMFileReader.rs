@@ -2389,7 +2389,9 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                     "BAMQueryFilteringIterator: no next element available".into(),
                 ));
             }
-            return Ok(None);
+            // BAMFileIterator.next() still advances its lookahead when the
+            // current record is null. This can move the virtual pointer
+            // past an empty BGZF member. Iterator::next keeps Rust semantics.
         }
         self.advance()
     }

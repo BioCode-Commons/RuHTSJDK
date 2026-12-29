@@ -204,17 +204,18 @@ impl GenotypeLikelihoods {
         if raw == VCFConstants::MISSING_VALUE_v4 {
             return Ok(None);
         }
-        let parser = FormatUtil::new();
-        let parsed = fields(raw)
-            .map(|token| {
-                parser
-                    .parseInt(token)
-                    .map(|v| f64::from(v) / -10.0)
-                    .map_err(|_| {
-                        Error::tribble(format!("The GL/PL tag contains non-integer values: {raw}"))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        // Most PL values are ordinary ASCII integers. Java also accepts
+        // decimal digits from the BMP, which FormatUtil handles on fallback.
+        let mut parsed = Vec::with_capacity(3);
+        for token in fields(raw) {
+            let value = token
+                .parse::<i32>()
+                .or_else(|_| FormatUtil::new().parseInt(token))
+                .map_err(|_| {
+                    Error::tribble(format!("The GL/PL tag contains non-integer values: {raw}"))
+                })?;
+            parsed.push(f64::from(value) / -10.0);
+        }
         Ok(Some(self.vector.get_or_init(|| parsed)))
     }
     /// Mutable view of the internal array. As in HTSJDK, changing it does
@@ -224,7 +225,7 @@ impl GenotypeLikelihoods {
         Ok(self.vector.get_mut().map(Vec::as_mut_slice))
     }
     pub fn getAsPLs(&self) -> Result<Option<Vec<i32>>, Error> {
-        Ok(self.getAsVector()?.map(Self::GLsToPLs))
+        Ok(self.getAsVector()?.map(|v| Self::GLsToPLs(v).collect()))
     }
     pub fn getAsString(&self) -> Result<&str, Error> {
         if let Some(raw) = self.field.get() {
@@ -233,20 +234,45 @@ impl GenotypeLikelihoods {
         let Some(v) = self.vector.get() else {
             return Err(Error::tribble("BUG: Attempted to get likelihoods as strings and neither the vector nor the string is set!"));
         };
-        Ok(self
-            .field
-            .get_or_init(|| GeneralUtils::join(",", Self::GLsToPLs(v))))
+        Ok(self.field.get_or_init(|| {
+            use std::fmt::Write;
+            let mut text = String::with_capacity(v.len().saturating_mul(4));
+            for pl in Self::GLsToPLs(v) {
+                if !text.is_empty() {
+                    text.push(',');
+                }
+                // Most fields contain small, nonnegative decimal integers.
+                // Keep the full range, including MAX_PL, on the same path.
+                if pl < 10 {
+                    text.push(char::from(b'0' + pl as u8));
+                } else if pl < 100 {
+                    text.push(char::from(b'0' + (pl / 10) as u8));
+                    text.push(char::from(b'0' + (pl % 10) as u8));
+                } else {
+                    write!(text, "{pl}").expect("writing to a String");
+                }
+            }
+            text
+        }))
     }
     pub fn toString(&self) -> Result<String, Error> {
         self.getAsString().map(str::to_owned)
     }
     pub fn equals(&self, other: &Self) -> Result<bool, Error> {
-        Ok(std::ptr::eq(self, other) || self.getAsPLs()? == other.getAsPLs()?)
+        if std::ptr::eq(self, other) {
+            return Ok(true);
+        }
+        // Keep left-to-right parsing, including errors on the right
+        // when the left field is missing.
+        Ok(match (self.getAsVector()?, other.getAsVector()?) {
+            (None, None) => true,
+            (Some(a), Some(b)) if a.len() == b.len() => Self::GLsToPLs(a).eq(Self::GLsToPLs(b)),
+            _ => false,
+        })
     }
     pub fn hashCode(&self) -> Result<i32, Error> {
-        Ok(self.getAsPLs()?.map_or(0, |v| {
-            v.into_iter()
-                .fold(1_i32, |hash, x| hash.wrapping_mul(31).wrapping_add(x))
+        Ok(self.getAsVector()?.map_or(0, |v| {
+            Self::GLsToPLs(v).fold(1_i32, |hash, x| hash.wrapping_mul(31).wrapping_add(x))
         }))
     }
 
@@ -336,27 +362,24 @@ impl GenotypeLikelihoods {
             Ok(-difference)
         }
     }
-    fn GLsToPLs(values: &[f64]) -> Vec<i32> {
-        // Java Math.max and Math.min propagate NaN, and Math.round(NaN)
-        // gives zero. A single NaN therefore zeroes every scaled likelihood.
+    // Only the public array accessor needs an owned PL vector. String,
+    // equality and hash code consume the scaled values directly.
+    #[inline]
+    fn GLsToPLs(values: &[f64]) -> impl ExactSizeIterator<Item = i32> + '_ {
         let mut maximum = f64::NEG_INFINITY;
         for &x in values {
+            // Java Math.max propagates NaN, so one NaN zeroes every PL.
             if x.is_nan() {
-                return vec![0; values.len()];
+                maximum = x;
+                break;
             }
             maximum = maximum.max(x);
         }
-        values
-            .iter()
-            .map(|&v| {
-                let scaled = -10.0 * (v - maximum);
-                if scaled >= f64::from(Self::MAX_PL) {
-                    Self::MAX_PL
-                } else {
-                    scaled.round() as i32
-                }
-            })
-            .collect()
+        values.iter().map(move |&v| {
+            // Scaled values are nonnegative or NaN. The saturating cast
+            // caps them at MAX_PL and maps NaN to Java Math.round's zero.
+            (-10.0 * (v - maximum)).round() as i32
+        })
     }
     pub fn calcNumLikelihoods(numAlleles: i32, ploidy: i32) -> Result<i32, Error> {
         let n = numAlleles.wrapping_add(ploidy).wrapping_sub(1);

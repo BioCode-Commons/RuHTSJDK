@@ -75,12 +75,15 @@ impl<S: SeekableStream> SeekableBufferedStream<S> {
     }
     // BufferedInputStream bypasses its buffer for large reads, then checks
     // available() before attempting another read to satisfy a short result.
-    fn buffered_read(&mut self, dst: &mut [u8]) -> io::Result<i32> {
+    fn buffered_read(&mut self, dst: &mut [u8], offset: i32, length: i32) -> io::Result<i32> {
         let mut n = 0;
-        while n < dst.len() {
-            if self.pos == self.count && dst.len() - n >= self.buffer.len() {
-                let remaining = (dst.len() - n) as i32;
-                let count = self.inner.readRange(dst, n as i32, remaining)?;
+        while n < length as usize {
+            let start = offset as usize + n;
+            let remaining = length as usize - n;
+            if self.pos == self.count && remaining >= self.buffer.len() {
+                // Java passes the original destination and cumulative offset
+                // to the underlying stream, including after a short read.
+                let count = self.inner.readRange(dst, start as i32, remaining as i32)?;
                 if count <= 0 {
                     return Ok(if n == 0 { count } else { n as i32 });
                 }
@@ -92,12 +95,12 @@ impl<S: SeekableStream> SeekableBufferedStream<S> {
                 if self.pos == self.count {
                     return Ok(if n == 0 { -1 } else { n as i32 });
                 }
-                let count = (dst.len() - n).min(self.count - self.pos);
-                dst[n..n + count].copy_from_slice(&self.buffer[self.pos..self.pos + count]);
+                let count = remaining.min(self.count - self.pos);
+                dst[start..start + count].copy_from_slice(&self.buffer[self.pos..self.pos + count]);
                 self.pos += count;
                 n += count;
             }
-            if n < dst.len() && self.inner.available()? <= 0 {
+            if n < length as usize && self.inner.available()? <= 0 {
                 break;
             }
         }
@@ -164,11 +167,15 @@ impl<S: SeekableStream> SeekableStream for SeekableBufferedStream<S> {
         offset: i32,
         length: i32,
     ) -> io::Result<i32> {
-        let dst = range(buffer, offset, length)?;
-        let mut n = self.buffered_read(dst)?;
+        let dst = buffer.ok_or_else(|| invalid("NullPointerException"))?;
+        range(Some(dst), offset, length)?;
+        offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
+        let mut n = self.buffered_read(dst, offset, length)?;
         if n > 0 {
             if n < length {
-                let extra = self.buffered_read(&mut dst[n as usize..])?;
+                let extra = self.buffered_read(dst, offset + n, length - n)?;
                 n += extra.max(0);
             }
             self.position = self.position.wrapping_add(i64::from(n));

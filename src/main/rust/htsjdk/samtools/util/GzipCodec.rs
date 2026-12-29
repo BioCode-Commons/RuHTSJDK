@@ -157,19 +157,7 @@ impl GzipCodec {
         output: &mut [u8],
         format: GzipFormat,
     ) -> io::Result<usize> {
-        let start = format.header_size();
-        if output.len() < start + TRAILER {
-            return Err(overflow());
-        }
-        output[..HEADER].copy_from_slice(&C::GZIP_BLOCK_PREAMBLE[..HEADER]);
-        match format {
-            GzipFormat::GZIP => output[3] = 0,
-            GzipFormat::BGZF => {
-                output[HEADER..C::BLOCK_LENGTH_OFFSET]
-                    .copy_from_slice(&C::GZIP_BLOCK_PREAMBLE[HEADER..]);
-                output[C::BLOCK_LENGTH_OFFSET..start].fill(0);
-            }
-        }
+        let start = Self::writeHeader(output, format)?;
         self.deflater.reset();
         self.deflater.finish();
         let compressed = self.deflater.deflate(input, &mut output[start..])?;
@@ -180,16 +168,44 @@ impl GzipCodec {
         }
         let trailer = start + compressed;
         let length = trailer + TRAILER;
-        if length > output.len() {
+        // ByteBuffer.putInt commits the CRC before attempting ISIZE.
+        if trailer + 4 > output.len() {
             return Err(overflow());
         }
         output[trailer..trailer + 4].copy_from_slice(&crc32fast::hash(input).to_le_bytes());
+        if length > output.len() {
+            return Err(overflow());
+        }
         output[trailer + 4..length].copy_from_slice(&(input.len() as u32).to_le_bytes());
         if format == GzipFormat::BGZF {
             output[C::BLOCK_LENGTH_OFFSET..start]
                 .copy_from_slice(&((length - 1) as u16).to_le_bytes());
         }
         Ok(length)
+    }
+
+    fn writeHeader(output: &mut [u8], format: GzipFormat) -> io::Result<usize> {
+        let size = format.header_size();
+        let mut header = [0; C::BLOCK_HEADER_LENGTH];
+        header[..C::BLOCK_LENGTH_OFFSET].copy_from_slice(&C::GZIP_BLOCK_PREAMBLE);
+        if format == GzipFormat::GZIP {
+            header[3] = 0;
+        }
+        if output.len() < size {
+            // ByteBuffer.putInt and putShort leave an incomplete field
+            // untouched while all previous fields remain visible.
+            let committed = match output.len() {
+                5..=7 => 4, // MTIME
+                11 => 10,   // XLEN
+                15 => 14,   // SLEN
+                17 => 16,   // BSIZE
+                n => n,
+            };
+            output[..committed].copy_from_slice(&header[..committed]);
+            return Err(overflow());
+        }
+        output[..size].copy_from_slice(&header[..size]);
+        Ok(size)
     }
 
     pub fn decompress(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {

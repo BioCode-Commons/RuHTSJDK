@@ -233,6 +233,99 @@ pub struct VCFHeader {
     write_engine: bool,
     write_command: bool,
 }
+
+// Two typed contigs compare by index. All other pairs compare by their
+// encoded text. A plain "contig" line can therefore make the comparison
+// non-transitive. In that case the search path in Java's TreeSet decides
+// both order and duplicate suppression. Reproduce its red-black insertion
+// using indices into the original rows. Index zero is the black leaf.
+fn mixed_contig_order<T>(rows: &[T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<usize> {
+    #[derive(Clone, Default)]
+    struct Node {
+        parent: usize,
+        child: [usize; 2],
+        red: bool,
+    }
+    fn rotate(nodes: &mut [Node], root: &mut usize, old: usize, side: usize) {
+        let new = nodes[old].child[side];
+        let middle = nodes[new].child[1 - side];
+        nodes[old].child[side] = middle;
+        if middle != 0 {
+            nodes[middle].parent = old;
+        }
+        let parent = nodes[old].parent;
+        nodes[new].parent = parent;
+        if parent == 0 {
+            *root = new;
+        } else {
+            let edge = usize::from(nodes[parent].child[1] == old);
+            nodes[parent].child[edge] = new;
+        }
+        nodes[new].child[1 - side] = old;
+        nodes[old].parent = new;
+    }
+    let mut tree = vec![Node::default(); rows.len() + 1];
+    let mut root = 0;
+    'insert: for (i, row) in rows.iter().enumerate() {
+        let mut x = i + 1;
+        if root == 0 {
+            root = x;
+            continue;
+        }
+        let mut at = root;
+        loop {
+            let order = compare(row, &rows[at - 1]);
+            if order.is_eq() {
+                continue 'insert;
+            }
+            let edge = usize::from(order.is_gt());
+            let next = tree[at].child[edge];
+            if next == 0 {
+                tree[at].child[edge] = x;
+                tree[x].parent = at;
+                tree[x].red = true;
+                break;
+            }
+            at = next;
+        }
+        while tree[tree[x].parent].red {
+            let parent = tree[x].parent;
+            let grand = tree[parent].parent;
+            let side = usize::from(tree[grand].child[1] == parent);
+            let uncle = tree[grand].child[1 - side];
+            if tree[uncle].red {
+                tree[parent].red = false;
+                tree[uncle].red = false;
+                tree[grand].red = true;
+                x = grand;
+            } else {
+                let inner = tree[parent].child[1 - side] == x;
+                if inner {
+                    rotate(&mut tree, &mut root, parent, 1 - side);
+                }
+                tree[if inner { x } else { parent }].red = false;
+                tree[grand].red = true;
+                rotate(&mut tree, &mut root, grand, side);
+                break;
+            }
+        }
+        tree[root].red = false;
+    }
+    let mut order = Vec::with_capacity(rows.len());
+    let mut stack = Vec::new();
+    let mut current = root;
+    while current != 0 || !stack.is_empty() {
+        while current != 0 {
+            stack.push(current);
+            current = tree[current].child[0];
+        }
+        current = stack.pop().expect("non-empty in-order stack");
+        order.push(current - 1);
+        current = tree[current].child[1];
+    }
+    order
+}
+
 impl HtsHeader for VCFHeader {}
 impl Default for VCFHeader {
     fn default() -> Self {
@@ -291,7 +384,9 @@ impl VCFHeader {
     ) -> Result<Self, Error> {
         let mut h = Self::fromMetaData(metaData);
         let mut offsets = HashMap::with_capacity(genotypeSampleNames.len());
+        let mut ascii = true;
         for (i, name) in genotypeSampleNames.iter().enumerate() {
+            ascii &= name.is_ascii();
             if offsets.insert(name.clone(), i as i32).is_some() {
                 return Err(TribbleException::invalidHeader(
                     "BUG: VCF header has duplicate sample names",
@@ -300,7 +395,13 @@ impl VCFHeader {
             }
         }
         let mut ordered = genotypeSampleNames.clone();
-        ordered.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        // All names are distinct at this point. For ASCII the byte order
+        // agrees with Java UTF-16 order, including proper prefixes.
+        if ascii {
+            ordered.sort_unstable();
+        } else {
+            ordered.sort_unstable_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        }
         h.sorted = ordered == genotypeSampleNames;
         h.ordered = Some(ordered);
         h.offsets = Some(offsets);
@@ -483,18 +584,36 @@ impl VCFHeader {
     /// Sort like TreeSet. Contigs compare by index to each other, all
     /// other comparisons use the encoded text in Java UTF-16 order.
     pub fn getMetaDataInSortedOrder(&self) -> Result<Vec<VCFMetadataLine>, Error> {
-        let mut lines = self
-            .lines
-            .iter()
-            .map(|l| Ok((l, l.toString()?)))
-            .collect::<Result<Vec<_>, Error>>()?;
+        let mut lines = Vec::with_capacity(self.lines.len());
+        let mut mixed = false;
+        let mut ascii = true;
+        for line in &self.lines {
+            let encoded = line.toString()?;
+            ascii &= encoded.is_ascii();
+            mixed |=
+                matches!(line, VCFMetadataLine::Contig(_)) != (line.getKey() == Self::CONTIG_KEY);
+            lines.push((line, encoded));
+        }
         let order = |(a, x): &(&VCFMetadataLine, String), (b, y): &(&VCFMetadataLine, String)| {
             if let (VCFMetadataLine::Contig(a), VCFMetadataLine::Contig(b)) = (a, b) {
                 a.getContigIndex().cmp(&b.getContigIndex())
+            } else if ascii {
+                x.cmp(y)
             } else {
                 x.javaCompareTo(y).cmp(&0)
             }
         };
+        // A normal header has typed contigs only under the contig key.
+        // Keep the ordinary stable sort for that common case.
+        if mixed {
+            let mut result = vec![self.version_line()];
+            for i in mixed_contig_order(&lines, order) {
+                if *lines[i].0 != result[0] {
+                    result.push(lines[i].0.clone());
+                }
+            }
+            return Ok(result);
+        }
         lines.sort_by(order);
         lines.dedup_by(|a, b| order(a, b).is_eq());
         let version = self.version_line();

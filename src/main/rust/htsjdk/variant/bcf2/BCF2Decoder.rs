@@ -29,9 +29,25 @@
 #![allow(non_snake_case)]
 use super::{BCF2Error as Error, BCF2Type as Type, BCF2Utils as Utils};
 use crate::htsjdk::{
-    samtools::util::decode_utf8, variant::variantcontext::VariantAttribute as Value,
+    samtools::{cram::io::CramInput, util::decode_utf8},
+    variant::variantcontext::VariantAttribute as Value,
 };
 use std::io::{self, Cursor, Read};
+
+// Keep Java's distinction between EOF and a transient zero-length read.
+// A native reader reports EOF as zero on a non-empty request.
+struct NativeInput<'a, R: ?Sized>(&'a mut R);
+impl<R: Read + ?Sized> CramInput for NativeInput<'_, R> {
+    fn read_bytes(&mut self, bytes: &mut [u8]) -> io::Result<i32> {
+        match self.0.read(bytes)? {
+            0 if !bytes.is_empty() => Ok(-1),
+            n => Ok(n as i32),
+        }
+    }
+}
+fn block_error(_: io::Error) -> Error {
+    Error::tribble("I/O error while reading BCF2 file")
+}
 
 #[derive(Debug, Default)]
 pub struct BCF2Decoder {
@@ -46,8 +62,8 @@ impl BCF2Decoder {
         result.setRecordBytes(bytes);
         result
     }
-    fn validate_read(actual: u64, attempts: i32, expected: i32) -> Result<(), Error> {
-        if (actual as i64) < i64::from(expected) {
+    fn validate_read(actual: i64, attempts: i32, expected: i32) -> Result<(), Error> {
+        if actual < i64::from(expected) {
             return Err(Error::tribble(format!("Failed to read next complete record: expected {expected} bytes but read only {actual} after {attempts} iterations")));
         }
         Ok(())
@@ -57,18 +73,59 @@ impl BCF2Decoder {
         blockSizeInBytes: i32,
         stream: &mut (impl Read + ?Sized),
     ) -> Result<(), Error> {
-        if blockSizeInBytes < 0 {
-            return Err(Error::tribble(format!(
-                "Invalid block size {blockSizeInBytes}"
-            )));
-        }
+        self.readNextBlockFromInput(blockSizeInBytes, &mut NativeInput(stream))
+    }
+    /// Java-style range callbacks can observe the original destination and
+    /// cumulative offset when a source returns short reads.
+    pub fn readNextBlockFromInput(
+        &mut self,
+        blockSizeInBytes: i32,
+        stream: &mut (impl CramInput + ?Sized),
+    ) -> Result<(), Error> {
+        self.read_record(blockSizeInBytes, stream, usize::MAX)
+    }
+    /// BCF2Codec obtains sizes from an untrusted file. Grow those internal
+    /// reads only as bytes arrive instead of allocating the entire declared
+    /// size before the first byte. The public range API uses one destination.
+    pub(super) fn read_file_block(
+        &mut self,
+        size: i32,
+        stream: &mut (impl Read + ?Sized),
+    ) -> Result<(), Error> {
+        self.read_record(size, &mut NativeInput(stream), 1024 * 1024)
+    }
+    fn read_record(
+        &mut self,
+        blockSizeInBytes: i32,
+        stream: &mut (impl CramInput + ?Sized),
+        initial: usize,
+    ) -> Result<(), Error> {
+        let expected = usize::try_from(blockSizeInBytes)
+            .map_err(|_| Error::tribble(format!("Invalid block size {blockSizeInBytes}")))?;
         let mut bytes = Vec::new();
-        let mut limited = Read::take(stream, blockSizeInBytes as u64);
-        limited
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::tribble("I/O error while reading BCF2 file"))?;
+        let mut offset = 0;
+        while offset < expected {
+            if offset == bytes.len() {
+                let size = expected.min(if offset == 0 { initial } else { offset * 2 });
+                bytes
+                    .try_reserve_exact(size - offset)
+                    .map_err(|_| Error::new("java.lang.OutOfMemoryError", "Java heap space"))?;
+                bytes.resize(size, 0);
+            }
+            let remaining = (bytes.len() - offset) as i32;
+            let n = stream
+                .read_range(&mut bytes, offset as i32, remaining)
+                .map_err(block_error)?;
+            if n == -1 {
+                break;
+            }
+            if n < 0 || n > remaining {
+                return Err(block_error(io::ErrorKind::InvalidData.into()));
+            }
+            offset += n as usize;
+        }
         // The upstream iteration counter is initialized but never advanced.
-        Self::validate_read(bytes.len() as u64, 0, blockSizeInBytes)?;
+        Self::validate_read(offset as i64, 0, blockSizeInBytes)?;
         self.setRecordBytes(bytes);
         Ok(())
     }
@@ -77,9 +134,18 @@ impl BCF2Decoder {
         blockSizeInBytes: i32,
         stream: &mut (impl Read + ?Sized),
     ) -> Result<(), Error> {
-        let mut limited = Read::take(stream, blockSizeInBytes.max(0) as u64);
-        let skipped = io::copy(&mut limited, &mut io::sink())
-            .map_err(|_| Error::tribble("I/O error while reading BCF2 file"))?;
+        self.skipNextBlockFromInput(blockSizeInBytes, &mut NativeInput(stream))
+    }
+    /// A Java InputStream may implement skip without reading. A short
+    /// skip is a failed block, not a request to try skipping again.
+    pub fn skipNextBlockFromInput(
+        &mut self,
+        blockSizeInBytes: i32,
+        stream: &mut (impl CramInput + ?Sized),
+    ) -> Result<(), Error> {
+        let skipped = stream
+            .skip_bytes(i64::from(blockSizeInBytes))
+            .map_err(block_error)?;
         Self::validate_read(skipped, 1, blockSizeInBytes)?;
         self.record = None;
         Ok(())
@@ -290,9 +356,7 @@ impl BCF2Decoder {
         let value = match (ty, bytes) {
             (Type::INT8 | Type::CHAR, [a, ..]) => i32::from(*a as i8),
             (Type::INT16, [a, b, ..]) => i32::from(i16::from_le_bytes([*a, *b])),
-            (Type::INT32 | Type::FLOAT, [a, b, c, d, ..]) => {
-                i32::from_le_bytes([*a, *b, *c, *d])
-            }
+            (Type::INT32 | Type::FLOAT, [a, b, c, d, ..]) => i32::from_le_bytes([*a, *b, *c, *d]),
             _ => return ty.read(record),
         };
         record.set_position(position + ty.getSizeInBytes() as u64);

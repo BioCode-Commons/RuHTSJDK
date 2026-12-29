@@ -2133,6 +2133,7 @@ pub mod htsjdk {
                 IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
             };
             pub use interval_util::{IntervalCombiner, IntervalUtil};
+            pub(crate) use io_util::GzipInput;
             pub use io_util::{IOUtil, IOUtilError, IOUtilLines, IOUtilOutput};
             pub use iso8601_date::Iso8601Date;
             pub use iterable_adapter::IterableAdapter;
@@ -2807,7 +2808,7 @@ pub mod htsjdk {
                 pub use sorting_variant_context_writer_base::SortingVariantContextWriterBase;
                 pub use variant_context_writer::VariantContextWriter;
                 pub use variant_context_writer_builder::{OutputType, VariantContextWriterBuilder};
-                pub use vcf_writer::VCFWriter;
+                pub use vcf_writer::{VCFRecordBatch, VCFWriter};
             }
         }
 

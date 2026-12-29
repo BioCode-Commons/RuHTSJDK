@@ -41,7 +41,7 @@ use crate::htsjdk::{
             file_uri, BlockCompressedInputStream, FileExtensions, Locatable, LocationAware,
             RuntimeIOException,
         },
-        SAMSequenceDictionary,
+        Defaults, FileTruncatedException, SAMFormatException, SAMSequenceDictionary,
     },
     tribble::{
         readers::{AsciiLineReaderIterator, PositionalBufferedStream},
@@ -178,12 +178,16 @@ impl IndexType {
 
     /// Read an already decompressed index including its signature.
     pub fn createIndex(self, input: impl Read) -> io::Result<LoadedIndex> {
+        self.create_index(input, false)
+    }
+
+    fn create_index(self, input: impl Read, buffered: bool) -> io::Result<LoadedIndex> {
         let result = match self {
             Self::LINEAR => LinearIndex::fromInputStream(input).map(LoadedIndex::Linear),
             Self::INTERVAL_TREE => {
                 IntervalTreeIndex::fromInputStream(input).map(LoadedIndex::IntervalTree)
             }
-            Self::TABIX => TabixIndex::fromInputStream(input).map(LoadedIndex::Tabix),
+            Self::TABIX => TabixIndex::read_index(input, buffered).map(LoadedIndex::Tabix),
         };
         result.map_err(|e| {
             checked_error(e, |e| {
@@ -199,15 +203,19 @@ impl fmt::Display for IndexType {
 }
 
 fn detection_error(e: io::Error) -> io::Error {
-    io::Error::other(TribbleException::withMessageAndCause(
-        "Problem detecting index type",
-        e,
-    ))
+    checked_error(e, |e| {
+        TribbleException::withMessageAndCause("Problem detecting index type", e)
+    })
 }
 fn checked_error(e: io::Error, convert: impl FnOnce(io::Error) -> TribbleException) -> io::Error {
-    if e.get_ref()
-        .is_some_and(|p| p.is::<TribbleException>() || p.is::<RuntimeIOException>())
-    {
+    // IndexFactory catches java.io.IOException. A BGZF reader can also
+    // raise unchecked exceptions during detection or later in the payload.
+    if e.get_ref().is_some_and(|p| {
+        p.is::<TribbleException>()
+            || p.is::<RuntimeIOException>()
+            || p.is::<FileTruncatedException>()
+            || p.is::<SAMFormatException>()
+    }) {
         e
     } else {
         io::Error::other(convert(e))
@@ -285,6 +293,17 @@ impl Index for LoadedIndex {
 
 type Bgzf = BlockCompressedInputStream<'static>;
 
+// Java's block stream fills the entire requested range. If a subsequent
+// member fails during that fill, the exception reaches the current caller.
+// The regular Rust Read implementation may defer it until the next call.
+struct IndexBgzf(Bgzf);
+
+impl Read for IndexBgzf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.readBuffer(buf).map(|n| n.max(0) as usize)
+    }
+}
+
 /// Preserve an ASCII source's virtual file offsets. The standard binary
 /// source instead counts the bytes consumed after decompression.
 pub trait FactoryCodec: FeatureCodec {
@@ -326,10 +345,10 @@ impl IndexFactory {
     }
 
     /// The channel wrapper is specific to custom filesystem providers.
-    /// Local file paths and file URIs are opened directly.
+    /// Files and file URIs open directly. Legacy URLs use the configured URL helper.
     pub fn loadIndexWithWrapper(
         file: &str,
-        _wrapper: Option<fn(File) -> File>,
+        wrapper: Option<fn(File) -> File>,
     ) -> io::Result<LoadedIndex> {
         let unable = |e| {
             io::Error::other(TribbleException::unableToReadIndexFile(
@@ -338,7 +357,11 @@ impl IndexFactory {
                 e,
             ))
         };
-        let input = ParsingUtils::openInputStream(file).map_err(unable)?;
+        let input = ParsingUtils::openResourceStreamWithWrapper(
+            file,
+            wrapper.unwrap_or(std::convert::identity),
+        )
+        .map_err(unable)?;
         let bytes: Box<dyn Read> = if file.ends_with(".gz") {
             let decoder = MultiGzDecoder::new(input);
             if decoder.header().is_none() {
@@ -349,7 +372,7 @@ impl IndexFactory {
             }
             Box::new(decoder)
         } else if file.ends_with(FileExtensions::TABIX_INDEX) {
-            Box::new(BlockCompressedInputStream::new(input))
+            Box::new(IndexBgzf(BlockCompressedInputStream::new(input)))
         } else {
             Box::new(input)
         };
@@ -359,11 +382,11 @@ impl IndexFactory {
     /// The raw stream overload consumes an index payload supplied by the
     /// caller. Replay the signature so non-seekable inputs work as well.
     pub fn loadIndexFromStream(_source: &str, input: impl Read) -> io::Result<LoadedIndex> {
-        let mut input = BufReader::new(input);
+        let mut input = BufReader::with_capacity(Defaults::NON_ZERO_BUFFER_SIZE as usize, input);
         let mut prefix = [0; 8];
         input.read_exact(&mut prefix).map_err(detection_error)?;
         let kind = IndexType::from_prefix(prefix)?;
-        kind.createIndex(Cursor::new(prefix).chain(input))
+        kind.create_index(Cursor::new(prefix).chain(input), true)
     }
 
     pub fn writeIndex(index: &impl Index, path: impl AsRef<Path>) -> io::Result<()> {

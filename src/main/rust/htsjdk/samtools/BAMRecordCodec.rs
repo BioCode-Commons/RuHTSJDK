@@ -355,6 +355,18 @@ impl<'stream> BAMRecordCodec<'stream> {
         )?;
         Ok(true)
     }
+    pub(super) fn encode_bam_borrowed(
+        &mut self,
+        alignment: &mut BAMRecord,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        Self::writeBAM(
+            &mut BinaryCodec::borrowed_writer(output),
+            &mut self.warned,
+            alignment,
+        )
+    }
+
     pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
         Self::writeBAM(
             &mut BinaryCodec::fromOutputStream(stream),
@@ -549,6 +561,9 @@ impl<'stream> BAMRecordCodec<'stream> {
         i32::try_from(n)
             .map_err(|_| SAMRecordError::Format(format!("Invalid record length: {n}")).into())
     }
+    // The fixed BAM fields and optional checked end are passed directly to avoid
+    // rebuilding a record or recomputing its alignment span on the write path.
+    #[allow(clippy::too_many_arguments)]
     fn writeFixed(
         binary: &mut BinaryCodec<'_>,
         warned: &mut bool,

@@ -184,15 +184,27 @@ impl<R: Read> PositionalBufferedStream<R> {
         if self.eof {
             return Ok(-1);
         }
-        let dst = bytes
-            .get_mut(start..)
-            .and_then(|s| s.get_mut(..len))
-            .filter(|s| s.len() <= i32::MAX as usize)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid byte range"))?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid byte range");
+        if len > i32::MAX as usize {
+            return Err(invalid());
+        }
+        // Java checks the destination on each arraycopy after filling. EOF
+        // may shorten the requested range, and earlier copies remain visible
+        // if a later one fails. Never index outside the destination slice.
+        let mut dst = bytes.get_mut(start..).unwrap_or_default();
         let mut total = 0;
-        while total < len && !self.isDone()? {
-            let n = (self.end - self.next).min(len - total);
-            dst[total..total + n].copy_from_slice(&self.buffer[self.next..self.next + n]);
+        while total < len {
+            if self.next == self.end {
+                self.refill()?;
+                if self.eof {
+                    break;
+                }
+            }
+            let available = &self.buffer[self.next..self.end];
+            let n = available.len().min(len - total);
+            let (chunk, tail) = dst.split_at_mut_checked(n).ok_or_else(invalid)?;
+            chunk.copy_from_slice(&available[..n]);
+            dst = tail;
             total += n;
             self.next += n;
         }
@@ -203,9 +215,21 @@ impl<R: Read> PositionalBufferedStream<R> {
     pub fn skip(&mut self, n_bytes: i64) -> io::Result<i64> {
         let mut skipped = 0;
         while skipped < n_bytes && !self.isDone()? {
-            let n = (n_bytes - skipped).min((self.end - self.next) as i64);
-            self.next += n as usize;
-            skipped += n;
+            let left = (self.end - self.next) as i64;
+            if n_bytes - skipped <= left {
+                self.next += (n_bytes - skipped) as usize;
+                skipped = n_bytes;
+                break;
+            }
+            // Java calls fill before discarding the unread suffix. On an
+            // I/O failure that suffix must still be available to the caller.
+            let previous = self.next;
+            self.next = self.end;
+            if let Err(error) = self.refill() {
+                self.next = previous;
+                return Err(error);
+            }
+            skipped += left;
         }
         self.position = self.position.wrapping_add(skipped);
         Ok(skipped)

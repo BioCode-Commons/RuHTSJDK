@@ -129,6 +129,27 @@ impl SAMException {
             ..Self::default()
         }
     }
+    pub(crate) fn runtimeException(message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some("java.lang.RuntimeException"),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn stringIndexOutOfBounds(message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some("java.lang.StringIndexOutOfBoundsException"),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn noSuchElement(message: Option<&str>) -> Self {
+        Self {
+            class_name: Some("java.util.NoSuchElementException"),
+            message: message.map(str::to_owned),
+            ..Self::default()
+        }
+    }
     pub fn getClassName(&self) -> &'static str {
         self.class_name.unwrap_or("htsjdk.samtools.SAMException")
     }
@@ -154,7 +175,11 @@ impl SAMException {
 }
 impl fmt::Display for SAMException {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.getMessage().unwrap_or("SAMException"))
+        f.write_str(
+            self.getMessage()
+                .or(self.class_name)
+                .unwrap_or("SAMException"),
+        )
     }
 }
 impl Error for SAMException {

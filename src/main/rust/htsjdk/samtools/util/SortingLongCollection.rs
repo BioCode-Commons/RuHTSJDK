@@ -127,6 +127,9 @@ impl SortingLongCollection {
                 "Cannot call doneAddingStartIteration() after cleanup() was called.",
             )));
         }
+        // HTSJDK ends the add phase before either the last spill or the
+        // merge can fail. A failed final spill leaves the sorted tail in RAM.
+        self.done = true;
         if self.files.is_empty() {
             self.values.sort_unstable();
         } else {
@@ -136,7 +139,6 @@ impl SortingLongCollection {
             self.values = Vec::new();
             self.merge = Some(Merge::open(&self.files, &LongCodec, &compare)?);
         }
-        self.done = true;
         Ok(())
     }
 

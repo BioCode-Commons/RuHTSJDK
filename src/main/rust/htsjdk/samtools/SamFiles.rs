@@ -1,7 +1,7 @@
 //! Locate alignment indexes using HTSJDK's suffix priority and symlink fallback.
 #![allow(non_snake_case)]
 
-use super::util::FileExtensions as Ext;
+use super::util::{FileExtensions as Ext, IOUtil};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -28,13 +28,14 @@ impl SamFiles {
         sam_path: impl AsRef<Path>,
         mut warn: impl FnMut(&str),
     ) -> Option<PathBuf> {
-        let path = sam_path.as_ref();
+        let original = IOUtil::java_file(sam_path.as_ref());
+        let path = original.as_path();
         if let Some(found) = look_for_index(path) {
             return Some(found);
         }
         let target = path.canonicalize().ok()?;
         let index = look_for_index(&target)?;
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let absolute = IOUtil::file_absolute_path(path);
         warn(&format!(
             "The index file {} was found by resolving the canonical path of a symlink: {} -> {}",
             index.display(),
@@ -46,9 +47,26 @@ impl SamFiles {
 }
 
 fn look_for_index(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?.to_string_lossy();
+    // Path::with_file_name drops a trailing "." in the parent. Java
+    // resolveSibling preserves that component in the returned index path.
+    #[cfg(unix)]
+    let (parent, name) = {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let bytes = path.as_os_str().as_bytes();
+        let start = bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        if start == bytes.len() {
+            return None;
+        }
+        (
+            Path::new(OsStr::from_bytes(&bytes[..start])),
+            OsStr::from_bytes(&bytes[start..]),
+        )
+    };
+    #[cfg(not(unix))]
+    let (parent, name) = (path.parent()?, path.file_name()?);
+    let name = name.to_string_lossy();
     let sibling = |stem: &str, extension: &str| {
-        let candidate = path.with_file_name(format!("{stem}{extension}"));
+        let candidate = parent.join(format!("{stem}{extension}"));
         candidate.is_file().then_some(candidate)
     };
     let preferred = if let Some(stem) = name.strip_suffix(Ext::BAM) {

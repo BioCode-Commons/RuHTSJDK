@@ -180,10 +180,11 @@ impl VariantContextWriterBuilder {
         self.setOutputPath(path)
     }
     pub fn setOutputPath(&mut self, path: impl AsRef<Path>) -> io::Result<&mut Self> {
-        let path = path.as_ref();
-        self.path = Some(path.to_owned());
+        // Java Path removes repeated and trailing separators before both
+        // inference and opening the output. Preserve explicit dot components.
+        let path = self.path.insert(IOUtil::java_file(path.as_ref()));
         self.stream = None;
-        self.ty = Self::determineOutputTypeFromFile(path)?;
+        self.ty = Self::output_type(path)?;
         Ok(self)
     }
     pub fn setOutputFileType(&mut self, ty: Type) -> io::Result<&mut Self> {
@@ -273,19 +274,44 @@ impl VariantContextWriterBuilder {
         self.options.contains(&option)
     }
     pub fn determineOutputTypeFromFile(path: impl AsRef<Path>) -> io::Result<Type> {
-        let path = path.as_ref();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Self::output_type(&IOUtil::java_file(path.as_ref()))
+    }
+    fn output_type(path: &Path) -> io::Result<Type> {
+        if path.has_root() && path.parent().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                VariantContextError::null(
+                    r#"Cannot invoke "java.nio.file.Path.toString()" because the return value of "java.nio.file.Path.getFileName()" is null"#,
+                ),
+            ));
+        }
+        // Path::file_name skips a trailing ".". The Java extension checks
+        // see the literal final component, including "." and "..".
+        let text = path.to_string_lossy();
+        let name = text
+            .rsplit(std::path::is_separator)
+            .next()
+            .unwrap_or_default();
         if name.ends_with(Ext::BCF) {
             return Ok(Type::BCF);
         }
-        if IOUtil::hasBlockCompressedExtensionPath(path) {
+        if IOUtil::hasBlockCompressedExtension(name) {
             return Ok(Type::BLOCK_COMPRESSED_VCF);
         }
         if name.ends_with(Ext::VCF) {
             return Ok(Type::VCF);
         }
         match path.canonicalize() {
-            Ok(real) if real != path => return Self::determineOutputTypeFromFile(real),
+            Ok(real) if real.as_os_str() != path.as_os_str() => return Self::output_type(&real),
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                return Err(io::Error::other(RuntimeIOException::withMessageAndCause(
+                    format!(
+                        "java.nio.file.FileSystemException: {}: Not a directory",
+                        path.display()
+                    ),
+                    e,
+                )));
+            }
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 return Err(io::Error::other(RuntimeIOException::withCause(e)))
             }

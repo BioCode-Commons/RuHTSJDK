@@ -21,6 +21,7 @@ pub struct VCFRecordCodec {
     encoder: VCFEncoder,
     decoder: VCFCodec,
     projection: Option<super::VCFProjectedInfo>,
+    checked_samples: Vec<std::sync::Weak<VCFHeader>>,
     checked_keys: Option<Arc<super::VCFSiteInfo>>,
     buf: Box<[u8]>,
     start: usize,
@@ -108,6 +109,7 @@ impl VCFRecordCodec {
             encoder,
             decoder,
             projection,
+            checked_samples: Vec::new(),
             checked_keys: None,
             buf: vec![0; 8192].into_boxed_slice(),
             start: 0,
@@ -219,7 +221,7 @@ impl VCFRecordCodec {
                 writeln!(stream, "{}", site.text())
             }
             Plain(site) => {
-                if !site.compatible_samples(&self.header) {
+                if !site.compatible_samples(&self.header, &mut self.checked_samples) {
                     return self.encode(&site.materialize()?, stream);
                 }
                 if let Some(keys) = site.info_keys().filter(|keys| {

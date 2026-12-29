@@ -12,7 +12,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
-        Arc,
+        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
 };
@@ -26,7 +26,38 @@ enum Command {
     Progress(Option<Box<dyn ProgressLoggerInterface + Send>>),
 }
 
+#[derive(Default)]
+struct Drain {
+    closing: AtomicBool,
+    pending_write: OnceLock<SAMWriterError>,
+}
+
+impl Drain {
+    // A failure already visible at close skips the hook. A failure during
+    // the drain must still finalize the sink. The sink can be non-Send,
+    // so the worker that owns it runs its close hook.
+    fn write_failure(
+        &self,
+        out: &mut impl SAMFileWriter,
+        error: SAMWriterError,
+        cancelled: impl FnOnce() -> bool,
+    ) -> SAMWriterError {
+        // On abandonment, Drop sets cancellation before closing. Observe
+        // that flag only after acquiring the close request.
+        if self.closing.load(Ordering::Acquire) && !cancelled() {
+            if let Err(close_error) = out.close() {
+                // Java reports the close error first and leaves the write
+                // error pending for the next close.
+                let _ = self.pending_write.set(error);
+                return close_error;
+            }
+        }
+        error
+    }
+}
+
 pub struct AsyncSAMFileWriter {
+    drain: Arc<Drain>,
     sender: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<Result<()>>>,
     header: Option<SAMFileHeader>,
@@ -75,6 +106,8 @@ impl AsyncSAMFileWriter {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let cancel_on_drop = abandon.then(|| Arc::new(AtomicBool::new(false)));
         let flag = cancel_on_drop.clone();
+        let drain = Arc::new(Drain::default());
+        let worker_drain = Arc::clone(&drain);
         // BAM factories run on the worker. Forward only the function pointer;
         // each thread remains responsible for its own encoder state.
         #[cfg(feature = "scoped-bgzf")]
@@ -106,7 +139,15 @@ impl AsyncSAMFileWriter {
                         return Ok(());
                     }
                     match command {
-                        Command::Add(record) => out.addAlignment(*record)?,
+                        Command::Add(record) => {
+                            if let Err(write_error) = out.addAlignment(*record) {
+                                return Err(worker_drain.write_failure(
+                                    &mut out,
+                                    write_error,
+                                    cancelled,
+                                ));
+                            }
+                        }
                         Command::Check(value, reply) => {
                             let _ = reply.send(out.setSortOrderChecking(value));
                         }
@@ -127,6 +168,7 @@ impl AsyncSAMFileWriter {
             }
         };
         Ok(Self {
+            drain,
             sender: Some(sender),
             worker: Some(worker),
             cancel_on_drop,
@@ -185,9 +227,15 @@ impl AsyncSAMFileWriter {
         Err(closed())
     }
     pub fn close(&mut self) -> Result<()> {
+        self.drain.closing.store(true, Ordering::Release);
         self.sender = None;
         if let Some(worker) = self.worker.take() {
             Self::join(worker)?;
+        }
+        // The worker held the only other reference and has joined. A late
+        // add on this closed writer must not consume the pending failure.
+        if let Some(error) = Arc::get_mut(&mut self.drain).and_then(|d| d.pending_write.take()) {
+            return Err(error);
         }
         Ok(())
     }

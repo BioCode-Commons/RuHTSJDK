@@ -175,13 +175,36 @@ struct DeferredTags {
     offset: i32,
     tag_proof: Option<TagProof>,
     policy: ValidationStringency,
+    cache: OnceLock<Box<TagCache>>,
+}
+
+// Keep the small pending descriptor inline. Allocate the actual decoder
+// state on first use, independently in each uninitialized shallow copy.
+#[derive(Clone, Debug, Default)]
+struct TagCache {
     decoded: OnceLock<Result<Option<Node>, Error>>,
     reported: OnceLock<()>,
     callback: OnceLock<()>,
 }
 impl DeferredTags {
+    fn cache(&self) -> &TagCache {
+        self.cache.get_or_init(Box::default)
+    }
+
+    fn decoded(&self) -> Option<&Result<Option<Node>, Error>> {
+        self.cache.get()?.decoded.get()
+    }
+
+    fn callback(&self) -> Option<&()> {
+        self.cache.get()?.callback.get()
+    }
+
+    fn into_decoded(self) -> Option<Result<Option<Node>, Error>> {
+        self.cache.into_inner()?.decoded.into_inner()
+    }
+
     fn decode(&self) -> &Result<Option<Node>, Error> {
-        self.decoded.get_or_init(|| {
+        self.cache().decoded.get_or_init(|| {
             let bytes = &self.original.bytes;
             let length = (bytes.len() as i32).wrapping_sub(self.offset);
             super::BinaryTagCodec::readTags(bytes, self.offset, length, self.policy).map_err(|e| {
@@ -235,10 +258,84 @@ impl TagList {
         }
     }
 }
+// A pending BAM list and a materialized tag list normally exclude
+// each other. Preserve a list supplied by a custom factory even when a
+// deferred block temporarily shadows it.
+#[derive(Clone, Debug)]
+enum TagStorage {
+    Ready(Option<TagList>),
+    Pending(DeferredTags),
+    Both(Box<(TagList, DeferredTags)>),
+}
+
+impl Default for TagStorage {
+    fn default() -> Self {
+        Self::Ready(None)
+    }
+}
+
+impl TagStorage {
+    fn ready(&self) -> Option<&TagList> {
+        match self {
+            Self::Ready(tags) => tags.as_ref(),
+            Self::Pending(_) => None,
+            Self::Both(pair) => Some(&pair.0),
+        }
+    }
+
+    fn ready_mut(&mut self) -> &mut Option<TagList> {
+        match self {
+            Self::Ready(tags) => tags,
+            _ => unreachable!("materialized before editing"),
+        }
+    }
+
+    fn pending(&self) -> Option<&DeferredTags> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Pending(tags) => Some(tags),
+            Self::Both(pair) => Some(&pair.1),
+        }
+    }
+
+    fn pending_mut(&mut self) -> Option<&mut DeferredTags> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Pending(tags) => Some(tags),
+            Self::Both(pair) => Some(&mut pair.1),
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<DeferredTags> {
+        match std::mem::take(self) {
+            Self::Pending(tags) => Some(tags),
+            Self::Both(pair) => {
+                let (list, tags) = *pair;
+                *self = Self::Ready(Some(list));
+                Some(tags)
+            }
+            ready => {
+                *self = ready;
+                None
+            }
+        }
+    }
+
+    fn defer(&mut self, tags: DeferredTags) {
+        *self = match std::mem::take(self) {
+            Self::Ready(Some(list)) => Self::Both(Box::new((list, tags))),
+            Self::Both(mut pair) => {
+                pair.1 = tags;
+                Self::Both(pair)
+            }
+            _ => Self::Pending(tags),
+        };
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SAMRecordAttributes {
-    attributes: Option<TagList>,
-    deferred: Option<Box<DeferredTags>>,
+    storage: TagStorage,
     // The CIGAR can consume a CG tag supplied either on disk or by a
     // setter. Some(None) means CG was the only tag.
     without_cg: OnceLock<Option<Box<Node>>>,
@@ -319,21 +416,18 @@ fn wrong_type(tag: &str, v: &Value, expected: &str) -> Error {
 impl SAMRecordAttributes {
     pub const fn new() -> Self {
         Self {
-            attributes: None,
-            deferred: None,
+            storage: TagStorage::Ready(None),
             without_cg: OnceLock::new(),
         }
     }
     pub fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
         Self {
-            attributes: attributes.map(TagList::new),
-            deferred: None,
+            storage: TagStorage::Ready(attributes.map(TagList::new)),
             without_cg: OnceLock::new(),
         }
     }
     pub fn setAttributes(&mut self, attributes: Option<Node>) {
-        self.attributes = attributes.map(TagList::new);
-        self.deferred = None;
+        self.storage = TagStorage::Ready(attributes.map(TagList::new));
         self.without_cg.take();
     }
 
@@ -344,11 +438,11 @@ impl SAMRecordAttributes {
         self.originalTags()
     }
     fn originalTags(&self) -> Result<Option<&Node>, &Error> {
-        match &self.deferred {
-            None => Ok(self.attributes.as_ref().map(|list| list.nodes.as_ref())),
+        match self.storage.pending() {
+            None => Ok(self.storage.ready().map(|list| list.nodes.as_ref())),
             Some(tags) => match tags.decode() {
                 Ok(nodes) => Ok(nodes.as_ref()),
-                Err(_) if tags.reported.get().is_some() => Ok(None),
+                Err(_) if tags.cache().reported.get().is_some() => Ok(None),
                 Err(e) => Err(e),
             },
         }
@@ -358,12 +452,12 @@ impl SAMRecordAttributes {
     /// predicate reads only fixed fields. A later shallow clone shares array
     /// storage only if the tags were already decoded at the time of cloning.
     pub(super) fn hasPendingBinaryAttributes(&self) -> bool {
-        let Some(tags) = &self.deferred else {
+        let Some(tags) = self.storage.pending() else {
             return false;
         };
-        match tags.decoded.get() {
+        match tags.decoded() {
             None => true,
-            Some(Err(_)) => tags.reported.get().is_none(),
+            Some(Err(_)) => tags.cache().reported.get().is_none(),
             Some(Ok(_)) => false,
         }
     }
@@ -372,8 +466,8 @@ impl SAMRecordAttributes {
     /// decoded before parsing them. After the first failure, later access
     /// observes the previously empty attribute list.
     pub fn tryGetBinaryAttributes(&self) -> Result<Option<&Node>, Error> {
-        if self.deferred.is_none() && self.without_cg.get().is_none() {
-            return Ok(self.attributes.as_ref().map(TagList::exposed));
+        if self.storage.pending().is_none() && self.without_cg.get().is_none() {
+            return Ok(self.storage.ready().map(TagList::exposed));
         }
         self.checkedTags()
     }
@@ -387,8 +481,8 @@ impl SAMRecordAttributes {
         match self.originalTags() {
             Ok(nodes) => Ok(nodes),
             Err(error) => {
-                let tags = self.deferred.as_ref().expect("deferred attribute error");
-                if tags.reported.set(()).is_ok() {
+                let tags = self.storage.pending().expect("deferred attribute error");
+                if tags.cache().reported.set(()).is_ok() {
                     Err(error.clone())
                 } else {
                     Ok(None)
@@ -401,34 +495,33 @@ impl SAMRecordAttributes {
     /// binary list. A pending error remains observable by the next checked
     /// getter, including getAttribute and getAttributes.
     pub fn getBinaryAttributes(&self) -> Option<&Node> {
-        if self.deferred.is_none() && self.without_cg.get().is_none() {
-            return self.attributes.as_ref().map(TagList::exposed);
+        if self.storage.pending().is_none() && self.without_cg.get().is_none() {
+            return self.storage.ready().map(TagList::exposed);
         }
         self.decoded().ok().flatten()
     }
     fn materialize(&mut self) -> Result<(), Error> {
         if let Some(list) = self.without_cg.take() {
-            self.attributes = list.map(|n| TagList::new(*n));
-            self.deferred = None;
+            self.storage = TagStorage::Ready(list.map(|n| TagList::new(*n)));
             return Ok(());
         }
-        if self.deferred.is_some() {
+        if self.storage.pending().is_some() {
             self.tryGetBinaryAttributes()?;
-            if let Some(tags) = self.deferred.take() {
+            if let Some(tags) = self.storage.take_pending() {
                 // The only unsuccessful decode reaching this branch was
                 // already reported by a previous checked getter.
-                self.attributes = match tags.decoded.into_inner() {
+                self.storage = TagStorage::Ready(match tags.into_decoded() {
                     Some(Ok(nodes)) => nodes.map(TagList::new),
                     Some(Err(_)) => None,
                     None => unreachable!("checked getter initialized the tag cache"),
-                };
+                });
             }
         }
         Ok(())
     }
     pub fn tryIntoBinaryAttributes(mut self) -> Result<Option<Node>, Error> {
         self.materialize()?;
-        Ok(self.attributes.map(TagList::into_head))
+        Ok(self.storage.ready_mut().take().map(TagList::into_head))
     }
     /// Legacy option-only form. Use tryIntoBinaryAttributes when the source
     /// may contain malformed binary data.
@@ -505,8 +598,8 @@ impl SAMRecordAttributes {
         let tag = key.binaryTag()?;
         self.materialize()?;
         let Some(value) = value else {
-            self.attributes = self
-                .attributes
+            let list = self.storage.ready_mut();
+            *list = list
                 .take()
                 .and_then(|head| head.into_head().remove(tag))
                 .map(TagList::new);
@@ -519,8 +612,8 @@ impl SAMRecordAttributes {
         } else {
             Node::new(tag, value).map_err(Error::IllegalArgument)?
         };
-        match &mut self.attributes {
-            None => self.attributes = Some(TagList::new(node)),
+        match self.storage.ready_mut() {
+            slot @ None => *slot = Some(TagList::new(node)),
             Some(head) => {
                 head.edits()
                     .insert(node)
@@ -1050,36 +1143,10 @@ struct RecoveredFields {
     name: OnceLock<Option<String>>,
     bases: OnceLock<Option<Arc<RecordBytes>>>,
     qualities: OnceLock<Option<Arc<RecordBytes>>>,
-}
-
-// Fixed-field readers and unmodified BAM writers can leave all three
-// fields pending. Cloning an empty cell gives the clone its own empty cell.
-// Cloning a populated cell copies the field locks and shares decoded arrays.
-#[derive(Clone, Default)]
-struct RecoveryCache(OnceLock<Box<RecoveredFields>>);
-
-impl RecoveryCache {
-    fn fields(&self) -> &RecoveredFields {
-        self.0.get_or_init(Box::default)
-    }
-
-    fn cached(&self) -> Option<&RecoveredFields> {
-        self.0.get().map(Box::as_ref)
-    }
-
-    fn cached_mut(&mut self) -> Option<&mut RecoveredFields> {
-        self.0.get_mut().map(Box::as_mut)
-    }
-}
-
-impl fmt::Debug for RecoveryCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Preserve the original empty-field display without caching anything.
-        match self.cached() {
-            Some(fields) => fmt::Debug::fmt(fields, f),
-            None => fmt::Debug::fmt(&RecoveredFields::default(), f),
-        }
-    }
+    // An untouched retained record has a valid name length and reusable bytes.
+    invalid_name_length: bool,
+    stale: bool,
+    eager: OnceLock<()>,
 }
 
 // One validated replacement in the caller's per-pair staging buffer.
@@ -1092,11 +1159,34 @@ pub(super) struct MateTags<'a> {
 #[derive(Clone, Debug)]
 struct RetainedBAM {
     original: Arc<BAMVariableData>,
-    name_length_valid: bool,
-    stale: bool,
-    recovered: Option<RecoveryCache>,
-    // eagerDecode takes &self. Keep its state local to this shallow clone.
-    eager: OnceLock<()>,
+    // Most records pass through a merge without any decoded fields or edits.
+    // Keep the per-clone state together so the common path needs no extra box.
+    recovered: OnceLock<Box<RecoveredFields>>,
+}
+
+impl RetainedBAM {
+    fn fields(&self) -> &RecoveredFields {
+        self.recovered.get_or_init(Box::default)
+    }
+
+    fn mark_stale(&mut self) -> &mut RecoveredFields {
+        self.fields();
+        let cache = self.recovered.get_mut().expect("initialized recovery fields");
+        cache.stale = true;
+        cache
+    }
+
+    fn is_stale(&self) -> bool {
+        self.recovered.get().is_some_and(|cache| cache.stale)
+    }
+
+    fn name_length_valid(&self) -> bool {
+        self.recovered.get().is_none_or(|cache| !cache.invalid_name_length)
+    }
+
+    fn is_eager(&self) -> bool {
+        self.recovered.get().is_some_and(|cache| cache.eager.get().is_some())
+    }
 }
 
 /// A single final BAM pass with an immutable replacement program. Cache
@@ -1240,7 +1330,7 @@ macro_rules! flag {
 macro_rules! record_tag_getters {
     ($($method:ident => $ty:ty),+ $(,)?) => {$(
         pub fn $method(&self, key: impl SAMAttributeKey) -> Result<$ty, Error> {
-            if self.attributes.deferred.is_some() {
+            if self.attributes.storage.pending().is_some() {
                 key.binaryTag()?;
                 self.prepareTags()?;
             }
@@ -1369,7 +1459,7 @@ impl SAMRecord {
     fn pendingBAM(&self) -> Option<&BAMVariableData> {
         self.retained_bam
             .as_ref()
-            .filter(|raw| raw.eager.get().is_none())
+            .filter(|raw| !raw.is_eager())
             .map(|raw| raw.original.as_ref())
     }
 
@@ -1406,13 +1496,9 @@ impl SAMRecord {
     pub(super) fn pending_ascii_name(&self) -> Option<&[u8]> {
         let raw = self.retained_bam.as_ref()?;
         if self.name.is_some()
-            || !raw.name_length_valid
-            || raw.eager.get().is_some()
-            || raw
-                .recovered
-                .as_ref()?
-                .cached()
-                .is_some_and(|c| c.name.get().is_some())
+            || raw.recovered.get().is_some_and(|cache| {
+                cache.invalid_name_length || cache.eager.get().is_some() || cache.name.get().is_some()
+            })
         {
             return None;
         }
@@ -1438,12 +1524,10 @@ impl SAMRecord {
     pub fn getReadName(&self) -> Option<&str> {
         self.name.as_deref().or_else(|| {
             let raw = self.retained_bam.as_ref()?;
-            raw.recovered
-                .as_ref()?
-                .fields()
+            raw.fields()
                 .name
                 .get_or_init(|| {
-                    if raw.eager.get().is_none() {
+                    if !raw.is_eager() {
                         raw.original.name()
                     } else {
                         None
@@ -1454,16 +1538,14 @@ impl SAMRecord {
     }
     pub fn setReadName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
         let value = name.into();
-        if let Some(cache) = self.reset_bam_field(value.is_none()) {
+        if let Some(cache) = self.reset_bam_field() {
             cache.name.take();
-        }
-        if let Some(raw) = &mut self.retained_bam {
-            raw.name_length_valid = false;
+            cache.invalid_name_length = true;
         }
         self.name = value.map(Box::from);
     }
     pub fn getReadNameLength(&self) -> RecordResult<i32> {
-        if let Some(raw) = self.retained_bam.as_ref().filter(|b| b.name_length_valid) {
+        if let Some(raw) = self.retained_bam.as_ref().filter(|b| b.name_length_valid()) {
             return Ok(i32::from(raw.original.name_size) - 1);
         }
         // SAMRecord.getReadNameLength reads the field directly. It does
@@ -1474,8 +1556,7 @@ impl SAMRecord {
                 self.retained_bam
                     .as_ref()?
                     .recovered
-                    .as_ref()?
-                    .cached()?
+                    .get()?
                     .name
                     .get()?
                     .as_deref()
@@ -1516,12 +1597,10 @@ impl SAMRecord {
     fn base_buffer(&self) -> Option<&Arc<RecordBytes>> {
         self.bases.as_ref().or_else(|| {
             let raw = self.retained_bam.as_ref()?;
-            raw.recovered
-                .as_ref()?
-                .fields()
+            raw.fields()
                 .bases
                 .get_or_init(|| {
-                    if raw.eager.get().is_none() {
+                    if !raw.is_eager() {
                         raw.original.bases()
                     } else {
                         None
@@ -1558,13 +1637,7 @@ impl SAMRecord {
     pub fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.bases.is_none() {
             self.bases = self.base_buffer().cloned();
-            if let Some(cache) = self
-                .retained_bam
-                .as_mut()?
-                .recovered
-                .as_mut()
-                .and_then(RecoveryCache::cached_mut)
-            {
+            if let Some(cache) = self.retained_bam.as_mut()?.recovered.get_mut() {
                 cache.bases.take();
             }
         }
@@ -1589,7 +1662,7 @@ impl SAMRecord {
         self.replace_bases(value.into().map(|buffer| buffer.0));
     }
     fn replace_bases(&mut self, value: Option<Arc<RecordBytes>>) {
-        if let Some(cache) = self.reset_bam_field(value.is_none()) {
+        if let Some(cache) = self.reset_bam_field() {
             cache.bases.take();
         }
         self.bam_read_length = None;
@@ -1632,12 +1705,10 @@ impl SAMRecord {
     fn quality_buffer(&self) -> Option<&Arc<RecordBytes>> {
         self.qualities.as_ref().or_else(|| {
             let raw = self.retained_bam.as_ref()?;
-            raw.recovered
-                .as_ref()?
-                .fields()
+            raw.fields()
                 .qualities
                 .get_or_init(|| {
-                    if raw.eager.get().is_none() {
+                    if !raw.is_eager() {
                         raw.original.qualities()
                     } else {
                         None
@@ -1677,13 +1748,7 @@ impl SAMRecord {
     pub fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.qualities.is_none() {
             self.qualities = self.quality_buffer().cloned();
-            if let Some(cache) = self
-                .retained_bam
-                .as_mut()?
-                .recovered
-                .as_mut()
-                .and_then(RecoveryCache::cached_mut)
-            {
+            if let Some(cache) = self.retained_bam.as_mut()?.recovered.get_mut() {
                 cache.qualities.take();
             }
         }
@@ -1708,7 +1773,7 @@ impl SAMRecord {
         self.replace_qualities(value.into().map(|buffer| buffer.0));
     }
     fn replace_qualities(&mut self, value: Option<Arc<RecordBytes>>) {
-        if let Some(cache) = self.reset_bam_field(value.is_none()) {
+        if let Some(cache) = self.reset_bam_field() {
             cache.qualities.take();
         }
         self.qualities = value;
@@ -1875,7 +1940,7 @@ impl SAMRecord {
         &'a self,
         scratch: &'b mut [u8],
     ) -> Option<(&'b [u8], &'a [u8])> {
-        if self.retained_bam.as_ref()?.stale {
+        if self.retained_bam.as_ref()?.is_stale() {
             return None;
         }
         let (packed, qualities) = self.pending_sequence_bytes()?;
@@ -2024,7 +2089,7 @@ impl SAMRecord {
         if super::BinaryTagCodec::canonical_trim_tags(tags, scratch).is_none() {
             return Err(cigar);
         }
-        let mut deferred = self.attributes.deferred.take().expect("validated BAM attributes");
+        let mut deferred = self.attributes.storage.take_pending().expect("validated BAM attributes");
         let retained = self.retained_bam.as_mut().expect("validated BAM");
         drop(deferred.original);
         let data = Arc::make_mut(&mut retained.original);
@@ -2035,7 +2100,7 @@ impl SAMRecord {
         deferred.original = retained.original.clone();
         deferred.offset = next_tags as i32;
         deferred.tag_proof = None;
-        self.attributes.deferred = Some(deferred);
+        self.attributes.storage.defer(deferred);
         self.bam_read_length = Some(length as i32);
         self.bam_cigar_count = Some(count);
         self.cigar = OnceLock::from(cigar);
@@ -2058,7 +2123,7 @@ impl SAMRecord {
         let Some(raw) = self.retained_bam.as_mut() else {
             return false;
         };
-        let Some(mut deferred) = self.attributes.deferred.take() else {
+        let Some(mut deferred) = self.attributes.storage.take_pending() else {
             return false;
         };
         // Release this record's second reference just for the edit. A
@@ -2072,15 +2137,15 @@ impl SAMRecord {
         data.attributes_size = bytes.len() as i32;
         deferred.original = raw.original.clone();
         deferred.tag_proof = None;
-        self.attributes.deferred = Some(deferred);
+        self.attributes.storage.defer(deferred);
         true
     }
 
     fn validated_output_prefix(&self, multiple: bool) -> Option<(&BAMVariableData, usize)> {
         let raw = self.reusableBAM()?;
-        let tags = self.attributes.deferred.as_deref()?;
-        if tags.decoded.get().is_some()
-            || tags.callback.get().is_some()
+        let tags = self.attributes.storage.pending()?;
+        if tags.decoded().is_some()
+            || tags.callback().is_some()
             || !std::ptr::eq(tags.original.as_ref(), raw)
             || self.stringency != ValidationStringency::SILENT
             || raw.read_length <= 0
@@ -2364,7 +2429,7 @@ impl SAMRecord {
         // The deferred tag view and the record each own one Arc. Detach the
         // view just for the unique-owner check. Clones keep the old bytes.
         let retained = self.retained_bam.as_mut()?;
-        let mut deferred = self.attributes.deferred.take()?;
+        let mut deferred = self.attributes.storage.take_pending()?;
         drop(deferred.original);
         let changed = if let Some(data) = Arc::get_mut(&mut retained.original) {
             data.bytes.truncate(offset);
@@ -2379,15 +2444,15 @@ impl SAMRecord {
         if changed {
             deferred.tag_proof = None;
         }
-        self.attributes.deferred = Some(deferred);
+        self.attributes.storage.defer(deferred);
         changed.then_some(group)
     }
 
     /// Only an untouched tag list validated by the private STRICT reader
     /// can answer without a second scan. Other reads use the regular getter.
     pub fn checked_group_present(&self) -> Option<bool> {
-        let tags = self.attributes.deferred.as_ref()?;
-        if tags.decoded.get().is_some() || tags.callback.get().is_some() {
+        let tags = self.attributes.storage.pending()?;
+        if tags.decoded().is_some() || tags.callback().is_some() {
             return None;
         }
         match tags.tag_proof {
@@ -2419,8 +2484,8 @@ impl SAMRecord {
     /// None means the caller must use the normal checked accessors.
     /// The two inner options distinguish absent tags from empty values.
     pub fn pending_group_and_program(&self) -> Option<(Option<&str>, Option<&str>)> {
-        let tags = self.attributes.deferred.as_ref()?;
-        if tags.decoded.get().is_some() || tags.original.bytes.len() > i32::MAX as usize {
+        let tags = self.attributes.storage.pending()?;
+        if tags.decoded().is_some() || tags.original.bytes.len() > i32::MAX as usize {
             return None;
         }
         let bytes = tags
@@ -2428,7 +2493,7 @@ impl SAMRecord {
             .bytes
             .get(usize::try_from(tags.offset).ok()?..)?;
         if let Some(TagProof::ReadEndGroup(offset)) = tags.tag_proof {
-            if tags.callback.get().is_none() && self.attributes.without_cg.get().is_none() {
+            if tags.callback().is_none() && self.attributes.without_cg.get().is_none() {
                 let field = bytes.get(usize::from(u16::from_le_bytes(offset))..)?;
                 let text = field.strip_prefix(b"RGZ")?;
                 let end = memchr::memchr(0, text)?;
@@ -2436,7 +2501,7 @@ impl SAMRecord {
             }
         }
         if let Some(TagProof::ReadEndPair) = tags.tag_proof {
-            if tags.callback.get().is_none() && self.attributes.without_cg.get().is_none() {
+            if tags.callback().is_none() && self.attributes.without_cg.get().is_none() {
                 let [rg, pg] = super::BinaryTagCodec::ascii_tags::<2, true>(
                     bytes,
                     [i16::from_le_bytes(*b"RG"), i16::from_le_bytes(*b"PG")],
@@ -2471,7 +2536,7 @@ impl SAMRecord {
         let Some(retained) = self.retained_bam.as_mut() else {
             return false;
         };
-        let Some(mut deferred) = self.attributes.deferred.take() else {
+        let Some(mut deferred) = self.attributes.storage.take_pending() else {
             return false;
         };
         drop(deferred.original);
@@ -2481,14 +2546,14 @@ impl SAMRecord {
             data.bytes.extend_from_slice(group.as_bytes());
             data.bytes.push(0);
             data.attributes_size = (data.bytes.len() - offset) as i32;
-            retained.stale = true;
+            retained.mark_stale();
             deferred.tag_proof = None;
             true
         } else {
             false
         };
         deferred.original = retained.original.clone();
-        self.attributes.deferred = Some(deferred);
+        self.attributes.storage.defer(deferred);
         changed
     }
 
@@ -2499,9 +2564,9 @@ impl SAMRecord {
     }
 
     fn pending_tag_table(&self) -> Option<(&[u8], Option<TagProof>, i32)> {
-        let tags = self.attributes.deferred.as_ref()?;
-        if tags.decoded.get().is_some()
-            || tags.callback.get().is_some()
+        let tags = self.attributes.storage.pending()?;
+        if tags.decoded().is_some()
+            || tags.callback().is_some()
             || self.attributes.without_cg.get().is_some()
             || tags.original.bytes.len() > i32::MAX as usize
         {
@@ -2528,9 +2593,9 @@ impl SAMRecord {
     }
 
     fn pending_mate_fields(&self) -> Option<(i32, &[u8])> {
-        let tags = self.attributes.deferred.as_ref()?;
-        if tags.decoded.get().is_some()
-            || tags.callback.get().is_some()
+        let tags = self.attributes.storage.pending()?;
+        if tags.decoded().is_some()
+            || tags.callback().is_some()
             || self.stringency != ValidationStringency::SILENT
         {
             return None;
@@ -2627,7 +2692,7 @@ impl SAMRecord {
     }
     pub fn setValidationStringency(&mut self, value: ValidationStringency) {
         self.stringency = value;
-        if let Some(tags) = &mut self.attributes.deferred {
+        if let Some(tags) = self.attributes.storage.pending_mut() {
             tags.policy = value;
         }
     }
@@ -2661,7 +2726,7 @@ impl SAMRecord {
         if !(1..=0x0fff_ffff).contains(&len)
             || len != raw.read_length
             || !(2..=255).contains(&raw.name_size)
-            || !self.retained_bam.as_ref()?.name_length_valid
+            || !self.retained_bam.as_ref()?.name_length_valid()
             || raw.bases_offset != i32::from(raw.name_size) + 4
             || raw.attributes_size < 0
             || raw.bytes.len() > i32::MAX as usize
@@ -2688,12 +2753,12 @@ impl SAMRecord {
     // either array was exposed: a shallow clone could have mutated it.
     pub(super) fn pending_sequence_bytes(&self) -> Option<(&[u8], &[u8])> {
         let raw = self.pendingBAM()?;
-        let recovered = self.retained_bam.as_ref()?.recovered.as_ref()?;
+        let recovered = self.retained_bam.as_ref()?.recovered.get();
         if self.bases.is_some()
             || self.qualities.is_some()
-            || recovered
-                .cached()
-                .is_some_and(|c| c.bases.get().is_some() || c.qualities.get().is_some())
+            || recovered.is_some_and(|cache| {
+                cache.bases.get().is_some() || cache.qualities.get().is_some()
+            })
             || self.bam_read_length != Some(raw.read_length)
         {
             return None;
@@ -2716,23 +2781,20 @@ impl SAMRecord {
         }
         self.retained_bam
             .as_ref()
-            .filter(|data| !data.stale && data.eager.get().is_none())
+            .filter(|data| {
+                data.recovered.get().is_none_or(|cache| !cache.stale && cache.eager.get().is_none())
+            })
             .map(|data| data.original.as_ref())
     }
     // Java marks the binary block stale for writers but can still decode
     // fields from it until eagerDecode. Normal SAM records have no backing.
     fn invalidate_bam(&mut self) {
         if let Some(raw) = &mut self.retained_bam {
-            raw.stale = true;
+            raw.mark_stale();
         }
     }
-    fn reset_bam_field(&mut self, missing: bool) -> Option<&mut RecoveredFields> {
-        let raw = self.retained_bam.as_mut()?;
-        raw.stale = true;
-        if missing && raw.eager.get().is_none() {
-            raw.recovered.get_or_insert_with(RecoveryCache::default);
-        }
-        raw.recovered.as_mut()?.cached_mut()
+    fn reset_bam_field(&mut self) -> Option<&mut RecoveredFields> {
+        self.retained_bam.as_mut().map(RetainedBAM::mark_stale)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn retainBAM(
@@ -2755,13 +2817,17 @@ impl SAMRecord {
                 bases_offset,
                 read_length,
             }),
-            name_length_valid,
-            stale,
-            // Each pending field gets its own lazy cache per shallow copy.
-            // Already-decoded fields keep sharing their Arc on clone.
-            recovered: (self.name.is_none() || self.bases.is_none() || self.qualities.is_none())
-                .then(RecoveryCache::default),
-            eager: OnceLock::new(),
+            // A clone inherits decoded Arcs only after a getter has run.
+            // Preserve non-default flags even when no field has been decoded.
+            recovered: if name_length_valid && !stale {
+                OnceLock::new()
+            } else {
+                OnceLock::from(Box::new(RecoveredFields {
+                    invalid_name_length: !name_length_valid,
+                    stale,
+                    ..Default::default()
+                }))
+            },
         });
     }
 
@@ -2785,9 +2851,9 @@ impl SAMRecord {
     fn replaceCigar(&mut self) {
         // A failed expansion has already read the tags. A replacement
         // CIGAR must not be parsed later by a second callback on that list.
-        if let Some(tags) = self.attributes.deferred.as_ref() {
-            if tags.decoded.get().is_some() {
-                let _ = tags.callback.set(());
+        if let Some(tags) = self.attributes.storage.pending() {
+            if tags.decoded().is_some() {
+                let _ = tags.cache().callback.set(());
             }
         }
         self.bam_cigar_count = None;
@@ -2799,15 +2865,13 @@ impl SAMRecord {
         if let Some(raw) = &self.retained_bam {
             // Even an empty tag block is pending until the first tag access.
             // This distinction controls whether clear must check the CIGAR.
-            self.attributes.deferred = Some(Box::new(DeferredTags {
+            self.attributes.storage.defer(DeferredTags {
                 original: raw.original.clone(),
                 offset,
                 tag_proof,
                 policy: self.stringency,
-                decoded: OnceLock::new(),
-                reported: OnceLock::new(),
-                callback: OnceLock::new(),
-            }));
+                cache: OnceLock::new(),
+            });
         }
     }
 
@@ -2837,9 +2901,8 @@ impl SAMRecord {
     pub(super) fn projected_hit_index(&self) -> Option<Option<i32>> {
         if self
             .attributes
-            .deferred
-            .as_deref()
-            .is_some_and(|tags| tags.callback.get().is_none())
+            .storage.pending()
+            .is_some_and(|tags| tags.callback().is_none())
         {
             let head = self.attributes.decoded().ok()?;
             if head.is_some_and(|list| list.find(SAMTag::CG.getBinaryTag()).is_some()) {
@@ -2857,8 +2920,8 @@ impl SAMRecord {
         fields: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
     ) {
         if self.retained_bam.is_some()
-            || self.attributes.attributes.is_some()
-            || self.attributes.deferred.is_some()
+            || self.attributes.storage.ready().is_some()
+            || self.attributes.storage.pending().is_some()
             || self.attributes.without_cg.get().is_some()
         {
             return;
@@ -2887,7 +2950,7 @@ impl SAMRecord {
     }
 
     fn prepareTags(&self) -> Result<(), Error> {
-        let Some(tags) = self.attributes.deferred.as_deref() else {
+        let Some(tags) = self.attributes.storage.pending() else {
             return Ok(());
         };
         // Publish the tag list only after resolving a possible CG. Other
@@ -2895,7 +2958,7 @@ impl SAMRecord {
         // An error belongs to the first caller only. The CIGAR getter uses
         // the underlying tag list directly and never waits on this lock.
         let mut result = Ok(());
-        tags.callback.get_or_init(|| {
+        tags.cache().callback.get_or_init(|| {
             result = self
                 .attributes
                 .hasAttribute(SAMTag::CG)
@@ -2916,7 +2979,7 @@ impl SAMRecord {
         self.attributes.tryGetBinaryAttributes()
     }
     pub fn getBinaryAttributes(&self) -> Option<&Node> {
-        if let Some(tags) = self.attributes.deferred.as_deref() {
+        if let Some(tags) = self.attributes.storage.pending() {
             // Leave a malformed tag block for the next checked getter.
             tags.decode().as_ref().ok()?;
             self.prepareTags().ok()?;
@@ -2952,9 +3015,8 @@ impl SAMRecord {
     pub fn isUnsignedArrayAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
         if self
             .attributes
-            .deferred
-            .as_ref()
-            .is_some_and(|tags| !matches!(tags.decoded.get(), Some(Ok(_))))
+            .storage.pending()
+            .is_some_and(|tags| !matches!(tags.decoded(), Some(Ok(_))))
         {
             return SAMRecordAttributes::new().isUnsignedArrayAttribute(key);
         }
@@ -2978,9 +3040,8 @@ impl SAMRecord {
     pub fn tryClearAttributes(&mut self) -> RecordResult<()> {
         if self
             .attributes
-            .deferred
-            .as_ref()
-            .is_some_and(|tags| tags.decoded.get().is_none())
+            .storage.pending()
+            .is_some_and(|tags| tags.decoded().is_none())
         {
             self.getCigarOrNull()?;
         }
@@ -3004,7 +3065,7 @@ impl SAMRecord {
         value: Option<Value>,
         unsigned: bool,
     ) -> Result<(), Error> {
-        if self.attributes.deferred.is_some() {
+        if self.attributes.storage.pending().is_some() {
             key.binaryTag()?;
             self.prepareTags()?;
         }
@@ -3697,7 +3758,7 @@ impl SAMRecord {
         } else {
             if self.stringency != ValidationStringency::SILENT
                 || self.bam_cigar_count != Some(1)
-                || self.retained_bam.as_ref()?.stale
+                || self.retained_bam.as_ref()?.is_stale()
             {
                 return None;
             }
@@ -3804,7 +3865,7 @@ impl SAMRecord {
         } else {
             self.getMateReferenceName()
         };
-        let borrowed = if CONSUMED && self.retained_bam.as_ref().is_some_and(|raw| !raw.stale) {
+        let borrowed = if CONSUMED && self.retained_bam.as_ref().is_some_and(|raw| !raw.is_stale()) {
             self.pending_ascii_name().and_then(|s| std::str::from_utf8(s).ok())
         } else {
             None
@@ -3846,11 +3907,10 @@ impl SAMRecord {
         };
         // Allow room for numeric columns, tabs and typical scalar tags.
         // Do not decode or measure the tags before validating qualities.
-        let has_tags = !CONSUMED && (self.attributes.attributes.is_some()
+        let has_tags = !CONSUMED && (self.attributes.storage.ready().is_some()
             || self
                 .attributes
-                .deferred
-                .as_ref()
+                .storage.pending()
                 .is_some_and(|t| t.original.attributes_size > 0));
         let extra = if has_tags { 160 } else { 48 };
         result.reserve(
@@ -4018,7 +4078,7 @@ impl SAMRecord {
             let _ = self.tryGetReadBases()?;
             let _ = self.tryGetBaseQualities()?;
             self.tryGetBinaryAttributes()?;
-            let _ = raw.eager.set(());
+            let _ = raw.fields().eager.set(());
         }
         Ok(())
     }

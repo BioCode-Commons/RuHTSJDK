@@ -23,12 +23,13 @@
  */
 //! Synchronous FASTQ output. The file constructors select gzip by filename.
 //! The optional .md5 sidecar describes the UTF-8 FASTQ bytes before compression.
-//! Rust I/O failures propagate immediately through the fallible writer methods.
+//! The Java writer uses PrintStream. It detects sink errors on a subsequent
+//! checkError call in flush or close. Explicit native BGZF remains fallible.
 #![allow(non_snake_case)]
 
 use super::{FastqConstants, FastqEncoder, FastqRecord, FastqWriter};
 use crate::htsjdk::samtools::util::{
-    file_uri, BlockCompressedOutputStream, FileExtensions, Md5CalculatingOutputStream,
+    file_uri, BlockCompressedOutputStream, FileExtensions, IOUtil, Md5CalculatingOutputStream,
 };
 use flate2::{write::GzEncoder, Compression};
 use std::fs::File;
@@ -45,7 +46,25 @@ enum Destination<W: Write> {
     Md5Gzip(HashedFile<GzEncoder<File>>),
 }
 
+// PrintStream records a failed append and continues with the next field.
+// FastqEncoder remains fallible when called on an ordinary Rust sink.
+struct PrintSink<'a> {
+    output: &'a mut dyn Write,
+    failed: bool,
+}
+impl Write for PrintSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.failed |= self.output.write_all(bytes).is_err();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.failed |= self.output.flush().is_err();
+        Ok(())
+    }
+}
+
 pub struct BasicFastqWriter<W: Write> {
+    trouble: bool,
     writer: Option<Destination<W>>,
     path: Option<PathBuf>,
     close_action: Option<fn(&mut W) -> io::Result<()>>,
@@ -60,7 +79,8 @@ impl BasicFastqWriter<BufWriter<File>> {
     /// Java File constructor with the createMd5 option. Close the writer
     /// explicitly to finish compression and write the digest without a newline.
     pub fn createWithMd5(path: impl AsRef<Path>, createMd5: bool) -> io::Result<Self> {
-        let path = path.as_ref();
+        let normalized = IOUtil::java_file(path.as_ref());
+        let path = normalized.as_path();
         let file = File::create(path).map_err(|error| {
             let mut uri = file_uri(path).unwrap_or_else(|_| path.display().to_string());
             if path.is_dir() && !uri.ends_with('/') {
@@ -98,11 +118,8 @@ impl BasicFastqWriter<BufWriter<File>> {
         };
         Ok(Self {
             writer: Some(writer),
-            path: Some(
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(path))
-                    .unwrap_or_else(|_| path.to_owned()),
-            ),
+            path: Some(IOUtil::file_absolute_path(path)),
+            trouble: false,
             close_action: None,
         })
     }
@@ -125,52 +142,104 @@ impl<W: Write> BasicFastqWriter<W> {
         Self {
             writer: Some(Destination::Direct(writer)),
             path: None,
+            trouble: false,
             close_action: None,
         }
     }
 
-    fn sink(&mut self) -> io::Result<&mut dyn Write> {
-        match self.writer.as_mut() {
-            Some(Destination::Direct(writer)) => Ok(writer),
-            Some(Destination::Gzip(writer)) => Ok(writer.as_mut()),
-            Some(Destination::Md5(writer)) => Ok(writer.as_mut()),
-            Some(Destination::Md5Gzip(writer)) => Ok(writer.as_mut()),
-            None => {
-                let path = self.path.as_deref().unwrap_or_else(|| Path::new(""));
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    format!("Error in writing fastq file {}", path.display()),
-                ))
-            }
+    fn write_error(&self) -> io::Error {
+        let path = self.path.as_deref().unwrap_or_else(|| Path::new(""));
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("Error in writing fastq file {}", path.display()),
+        )
+    }
+
+    fn sink(&mut self) -> Option<&mut dyn Write> {
+        match self.writer.as_mut()? {
+            Destination::Direct(writer) => Some(writer),
+            Destination::Gzip(writer) => Some(writer.as_mut()),
+            Destination::Md5(writer) => Some(writer.as_mut()),
+            Destination::Md5Gzip(writer) => Some(writer.as_mut()),
         }
     }
 
+    fn checkError(&mut self) -> io::Result<()> {
+        // PrintStream.checkError flushes an open stream even if a previous
+        // append has already failed. The error stays set once observed.
+        if let Some(sink) = self.sink() {
+            let failed = sink.flush().is_err();
+            self.trouble |= failed;
+        }
+        if self.trouble {
+            return Err(self.write_error());
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
-        self.sink()?.flush()
+        if self.close_action.is_some() {
+            return match self.sink() {
+                Some(out) => out.flush(),
+                None => Err(self.write_error()),
+            };
+        }
+        self.checkError()?;
+        // The explicit flush follows checkError. Its own failure is observed
+        // on the next check, including a flush after a successful close.
+        let failed = self.sink().is_none_or(|out| out.flush().is_err());
+        self.trouble |= failed;
+        Ok(())
     }
 
     /// Append the platform line separator after the final quality string.
     pub fn write(&mut self, rec: &FastqRecord) -> io::Result<()> {
-        let out = FastqEncoder::write(self.sink()?, rec)?;
-        out.write_all(if cfg!(windows) { b"\r\n" } else { b"\n" })
+        let ending: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };
+        let native = self.close_action.is_some();
+        let Some(output) = self.sink() else {
+            if native {
+                return Err(self.write_error());
+            }
+            self.trouble = true;
+            return Ok(());
+        };
+        if native {
+            return FastqEncoder::write(output, rec)?.write_all(ending);
+        }
+        let mut stream = PrintSink {
+            output,
+            failed: false,
+        };
+        FastqEncoder::write(&mut stream, rec)?.write_all(ending)?;
+        self.trouble |= stream.failed;
+        Ok(())
     }
 
     pub fn close(&mut self) -> io::Result<()> {
-        if self.writer.is_none() {
-            return Ok(());
-        }
-        self.flush()?;
-        match self.writer.take() {
-            Some(Destination::Direct(mut writer)) => {
-                if let Some(close) = self.close_action {
+        if let Some(close) = self.close_action {
+            if self.writer.is_some() {
+                self.flush()?;
+                if let Some(Destination::Direct(mut writer)) = self.writer.take() {
                     close(&mut writer)?;
                 }
             }
-            Some(Destination::Gzip(mut writer)) => writer.get_mut().try_finish()?,
-            Some(Destination::Md5(mut writer)) => writer.get_mut().close()?,
-            Some(Destination::Md5Gzip(mut writer)) => writer.get_mut().close()?,
-            None => {}
+            return Ok(());
         }
+        self.flush()?;
+        // PrintStream.close first flushes its character encoder, then closes
+        // the byte stream. A finalization error (including a failed MD5
+        // sidecar) is recorded for the next check, not raised by close.
+        if let Some(out) = self.sink() {
+            let failed = out.flush().is_err();
+            self.trouble |= failed;
+        }
+        let result = match self.writer.take() {
+            Some(Destination::Gzip(mut writer)) => writer.get_mut().try_finish(),
+            Some(Destination::Md5(mut writer)) => writer.get_mut().close(),
+            Some(Destination::Md5Gzip(mut writer)) => writer.get_mut().close(),
+            _ => Ok(()),
+        };
+        self.trouble |= result.is_err();
         Ok(())
     }
 }

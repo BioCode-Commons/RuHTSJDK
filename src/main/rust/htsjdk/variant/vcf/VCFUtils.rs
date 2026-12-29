@@ -34,7 +34,7 @@ use super::{
 };
 use crate::htsjdk::{
     samtools::{
-        util::{FileExtensions, FormatUtil},
+        util::{FileExtensions, FormatUtil, IOUtil},
         SAMSequenceDictionary,
     },
     tribble::TribbleException,
@@ -274,6 +274,18 @@ fn merge_pair(
     Ok(())
 }
 
+// java.io.File.getName() keeps a final "." or ".." component. Path::file_name
+// skips the former and returns None for the latter, which can wrongly attach
+// the parent directory's assembly name to a contig.
+fn reference_name(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches(std::path::MAIN_SEPARATOR)
+        .rsplit(std::path::MAIN_SEPARATOR)
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 pub struct VCFUtils;
 impl VCFUtils {
     /// Reconcile sorted declarations in input-header order. This takes
@@ -350,16 +362,12 @@ impl VCFUtils {
         );
         if let Some(path) = referenceFile {
             let reference = if referenceNameOnly {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let name = reference_name(path);
                 name.rsplit_once('.')
-                    .map_or(name.as_ref(), |(stem, _)| stem)
+                    .map_or(name.as_str(), |(stem, _)| stem)
                     .to_owned()
             } else {
-                let full = if path.is_absolute() {
-                    path.to_owned()
-                } else {
-                    std::env::current_dir()?.join(path)
-                };
+                let full = IOUtil::file_absolute_path(&IOUtil::java_file(path));
                 format!("file://{}", full.display())
             };
             lines.push(VCFHeaderLine::new(VCFHeader::REFERENCE_KEY, reference)?.into());
@@ -370,8 +378,8 @@ impl VCFUtils {
         refDict: &SAMSequenceDictionary,
         referenceFile: Option<&Path>,
     ) -> Result<Vec<VCFContigHeaderLine>, Error> {
-        let assembly = referenceFile.and_then(Path::file_name).and_then(|name| {
-            let name = name.to_string_lossy();
+        let assembly = referenceFile.and_then(|path| {
+            let name = reference_name(path);
             if name.contains("v37") || name.contains("b37") {
                 Some("b37")
             } else {

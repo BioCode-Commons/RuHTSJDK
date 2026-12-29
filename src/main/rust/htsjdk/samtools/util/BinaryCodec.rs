@@ -34,12 +34,13 @@ use super::{IOUtilOutput, RuntimeEOFException, RuntimeIOException, StringUtil};
 use crate::htsjdk::samtools::cram::io::CramInput;
 use crate::htsjdk::samtools::seekablestream::SeekableStream;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 enum Output<'a> {
     Borrowed(&'a mut dyn Write),
     Stream(Box<dyn Write + 'a>),
+    BufferedFile(Box<BufWriter<File>>),
     File(IOUtilOutput),
 }
 
@@ -55,6 +56,7 @@ enum Input<'a> {
     Borrowed(&'a mut dyn Read),
     Bytes(&'a [u8]),
     Stream(Box<dyn Read + 'a>),
+    BufferedFile(Box<BufReader<File>>),
     Cram(CramReader<'a>),
 }
 
@@ -100,6 +102,10 @@ pub struct BinaryCodec<'a> {
     input_name: Option<String>,
     output_name: Option<String>,
     writing: bool,
+    // The ranged input callback can observe the whole destination, including
+    // bytes left by an earlier operation or a failed partial read.
+    primitive: [u8; 8],
+    scratch: [u8; 16],
 }
 
 impl<'a> BinaryCodec<'a> {
@@ -117,23 +123,36 @@ impl<'a> BinaryCodec<'a> {
         const CAPACITY: usize = 128 * 1024;
         let path = path.as_ref();
         if writing {
-            Self::open_output(path, std::convert::identity)
+            Ok(Self {
+                output: Some(Output::BufferedFile(Box::new(Self::create_output(path)?))),
+                output_name: path.file_name().map(|s| s.to_string_lossy().into_owned()),
+                writing: true,
+                ..Self::default()
+            })
         } else {
             let file = File::open(path)
                 .map_err(|e| io_failure(format!("Error opening: {}", path.display()), e))?;
-            let mut codec = Self::fromInputStream(BufReader::with_capacity(CAPACITY, file));
-            codec.input_name = path.file_name().map(|s| s.to_string_lossy().into_owned());
-            Ok(codec)
+            Ok(Self {
+                input: Some(Input::BufferedFile(Box::new(BufReader::with_capacity(
+                    CAPACITY, file,
+                )))),
+                input_name: path.file_name().map(|s| s.to_string_lossy().into_owned()),
+                ..Self::default()
+            })
         }
+    }
+
+    fn create_output(path: &Path) -> io::Result<BufWriter<File>> {
+        let file = File::create(path)
+            .map_err(|e| io_failure(format!("Error opening: {}", path.display()), e))?;
+        Ok(BufWriter::with_capacity(128 * 1024, file))
     }
 
     pub(crate) fn open_output<W: Write + 'a>(
         path: &Path,
         wrap: impl FnOnce(BufWriter<File>) -> W,
     ) -> io::Result<Self> {
-        let file = File::create(path)
-            .map_err(|e| io_failure(format!("Error opening: {}", path.display()), e))?;
-        let mut codec = Self::fromOutputStream(wrap(BufWriter::with_capacity(128 * 1024, file)));
+        let mut codec = Self::fromOutputStream(wrap(Self::create_output(path)?));
         codec.output_name = path.file_name().map(|s| s.to_string_lossy().into_owned());
         Ok(codec)
     }
@@ -236,6 +255,7 @@ impl<'a> BinaryCodec<'a> {
             Input::Bytes(data) => Some(data),
             Input::Borrowed(stream) => Some(&mut **stream),
             Input::Stream(stream) => Some(&mut **stream),
+            Input::BufferedFile(reader) => Some(&mut **reader),
             Input::Cram(reader) => Some(reader),
         }
     }
@@ -244,6 +264,7 @@ impl<'a> BinaryCodec<'a> {
         match self.output.as_mut()? {
             Output::Borrowed(stream) => Some(&mut **stream),
             Output::Stream(stream) => Some(&mut **stream),
+            Output::BufferedFile(writer) => Some(&mut **writer),
             Output::File(file) => Some(file),
         }
     }
@@ -346,15 +367,33 @@ impl<'a> BinaryCodec<'a> {
     }
 
     pub fn writeByte(&mut self, value: impl Into<i32>) -> io::Result<()> {
-        self.writeBytes(&[value.into() as u8])
+        self.write_primitive([value.into() as u8], 1)
+    }
+
+    fn write_primitive<const N: usize>(&mut self, bytes: [u8; N], width: usize) -> io::Result<()> {
+        // Unsigned writes put the wider value and emit only the low bytes.
+        self.primitive[..N].copy_from_slice(&bytes);
+        if self.writing {
+            if let Some(Output::BufferedFile(writer)) = self.output.as_mut() {
+                return writer
+                    .write_all(&bytes[..width])
+                    .map_err(|e| io_failure(self.diagnostic("Write error"), e));
+            }
+        }
+        self.writeBytes(&bytes[..width])
     }
 
     pub fn writeBytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.require_write()?;
-        let result = self
-            .getOutputStream()
-            .ok_or_else(closed)
-            .and_then(|w| w.write_all(bytes));
+        let result = self.getOutputStream().ok_or_else(closed).and_then(|w| {
+            // Write::write_all skips empty buffers. Java still delegates
+            // a zero-length write, and the stream may reject it.
+            if bytes.is_empty() {
+                w.write(bytes).map(|_| ())
+            } else {
+                w.write_all(bytes)
+            }
+        });
         result.map_err(|e| io_failure(self.diagnostic("Write error"), e))
     }
 
@@ -365,23 +404,23 @@ impl<'a> BinaryCodec<'a> {
     }
 
     pub fn writeInt(&mut self, value: i32) -> io::Result<()> {
-        self.writeBytes(&value.to_le_bytes())
+        self.write_primitive(value.to_le_bytes(), 4)
     }
 
     pub fn writeDouble(&mut self, value: f64) -> io::Result<()> {
-        self.writeBytes(&value.to_le_bytes())
+        self.write_primitive(value.to_le_bytes(), 8)
     }
 
     pub fn writeLong(&mut self, value: i64) -> io::Result<()> {
-        self.writeBytes(&value.to_le_bytes())
+        self.write_primitive(value.to_le_bytes(), 8)
     }
 
     pub fn writeShort(&mut self, value: i16) -> io::Result<()> {
-        self.writeBytes(&value.to_le_bytes())
+        self.write_primitive(value.to_le_bytes(), 2)
     }
 
     pub fn writeFloat(&mut self, value: f32) -> io::Result<()> {
-        self.writeBytes(&value.to_le_bytes())
+        self.write_primitive(value.to_le_bytes(), 4)
     }
 
     pub fn writeBoolean(&mut self, value: bool) -> io::Result<()> {
@@ -410,7 +449,7 @@ impl<'a> BinaryCodec<'a> {
         }
         self.writeBytes(bytes)?;
         if append_null {
-            self.writeByte(0)?;
+            self.writeBytes(&[0])?;
         }
         Ok(())
     }
@@ -421,7 +460,7 @@ impl<'a> BinaryCodec<'a> {
             Self::MAX_UBYTE,
             "to large to be written as ubyte.",
         )?;
-        self.writeByte(value)
+        self.write_primitive(value.to_le_bytes(), 1)
     }
 
     pub fn writeUShort(&mut self, value: i32) -> io::Result<()> {
@@ -430,12 +469,12 @@ impl<'a> BinaryCodec<'a> {
             Self::MAX_USHORT,
             "too large to be written as ushort.",
         )?;
-        self.writeShort(value as i16)
+        self.write_primitive(value.to_le_bytes(), 2)
     }
 
     pub fn writeUInt(&mut self, value: i64) -> io::Result<()> {
         check_unsigned(value, Self::MAX_UINT, "to large to be written as uint.")?;
-        self.writeInt(value as i32)
+        self.write_primitive(value.to_le_bytes(), 4)
     }
 
     /// One call to the supplied stream. Zero bytes from a nonempty request
@@ -530,11 +569,20 @@ impl<'a> BinaryCodec<'a> {
         if length < 0 {
             return Err(range_error(16, 0, length));
         }
+        if length as usize <= self.scratch.len() {
+            let mut scratch = self.scratch;
+            let result = self.readBytesRange(&mut scratch, 0, length);
+            self.scratch = scratch;
+            result?;
+            return Ok(scratch[..length as usize]
+                .iter()
+                .copied()
+                .map(char::from)
+                .collect());
+        }
         let mut scratch = [0; 4096];
         if length as usize <= scratch.len() {
-            // Java uses a 16-byte scratch array or an array of the requested
-            // length. Keep the destination and offset intact across short reads.
-            let width = (length as usize).max(16);
+            let width = length as usize;
             self.readBytesRange(&mut scratch[..width], 0, length)?;
             return Ok(scratch[..length as usize]
                 .iter()
@@ -576,8 +624,22 @@ impl<'a> BinaryCodec<'a> {
     fn read_array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         // HTSJDK fills the prefix of an eight-byte primitive buffer, even
         // for the one-byte unsigned read. This is a ranged read, not read().
-        let mut bytes = [0; 8];
-        self.readBytesRange(&mut bytes, 0, N as i32)?;
+        // A primitive already in the file buffer needs no range loop or
+        // dynamic dispatch. Crossing a buffer boundary still takes the usual
+        // path so partial reads produce identical diagnostics and state.
+        if !self.writing {
+            if let Some(Input::BufferedFile(reader)) = self.input.as_mut() {
+                if let Some(&bytes) = reader.buffer().first_chunk::<N>() {
+                    reader.consume(N);
+                    self.primitive[..N].copy_from_slice(&bytes);
+                    return Ok(bytes);
+                }
+            }
+        }
+        let mut bytes = self.primitive;
+        let result = self.readBytesRange(&mut bytes, 0, N as i32);
+        self.primitive = bytes;
+        result?;
         Ok(std::array::from_fn(|i| bytes[i]))
     }
 
@@ -606,15 +668,21 @@ impl<'a> BinaryCodec<'a> {
     }
 
     pub fn readUByte(&mut self) -> io::Result<i16> {
-        Ok(i16::from(u8::from_le_bytes(self.read_array()?)))
+        let value = u8::from_le_bytes(self.read_array()?);
+        self.primitive[1..2].fill(0);
+        Ok(i16::from(value))
     }
 
     pub fn readUShort(&mut self) -> io::Result<i32> {
-        Ok(i32::from(u16::from_le_bytes(self.read_array()?)))
+        let value = u16::from_le_bytes(self.read_array()?);
+        self.primitive[2..4].fill(0);
+        Ok(i32::from(value))
     }
 
     pub fn readUInt(&mut self) -> io::Result<i64> {
-        Ok(i64::from(u32::from_le_bytes(self.read_array()?)))
+        let value = u32::from_le_bytes(self.read_array()?);
+        self.primitive[4..8].fill(0);
+        Ok(i64::from(value))
     }
 
     /// Flush and release the active stream. Java-aware inputs receive their
@@ -625,6 +693,7 @@ impl<'a> BinaryCodec<'a> {
                 match writer {
                     Output::Borrowed(stream) => stream.flush(),
                     Output::Stream(stream) => stream.flush(),
+                    Output::BufferedFile(writer) => writer.flush(),
                     Output::File(file) => file.close(),
                 }
                 .map_err(|e| io_failure(e.to_string(), e))?;
@@ -635,7 +704,10 @@ impl<'a> BinaryCodec<'a> {
                 .0
                 .close_input()
                 .map_err(|e| io_failure(e.to_string(), e))?;
-        } else if matches!(self.input, Some(Input::Stream(_) | Input::Borrowed(_))) {
+        } else if matches!(
+            self.input,
+            Some(Input::Stream(_) | Input::Borrowed(_) | Input::BufferedFile(_))
+        ) {
             self.input = None;
         }
         Ok(())

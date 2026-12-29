@@ -42,11 +42,11 @@ use crate::htsjdk::{
         Defaults,
     },
 };
-use flate2::read::MultiGzDecoder;
+use flate2::{bufread::DeflateDecoder, CrcReader};
 use std::{
     env, fmt,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicI32, AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -181,6 +181,15 @@ impl CloseableIterator for IOUtilLines {
 
 pub struct IOUtil;
 impl IOUtil {
+    // File constructors normalize separators without resolving dot components.
+    pub(crate) fn java_file(path: &Path) -> PathBuf {
+        normalize_java_file(path.to_owned())
+    }
+
+    pub(crate) fn file_absolute_path(file: &Path) -> PathBuf {
+        absolute(file)
+    }
+
     pub const STANDARD_BUFFER_SIZE: i32 = Defaults::NON_ZERO_BUFFER_SIZE;
     pub const ONE_GB: i64 = 1 << 30;
     pub const TWO_GBS: i64 = 2 * Self::ONE_GB;
@@ -365,10 +374,11 @@ impl IOUtil {
         Self::assertFileIsWritableNullable(Some(path.as_ref()))
     }
     pub fn assertFileIsWritableNullable(path: Option<&Path>) -> Result<()> {
-        let p = nonnull(path)?;
+        let file = normalize_java_file(nonnull(path)?.to_owned());
+        let p = file.as_path();
         let full = absolute(p);
         if !p.exists() {
-            let parent = full.parent().unwrap_or(&full);
+            let parent = java_file_parent(&full);
             let reason = if !parent.exists() {
                 "Neither file nor parent directory exist."
             } else if !parent.is_dir() {
@@ -550,11 +560,7 @@ impl IOUtil {
     pub fn openGzipFileForReading(path: impl AsRef<Path>) -> Result<Box<dyn Read>> {
         let path = path.as_ref();
         let file = File::open(path).map_err(read_failure(path))?;
-        let mut reader = MultiGzDecoder::new(file);
-        if reader.header().is_none() {
-            // GZIPInputStream checks the first member header in its constructor.
-            reader.read(&mut [0]).map_err(read_failure(path))?;
-        }
+        let reader = GzipInput::new(BufReader::new(file)).map_err(read_failure(path))?;
         Ok(Box::new(reader))
     }
     pub fn openFileForWriting(path: impl AsRef<Path>) -> Result<IOUtilOutput> {
@@ -673,7 +679,7 @@ impl IOUtil {
         mut matches: impl FnMut(&str) -> bool,
     ) -> Option<Vec<PathBuf>> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(directory).ok()? {
+        for entry in fs::read_dir(Self::java_file(directory.as_ref())).ok()? {
             let entry = entry.ok()?;
             if matches(&entry.file_name().to_string_lossy()) {
                 out.push(entry.path());
@@ -872,15 +878,15 @@ impl IOUtil {
             .as_encoded_bytes()
             .ends_with(suffix.as_os_str().as_encoded_bytes())
         {
-            normalize_tmp_dir(base)
+            normalize_java_file(base)
         } else {
-            normalize_tmp_dir(base.join(name))
+            normalize_java_file(base.join(name))
         }
     }
     pub fn getDefaultTmpDirPath() -> PathBuf {
         // Path.endsWith("/" + user) compares the whole normalized path
         // because the suffix is absolute. Literal "." components survive.
-        let base = normalize_tmp_dir(env::temp_dir());
+        let base = normalize_java_file(env::temp_dir());
         let name = user_name();
         let suffix = Path::new(std::path::MAIN_SEPARATOR_STR).join(&name);
         if base.as_os_str() == suffix.as_os_str() {
@@ -981,25 +987,53 @@ impl IOUtil {
         Self::slurpLines(File::open(path)?)
     }
     pub fn slurpLines(input: impl Read) -> Result<Vec<String>> {
-        let raw = Self::slurp(input)?;
-        // Scanner skips one leading delimiter, then keeps empty tokens
-        // between adjacent delimiters. CRLF is a single delimiter.
         let mut lines = Vec::new();
-        let mut chars = raw.char_indices().peekable();
-        let mut start = 0;
-        while let Some((i, c)) = chars.next() {
-            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{85}') {
-                if i != 0 {
-                    lines.push(raw[start..i].to_owned());
+        let mut token = String::new();
+        let mut keep = 0;
+        let mut previous = None;
+        // Scanner starts with 1024 UTF-16 units. A refill keeps the current
+        // token or pending delimiter, growing only if no space can be freed.
+        let (mut capacity, mut used, mut consumed) = (1024usize, 0, 0);
+        scanner_utf8(input, |text| {
+            let mut refill = true;
+            for c in text.chars() {
+                if used >= capacity {
+                    if consumed == 0 {
+                        capacity *= 2;
+                    }
+                    used -= consumed;
+                    consumed = 0;
+                    refill = true;
                 }
-                start = i + c.len_utf8();
-                if c == '\r' && chars.next_if(|x| x.1 == '\n').is_some() {
-                    start += 1;
+                let cr = previous == Some('\r');
+                if c == '\n' && cr {
+                    // Treat CRLF as one delimiter, even across refills.
+                } else if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{85}') {
+                    consumed = used;
+                    if previous.is_some() {
+                        // hasNext skips a delimiter at the end of a refill.
+                        // Empty tokens between successive such reads survive
+                        // only if a later token is found. A CR needs lookahead.
+                        if !token.is_empty() || !refill || cr {
+                            keep = lines.len() + 1;
+                        }
+                        lines.push(std::mem::take(&mut token));
+                    }
+                } else {
+                    if token.is_empty() {
+                        consumed = used;
+                    }
+                    token.push(c);
                 }
+                used += c.len_utf16();
+                previous = Some(c);
+                refill = false;
             }
-        }
-        if start < raw.len() {
-            lines.push(raw[start..].to_owned());
+        });
+        if token.is_empty() {
+            lines.truncate(keep);
+        } else {
+            lines.push(token);
         }
         Ok(lines)
     }
@@ -1007,14 +1041,17 @@ impl IOUtil {
         Self::slurp(File::open(path)?)
     }
     pub fn slurp(input: impl Read) -> Result<String> {
-        Self::slurpWithDecoder(input, |raw| String::from_utf8_lossy(raw).into_owned())
+        let mut text = String::new();
+        scanner_utf8(input, |s| text.push_str(s));
+        Ok(text)
     }
     pub fn slurpWithDecoder(
         mut input: impl Read,
         decode: impl FnOnce(&[u8]) -> String,
     ) -> Result<String> {
         let mut raw = Vec::new();
-        input.read_to_end(&mut raw)?;
+        // Scanner treats an IOException as the end of the available input.
+        let _ = input.read_to_end(&mut raw);
         Ok(decode(&raw))
     }
     pub fn unrollFiles(
@@ -1239,8 +1276,8 @@ impl IOUtil {
             ));
         }
         input.mark_input(Self::GZIP_HEADER_READ_LENGTH)?;
-        let valid = MultiGzDecoder::new(Input(&mut *input))
-            .read(&mut [0u8])
+        let valid = GzipInput::new(BufReader::with_capacity(512, Input(&mut *input)))
+            .and_then(|mut gzip| gzip.read(&mut [0u8]))
             .is_ok();
         input.reset_input().map_err(|e| {
             IOUtilError::state("isGZIPInputStream(): Could not reset stream.").caused(e)
@@ -1248,6 +1285,103 @@ impl IOUtil {
         Ok(valid)
     }
 }
+// GZIPInputStream accepts padding or a malformed next header after a complete
+// member. A recognized header commits the reader to validating that member,
+// including the DEFLATE stream, CRC32 and uncompressed size.
+pub(crate) struct GzipInput<R: BufRead> {
+    body: CrcReader<DeflateDecoder<R>>,
+    finished: bool,
+}
+
+impl<R: BufRead> GzipInput<R> {
+    pub(crate) fn new(mut input: R) -> io::Result<Self> {
+        Self::header(&mut input)?;
+        Ok(Self {
+            body: CrcReader::new(DeflateDecoder::new(input)),
+            finished: false,
+        })
+    }
+
+    fn header(input: &mut R) -> io::Result<()> {
+        let mut header = CrcReader::new(input);
+        let mut fixed = [0; 10];
+        header.read_exact(&mut fixed)?;
+        if fixed[..3] != [0x1f, 0x8b, 8] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid GZIP header",
+            ));
+        }
+        // The JDK ignores reserved bits. Process optional fields in wire
+        // order, without collecting arbitrary-length filenames or comments.
+        let flags = fixed[3];
+        if flags & 4 != 0 {
+            let mut size = [0; 2];
+            header.read_exact(&mut size)?;
+            let n = u64::from(u16::from_le_bytes(size));
+            if io::copy(&mut (&mut header).take(n), &mut io::sink())? != n {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        for bit in [8, 16] {
+            if flags & bit != 0 {
+                loop {
+                    let bytes = header.fill_buf()?;
+                    if bytes.is_empty() {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    if let Some(end) = memchr::memchr(0, bytes) {
+                        header.consume(end + 1);
+                        break;
+                    }
+                    let n = bytes.len();
+                    header.consume(n);
+                }
+            }
+        }
+        if flags & 2 != 0 {
+            let expected = header.crc().sum() as u16;
+            let mut checksum = [0; 2];
+            header.into_inner().read_exact(&mut checksum)?;
+            if u16::from_le_bytes(checksum) != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Corrupt GZIP header",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for GzipInput<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        while !self.finished && !dst.is_empty() {
+            let n = self.body.read(dst)?;
+            if n != 0 {
+                return Ok(n);
+            }
+            let mut trailer = [0; 8];
+            self.body.get_mut().get_mut().read_exact(&mut trailer)?;
+            if trailer[..4] != self.body.crc().sum().to_le_bytes()
+                || trailer[4..] != self.body.crc().amount().to_le_bytes()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Corrupt GZIP trailer",
+                ));
+            }
+            if Self::header(self.body.get_mut().get_mut()).is_err() {
+                self.finished = true;
+                break;
+            }
+            self.body.get_mut().reset_data();
+            self.body.reset();
+        }
+        Ok(0)
+    }
+}
+
 struct Input<'a, T: ?Sized>(&'a mut T);
 impl<T: CramInput + ?Sized> Read for Input<'_, T> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -1263,6 +1397,49 @@ fn read_failure(path: &Path) -> impl FnOnce(io::Error) -> IOUtilError + '_ {
 fn write_failure(path: &Path) -> impl FnOnce(io::Error) -> IOUtilError + '_ {
     move |e| IOUtilError::sam(format!("Error opening file for writing: {}", uri(path))).caused(e)
 }
+// A Scanner reads decoded characters. On an I/O error it returns the
+// complete prefix, without flushing a partial final character as it would
+// at EOF. Java also delays replacing a surrogate prefix until byte three.
+fn decoded_end(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    let tail = &bytes[n.saturating_sub(3)..];
+    if let Some(i) = tail.iter().rposition(|b| b & 0xc0 != 0x80) {
+        let suffix = &tail[i..];
+        if matches!(suffix, [0xed, 0xa0..=0xbf])
+            || std::str::from_utf8(suffix).is_err_and(|e| e.error_len().is_none())
+        {
+            return n - suffix.len();
+        }
+    }
+    n
+}
+
+fn scanner_utf8(mut input: impl Read, mut accept: impl FnMut(&str)) {
+    let mut buf = [0u8; 8192];
+    let mut pending = 0;
+    while let Ok(n) = input.read(&mut buf[pending..]) {
+        let total = pending + n;
+        let end = if n == 0 {
+            total
+        } else {
+            decoded_end(&buf[..total])
+        };
+        if end > 0 {
+            match std::str::from_utf8(&buf[..end]) {
+                Ok(text) => accept(text),
+                Err(_) => accept(&super::buffered_line_reader::decode_utf8(
+                    buf[..end].to_owned(),
+                )),
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        pending = total - end;
+        buf.copy_within(end..total, 0);
+    }
+}
+
 fn options(append: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     if append {
@@ -1358,9 +1535,25 @@ fn user_name() -> std::ffi::OsString {
         .or_else(|| env::var_os("USERNAME"))
         .unwrap_or_default()
 }
+// File.getParentFile splits on the last separator without resolving "."
+// or "..". Path::parent skips trailing dots, so "existing-file/." can
+// incorrectly pass the preflight check before another output is truncated.
+#[cfg(unix)]
+fn java_file_parent(full: &Path) -> &Path {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let bytes = full.as_os_str().as_bytes();
+    let Some(end) = bytes.iter().rposition(|&b| b == b'/') else {
+        return full;
+    };
+    Path::new(OsStr::from_bytes(&bytes[..end.max(1)]))
+}
+#[cfg(not(unix))]
+fn java_file_parent(full: &Path) -> &Path {
+    full.parent().unwrap_or(full)
+}
 // Unix File and Path fold repeated slashes and remove a trailing slash,
 // without resolving "." or ".." or consulting the filesystem.
-fn normalize_tmp_dir(path: PathBuf) -> PathBuf {
+fn normalize_java_file(path: PathBuf) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;

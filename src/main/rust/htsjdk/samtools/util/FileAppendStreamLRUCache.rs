@@ -113,6 +113,12 @@ impl FileAppendStreamLRUCache {
         Ok(stream.and_then(Option::as_mut))
     }
 
+    /// The last successful lookup still identifies this stream until
+    /// another lookup or removal changes the cache.
+    pub(crate) fn newest_stream(&mut self) -> Option<&mut BufWriter<File>> {
+        self.cache.newest_mut()?.as_mut()
+    }
+
     /// Transfer ownership without flushing or closing the stream.
     pub fn remove(&mut self, file: impl AsRef<Path>) -> Option<BufWriter<File>> {
         self.cache.remove(&file.as_ref().to_owned()).flatten()

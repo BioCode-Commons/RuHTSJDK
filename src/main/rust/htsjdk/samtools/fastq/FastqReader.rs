@@ -29,8 +29,9 @@
 #![allow(non_snake_case)]
 
 use super::{FastqConstants, FastqRecord};
-use crate::htsjdk::samtools::util::{decode_utf8, BgzfText, BlockCompressedInputStream};
-use flate2::bufread::MultiGzDecoder;
+use crate::htsjdk::samtools::util::{
+    decode_utf8, BgzfText, BlockCompressedInputStream, GzipInput, IOUtil,
+};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -39,7 +40,7 @@ use std::path::{Path, PathBuf};
 enum Source<R: BufRead> {
     Plain(R),
     Bgzf(Box<BufReader<BgzfText<R>>>),
-    Gzip(Box<BufReader<MultiGzDecoder<R>>>),
+    Gzip(Box<BufReader<GzipInput<R>>>),
 }
 
 impl<R: BufRead> Source<R> {
@@ -69,23 +70,19 @@ impl FastqReader<BufReader<File>> {
     }
 
     pub fn openWithOptions(path: impl AsRef<Path>, skipBlankLines: bool) -> io::Result<Self> {
-        let path = path.as_ref();
+        let normalized = IOUtil::java_file(path.as_ref());
+        let path = normalized.as_path();
         let opening =
             |kind| io::Error::new(kind, format!("Error opening file: {}", path.display()));
         let file = File::open(path).map_err(|e| opening(e.kind()))?;
         let reader = BufReader::with_capacity(128 * 1024, file);
         let source = if FastqConstants::hasGzipFileExtension(path) {
-            // GZIPInputStream validates the first header in its constructor.
-            // MultiGzDecoder also reads concatenated members, including BGZF.
-            let decoder = MultiGzDecoder::new(reader);
-            if decoder.header().is_none() {
-                return Err(opening(io::ErrorKind::InvalidData));
-            }
+            let decoder = GzipInput::new(reader).map_err(|e| opening(e.kind()))?;
             Source::Gzip(Box::new(BufReader::with_capacity(128 * 1024, decoder)))
         } else {
             Source::Plain(reader)
         };
-        Self::withSource(Some(path), source, skipBlankLines)
+        Self::withSource(Some(normalized), source, skipBlankLines)
     }
 }
 
@@ -97,7 +94,7 @@ impl<'a> FastqReader<BufReader<BlockCompressedInputStream<'a>>> {
         skipBlankLines: bool,
     ) -> io::Result<Self> {
         let source = Source::Bgzf(Box::new(BufReader::new(BgzfText::fastq(input))));
-        let mut reader = Self::withSource(file, source, skipBlankLines)?;
+        let mut reader = Self::withSource(file.map(IOUtil::java_file), source, skipBlankLines)?;
         reader.close_action = Some(|buffer| buffer.get_mut().close());
         Ok(reader)
     }
@@ -119,16 +116,20 @@ impl<R: BufRead> FastqReader<R> {
 
     /// An optional file label supplies the original path for diagnostics.
     pub fn withReader(file: Option<&Path>, reader: R, skipBlankLines: bool) -> io::Result<Self> {
-        Self::withSource(file, Source::Plain(reader), skipBlankLines)
+        Self::withSource(
+            file.map(IOUtil::java_file),
+            Source::Plain(reader),
+            skipBlankLines,
+        )
     }
 
     fn withSource(
-        file: Option<&Path>,
+        file: Option<PathBuf>,
         reader: Source<R>,
         skipBlankLines: bool,
     ) -> io::Result<Self> {
         let mut this = Self {
-            file: file.map(Path::to_path_buf),
+            file,
             reader: Some(reader),
             close_action: None,
             nextRecord: None,
@@ -144,16 +145,8 @@ impl<R: BufRead> FastqReader<R> {
     fn error(&self, kind: io::ErrorKind, msg: impl fmt::Display) -> io::Error {
         let path = self
             .file
-            .as_ref()
-            .map(|path| {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    std::env::current_dir()
-                        .map(|p| p.join(path))
-                        .unwrap_or_else(|_| path.clone())
-                }
-            })
+            .as_deref()
+            .map(IOUtil::file_absolute_path)
             .unwrap_or_default();
         io::Error::new(
             kind,

@@ -186,26 +186,181 @@ impl GZIIndex {
         Self::loadIndexFrom(Some(&source), input)
     }
 
-    /// Stream and readable-channel overloads. Decode entries incrementally to
-    /// avoid allocating the entire declared length on a truncated input.
+    /// Load a continuous reader. When a short read can signal that no more
+    /// bytes are immediately available, use the stream or channel overload.
     pub fn loadIndexFrom(source: Option<&str>, mut input: impl Read) -> io::Result<Self> {
-        let corrupt = |message: &str| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Corrupted index file: {message} ({})",
-                    source.unwrap_or("unknown")
-                ),
-            )
-        };
-        let mut word = [0; 8];
-        if let Err(error) = input.read_exact(&mut word) {
+        let mut header = [0; 8];
+        if let Err(error) = input.read_exact(&mut header) {
             if error.kind() == io::ErrorKind::UnexpectedEof {
-                return Err(corrupt("less than 8bytes"));
+                return Err(Self::getCorruptedIndexException(source, "less than 8bytes"));
             }
             return Err(error);
         }
-        let count = i64::from_le_bytes(word);
+        if header == [0; 8] {
+            return Ok(Self {
+                entries: Vec::new(),
+            });
+        }
+        let (count, size) = Self::index_size(source, &header)?;
+        Self::read_payload(source, count, size, |dst, _| loop {
+            match input.read(dst) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        })
+    }
+
+    /// Match Channels.newChannel(InputStream). After a positive partial read
+    /// the adapter checks available() before reading another chunk. A zero
+    /// count stops this transfer without consuming the following bytes.
+    pub fn loadIndexFromStream<R: Read>(
+        source: Option<&str>,
+        mut input: R,
+        mut available: impl FnMut(&mut R) -> io::Result<usize>,
+    ) -> io::Result<Self> {
+        let mut read = |dst: &mut [u8], first: bool| -> io::Result<usize> {
+            if !first && available(&mut input)? == 0 {
+                return Ok(0);
+            }
+            loop {
+                match input.read(dst) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => return result,
+                }
+            }
+        };
+        let mut header = [0; 8];
+        let mut used = 0;
+        while used < header.len() {
+            let n = read(&mut header[used..], used == 0)?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+        }
+        let (count, size) = Self::index_size(source, &header[..used])?;
+        Self::read_payload(source, count, size, read)
+    }
+
+    fn read_payload(
+        source: Option<&str>,
+        count: usize,
+        size: usize,
+        mut read: impl FnMut(&mut [u8], bool) -> io::Result<usize>,
+    ) -> io::Result<Self> {
+        if size == 0 {
+            return Self::finish_index(Vec::new(), count);
+        }
+        // A single short block needs no carry buffer. This also avoids
+        // touching a full 8 KiB of scratch space for small indexes.
+        if size <= 256 {
+            let mut short = [0; 256];
+            let mut n = 0;
+            while n < size {
+                let got = read(&mut short[n..size], n == 0)?;
+                if got == 0 {
+                    break;
+                }
+                n += got;
+            }
+            let mut entries = Vec::with_capacity(n / 16);
+            Self::decode_pairs(source, &short[..n], &mut entries)?;
+            return Self::finish_index(entries, count);
+        }
+
+        Self::read_table(source, count, size, read)
+    }
+
+    fn read_table(
+        source: Option<&str>,
+        count: usize,
+        size: usize,
+        mut read: impl FnMut(&mut [u8], bool) -> io::Result<usize>,
+    ) -> io::Result<Self> {
+        // Channels.newChannel reads at most 8192 new bytes per call.
+        // Carry up to 15 bytes of an unfinished pair between reads.
+        let mut scratch = [0; 8192 + 15];
+        let mut carried = 0;
+        let mut received = 0;
+        let mut entries = Vec::new();
+        let mut failure = None;
+        while received < size {
+            let request = (size - received).min(8192);
+            let n = read(&mut scratch[carried..carried + request], received == 0)?;
+            if n == 0 {
+                break;
+            }
+            received += n;
+            // Java reads the entire table before checking individual offsets.
+            // Keep consuming input after an invalid pair so a later I/O error
+            // takes precedence and the caller sees the correct position.
+            if failure.is_none() {
+                let end = carried + n;
+                let complete = end - end % 16;
+                failure = Self::decode_pairs(source, &scratch[..complete], &mut entries).err();
+                scratch.copy_within(complete..end, 0);
+                carried = end - complete;
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Self::finish_index(entries, count)
+    }
+
+    /// Match ReadableByteChannel. Each of the count and entry table is read
+    /// exactly once, even if the channel has additional bytes to return.
+    /// The channel sees a contiguous buffer of the declared size.
+    pub fn loadIndexFromChannel(source: Option<&str>, mut channel: impl Read) -> io::Result<Self> {
+        let mut header = [0; 8];
+        let n = channel.read(&mut header)?;
+        let (count, size) = Self::index_size(source, &header[..n])?;
+        // A channel needs one contiguous destination. Keep at most one
+        // spare buffer per process and never hold its lock during I/O.
+        // Concurrent or nested loads can always allocate independently.
+        static SPARE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let reusable = (65536..=8 * 1024 * 1024).contains(&size);
+        let mut data = if reusable {
+            SPARE
+                .try_lock()
+                .ok()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if data.capacity() < size {
+            data = vec![0; size];
+        } else {
+            data.resize(size, 0);
+        }
+        let received = channel.read(&mut data)?;
+        let mut entries = Vec::with_capacity(received / 16);
+        Self::decode_pairs(source, &data[..received], &mut entries)?;
+        if reusable && data.capacity() <= 8 * 1024 * 1024 {
+            data.fill(0);
+            if let Ok(mut slot) = SPARE.try_lock() {
+                if slot.capacity() < data.capacity() {
+                    *slot = data;
+                }
+            }
+        }
+        Self::finish_index(entries, count)
+    }
+
+    fn getCorruptedIndexException(source: Option<&str>, reason: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Corrupted index file: {reason} ({})",
+                source.unwrap_or("unknown")
+            ),
+        )
+    }
+
+    fn index_size(source: Option<&str>, header: &[u8]) -> io::Result<(usize, usize)> {
+        let corrupt = |message: &str| Self::getCorruptedIndexException(source, message);
+        let count = i64::from_le_bytes(header.try_into().map_err(|_| corrupt("less than 8bytes"))?);
         let count = i32::try_from(count).map_err(|_| {
             corrupt(&format!(
                 "HTSJDK cannot handle more than 2147483647 entries in .gzi index, but found {count}"
@@ -217,20 +372,31 @@ impl GZIIndex {
                 format!("Illegal Capacity: {count}"),
             ));
         }
-        let mut entries: Vec<IndexEntry> = Vec::new();
-        for _ in 0..count {
-            let mut read_word = || -> io::Result<i64> {
-                input.read_exact(&mut word).map_err(|error| {
-                    if error.kind() == io::ErrorKind::UnexpectedEof {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "BufferUnderflowException")
-                    } else {
-                        error
-                    }
-                })?;
-                Ok(i64::from_le_bytes(word))
-            };
-            let entry =
-                IndexEntry::new(read_word()?, read_word()?).map_err(|reason| corrupt(&reason))?;
+        // allocateBuffer uses Java int arithmetic for its two longs per entry.
+        let length = count.wrapping_mul(16);
+        let size = usize::try_from(length).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("capacity < 0: ({length} < 0)"),
+            )
+        })?;
+        Ok((count as usize, size))
+    }
+
+    fn decode_pairs(
+        source: Option<&str>,
+        data: &[u8],
+        entries: &mut Vec<IndexEntry>,
+    ) -> io::Result<()> {
+        let corrupt = |message: &str| Self::getCorruptedIndexException(source, message);
+        // Reserve for complete pairs actually received, never a declared count.
+        entries.reserve(data.len() / 16);
+        for pair in data.as_chunks::<16>().0 {
+            let entry = IndexEntry::new(
+                i64::from_le_bytes(pair[..8].try_into().unwrap()),
+                i64::from_le_bytes(pair[8..].try_into().unwrap()),
+            )
+            .map_err(|reason| corrupt(&reason))?;
             if let Some(previous) = entries.last() {
                 if previous.compressed >= entry.compressed
                     || previous.uncompressed >= entry.uncompressed
@@ -243,6 +409,15 @@ impl GZIIndex {
                 return Err(corrupt("first block index entry should not be present"));
             }
             entries.push(entry);
+        }
+        Ok(())
+    }
+    fn finish_index(entries: Vec<IndexEntry>, count: usize) -> io::Result<Self> {
+        if entries.len() != count {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "BufferUnderflowException",
+            ));
         }
         Ok(Self { entries })
     }

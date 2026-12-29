@@ -10,8 +10,8 @@ use super::{
     },
     util::{BlockCompressedStreamConstants, BlockGunzipper, Md5CalculatingOutputStream},
     BAMFileReader, BAMFileWriter, CRAMFileReader, DefaultSAMRecordFactory,
-    PrimitiveSamReaderToSamReaderAdapter, SAMFileWriterFactory, SAMSortOrderChecker, SamReader,
-    SamReaderFactory, SamStreams, SortOrder, ValidationStringency,
+    PrimitiveSamReaderToSamReaderAdapter, SAMFileWriterFactory, SAMRecordCoordinateComparator,
+    SAMSortOrderChecker, SamReader, SamReaderFactory, SamStreams, SortOrder, ValidationStringency,
 };
 use std::{
     fs::{self, File},
@@ -91,6 +91,7 @@ impl Job<'_> {
         let source = input.getFileHeader().ok_or("File reader is closed")?;
         let order = source.getSortOrder();
         let mut checker = SAMSortOrderChecker::new(order);
+        let mut previous_position = None;
         let mut digest = None;
         let mut sink = if let Some(path) = self.output {
             let output = Path::new(path);
@@ -107,6 +108,7 @@ impl Job<'_> {
             } else {
                 BAMFileWriter::fromFile(output).map_err(message)?
             };
+            writer.setOutputResource(super::sam_file_writer_factory::uri(output));
             writer.setSortOrder(order, true).map_err(message)?;
             writer.setHeader(copy_header(source)?).map_err(message)?;
             if regular
@@ -138,7 +140,17 @@ impl Job<'_> {
                         } else {
                             record.asSAMRecord().map_err(message)?
                         };
-                        if !checker.isSorted(view.clone()).map_err(message)? {
+                        // The converter drops this record after writing. Keep only the two
+                        // values inspected by coordinate file-order comparison.
+                        let sorted = if order == SortOrder::coordinate {
+                            let pos = (view.getReferenceIndex().map_err(message)?, view.getAlignmentStart());
+                            previous_position.replace(pos).is_none_or(|prev| {
+                                SAMRecordCoordinateComparator::compare_positions(prev, pos) <= 0
+                            })
+                        } else {
+                            checker.isSorted(view.clone()).map_err(message)?
+                        };
+                        if !sorted {
                             let key = checker
                                 .getSortKey(view)
                                 .map_err(message)?
@@ -147,7 +159,7 @@ impl Job<'_> {
                             return Err(format!("Alignments added out of order in SAMFileWriterImpl.addAlignment for {file}. Sort order is {order}. Offending records are at [{key}] and [{key}]"));
                         }
                     }
-                    writer.writeBAMAlignment(&mut record).map_err(message)?;
+                    writer.write_converted_bam(record).map_err(message)?;
                 }
                 self.counted();
             }

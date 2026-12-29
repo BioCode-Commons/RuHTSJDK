@@ -165,7 +165,7 @@ impl<'a> AbstractBAMFileIndex<'a> {
         let count = self.getNumberOfReferences()?;
         let mut last = -1;
         for _ in 0..count {
-            self.skipBins()?;
+            self.skipBins(false)?;
             let linear = self.readInteger()?;
             if linear > 0 {
                 self.skipItems(linear - 1, 8)?;
@@ -331,10 +331,16 @@ impl<'a> AbstractBAMFileIndex<'a> {
             })?;
         self.skipBytes(total)
     }
-    fn skipBins(&mut self) -> Result<()> {
+    fn skipBins(&mut self, read_bin_number: bool) -> Result<()> {
         let count = self.readInteger()?;
         for _ in 0..count {
-            self.skipBytes(4)?;
+            // skipToSequence reads the bin number. getStartOfLastLinearBin
+            // skips it. Truncated buffers can fail differently on each path.
+            if read_bin_number {
+                self.readInteger()?;
+            } else {
+                self.skipBytes(4)?;
+            }
             let n = self.readInteger()?;
             self.skipItems(n, 16)?;
         }
@@ -359,7 +365,7 @@ impl<'a> AbstractBAMFileIndex<'a> {
             0
         };
         for _ in first..index {
-            self.skipBins()?;
+            self.skipBins(true)?;
             let n = self.readInteger()?;
             self.skipItems(n, 8)?;
         }

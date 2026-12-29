@@ -28,7 +28,7 @@
 
 use super::{
     util::{AsciiWriter, BinaryCodec, StringUtil},
-    SAMBinaryTagAndValue as Node, SAMTagValue as Value, TagValueAndUnsignedArrayFlag,
+    SAMBinaryTagAndValue as Node, SAMTagArray, SAMTagValue as Value, TagValueAndUnsignedArrayFlag,
     ValidationStringency,
 };
 use std::{fmt, io};
@@ -99,6 +99,9 @@ enum Scalar<'a> {
     Text(&'a [u8]),
     Number(i64),
 }
+
+// Borrowed RG and PG values from the validated scalar tag block.
+type ScalarIdentifiers<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
 pub struct BinaryTagCodec<'w, 's> {
     output: &'w mut BinaryCodec<'s>,
@@ -176,36 +179,58 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             Value::String(text) => out.writeString(text, false, true)?,
             Value::Character(c) => out.writeByte(*c)?,
             Value::Float(f) => out.writeFloat(*f)?,
-            Value::ByteArray(a) => a.read(|values| {
+            Value::ByteArray(a) => {
                 out.writeByte(if unsigned { b'C' } else { b'c' })?;
-                out.writeInt(values.len() as i32)?;
-                out.writeBytes(values)
-            })?,
-            Value::ShortArray(a) => a.read(|values| {
+                if out.is_record_writer() {
+                    // Preserve bulk writes on the internal buffered record path.
+                    a.read(|values| {
+                        out.writeInt(values.len() as i32)?;
+                        out.writeBytes(values)
+                    })?;
+                } else {
+                    Self::write_elements(out, a, |out, x| out.writeByte(x))?;
+                }
+            }
+            Value::ShortArray(a) => {
                 out.writeByte(if unsigned { b'S' } else { b's' })?;
-                out.writeInt(values.len() as i32)?;
-                for &x in values {
-                    out.writeShort(x)?;
-                }
-                Ok::<_, io::Error>(())
-            })?,
-            Value::IntArray(a) => a.read(|values| {
+                Self::write_elements(out, a, |out, x| out.writeShort(x))?;
+            }
+            Value::IntArray(a) => {
                 out.writeByte(if unsigned { b'I' } else { b'i' })?;
-                out.writeInt(values.len() as i32)?;
-                for &x in values {
-                    out.writeInt(x)?;
-                }
-                Ok::<_, io::Error>(())
-            })?,
-            Value::FloatArray(a) => a.read(|values| {
+                Self::write_elements(out, a, |out, x| out.writeInt(x))?;
+            }
+            Value::FloatArray(a) => {
                 out.writeByte(b'f')?;
-                out.writeInt(values.len() as i32)?;
-                for &x in values {
-                    out.writeFloat(x)?;
-                }
-                Ok::<_, io::Error>(())
-            })?,
+                Self::write_elements(out, a, |out, x| out.writeFloat(x))?;
+            }
             _ => unreachable!("Integer values are handled above"),
+        }
+        Ok(())
+    }
+
+    fn write_elements<T: Copy>(
+        out: &mut BinaryCodec<'s>,
+        a: &SAMTagArray<T>,
+        mut write: impl FnMut(&mut BinaryCodec<'s>, T) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if out.is_record_writer() {
+            return a.read(|values| {
+                out.writeInt(values.len() as i32)?;
+                for &value in values {
+                    write(out, value)?;
+                }
+                Ok(())
+            });
+        }
+        // Public OutputStream callbacks observe one element at a time. A
+        // failed write leaves the preceding elements in the output, and a
+        // callback may change a later element through a shared array view.
+        // Release the read guard before invoking any such callback.
+        let len = a.len();
+        out.writeInt(len as i32)?;
+        for i in 0..len {
+            let value = a.get(i).expect("SAM tag arrays have fixed length");
+            write(out, value)?;
         }
         Ok(())
     }
@@ -952,7 +977,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     fn scan_scalar_bytes<'a, const FUSED_ID: bool>(
         mut input: &'a [u8],
         mut visit: impl FnMut([u8; 2], u8, &'a [u8]) -> Option<()>,
-    ) -> Option<(Option<&'a [u8]>, Option<&'a [u8]>)> {
+    ) -> Option<ScalarIdentifiers<'a>> {
         let mut seen = [0u16; 16];
         let mut occupied = 0u64;
         let (mut group, mut program) = (None, None);

@@ -65,7 +65,7 @@ fn extension(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     name.into()
 }
-fn uri(path: &Path) -> String {
+pub(super) fn uri(path: &Path) -> String {
     SamInputResource::ofPath(path).data().asUrl().map_or_else(
         || path.display().to_string(),
         |s| s.replacen("file:", "file://", 1),
@@ -564,16 +564,21 @@ impl SAMFileWriterFactory {
     }
 }
 
-// A BAM path receives one BGZF member at a time from send_block. Java's
-// buffered file commits data only on overflow, flush or explicit close.
-struct BufferedBamFile {
+// Java's buffered file commits data only on overflow, flush or explicit
+// close. An abandoned writer must leave its pending BAM or CRAM bytes unwritten.
+struct BufferedFile<const BAM: bool> {
     output: Option<BufWriter<File>>,
     offset: usize,
 }
 
-impl Write for BufferedBamFile {
+impl<const BAM: bool> Write for BufferedFile<BAM> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let out = self.output.as_mut().expect("open BAM file");
+        let out = self.output.as_mut().expect("open output file");
+        if !BAM {
+            // CRAM already writes the file definition, container header
+            // and header block at the boundaries used by HTSJDK.
+            return out.write(data);
+        }
         let total = self.offset + data.len();
         // When a whole member fits, a single write has the same effect. On
         // overflow match writeGzipBlock's field boundaries: the next header
@@ -613,11 +618,11 @@ impl Write for BufferedBamFile {
         Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.output.as_mut().expect("open BAM file").flush()
+        self.output.as_mut().expect("open output file").flush()
     }
 }
 
-impl Drop for BufferedBamFile {
+impl<const BAM: bool> Drop for BufferedFile<BAM> {
     fn drop(&mut self) {
         // Dropping a BufWriter normally flushes it, publishing an extra
         // prefix if a caller abandoned the writer after a parse failure.
@@ -645,12 +650,15 @@ impl Settings {
         };
         let file = create(path, context)?;
         let output: Output = if format == Format::BAM_TYPE && self.buffer > 0 {
-            Box::new(BufferedBamFile {
+            Box::new(BufferedFile::<true> {
                 output: Some(BufWriter::with_capacity(self.buffer as usize, file)),
                 offset: 0,
             })
         } else if format == Format::CRAM_TYPE && self.buffer > 0 {
-            Box::new(BufWriter::with_capacity(self.buffer as usize, file))
+            Box::new(BufferedFile::<false> {
+                output: Some(BufWriter::with_capacity(self.buffer as usize, file)),
+                offset: 0,
+            })
         } else {
             Box::new(file)
         };
@@ -708,15 +716,15 @@ impl Settings {
             if let Some(digest) = digest {
                 writer.setOutputCloseAction(move || digest.0.borrow_mut().close());
             }
+            if let Some(path) = path {
+                writer.setOutputResource(uri(path));
+            }
             self.initialize(&mut writer, header, presorted)?;
             if self.create_index
                 && path.is_some_and(regular)
                 && writer.getSortOrder() == Some(SortOrder::coordinate)
             {
                 writer.enableBamIndexConstruction()?;
-            }
-            if let Some(path) = path {
-                writer.setOutputResource(uri(path));
             }
             if !self.asynchronous && self.ordered_workers >= 2 && path.is_some() {
                 if presorted {

@@ -40,6 +40,15 @@ use std::{
 /// The stream is borrowed for each call so switching references never leaves
 /// a codec holding a closed descriptor.
 pub trait PairInfoCodec<K, V> {
+    /// Called once before a spill and for each direct append. The stream
+    /// stays borrowed by the map and is passed again to each encode call.
+    fn setOutputStream(&mut self, _output: &mut dyn Write) -> io::Result<()> {
+        Ok(())
+    }
+    /// Called once before decoding a partition, even when opening it again.
+    fn setInputStream(&mut self, _input: &mut dyn Read) -> io::Result<()> {
+        Ok(())
+    }
     fn encode(&mut self, output: &mut dyn Write, key: &K, value: &V) -> io::Result<()>;
     fn decode(&mut self, input: &mut dyn Read) -> io::Result<(K, V)>;
 }
@@ -229,6 +238,8 @@ pub struct CoordinateSortedPairInfoMap<K, V, C, O = ()> {
     streams: FileAppendStreamLRUCache,
     codec: C,
     active: Option<i32>,
+    last_append: Option<i32>,
+    iteration_start_failed: bool,
     resident: BucketMap<K, V>,
     counts: BucketMap<i32, i32>,
 }
@@ -290,9 +301,19 @@ impl<
             streams,
             codec,
             active: None,
+            last_append: None,
+            iteration_start_failed: false,
             resident: BucketMap::new(),
             counts: BucketMap::new(),
         })
+    }
+    fn check_not_iterating(&self) -> Result<(), PairInfoMapError> {
+        if self.iteration_start_failed {
+            return Err(PairInfoMapError::IllegalState(
+                "Cannot be called when iteration is in progress".to_owned(),
+            ));
+        }
+        Ok(())
     }
     fn file(&self, index: i32) -> PathBuf {
         self.dir.join(format!("{index}.tmp"))
@@ -301,6 +322,8 @@ impl<
         if self.active == Some(index) {
             return Ok(());
         }
+        // A spill can promote a different writer and a load can remove one.
+        self.last_append = None;
         if let Some(previous) = self.active {
             let path = self.file(previous);
             if path.try_exists()? {
@@ -318,6 +341,7 @@ impl<
                 if self.registered.insert(previous) {
                     let _ = DeleteOnExitPathHook::add(&path);
                 }
+                self.codec.setOutputStream(output)?;
                 let keys = self.order.keys(true)?;
                 for (name, value) in self.resident.ordered(keys.as_deref())? {
                     self.codec.encode(output, name, value)?;
@@ -343,6 +367,7 @@ impl<
                 File::open(&path)
                     .map_err(|e| super::util::IOUtil::fileStreamOpenFailure(&path, e))?,
             );
+            self.codec.setInputStream(&mut input)?;
             for _ in 0..count {
                 let (key, value) = self.codec.decode(&mut input)?;
                 if self.resident.items.contains_key(&key) {
@@ -366,6 +391,7 @@ impl<
         Ok(())
     }
     pub fn put(&mut self, index: i32, key: K, record: V) -> Result<(), PairInfoMapError> {
+        self.check_not_iterating()?;
         if self.active.is_none() && index == INVALID_SEQUENCE_INDEX {
             return Err(null_pointer(r#"Cannot invoke "java.util.Map.containsKey(Object)" because "this.mapInRam" is null"#).into());
         }
@@ -378,23 +404,40 @@ impl<
             self.order.update(&key, true)?;
             self.resident.insert(key, record);
         } else {
-            let path = self.file(index);
             let mut missing = MissingOutput;
-            let writer: &mut dyn Write = match self.streams.get(&path)? {
-                Some(stream) => stream,
-                None => &mut missing,
+            // Consecutive appends to the same partition already have the
+            // correct writer at the head of the LRU. Avoid rebuilding and
+            // hashing its path, but still invoke the codec for every record.
+            let writer: &mut dyn Write = if self.last_append == Some(index) {
+                self.streams.newest_stream().expect("cached append stream")
+            } else {
+                self.last_append = None;
+                let path = self.file(index);
+                let stream = self.streams.get(&path)?;
+                if self.registered.insert(index) {
+                    let _ = DeleteOnExitPathHook::add(&path);
+                }
+                match stream {
+                    Some(stream) => {
+                        self.last_append = Some(index);
+                        stream
+                    }
+                    None => &mut missing,
+                }
             };
-            if self.registered.insert(index) {
-                let _ = DeleteOnExitPathHook::add(&path);
-            }
+            self.codec.setOutputStream(writer)?;
             self.codec.encode(writer, &key, &record)?;
-            let count = self.counts.items.get(&index).map_or(0, |(_, count)| *count);
             self.order.updateReference(index, true)?;
-            self.counts.insert(index, count.wrapping_add(1));
+            if let Some((_, count)) = self.counts.items.get_mut(&index) {
+                *count = count.wrapping_add(1);
+            } else {
+                self.counts.insert(index, 1);
+            }
         }
         Ok(())
     }
     pub fn remove(&mut self, index: i32, key: &K) -> Result<Option<V>, PairInfoMapError> {
+        self.check_not_iterating()?;
         if self.active.is_none() && index == INVALID_SEQUENCE_INDEX {
             return Err(null_pointer(
                 r#"Cannot invoke "java.util.Map.remove(Object)" because "this.mapInRam" is null"#,
@@ -433,6 +476,7 @@ impl<
         K: Clone,
         V: Clone,
     {
+        self.check_not_iterating()?;
         let indices = if let Some(keys) = self.order.references(self.active)? {
             check_order(
                 &keys,
@@ -448,8 +492,14 @@ impl<
             indices: indices.into_iter(),
             keys: Vec::new().into_iter(),
             closed: false,
+            advance_failed: false,
         };
-        iter.advance()?;
+        if let Err(error) = iter.advance() {
+            // Java sets iterationInProgress before construction. If the
+            // initial load fails, no iterator is returned to clear it.
+            iter.map.iteration_start_failed = true;
+            return Err(error);
+        }
         Ok(iter)
     }
 }
@@ -492,6 +542,7 @@ pub struct PairInfoIterator<'a, K, V, C, O = ()> {
     indices: std::vec::IntoIter<i32>,
     keys: std::vec::IntoIter<K>,
     closed: bool,
+    advance_failed: bool,
 }
 impl<
         K: Eq + Hash + Clone + TupleElement + fmt::Display,
@@ -527,6 +578,13 @@ impl<
                 "Iterator has been closed".to_owned(),
             ));
         }
+        if self.advance_failed {
+            // The previous partition is exhausted but a failed load left
+            // its iterator installed. This is distinct from normal EOF.
+            return Err(PairInfoMapError::IllegalState(
+                "Should not happen".to_owned(),
+            ));
+        }
         Ok(self.keys.len() != 0)
     }
     pub fn nextEntry(&mut self) -> Result<(K, V), PairInfoMapError> {
@@ -534,7 +592,10 @@ impl<
         let key = self.keys.next().ok_or(PairInfoMapError::NoSuchElement)?;
         let value = self.map.resident.items[&key].1.clone();
         if self.keys.len() == 0 {
-            self.advance()?;
+            if let Err(error) = self.advance() {
+                self.advance_failed = true;
+                return Err(error);
+            }
         }
         Ok((key, value))
     }

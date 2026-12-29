@@ -134,7 +134,13 @@ impl BEDCodec {
         let mut count = 0;
         for field in &mut fields {
             count += 1;
-            if let Some(i) = remaining.find(['\t', ' ']) {
+            // Both separators are ASCII and cannot be UTF-8 continuation
+            // bytes. Scan only the bytes needed for the current field.
+            if let Some(i) = remaining
+                .as_bytes()
+                .iter()
+                .position(|&b| b == b'\t' || b == b' ')
+            {
                 *field = &remaining[..i];
                 remaining = if remaining.as_bytes()[i] == b' ' {
                     remaining[i..].trim_start_matches(' ')

@@ -31,7 +31,7 @@ use super::{
     BAMReaderIndex, BAMStartingAtIteratorFilter, CRAMIterator, CachingBAMFileIndex, Chunk,
     DiskBasedBAMFileIndex, FilteringIteratorState, PrimitiveSamReader, QueryInterval,
     ReaderImplementation, SAMException, SAMFileHeader, SAMRecord, SAMRecordFactory, SamFiles,
-    SamIndexes, SamReadIterator, SamReaderError, SamReaderIndexing, SamReaderType,
+    SamIndexes, SamReadIterator, SamReaderError, SamReaderIndexing, SamReaderType, SortOrder,
     ValidationStringency,
 };
 use std::{
@@ -614,6 +614,16 @@ impl<'a> CRAMIntervalIterator<'a> {
         }
         Ok(())
     }
+    /// Check only records consumed through this view. Like the Java empty
+    /// span iterator, a span without coordinates ignores the sort order.
+    pub fn assertSorted(&mut self, order: impl Into<Option<SortOrder>>) -> SamReadIterator<'_> {
+        let empty_span = matches!(self.filter, Filter::Raw) && self.stream.is_none();
+        let mut view = SamReadIterator::new(self);
+        if !empty_span {
+            view.assertSorted(order);
+        }
+        view
+    }
     pub fn hasNext(&mut self) -> Result<bool> {
         if matches!(self.filter, Filter::Raw) {
             if let Some(stream) = self.stream.as_mut() {
@@ -639,11 +649,14 @@ impl<'a> CRAMIntervalIterator<'a> {
     /// a record and cannot use the optional Iterator return value.
     pub fn nextRequired(&mut self) -> Result<SAMRecord> {
         self.nextRecord()?.ok_or_else(|| {
-            SamReaderError::illegal_state(match self.filter {
-                Filter::Raw if self.stream.is_none() => "No records.",
-                Filter::Raw => "java.util.NoSuchElementException",
-                _ => "Next called on empty CRAMIntervalIterator",
-            })
+            match self.filter {
+                Filter::Raw if self.stream.is_none() => {
+                    SAMException::runtimeException("No records.")
+                }
+                Filter::Raw => SAMException::noSuchElement(None),
+                _ => SAMException::noSuchElement(Some("Next called on empty CRAMIntervalIterator")),
+            }
+            .into()
         })
     }
     pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
@@ -682,6 +695,17 @@ impl CloseableIterator for CRAMIntervalIterator<'_> {
     }
     fn remove(&mut self) -> std::result::Result<(), IteratorError> {
         Self::remove(self)
+    }
+}
+impl CloseableIterator for &mut CRAMIntervalIterator<'_> {
+    fn hasNext(&mut self) -> bool {
+        CloseableIterator::hasNext(&mut **self)
+    }
+    fn close(&mut self) {
+        CRAMIntervalIterator::close(self);
+    }
+    fn remove(&mut self) -> std::result::Result<(), IteratorError> {
+        CRAMIntervalIterator::remove(self)
     }
 }
 impl<'a> SamReaderIndexing<'a> for CRAMFileReader<'a> {

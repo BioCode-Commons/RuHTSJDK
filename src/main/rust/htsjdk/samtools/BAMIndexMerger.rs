@@ -119,8 +119,13 @@ fn offset(offsets: &[i64], index: usize) -> io::Result<i64> {
     })
 }
 
+enum Destination<'a> {
+    Owned(Option<Box<dyn Write + 'a>>),
+    NonClosing(&'a mut dyn Write),
+}
+
 pub struct BAMIndexMerger<'a> {
-    output: Option<Box<dyn Write + 'a>>,
+    output: Destination<'a>,
     lengths: Vec<i64>,
     references: i32,
     dictionary: Option<SAMSequenceDictionary>,
@@ -129,15 +134,29 @@ pub struct BAMIndexMerger<'a> {
 }
 
 impl<'a> BAMIndexMerger<'a> {
+    /// A normal output stream is closed when the index writer closes.
     pub fn new(output: impl Write + 'a, headerLength: i64) -> io::Result<Self> {
-        Ok(Self {
-            output: Some(Box::new(output)),
+        Ok(Self::start(
+            Destination::Owned(Some(Box::new(output))),
+            headerLength,
+        ))
+    }
+
+    /// For a Java stream whose close is a no-op, such as ByteArrayOutputStream.
+    /// Each finish flushes the sink. A later finish appends another index.
+    pub fn withNonClosingOutput(output: &'a mut dyn Write, headerLength: i64) -> Self {
+        Self::start(Destination::NonClosing(output), headerLength)
+    }
+
+    fn start(output: Destination<'a>, headerLength: i64) -> Self {
+        Self {
+            output,
             lengths: vec![headerLength],
             references: -1,
             dictionary: None,
             indexes: Vec::new(),
             no_coordinate: 0,
-        })
+        }
     }
     pub fn openIndex(
         stream: impl SeekableStream + 'a,
@@ -188,10 +207,18 @@ impl<'a> BAMIndexMerger<'a> {
         if self.indexes.is_empty() {
             return Err(invalid("Cannot merge zero BAI files"));
         }
-        let output = self
-            .output
-            .take()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?;
+        let output: Box<dyn Write + '_> = match &mut self.output {
+            Destination::Owned(slot) => slot.take().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    super::SAMException::withMessageAndCause(
+                        "Exception opening output stream",
+                        io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"),
+                    ),
+                )
+            })?,
+            Destination::NonClosing(sink) => Box::new(&mut **sink),
+        };
         let mut position = 0i64;
         let offsets = self
             .lengths
@@ -203,25 +230,29 @@ impl<'a> BAMIndexMerger<'a> {
             .collect::<Vec<_>>();
         let mut writer =
             BinaryBAMIndexWriter::new(self.references, output).map_err(io::Error::other)?;
-        for reference in 0..self.references {
-            let mut results = Vec::with_capacity(self.indexes.len());
-            for index in &self.indexes {
-                let mut reader = index.try_borrow_mut().map_err(io::Error::other)?;
-                results.push(
-                    reader
-                        .mergeQueryResults(reference)
-                        .map_err(io::Error::other)?,
-                );
+        let result = (|| -> io::Result<()> {
+            for reference in 0..self.references {
+                let mut results = Vec::with_capacity(self.indexes.len());
+                for index in &self.indexes {
+                    let mut reader = index.try_borrow_mut().map_err(io::Error::other)?;
+                    results.push(
+                        reader
+                            .mergeQueryResults(reference)
+                            .map_err(io::Error::other)?,
+                    );
+                }
+                let merged = Self::merge_content(reference, &results, &offsets)?;
+                writer
+                    .writeReference(Some(&merged))
+                    .map_err(io::Error::other)?;
             }
-            let merged = Self::merge_content(reference, &results, &offsets)?;
             writer
-                .writeReference(Some(&merged))
-                .map_err(io::Error::other)?;
-        }
-        writer
-            .writeNoCoordinateRecordCount(self.no_coordinate)
-            .map_err(io::Error::other)?;
-        writer.close().map_err(io::Error::other)
+                .writeNoCoordinateRecordCount(self.no_coordinate)
+                .map_err(io::Error::other)
+        })();
+        // The Java try-with-resources also closes a partially written index.
+        // Keep the first failure if both the merge and the final flush fail.
+        result.and(writer.close().map_err(io::Error::other))
     }
     fn merge_content(
         reference: i32,

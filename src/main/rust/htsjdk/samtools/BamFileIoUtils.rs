@@ -65,7 +65,7 @@ impl BamFileIoUtils {
     ) -> io::Result<()> {
         Self::reheaderBamFileReporting(header, input, output, createMd5, createIndex, diagnostic)
     }
-    /// Like reheaderBamFileWithOptions, with a handler for index open
+    /// Like reheaderBamFileWithOptions, with a handler for index creation
     /// failures or cancellation (BrokenPipe) instead of the default stderr.
     /// If both outputs fail, the handler receives the worker failure and
     /// the caller receives the primary error.

@@ -426,14 +426,36 @@ impl VCFPlainSite {
         })
     }
 
-    pub(crate) fn compatible_samples(&self, header: &VCFHeader) -> bool {
-        match &self.calls {
-            None => !header.hasGenotypingData(),
-            Some(source) => {
-                header.hasFormatLine("GT")
-                    && header.getGenotypeSamples() == source.getGenotypeSamples()
-            }
+    /// An immutable output header can reuse a successful ordered sample
+    /// comparison across records from the same input. Weak handles keep an
+    /// old address from being reused without retaining retired headers.
+    pub(crate) fn compatible_samples(
+        &self,
+        header: &VCFHeader,
+        checked: &mut Vec<std::sync::Weak<VCFHeader>>,
+    ) -> bool {
+        let Some(source) = &self.calls else {
+            return !header.hasGenotypingData();
+        };
+        let ptr = Arc::as_ptr(source);
+        if checked
+            .iter()
+            .any(|known| std::ptr::eq(known.as_ptr(), ptr))
+        {
+            return true;
         }
+        if !header.hasFormatLine("GT") || header.getGenotypeSamples() != source.getGenotypeSamples()
+        {
+            return false;
+        }
+        const LIMIT: usize = 16;
+        if checked.len() == LIMIT {
+            checked.retain(|known| known.strong_count() > 0);
+        }
+        if checked.len() < LIMIT {
+            checked.push(Arc::downgrade(source));
+        }
+        true
     }
     /// Used by binary writers and by merged headers containing samples.
     pub fn materialize(&self) -> io::Result<VariantContext> {

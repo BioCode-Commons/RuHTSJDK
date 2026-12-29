@@ -31,7 +31,12 @@ fn closed() -> WriterError {
         "Attempt to add record to closed writer.",
     )
 }
-fn async_failure(error: WriterError) -> WriterError {
+fn async_failure(error: WriterError, on_worker: bool) -> WriterError {
+    let error = if on_worker {
+        error
+    } else {
+        error.into_relayed_failure()
+    };
     WriterError::withCause(
         "java.lang.RuntimeException",
         "Exception while writing records asynchronously",
@@ -232,11 +237,13 @@ impl<A: Send + 'static> Entry<A> {
                 if let Err(e) = invoke(|| sink.write(item)) {
                     let mut state = lock(&self.state);
                     state.running = false;
-                    let failure = async_failure(e);
                     if state.closed {
-                        state.completion = Some(Err(failure));
+                        state.completion = Some(Err(async_failure(e, state.close_on_worker)));
                     } else {
-                        state.failure = Some(failure);
+                        // The next write, an explicit writer close, or a pool
+                        // worker can observe this failure. Defer wrapping it
+                        // until we know where it will be consumed.
+                        state.failure = Some(e);
                     }
                     // Wake a producer stalled on capacity even when a
                     // failed sink leaves the remaining queue full.
@@ -269,7 +276,7 @@ impl<A: Send + 'static> Entry<A> {
             }
             if let Some(error) = state.failure.take() {
                 state.closed = true;
-                return Err(error);
+                return Err(async_failure(error, false));
             }
             if state.queue.remainingCapacity() > 0 {
                 break;
@@ -303,7 +310,7 @@ impl<A: Send + 'static> Finalizer for Entry<A> {
         state.closed = true;
         state.close_on_worker = on_worker;
         if let Some(error) = state.failure.take() {
-            state.completion = Some(Err(error));
+            state.completion = Some(Err(async_failure(error, on_worker)));
         } else if !state.running {
             if let Err(e) = self.schedule(&mut state, executor) {
                 state.completion = Some(Err(e));

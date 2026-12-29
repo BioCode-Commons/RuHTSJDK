@@ -306,8 +306,8 @@ fn parse_float(text: &str) -> Option<f32> {
     FormatUtil::new().parseFloat(text).ok()
 }
 
-// Java Float.toString changes to scientific notation below 1e-3 and at
-// 1e7. A fractional digit is required even for an integral significand.
+// Match the decimal spelling used by Java 17 for both scalar and B:f tags.
+// Rust's shortest decimal can differ even when it parses to the same bits.
 fn format_float(n: f32, out: &mut String) {
     if n.is_nan() {
         out.push_str("NaN");
@@ -325,27 +325,92 @@ fn format_float(n: f32, out: &mut String) {
         out.push_str("0.0");
         return;
     }
-    if (1e-3..1e7).contains(&n) {
-        let _ = write!(out, "{n:?}");
-        return;
+    let (mut digits, mut place) = float_decimal(n);
+    while digits % 10 == 0 {
+        digits /= 10;
+        place += 1;
     }
-    let scientific = format!("{n:e}");
-    if let Some((sig, exp)) = scientific.split_once('e') {
-        if sig.contains('.') {
-            out.push_str(sig);
+    let start = out.len();
+    TextTagCodec::append_decimal(out, digits as i64);
+    let len = out.len() - start;
+    let split = len as i32 + place;
+    if !(-2..=7).contains(&split) {
+        if len == 1 {
+            out.push_str(".0");
         } else {
-            // Very small subnormals may have only one round-tripping
-            // digit. Choose the closest two-digit decimal in this case.
-            let rounded = format!("{n:.1e}");
-            if let Some((digits, power)) = rounded.split_once('e') {
-                out.push_str(digits);
-                out.push('E');
-                out.push_str(power);
-                return;
-            }
+            out.insert(start + 1, '.');
         }
         out.push('E');
-        out.push_str(exp);
+        TextTagCodec::append_decimal(out, i64::from(split - 1));
+    } else if split <= 0 {
+        out.insert_str(start, &"0.00"[..(2 - split) as usize]);
+    } else if place >= 0 {
+        out.extend(std::iter::repeat_n('0', place as usize));
+        out.push_str(".0");
+    } else {
+        out.insert(start + split as usize, '.');
+    }
+}
+
+// Return (digits, place) for digits * 10^place. Keep all rounding decisions
+// in integers, including the half-spacing below exact powers of two.
+fn float_decimal(x: f32) -> (u64, i32) {
+    let bits = x.to_bits();
+    let biased = bits >> 23;
+    let mantissa = (bits & 0x7f_ffff) | (u32::from(biased != 0) << 23);
+    let precision = mantissa.ilog2() as i32 + 1;
+    let exponent = biased.max(1) as i32 - 127 + precision - 24;
+    if exponent <= 62 && x.fract() == 0.0 {
+        // Java converts exact integers fitting in a signed long by discarding
+        // whole decimal places smaller than a quarter of the binary spacing.
+        let place = (1_u64 << (exponent - 25).max(0)).ilog10();
+        let unit = 10_u64.pow(place);
+        return ((x as u64 + unit / 2) / unit, place as i32);
+    }
+
+    // Use the same leading-place estimate as FormatUtil::large_decimal. This
+    // determines which signed arithmetic path the reference uses.
+    let normalized = f64::from(mantissa) / ((1_u32 << (precision - 1)) as f64);
+    let mut place = ((normalized - 1.5) * 0.289529654
+        + 0.176091259
+        + f64::from(exponent) * std::f64::consts::LOG10_2)
+        .floor() as i32;
+    let extra = i32::from(mantissa.is_power_of_two());
+    let shift = exponent - precision - extra - place;
+    // In binary32, place lies in [-45, 38]. The largest divisor here is
+    // below 2^115, leaving room for the decimal steps without big integers.
+    let mut margin = 5_u128.pow((-place).max(0) as u32) << shift.max(0);
+    let divisor = 5_u128.pow(place.max(0) as u32) << (-shift).max(0);
+    let mut rem = (u128::from(mantissa) << (1 + extra)) * margin;
+    // The reference compares ten times the remainder plus margin using
+    // signed arithmetic for its small and medium divisors. Test the bounds
+    // before multiplying so a wrapped comparison does not require overflow.
+    let limit = if divisor <= i32::MAX as u128 / 10 {
+        i32::MAX as u128 / 10
+    } else {
+        i64::MAX as u128 / 10
+    };
+    let mut digits = 0_u64;
+    let first = place;
+    loop {
+        digits = digits * 10 + (rem / divisor) as u64;
+        rem %= divisor;
+        let lower = rem < margin;
+        let upper = if divisor <= limit {
+            margin > limit || (rem + margin <= limit && divisor - rem < margin)
+        } else {
+            divisor - rem <= margin
+        };
+        // Scientific notation requires a second digit before rounding.
+        if (lower || upper) && (place != first || (-3..=7).contains(&place)) {
+            if upper && (!lower || 2 * rem > divisor || (2 * rem == divisor && digits % 2 == 1)) {
+                digits += 1;
+            }
+            return (digits, place);
+        }
+        place -= 1;
+        rem *= 10;
+        margin *= 10;
     }
 }
 fn append_array(out: &mut String, value: &Value, unsigned: bool) -> Result<(), String> {

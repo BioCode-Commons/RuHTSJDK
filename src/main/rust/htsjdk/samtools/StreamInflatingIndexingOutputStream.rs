@@ -4,7 +4,7 @@
 #![allow(non_snake_case)]
 use super::{
     bam_file_reader::IndexFrame,
-    util::{BlockCompressedStreamConstants, BlockGunzipper, RuntimeIOException},
+    util::{BlockCompressedStreamConstants, BlockGunzipper},
     BAMFileReader, BAMIndexer, DefaultSAMRecordFactory, SAMException, SAMRecord,
     ValidationStringency,
 };
@@ -40,8 +40,9 @@ impl<R: Read> Indexer<R> {
             None => Ok(()),
         }
     }
-    // Separate the file-open failure from invalid sort order, decoding,
-    // processing and finish errors. Only block copy can tolerate the former.
+    // In a block copy the Java index worker reports constructor failures
+    // independently of the primary stream. A subsequent write to its closed
+    // pipe still fails. Direct indexing continues to propagate the error.
     fn build(self) -> io::Result<Option<SAMException>> {
         let mut reader = BAMFileReader::fromInputStream(
             self.stream,
@@ -59,15 +60,7 @@ impl<R: Read> Indexer<R> {
             .ok_or_else(|| io::Error::other("Missing BAM header"))?;
         let mut index = match BAMIndexer::fromFile(self.index, header) {
             Ok(index) => index,
-            Err(e)
-                if e.getCause()
-                    .and_then(|cause| cause.downcast_ref::<io::Error>())
-                    .and_then(io::Error::get_ref)
-                    .is_some_and(|cause| cause.is::<RuntimeIOException>()) =>
-            {
-                return Ok(Some(e))
-            }
-            Err(e) => return Err(io::Error::other(e)),
+            Err(e) => return Ok(Some(e)),
         };
         for frame in reader
             .getIterator()
@@ -199,10 +192,17 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
                     result
                 }
             })?;
+        // Java uses a full transfer buffer for the indexing pipe. A final
+        // partial transfer can still be accepted before the worker exits.
+        let capacity = if block_copy {
+            super::Defaults::NON_ZERO_BUFFER_SIZE as usize
+        } else {
+            BUFFER
+        };
         Ok(Self {
             output: Some(output),
             pipe: Some(BufWriter::with_capacity(
-                BUFFER,
+                capacity,
                 PipeOutput {
                     sender,
                     started: false,
@@ -298,7 +298,7 @@ impl<W: Write> StreamInflatingIndexingOutputStream<W> {
         let started = writer
             .pipe
             .as_ref()
-            .is_none_or(|p| p.get_ref().started || p.buffer().len() == BUFFER);
+            .is_none_or(|p| p.get_ref().started || p.buffer().len() >= BUFFER);
         let abort = copied.is_err() || !started;
         let result = copied.and_then(|()| {
             close(
@@ -342,7 +342,20 @@ impl<W: Write> Write for StreamInflatingIndexingOutputStream<W> {
         // Java writes the BAM first. If the active index worker has
         // stopped, a subsequent pipe write fails the copy. An error seen
         // only after the final write is reported by the worker on close.
-        self.pipe.as_mut().ok_or_else(closed)?.write_all(accepted)?;
+        let pipe = self.pipe.as_mut().ok_or_else(closed)?;
+        if self.block_copy && !pipe.buffer().is_empty() && pipe.get_ref().pending.is_some() {
+            // A full transfer and its tail occupy both sides of the pipe.
+            // Deliver them before accepting another write, even a short
+            // terminator. Otherwise a dead reader is hidden until close.
+            pipe.flush()?;
+        }
+        pipe.write_all(accepted)?;
+        // SamStreams can recognize the first BAM member after BUFFER bytes.
+        // Do not defer a possible index creation error past cancellation of
+        // the primary output just because the next transfer has not started.
+        if self.block_copy && !pipe.get_ref().started && pipe.buffer().len() >= BUFFER {
+            pipe.flush()?;
+        }
         Ok(count)
     }
     fn flush(&mut self) -> io::Result<()> {

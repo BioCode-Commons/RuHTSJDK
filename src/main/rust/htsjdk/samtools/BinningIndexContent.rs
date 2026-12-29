@@ -36,6 +36,9 @@ use super::{
 pub struct BinningIndexContentBinList {
     // Keep empty slots the size of a pointer, as in Java's sparse array.
     bins: Vec<Option<Box<Bin>>>,
+    // Out-of-hierarchy slots follow the ordinary array in ascending order.
+    // They remain addressable and serializable without allocating all holes.
+    extra_slots: Option<Box<[i32]>>,
     pub numberOfNonNullBins: i32,
     pub maxBinNumber: i32,
 }
@@ -49,11 +52,63 @@ impl BinningIndexContentBinList {
         )
     }
 
-    pub(super) fn from_sparse(bins: Vec<Option<Box<Bin>>>, count: i32) -> Self {
+    const STANDARD_SLOTS: usize = GenomicIndexUtil::MAX_BINS as usize + 1;
+
+    pub(super) fn from_sparse(mut bins: Vec<Option<Box<Bin>>>, count: i32) -> Self {
+        let max_bin = (bins.len() as i32).wrapping_sub(1);
+        let extra_slots = if bins.len() > Self::STANDARD_SLOTS {
+            let mut slots = Vec::new();
+            let prefix = bins[..Self::STANDARD_SLOTS]
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |i| i + 1);
+            let mut n = 0;
+            bins.retain(|entry| {
+                let slot = n;
+                n += 1;
+                if slot < Self::STANDARD_SLOTS {
+                    return slot < prefix;
+                }
+                if entry.is_some() {
+                    slots.push(slot as i32);
+                    true
+                } else {
+                    false
+                }
+            });
+            Some(slots.into_boxed_slice())
+        } else {
+            None
+        };
         Self {
             numberOfNonNullBins: count,
-            maxBinNumber: (bins.len() as i32).wrapping_sub(1),
+            maxBinNumber: max_bin,
             bins,
+            extra_slots,
+        }
+    }
+
+    pub(crate) fn from_tabix(
+        mut bins: Vec<Option<Box<Bin>>>,
+        extra: std::collections::BTreeMap<i32, Box<Bin>>,
+        count: i32,
+    ) -> Self {
+        let Some((&max_bin, _)) = extra.last_key_value() else {
+            return Self::from_sparse(bins, count);
+        };
+        while matches!(bins.last(), Some(None)) {
+            bins.pop();
+        }
+        let mut slots = Vec::with_capacity(extra.len());
+        for (number, bin) in extra {
+            slots.push(number);
+            bins.push(Some(bin));
+        }
+        Self {
+            numberOfNonNullBins: count,
+            maxBinNumber: max_bin,
+            bins,
+            extra_slots: Some(slots.into_boxed_slice()),
         }
     }
 
@@ -63,10 +118,21 @@ impl BinningIndexContentBinList {
         if number < 0 {
             return Err(format!(
                 "Index {number} out of bounds for length {}",
-                self.bins.len()
+                i64::from(self.maxBinNumber) + 1
             ));
         }
-        Ok(self.bins.get(number as usize).and_then(Option::as_deref))
+        let slot = number as usize;
+        let Some(slots) = &self.extra_slots else {
+            return Ok(self.bins.get(slot).and_then(Option::as_deref));
+        };
+        let end = self.bins.len() - slots.len();
+        if slot < end {
+            return Ok(self.bins[slot].as_deref());
+        }
+        Ok(slots
+            .binary_search(&number)
+            .ok()
+            .and_then(|i| self.bins[end + i].as_deref()))
     }
 
     pub const fn getNumberOfNonNullBins(&self) -> i32 {
@@ -85,9 +151,27 @@ impl BinningIndexContentBinList {
     }
 
     pub fn hashCode(&self) -> i32 {
-        let array_hash = self.bins.iter().fold(1, |hash, slot| {
+        let end = self.bins.len() - self.extra_slots.as_ref().map_or(0, |slots| slots.len());
+        let mut array_hash = self.bins[..end].iter().fold(1, |hash, slot| {
             hash_step(hash, slot.as_deref().map_or(0, Bin::hashCode))
         });
+        if let Some(slots) = &self.extra_slots {
+            // Arrays.hashCode includes every null slot. Skip the intervening
+            // zero contributions with one wrapping multiplication per gap.
+            let mut next = end as u32;
+            for (&slot, bin) in slots.iter().zip(&self.bins[end..]) {
+                let gap = slot as u32 - next;
+                array_hash = hash_step(
+                    array_hash.wrapping_mul(31_i32.wrapping_pow(gap)),
+                    bin.as_deref().map_or(0, Bin::hashCode),
+                );
+                next = slot as u32 + 1;
+            }
+            let gap = (self.maxBinNumber as u32)
+                .wrapping_add(1)
+                .saturating_sub(next);
+            array_hash = array_hash.wrapping_mul(31_i32.wrapping_pow(gap));
+        }
         hash_step(
             hash_step(array_hash, self.numberOfNonNullBins),
             self.maxBinNumber,

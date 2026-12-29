@@ -25,17 +25,34 @@
 //! Byte values retain the Java byte's bit pattern as u8.
 #![allow(non_snake_case)]
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
+
+struct Input<R> {
+    source: R,
+    bytes: Box<[u8]>,
+    next: usize,
+    valid: usize,
+}
+impl<R> Input<R> {
+    fn remaining(&self) -> &[u8] {
+        &self.bytes[self.next..self.valid]
+    }
+}
 
 pub struct FastLineReader<R: Read> {
-    input: Option<BufReader<R>>,
+    input: Option<Input<R>>,
     at_eof: bool,
 }
 
 impl<R: Read> FastLineReader<R> {
     pub fn new(input: R) -> io::Result<Self> {
         let mut reader = Self {
-            input: Some(BufReader::with_capacity(512_000, input)),
+            input: Some(Input {
+                source: input,
+                bytes: vec![0; 512_000].into_boxed_slice(),
+                next: 0,
+                valid: 0,
+            }),
             at_eof: false,
         };
         reader.ensureBufferNotEmpty()?;
@@ -46,22 +63,36 @@ impl<R: Read> FastLineReader<R> {
         self.at_eof
     }
 
-    fn input(&mut self) -> io::Result<&mut BufReader<R>> {
+    fn input(&mut self) -> io::Result<&mut Input<R>> {
         self.input
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))
     }
 
     fn ensureBufferNotEmpty(&mut self) -> io::Result<bool> {
-        loop {
-            match self.input()?.fill_buf() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                result => {
-                    self.at_eof = result?.is_empty();
-                    return Ok(!self.at_eof);
-                }
-            }
+        let input = self.input()?;
+        if input.next < input.valid {
+            return Ok(true);
         }
+        // Java resets nextByte before reading, then assigns numBytes only
+        // on success. If the read fails, a caller that catches the error
+        // sees the previous buffer again, starting at its first byte.
+        input.next = 0;
+        let n = loop {
+            match input.source.read(&mut input.bytes) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        if n > input.bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Read beyond buffer",
+            ));
+        }
+        input.valid = n;
+        self.at_eof = n == 0;
+        Ok(!self.at_eof)
     }
 
     pub fn atEoln(&mut self) -> io::Result<bool> {
@@ -71,7 +102,7 @@ impl<R: Read> FastLineReader<R> {
     pub fn skipNewlines(&mut self) -> io::Result<bool> {
         let mut skipped = false;
         while self.atEoln()? {
-            self.input()?.consume(1);
+            self.input()?.next += 1;
             skipped = true;
         }
         Ok(skipped)
@@ -83,7 +114,7 @@ impl<R: Read> FastLineReader<R> {
 
     pub fn getByte(&mut self) -> io::Result<u8> {
         let byte = self.peekByte()?;
-        self.input()?.consume(1);
+        self.input()?.next += 1;
         self.ensureBufferNotEmpty()?;
         Ok(byte)
     }
@@ -94,7 +125,7 @@ impl<R: Read> FastLineReader<R> {
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"))?;
         input
-            .buffer()
+            .remaining()
             .first()
             .copied()
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Cannot getByte() if EOF."))
@@ -110,17 +141,19 @@ impl<R: Read> FastLineReader<R> {
             io::Error::new(io::ErrorKind::InvalidInput, "Invalid output buffer index")
         })?;
         let mut total = 0;
-        while total < dst.len() && self.ensureBufferNotEmpty()? {
+        // Even a zero-capacity call checks for input before the final
+        // lookahead, just like the first iteration of the Java do/while.
+        while self.ensureBufferNotEmpty()? {
             let input = self.input()?;
-            let src = input.buffer();
+            let src = input.remaining();
             let available = src.len().min(dst.len() - total);
             // Only search the bytes that fit. The separator remains unread,
             // even if it is just past the end of the caller's output window.
             let n = memchr::memchr2(b'\r', b'\n', &src[..available]).unwrap_or(available);
             dst[total..total + n].copy_from_slice(&src[..n]);
-            input.consume(n);
+            input.next += n;
             total += n;
-            if n < available {
+            if n < available || total == dst.len() {
                 break;
             }
         }

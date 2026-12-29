@@ -100,6 +100,7 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
             buffer_size,
             buffer_count,
             thread_name,
+            None,
             |i| Ok(i.next()),
             |_| {},
         )
@@ -118,6 +119,7 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
             buffer_size,
             buffer_count,
             thread_name,
+            None,
             |i| i.next().transpose(),
             |_| {},
         )
@@ -135,6 +137,7 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
             buffer_size,
             buffer_count,
             thread_name,
+            Some(CloseableIterator::hasNext),
             |i| Ok(i.next()),
             |source| source.close(),
         )
@@ -145,6 +148,7 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
         buffer_size: i32,
         buffer_count: i32,
         name: Option<&str>,
+        probe: Option<fn(&mut I) -> bool>,
         next: fn(&mut I) -> io::Result<Option<T>>,
         close: fn(&mut I),
     ) -> io::Result<Self> {
@@ -178,18 +182,44 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
         let worker = thread::Builder::new()
             .name(name)
             .spawn(move || -> Cleanup {
+                // Avoid repeated growth for common batch widths. Bound the
+                // initial allocation for wide or sparsely populated batches.
+                let hint = (buffer_size as usize).min(8192 / std::mem::size_of::<T>().max(1));
                 'producer: loop {
                     let mut values = Vec::new();
                     let mut failure = None;
+                    let mut opened = false;
                     let mut terminal = false;
-                    for _ in 0..buffer_size {
-                        if cancel.load(Ordering::Acquire) {
+                    for offset in 0..buffer_size {
+                        if probe.is_none() && cancel.load(Ordering::Acquire) {
                             break 'producer;
                         }
-                        match catch_unwind(AssertUnwindSafe(|| next(&mut source))) {
-                            Ok(Ok(Some(item))) => values.push(item),
-                            Ok(Ok(None)) => {
-                                terminal = true;
+                        let read = catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(has_next) = probe {
+                                // readAhead probes once before opening a batch and
+                                // once per item. A short batch is not itself EOF.
+                                if offset == 0 && !has_next(&mut source) {
+                                    return Ok((None, true));
+                                }
+                                opened = true;
+                                if !has_next(&mut source) {
+                                    return Ok((None, false));
+                                }
+                                if cancel.load(Ordering::Acquire) {
+                                    return Ok((None, true));
+                                }
+                            }
+                            next(&mut source).map(|item| (item, true))
+                        }));
+                        match read {
+                            Ok(Ok((Some(item), _))) => {
+                                if offset == 0 && hint > 4 {
+                                    values.reserve_exact(hint);
+                                }
+                                values.push(item);
+                            }
+                            Ok(Ok((None, eof))) => {
+                                terminal = eof;
                                 break;
                             }
                             Ok(Err(error)) => {
@@ -207,7 +237,10 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
                             }
                         }
                     }
-                    terminal |= failure.is_some();
+                    // A failure in an already opened block is observable after its
+                    // successful prefix. Java may still prefetch another block,
+                    // but it never returns those records to the consumer.
+                    terminal |= failure.is_some() && !opened;
                     let block = Batch {
                         values: values.into_iter(),
                         failure,

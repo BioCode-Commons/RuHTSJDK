@@ -70,6 +70,7 @@ webmaster
 
  */
 
+// Modified 2026-12-29 to align cutover arithmetic and fractional seconds.
 // Modified 2026-12-15 for RuHTSJDK. The Java implementation was adapted to
 // Rust with UTC epoch milliseconds and native GregorianCalendar arithmetic.
 // Source: https://github.com/samtools/htsjdk/blob/5.0.0/src/main/java/htsjdk/samtools/util/DateParser.java
@@ -110,7 +111,10 @@ impl InvalidDateException {
         self.0.getCause()
     }
     pub fn getClassName(&self) -> &'static str {
-        "htsjdk.samtools.util.DateParser$InvalidDateException"
+        match self.0.getClassName() {
+            "java.util.NoSuchElementException" => "java.util.NoSuchElementException",
+            _ => "htsjdk.samtools.util.DateParser$InvalidDateException",
+        }
     }
     pub fn toString(&self) -> String {
         match self.getMessage() {
@@ -122,7 +126,13 @@ impl InvalidDateException {
 
 impl fmt::Display for InvalidDateException {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.getMessage().unwrap_or("InvalidDateException"))
+        f.write_str(
+            self.getMessage()
+                .unwrap_or_else(|| match self.getClassName() {
+                    "java.util.NoSuchElementException" => "NoSuchElementException",
+                    _ => "InvalidDateException",
+                }),
+        )
     }
 }
 impl Error for InvalidDateException {
@@ -138,6 +148,14 @@ const CUTOVER: i64 = 2_299_161;
 // Calendar normalizes out-of-range fields. Java's default GregorianCalendar
 // uses the Julian calendar before the 15 October 1582 cutover.
 pub(super) fn midnight(year: i64, month: i64, day: i64) -> i64 {
+    calendar_millis(year, month, day, 0)
+}
+
+fn calendar_millis(year: i64, month: i64, day: i64, clock: i64) -> i64 {
+    // GregorianCalendar chooses the Julian calendar unconditionally for
+    // input years before 1582. In the cutover year the day carry from all
+    // time fields belongs to the decision, before applying a zone offset.
+    let before_cutover_year = year < 1582;
     let year = year + (month - 1).div_euclid(12);
     let month = (month - 1).rem_euclid(12) + 1;
     let shift = (14 - month) / 12;
@@ -145,12 +163,15 @@ pub(super) fn midnight(year: i64, month: i64, day: i64) -> i64 {
     let m = month + 12 * shift - 3;
     let base = day + (153 * m + 2) / 5 + 365 * y + y.div_euclid(4);
     let gregorian = base - y.div_euclid(100) + y.div_euclid(400) - 32045;
-    let julian_day = if gregorian >= CUTOVER {
-        gregorian
-    } else {
-        base - 32083
-    };
-    (julian_day - EPOCH_DAY).wrapping_mul(MILLIS_PER_DAY)
+    let julian_day =
+        if !before_cutover_year && gregorian + clock.div_euclid(MILLIS_PER_DAY) >= CUTOVER {
+            gregorian
+        } else {
+            base - 32083
+        };
+    (julian_day - EPOCH_DAY)
+        .wrapping_mul(MILLIS_PER_DAY)
+        .wrapping_add(clock)
 }
 
 pub(super) fn date_parts(ms: i64) -> [i64; 7] {
@@ -237,9 +258,10 @@ impl DateParser {
             *slot = integer(token)?;
         }
         let [year, month, day, hour, minute] = fields;
-        let mut time = midnight(year, month, day).wrapping_add((hour * 60 + minute) * 60_000);
+        let at = |clock| calendar_millis(year, month, day, clock);
+        let mut time = (hour * 60 + minute) * 60_000;
         let Some(mut token) = tokens.next() else {
-            return Ok(time);
+            return Ok(at(time));
         };
         if token == ":" {
             let second = tokens
@@ -247,21 +269,35 @@ impl DateParser {
                 .ok_or_else(|| InvalidDateException::withMessage("No secondes specified"))?;
             time = time.wrapping_add(integer(second)? * 1000);
             let Some(next) = tokens.next() else {
-                return Ok(time);
+                return Ok(at(time));
             };
             token = next;
             if token == "." {
-                let fraction = tokens.next().ok_or_else(InvalidDateException::new)?;
-                let millis: String = fraction.chars().chain(['0', '0']).take(3).collect();
-                time = time.wrapping_add(integer(&millis)?);
+                // A final dot without a token exposes StringTokenizer's
+                // NoSuchElementException rather than a numeric parse error.
+                let fraction = tokens
+                    .next()
+                    .ok_or_else(|| InvalidDateException(SAMException::noSuchElement(None)))?;
+                let millis = if let Some(prefix) = fraction.get(..3).filter(|p| p.is_ascii()) {
+                    integer(prefix)?
+                } else {
+                    // Java pads and truncates UTF-16 units. When truncation
+                    // splits a pair, UTF-8 diagnostics encode that unit as '?'.
+                    let units = fraction.encode_utf16().chain([u16::from(b'0'); 2]).take(3);
+                    let text: String = char::decode_utf16(units)
+                        .map(|c| c.unwrap_or('?'))
+                        .collect();
+                    integer(&text)?
+                };
+                time = time.wrapping_add(millis);
                 let Some(next) = tokens.next() else {
-                    return Ok(time);
+                    return Ok(at(time));
                 };
                 token = next;
             }
         }
         let sign = match token {
-            "Z" => return Ok(time),
+            "Z" => return Ok(at(time)),
             "+" => 1,
             "-" => -1,
             _ => return Err(InvalidDateException::withMessage("only Z, + or - allowed")),
@@ -285,12 +321,34 @@ impl DateParser {
         } else {
             0
         };
-        Ok(time.wrapping_sub(sign * (h * 60 + m) * 60_000))
+        Ok(at(time).wrapping_sub(sign * (h * 60 + m) * 60_000))
     }
 
     /// The reference formatter writes centiseconds and an unpadded year.
     pub fn getIsoDate(milliseconds: i64) -> String {
         let [y, m, d, h, min, s, ms] = date_parts(milliseconds);
-        format!("{y}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{:02}Z", ms / 10)
+        use std::fmt::Write;
+        // At most nine year digits for Java Date plus the 19-byte suffix.
+        let mut out = String::with_capacity(28);
+        write!(out, "{y}").expect("writing to a String");
+        for (prefix, field) in [
+            ('-', m),
+            ('-', d),
+            ('T', h),
+            (':', min),
+            (':', s),
+            ('.', ms / 10),
+        ] {
+            out.push(prefix);
+            two_digit(&mut out, field);
+        }
+        out.push('Z');
+        out
     }
+}
+
+fn two_digit(out: &mut String, value: i64) {
+    debug_assert!((0..100).contains(&value));
+    out.push(char::from(b'0' + (value / 10) as u8));
+    out.push(char::from(b'0' + (value % 10) as u8));
 }

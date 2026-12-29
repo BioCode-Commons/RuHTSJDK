@@ -373,9 +373,10 @@ impl VCFFileReader {
     }
 
     pub fn isBCF(path: impl AsRef<Path>) -> bool {
-        path.as_ref()
-            .to_string_lossy()
-            .ends_with(FileExtensions::BCF)
+        // Path.toUri() adds a slash for an existing directory, including
+        // a symlink to a directory. Missing files still use the suffix.
+        let path = path.as_ref();
+        path.to_string_lossy().ends_with(FileExtensions::BCF) && !path.is_dir()
     }
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::withRequirement(path, true)

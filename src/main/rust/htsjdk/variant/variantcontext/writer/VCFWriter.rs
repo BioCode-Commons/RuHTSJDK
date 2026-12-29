@@ -46,6 +46,60 @@ use std::{
     sync::Arc,
 };
 
+/// Prepared by the writer's own encoder. Only the ordered consumer mutates
+/// the index and stream, after conversion and validation have succeeded.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct VCFRecordBatch {
+    encoder: Arc<VCFEncoder>,
+    text: String,
+    entries: Vec<BatchEntry>,
+}
+#[derive(Clone)]
+struct BatchEntry {
+    contig_end: usize,
+    start: i32,
+    end: i32,
+    limit: usize,
+}
+struct BatchFeature<'a> {
+    contig: &'a str,
+    start: i32,
+    end: i32,
+}
+impl crate::htsjdk::samtools::util::Locatable for BatchFeature<'_> {
+    fn getContig(&self) -> Option<&str> {
+        Some(self.contig)
+    }
+    fn getStart(&self) -> i32 {
+        self.start
+    }
+    fn getEnd(&self) -> i32 {
+        self.end
+    }
+}
+impl crate::htsjdk::tribble::Feature for BatchFeature<'_> {}
+impl VCFRecordBatch {
+    pub fn add(&mut self, vc: VariantContext) -> io::Result<()> {
+        let offset = self.text.len();
+        if let Err(error) = self.encoder.write_record(&mut self.text, &vc) {
+            self.text.truncate(offset);
+            return Err(io::Error::other(error));
+        }
+        self.entries.push(BatchEntry {
+            // The encoder writes the contig first, unchanged. Keep its
+            // boundary in the encoded text instead of allocating and
+            // freeing a separate string per entry across worker threads.
+            contig_end: offset + vc.getContig().len(),
+            start: vc.getStart(),
+            end: vc.getEnd(),
+            limit: self.text.len(),
+        });
+        vc.recycleInfoText();
+        Ok(())
+    }
+}
+
 pub struct VCFWriter<W, I = DynamicIndexCreator> {
     base: Base<W, I>,
     encoder: Option<VCFEncoder>,
@@ -55,6 +109,7 @@ pub struct VCFWriter<W, I = DynamicIndexCreator> {
     written: bool,
     closed: bool,
     pending: String,
+    checked_samples: Vec<std::sync::Weak<VCFHeader>>,
     checked_info: Option<Arc<VCFSiteInfo>>,
     prior_info: Vec<std::sync::Weak<VCFSiteInfo>>,
 }
@@ -137,6 +192,7 @@ impl<W: Write, I: IndexCreator> VCFWriter<W, I> {
             written: false,
             closed: false,
             pending: String::with_capacity(16 * 1024),
+            checked_samples: Vec::new(),
             checked_info: None,
             prior_info: Vec::new(),
         }
@@ -268,6 +324,7 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         } else {
             header.clone()
         };
+        self.checked_samples.clear();
         self.checked_info = None;
         self.prior_info.clear();
         self.encoder = Some(VCFEncoder::new(
@@ -309,6 +366,35 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             .map_err(io::Error::other)?;
         self.finish_variant()?;
         vc.recycleInfoText();
+        Ok(())
+    }
+    fn newVCFBatch(&self) -> Option<VCFRecordBatch> {
+        if !self.written || self.closed || self.no_genotypes || !self.pending.is_empty() {
+            return None;
+        }
+        Some(VCFRecordBatch {
+            encoder: Arc::new(self.encoder.clone()?),
+            text: String::new(),
+            entries: Vec::new(),
+        })
+    }
+    fn addVCFBatch(&mut self, batch: &VCFRecordBatch) -> io::Result<()> {
+        let same = self.getHeader().zip(batch.encoder.getVCFHeader())
+            .is_some_and(|(a, b)| std::ptr::eq(a, b));
+        if !same || !self.written || self.closed || !self.pending.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Incompatible VCF batch"));
+        }
+        let mut offset = 0;
+        for entry in &batch.entries {
+            self.base.addFeature(&BatchFeature {
+                contig: &batch.text[offset..entry.contig_end],
+                start: entry.start,
+                end: entry.end,
+            })?;
+            self.pending.push_str(&batch.text[offset..entry.limit]);
+            self.finish_variant()?;
+            offset = entry.limit;
+        }
         Ok(())
     }
     fn tryWriteUnfilteredSnp(
@@ -432,7 +518,11 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
     fn tryWritePlainSite(&mut self, site: &VCFPlainSite) -> io::Result<bool> {
         if self.no_genotypes
             || self.full_format
-            || self.getHeader().is_none_or(|h| !site.compatible_samples(h))
+            || self
+                .encoder
+                .as_ref()
+                .and_then(VCFEncoder::getVCFHeader)
+                .is_none_or(|h| !site.compatible_samples(h, &mut self.checked_samples))
         {
             return Ok(false);
         }

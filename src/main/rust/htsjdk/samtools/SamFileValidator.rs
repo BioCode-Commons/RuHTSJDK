@@ -420,7 +420,10 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         } else {
             Pairs::Memory(BucketMap::new(), self.mate_order())
         };
-        if self.builtin_order && !self.verbose {
+        // A host hook may supply reference order but no per-name order.
+        // Cache the bucket key for fallback sorting in summary mode. An
+        // explicit key list still takes precedence in BucketMap::ordered.
+        if !self.verbose {
             match &mut pairs {
                 Pairs::Disk(disk) => disk.cache_name_order(),
                 Pairs::Memory(map, _) => map.cache_name_order(),
@@ -889,7 +892,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             Pairs::Disk(mut disk) => {
                 // A bad mate reference can place two ends into different partitions.
                 let mut pending = BucketMap::new();
-                if self.builtin_order && !self.verbose {
+                if !self.verbose {
                     pending.cache_name_order();
                 }
                 let mut order = self.mate_order();

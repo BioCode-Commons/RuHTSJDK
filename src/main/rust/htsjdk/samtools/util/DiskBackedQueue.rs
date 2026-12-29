@@ -47,7 +47,9 @@ const DISK_READ: &str = "DiskBackedQueue encountered an error reading from a fil
 struct SpillPath(PathBuf);
 impl Drop for SpillPath {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::remove_file(&self.0).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true) {
+            super::nio::DeleteOnExitPathHook::forgetRemoved(&self.0);
+        }
     }
 }
 
@@ -69,32 +71,37 @@ impl Spill {
             options.mode(0o600);
         }
         let pid = std::process::id();
-        let mut last = io::Error::other(DISK_WRITE);
-        // The standard library has no portable five-GiB free-space query.
-        // Try the configured directories in order, falling back on open errors.
-        for dir in dirs {
-            loop {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let path = dir.join(format!("diskbackedqueue.{pid}.{id}.tmp"));
-                match options.open(&path) {
-                    Ok(file) => {
-                        return Ok(Self {
-                            output: TempStreamFactory
-                                .tryWrapTempOutputStream(file, BUFFER_SIZE)
-                                .map_err(io::Error::other)?,
-                            input: None,
-                            path: SpillPath(path),
-                        })
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        last = e;
-                        break;
-                    }
-                }
+        // IOUtil.newTempPath selects a directory by usable space before
+        // attempting creation. Failure in that directory must be reported.
+        let (last, candidates) = dirs
+            .split_last()
+            .ok_or_else(|| io::Error::other(DISK_WRITE))?;
+        let mut dir = last;
+        for candidate in candidates {
+            if super::io_util::available_space(candidate)? > super::IOUtil::FIVE_GBS {
+                dir = candidate;
+                break;
             }
         }
-        Err(last)
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("diskbackedqueue.{pid}.{id}.tmp"));
+            match options.open(&path) {
+                Ok(file) => {
+                    let _ = super::nio::DeleteOnExitPathHook::add(&path);
+                    let path = SpillPath(path);
+                    return Ok(Self {
+                        output: TempStreamFactory
+                            .tryWrapTempOutputStream(file, BUFFER_SIZE)
+                            .map_err(io::Error::other)?,
+                        input: None,
+                        path,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -198,8 +205,7 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
             }
             self.head = Some(record);
         } else if self.records.len() == self.limit {
-            self.write_record(&record)
-                .map_err(|e| io::Error::new(e.kind(), DISK_WRITE))?;
+            self.write_record(&record)?;
         } else {
             if self.disk_count > 0 {
                 return Err(io::Error::other(
@@ -234,18 +240,18 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
             self.can_add = false;
             if spill.input.is_none() {
                 let file = File::open(&spill.path.0).map_err(read_error)?;
-                let mut reader = TempStreamFactory
+                let reader = TempStreamFactory
                     .tryWrapTempInputStream(file, BUFFER_SIZE)
                     .map_err(io::Error::other)
                     .map_err(read_error)?;
-                self.codec.setInputStream(&mut reader).map_err(read_error)?;
-                spill.input = Some(reader);
+                // A failed callback does not cause another stream setup on retry.
+                self.codec.setInputStream(spill.input.insert(reader))?;
             }
             let input = spill
                 .input
                 .as_mut()
                 .ok_or_else(|| io::Error::other(DISK_READ))?;
-            let next = self.codec.decode(input).map_err(read_error)?;
+            let next = self.codec.decode(input)?;
             if next.is_some() {
                 self.disk_count = self.disk_count.wrapping_sub(1);
             }
@@ -291,16 +297,18 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
 
     fn write_record(&mut self, record: &T) -> io::Result<()> {
         if self.spill.is_none() {
-            let mut spill = Spill::create(&self.dirs)?;
-            self.codec.setOutputStream(&mut spill.output)?;
-            self.spill = Some(spill);
+            // Install the stream before calling user code. Only failures
+            // from file operations receive the temporary-file diagnostic.
+            let spill = Spill::create(&self.dirs).map_err(write_error)?;
+            self.codec
+                .setOutputStream(&mut self.spill.insert(spill).output)?;
         }
         let spill = self
             .spill
             .as_mut()
             .ok_or_else(|| io::Error::other(DISK_WRITE))?;
         self.codec.encode(record, &mut spill.output)?;
-        spill.output.flush()?;
+        spill.output.flush().map_err(write_error)?;
         self.disk_count = self.disk_count.wrapping_add(1);
         Ok(())
     }
@@ -329,6 +337,9 @@ impl<T, C: SortingCollectionCodec<T>> DiskBackedQueue<T, C> {
     pub fn toArrayInto<U>(&self, _dest: &mut [U]) -> Result<Vec<U>, &'static str> {
         Err("DiskBackedQueue does not support toArray(T1[] a)")
     }
+}
+fn write_error(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), DISK_WRITE)
 }
 fn read_error(e: io::Error) -> io::Error {
     io::Error::new(e.kind(), DISK_READ)
