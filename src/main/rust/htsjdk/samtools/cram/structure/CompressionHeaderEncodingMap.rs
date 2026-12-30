@@ -213,7 +213,7 @@ impl CompressionHeaderEncodingMap {
         content_id: i32,
         writer: &CRAMByteWriter,
     ) -> io::Result<Block> {
-        self.createCompressedBlockForStream(context, content_id, &writer.toByteArray())
+        self.createCompressedBlockForStream(context, content_id, writer.as_bytes())
     }
     pub fn write(&self, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
         const MAX: usize = 100 * 1024;

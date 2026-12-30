@@ -74,12 +74,22 @@ impl fmt::Display for IndexType {
     }
 }
 
+/// Counts reported by AbstractIndex. The upstream implementation leaves
+/// objects and size at zero, even for nonempty indexes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BlockStats {
+    pub total: i64,
+    pub empty: i64,
+    pub objects: i64,
+    pub size: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct AbstractIndex<C> {
     version: i32,
     indexed_path: Option<PathBuf>,
     indexed_size: i64,
-    timestamp: i64,
+    pub(super) timestamp: i64,
     md5: Option<String>,
     flags: i32,
     properties: TribbleIndexCreator,
@@ -321,13 +331,57 @@ impl<C: ChrIndex> AbstractIndex<C> {
         Ok(())
     }
 
-    pub fn statsSummary(&self) -> String {
-        let mut total = 0_u64;
-        let mut empty = 0_u64;
-        for blocks in self.indices.iter().filter_map(ChrIndex::getAllBlocks) {
-            total += blocks.len() as u64;
-            empty += blocks.iter().filter(|b| b.getSize() == 0).count() as u64;
+    pub fn printIndexInfo(&self) {
+        // PrintStream records a write error without throwing it.
+        let mut out = io::stdout().lock();
+        let path = self.indexed_path.as_deref().unwrap_or(Path::new("null"));
+        let _ = writeln!(
+            out,
+            "Index for {} with {} indices",
+            path.display(),
+            self.indices.len()
+        );
+        let stats = self.getBlockStats(true);
+        let _ = writeln!(out, "  total blocks {}", stats.total);
+        let _ = writeln!(out, "  total empty blocks {}", stats.empty);
+    }
+
+    pub fn getBlockStats(&self, log_details: bool) -> BlockStats {
+        let mut stats = BlockStats::default();
+        for (i, index) in self.indices.iter().enumerate() {
+            // Interval indexes return null. A present, empty list on a linear
+            // index still contributes a detail line with a NaN percentage.
+            let Some(blocks) = index.getAllBlocks() else {
+                continue;
+            };
+            let total = blocks.len() as i64;
+            let empty = blocks.iter().filter(|b| b.getSize() == 0).count() as i64;
+            stats.total += total;
+            stats.empty += empty;
+            if log_details {
+                // Java prints the map key even if a subsequent read has
+                // changed the name stored in the chromosome index.
+                let name = index.getName();
+                let key = if self.lookup.get(name) == Some(&i) {
+                    name
+                } else {
+                    self.lookup
+                        .iter()
+                        .find(|(_, pos)| **pos == i)
+                        .map_or(name, |(key, _)| key.as_str())
+                };
+                let _ = writeln!(
+                    io::stdout(),
+                    "  {key} => {total} blocks, {empty} empty, {}",
+                    Self::two_decimals(100.0 * empty as f64 / total as f64)
+                );
+            }
         }
+        stats
+    }
+
+    pub fn statsSummary(&self) -> String {
+        let BlockStats { total, empty, .. } = self.getBlockStats(false);
         format!(
             "{total:12} blocks ({empty:12} empty ({}%))",
             Self::two_decimals(100.0 * empty as f64 / total as f64)

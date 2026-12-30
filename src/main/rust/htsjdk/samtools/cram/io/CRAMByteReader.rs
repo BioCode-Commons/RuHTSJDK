@@ -1,9 +1,6 @@
 //! HTSJDK 5.0.0 byte reader. A slice can be used directly without copying.
 #![allow(non_snake_case)]
-use super::{
-    input_stream_utils::{invalid, range},
-    CramInput,
-};
+use super::{input_stream_utils::invalid, CramInput};
 use std::io::{self, ErrorKind, Read};
 
 pub struct CRAMByteReader<T = Vec<u8>> {
@@ -33,7 +30,11 @@ impl<T: AsRef<[u8]>> CRAMByteReader<T> {
             return Ok(-1);
         }
         let n = length.min(self.available());
-        let dst = range(bytes, offset, n)?;
+        // System.arraycopy checks the actual count after EOF and short reads.
+        let dst = bytes
+            .get_mut(offset as usize..)
+            .and_then(|s| s.get_mut(..n as usize))
+            .ok_or_else(|| invalid("ArrayIndexOutOfBoundsException"))?;
         let end = self.position + n as usize;
         dst.copy_from_slice(&self.buffer.as_ref()[self.position..end]);
         self.position = end;

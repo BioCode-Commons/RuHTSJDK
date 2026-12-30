@@ -72,15 +72,19 @@ impl CRAIEntry {
         // String.split with no limit drops trailing empty fields. The empty
         // input is a single field, while a nonempty tab-only input has none.
         let trimmed = line.trim_end_matches('\t');
-        let fields: Vec<_> = if !line.is_empty() && trimmed.is_empty() {
-            Vec::new()
-        } else {
-            trimmed.split('\t').collect()
-        };
-        if fields.len() != 6 {
+        let mut fields = [""; 6];
+        let mut count = 0;
+        if line.is_empty() || !trimmed.is_empty() {
+            for token in trimmed.split('\t') {
+                if count < fields.len() {
+                    fields[count] = token;
+                }
+                count += 1;
+            }
+        }
+        if count != fields.len() {
             return Err(CRAMException::withMessage(format!(
-                "Malformed CRAI index entry: expecting 6 columns but got {}",
-                fields.len()
+                "Malformed CRAI index entry: expecting 6 columns but got {count}"
             )));
         }
         let int = |s: &str| HtsVersion::parseInt(s).ok_or_else(|| invalid_number(s));
@@ -93,8 +97,40 @@ impl CRAIEntry {
             size: int(fields[5])?,
         })
     }
+    // Five signed i32 values, one signed i64 and five tabs need at most
+    // 5 * 11 + 20 + 5 bytes. Fill from the end to avoid per-entry allocations.
+    fn serializeToString<'a>(&self, buffer: &'a mut [u8; 80]) -> &'a [u8] {
+        let mut start = buffer.len();
+        for field in [
+            i64::from(self.size),
+            i64::from(self.slice),
+            self.container,
+            i64::from(self.span),
+            i64::from(self.start),
+            i64::from(self.sequence),
+        ] {
+            if start < buffer.len() {
+                start -= 1;
+                buffer[start] = b'\t';
+            }
+            let mut magnitude = field.unsigned_abs();
+            loop {
+                start -= 1;
+                buffer[start] = b'0' + (magnitude % 10) as u8;
+                magnitude /= 10;
+                if magnitude == 0 {
+                    break;
+                }
+            }
+            if field < 0 {
+                start -= 1;
+                buffer[start] = b'-';
+            }
+        }
+        &buffer[start..]
+    }
     pub fn writeToStream(&self, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
-        out.write_all(self.toString().as_bytes())?;
+        out.write_all(self.serializeToString(&mut [0; 80]))?;
         out.write_all(b"\n")
     }
     pub fn toString(&self) -> String {
@@ -163,10 +199,9 @@ impl FromStr for CRAIEntry {
 }
 impl fmt::Display for CRAIEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            self.sequence, self.start, self.span, self.container, self.slice, self.size
+        let mut buffer = [0; 80];
+        f.write_str(
+            std::str::from_utf8(self.serializeToString(&mut buffer)).map_err(|_| fmt::Error)?,
         )
     }
 }

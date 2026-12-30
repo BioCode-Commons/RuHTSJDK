@@ -908,15 +908,14 @@ impl Reference {
         } else {
             None
         };
+        // Java stores the resolved index before looking up its canonical
+        // name. If that lookup fails, the old name and new index both remain.
+        self.set_index(ix);
         let canonical = match ix {
             Some(i) => Arc::clone(SAMRecord::sharedReferenceName(i, h)?),
-            None if name == self.name.as_ref() => {
-                self.set_index(ix);
-                return Ok(());
-            }
+            None if name == self.name.as_ref() => return Ok(()),
             None => Arc::from(name),
         };
-        self.set_index(ix);
         self.name = canonical;
         Ok(())
     }

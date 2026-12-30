@@ -105,7 +105,15 @@ impl Block {
         }
         Ok(self)
     }
-    fn raw(content_type: Content, data: impl Into<Vec<u8>>) -> io::Result<Self> {
+    fn createRawNonExternalBlock(
+        content_type: Content,
+        data: impl Into<Vec<u8>>,
+    ) -> io::Result<Self> {
+        if content_type == Content::EXTERNAL {
+            return Err(invalid_block(CRAMException::withMessage(
+                "Code error: cannot use the non-external factory method for EXTERNAL blocks.",
+            )));
+        }
         let data = data.into();
         let length = size(&data)?;
         Self::new(Method::RAW, content_type, Self::NO_CONTENT_ID, data, length)
@@ -149,13 +157,13 @@ impl Block {
         )
     }
     pub fn createRawCompressionHeaderBlock(data: impl Into<Vec<u8>>) -> io::Result<Self> {
-        Self::raw(Content::COMPRESSION_HEADER, data)
+        Self::createRawNonExternalBlock(Content::COMPRESSION_HEADER, data)
     }
     pub fn createRawSliceHeaderBlock(data: impl Into<Vec<u8>>) -> io::Result<Self> {
-        Self::raw(Content::MAPPED_SLICE, data)
+        Self::createRawNonExternalBlock(Content::MAPPED_SLICE, data)
     }
     pub fn createRawCoreDataBlock(data: impl Into<Vec<u8>>) -> io::Result<Self> {
-        Self::raw(Content::CORE, data)
+        Self::createRawNonExternalBlock(Content::CORE, data)
     }
     pub fn createExternalBlock(
         method: Method,

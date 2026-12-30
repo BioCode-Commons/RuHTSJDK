@@ -56,9 +56,6 @@ impl ChainError {
     pub(super) fn argument(message: impl Into<String>) -> Self {
         Self::new("java.lang.IllegalArgumentException", message)
     }
-    fn parse(reason: &str, source: &str, line: i32) -> Self {
-        Self::sam(format!("{reason} in chain file {source} at line {line}"))
-    }
     pub fn className(&self) -> &'static str {
         self.class
     }
@@ -243,31 +240,49 @@ impl Chain {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Empty chain"))?;
         writeln!(writer, "{}\n", last.blockLength)
     }
+    fn addBlock(&mut self, from: i32, to: i32, size: i32) {
+        let value = ContinuousBlock {
+            fromStart: from,
+            toStart: to,
+            blockLength: size,
+        };
+        self.sorted_blocks &= size > 0 && value.getFromEnd() > from;
+        self.block_hash = combine(self.block_hash, value.hashCode());
+        self.blocks.push(value);
+    }
+    fn validatePositive(&self, name: &str, value: i32) -> Result<()> {
+        if value <= 0 {
+            return Err(ChainError::sam(format!(
+                "{name} is not positive: {value} for chain {}",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+    fn validateNonNegative(&self, name: &str, value: i32) -> Result<()> {
+        if value < 0 {
+            return Err(ChainError::sam(format!(
+                "{name} is negative: {value} for chain {}",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+    fn throwChainFileParseException(reason: &str, source: &str, line: i32) -> ChainError {
+        ChainError::sam(format!("{reason} in chain file {source} at line {line}"))
+    }
     pub fn validate(&self) -> Result<()> {
         let id = self.id;
+        self.validatePositive("fromSequenceSize", self.fromSequenceSize)?;
+        self.validateNonNegative("fromChainStart", self.fromChainStart)?;
+        self.validateNonNegative("fromChainEnd", self.fromChainEnd)?;
+        self.validatePositive("toSequenceSize", self.toSequenceSize)?;
+        self.validateNonNegative("toChainStart", self.toChainStart)?;
+        self.validateNonNegative("toChainEnd", self.toChainEnd)?;
         let from_length = self.fromChainEnd.wrapping_sub(self.fromChainStart);
+        self.validatePositive("from length", from_length)?;
         let to_length = self.toChainEnd.wrapping_sub(self.toChainStart);
-        for (name, value, positive) in [
-            ("fromSequenceSize", self.fromSequenceSize, true),
-            ("fromChainStart", self.fromChainStart, false),
-            ("fromChainEnd", self.fromChainEnd, false),
-            ("toSequenceSize", self.toSequenceSize, true),
-            ("toChainStart", self.toChainStart, false),
-            ("toChainEnd", self.toChainEnd, false),
-            ("from length", from_length, true),
-            ("to length", to_length, true),
-        ] {
-            if positive && value <= 0 {
-                return Err(ChainError::sam(format!(
-                    "{name} is not positive: {value} for chain {id}"
-                )));
-            }
-            if value < 0 {
-                return Err(ChainError::sam(format!(
-                    "{name} is negative: {value} for chain {id}"
-                )));
-            }
-        }
+        self.validatePositive("to length", to_length)?;
         for (side, length, size) in [
             ("From", from_length, self.fromSequenceSize),
             ("To", to_length, self.toSequenceSize),
@@ -363,7 +378,7 @@ impl Chain {
         };
         let fields = split_fields(&header);
         let number = reader.getLineNumber();
-        let err = |s: &str| ChainError::parse(s, source, number);
+        let err = |s: &str| Self::throwChainFileParseException(s, source, number);
         if fields.len() != 13 {
             return Err(err("chain line has wrong number of fields"));
         }
@@ -412,7 +427,7 @@ impl Chain {
         loop {
             let line = reader.readLine()?;
             let line_number = reader.getLineNumber();
-            let fail = |s: &str| ChainError::parse(s, source, line_number);
+            let fail = |s: &str| Self::throwChainFileParseException(s, source, line_number);
             let Some(line) = line.filter(|s| !s.is_empty()) else {
                 if !terminal {
                     return Err(fail("Reached end of chain without seeing terminal block"));
@@ -434,14 +449,7 @@ impl Chain {
                     .map_err(|e| ChainError::new("java.lang.NumberFormatException", e))
             };
             let size = number(block[0])?;
-            let value = ContinuousBlock {
-                fromStart: from,
-                toStart: to,
-                blockLength: size,
-            };
-            chain.sorted_blocks &= size > 0 && value.getFromEnd() > from;
-            chain.block_hash = combine(chain.block_hash, value.hashCode());
-            chain.blocks.push(value);
+            chain.addBlock(from, to, size);
             if !terminal {
                 from = from.wrapping_add(size).wrapping_add(number(block[1])?);
                 to = to.wrapping_add(size).wrapping_add(number(block[2])?);
@@ -476,7 +484,14 @@ fn score_text(value: f64) -> String {
         .into();
     }
     // Decimal half-up rounding, including a carry into the integer part.
-    let raw = value.abs().to_string();
+    // The JDK 17 formatter can select different significant digits from
+    // Rust for large scores. Use the same decimal conversion as FormatUtil
+    // before padding the fixed-width fraction required by Chain.write.
+    let raw = if value.abs() >= (1_u64 << 33) as f64 {
+        FormatUtil::new().formatDouble(value.abs())
+    } else {
+        value.abs().to_string()
+    };
     let (integer, fraction) = raw.split_once('.').unwrap_or((&raw, ""));
     let mut digits = integer.as_bytes().to_vec();
     let keep = fraction.len().min(6);

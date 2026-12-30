@@ -20,20 +20,25 @@ impl<W: Write> CRAIIndexMerger<W> {
     }
     pub fn processIndex(&mut self, index: &CRAIIndex, part_length: i64) -> io::Result<()> {
         for row in index.getCRAIEntries() {
-            let shifted = CRAIEntry::new(
-                row.getSequenceId(),
-                row.getAlignmentStart(),
-                row.getAlignmentSpan(),
-                row.getContainerStartByteOffset().wrapping_add(self.offset),
-                row.getSliceByteOffsetFromCompressionHeaderStart(),
-                row.getSliceByteSize(),
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            shifted.writeToStream(&mut self.output)?;
+            Self::shift(row, self.offset)?.writeToStream(&mut self.output)?;
         }
         self.offset = self.offset.wrapping_add(part_length);
         Ok(())
     }
+    fn shift(entry: &CRAIEntry, offset: i64) -> io::Result<CRAIEntry> {
+        // Revalidate the sequence ID just like the numeric constructor in
+        // Java. The text constructor accepts a multi-reference sentinel.
+        CRAIEntry::new(
+            entry.getSequenceId(),
+            entry.getAlignmentStart(),
+            entry.getAlignmentSpan(),
+            entry.getContainerStartByteOffset().wrapping_add(offset),
+            entry.getSliceByteOffsetFromCompressionHeaderStart(),
+            entry.getSliceByteSize(),
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     pub fn finish(&mut self, _data_file_length: i64) -> io::Result<()> {
         self.output.flush()?;
         self.output.close()

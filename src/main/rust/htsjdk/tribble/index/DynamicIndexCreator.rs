@@ -29,7 +29,7 @@
 
 use super::{
     interval::IntervalIndexCreator, linear::LinearIndexCreator, IndexBalanceApproach, IndexCreator,
-    LoadedIndex,
+    IndexType, LoadedIndex,
 };
 use crate::htsjdk::{
     samtools::{util::HistogramKey, SAMSequenceDictionary},
@@ -50,22 +50,33 @@ pub struct DynamicIndexCreator {
 
 impl DynamicIndexCreator {
     pub fn new(path: impl AsRef<Path>, approach: IndexBalanceApproach) -> Self {
-        let mut width = LinearIndexCreator::DEFAULT_BIN_WIDTH;
-        let mut records = IntervalIndexCreator::DEFAULT_FEATURE_COUNT;
-        if approach == IndexBalanceApproach::FOR_SEEK_TIME {
-            width = (width / 4).max(200);
-            records = (records / 8).max(20);
-        }
+        let (linear, interval) = Self::getIndexCreators(path.as_ref(), approach);
         Self {
             approach,
-            linear: LinearIndexCreator::withBinSize(path.as_ref(), width),
-            interval: IntervalIndexCreator::withFeaturesPerInterval(path.as_ref(), records),
+            linear,
+            interval,
             longest: 0,
             count: 0,
             bases_seen: 0,
             last_start: None,
             stats: RunningStat::new(),
         }
+    }
+
+    fn getIndexCreators(
+        path: &Path,
+        approach: IndexBalanceApproach,
+    ) -> (LinearIndexCreator, IntervalIndexCreator) {
+        let mut width = LinearIndexCreator::DEFAULT_BIN_WIDTH;
+        let mut records = IntervalIndexCreator::DEFAULT_FEATURE_COUNT;
+        if approach == IndexBalanceApproach::FOR_SEEK_TIME {
+            width = (width / 4).max(200);
+            records = (records / 8).max(20);
+        }
+        (
+            LinearIndexCreator::withBinSize(path, width),
+            IntervalIndexCreator::withFeaturesPerInterval(path, records),
+        )
     }
 
     pub fn addProperty(&mut self, key: &str, value: &str) {
@@ -80,14 +91,18 @@ impl DynamicIndexCreator {
         (linear, f64::from(self.interval.getFeaturesPerInterval()))
     }
 
-    fn choose_linear(&self) -> bool {
-        let (linear, interval) = self.scoreIndexes();
+    fn getMinIndex((linear, interval): (f64, f64), approach: IndexBalanceApproach) -> IndexType {
         // Java orders a NaN above every finite score. In an exact tie the
         // last creator put into the score map wins. Use construction order
         // here since the JVM's enum identity hashes have no stable ordering.
-        match self.approach {
+        let pick_linear = match approach {
             IndexBalanceApproach::FOR_SIZE => linear.is_nan() || linear > interval,
             IndexBalanceApproach::FOR_SEEK_TIME => linear < interval,
+        };
+        if pick_linear {
+            IndexType::LINEAR
+        } else {
+            IndexType::INTERVAL_TREE
         }
     }
 }
@@ -126,7 +141,7 @@ impl IndexCreator for DynamicIndexCreator {
     }
 
     fn finalizeIndex(&mut self, end: i64) -> io::Result<Self::Output> {
-        let choose_linear = self.choose_linear();
+        let selected = Self::getMinIndex(self.scoreIndexes(), self.approach);
         let stats = [
             ("FEATURE_LENGTH_MEAN", self.stats.mean().histogramText()),
             (
@@ -139,7 +154,7 @@ impl IndexCreator for DynamicIndexCreator {
             ),
             ("FEATURE_COUNT", self.count.to_string()),
         ];
-        if choose_linear {
+        if selected == IndexType::LINEAR {
             for (key, value) in stats {
                 self.linear.addProperty(key, &value);
             }

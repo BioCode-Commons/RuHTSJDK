@@ -70,12 +70,18 @@ impl AbstractIndex<LinearChrIndex> {
         Ok(optimized)
     }
 
+    /// Explicit timestamp override, including the -1 sentinel.
+    pub fn setTS(&mut self, ts: i64) {
+        self.timestamp = ts;
+    }
+
     pub fn writeTable(&self, mut output: impl Write) -> io::Result<()> {
         writeln!(
             output,
             "chr binWidth avg.feature.size nFeatures.total block.id start.pos size nFeatures"
         )?;
         for chr in self.getChrIndices() {
+            chr.require_blocks()?;
             let average = chr.getAverageFeatureSize();
             let formatted = Self::two_decimals(average);
             for (i, block) in chr.blocks.iter().enumerate() {
@@ -105,9 +111,25 @@ pub struct LinearChrIndex {
     features: i32,
     blocks: Vec<Block>,
     old_v3: bool,
+    // The zero-argument Java constructor has no list until read allocates
+    // one. This differs from a valid index with an empty list.
+    blocks_initialized: bool,
 }
 
 impl LinearChrIndex {
+    // The original private helper has no production callers. Preserve Java
+    // UTF-16 code units including an unpaired surrogate.
+    #[allow(dead_code)]
+    fn dupString(c: u16, n_copies: i32) -> io::Result<Vec<u16>> {
+        let n = usize::try_from(n_copies).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("NegativeArraySizeException: {n_copies}"),
+            )
+        })?;
+        Ok(vec![c; n])
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -116,20 +138,31 @@ impl LinearChrIndex {
         Self {
             name: name.to_owned(),
             bin_width,
+            blocks_initialized: true,
             ..Self::default()
         }
     }
 
     pub fn addBlock(&mut self, block: Block) {
+        self.blocks_initialized = true;
         self.blocks.push(block);
     }
     // A newly committed contig has no prior blocks. Move its backing
     // storage directly. A retry after an error may already have a prefix.
     pub(super) fn appendCommittedBlocks(&mut self, blocks: &mut Vec<Block>) {
+        self.blocks_initialized = true;
         if self.blocks.is_empty() {
             std::mem::swap(&mut self.blocks, blocks);
         } else {
             self.blocks.append(blocks);
+        }
+    }
+
+    fn require_blocks(&self) -> io::Result<()> {
+        if self.blocks_initialized {
+            Ok(())
+        } else {
+            Err(io::Error::other("NullPointerException"))
         }
     }
 
@@ -161,7 +194,9 @@ impl LinearChrIndex {
     }
     pub fn hashCode(&self) -> i32 {
         let combine = |h: i32, v: i32| h.wrapping_mul(31).wrapping_add(v);
-        let blocks = self.blocks.iter().map(Block::hashCode).fold(1, combine);
+        let blocks = self.getAllBlocks().map_or(0, |blocks| {
+            blocks.iter().map(Block::hashCode).fold(1, combine)
+        });
         [
             self.bin_width,
             self.longest_feature,
@@ -226,6 +261,7 @@ impl LinearChrIndex {
 
     /// Apply the Java width guard only to chromosomes with multiple features.
     pub fn optimizeWithLimits(&self, threshold: f64, occupied_limit: i64) -> io::Result<Self> {
+        self.require_blocks()?;
         // Do not clone the largest block table just to merge it away.
         // If the initial table wins, return an independent owned copy.
         let mut current = Cow::Borrowed(self);
@@ -254,6 +290,7 @@ impl PartialEq for LinearChrIndex {
             && self.bin_width == other.bin_width
             && self.longest_feature == other.longest_feature
             && self.features == other.features
+            && self.blocks_initialized == other.blocks_initialized
             && self.blocks == other.blocks
     }
 }
@@ -272,10 +309,11 @@ impl ChrIndex for LinearChrIndex {
     }
 
     fn getAllBlocks(&self) -> Option<&[Block]> {
-        Some(&self.blocks)
+        self.blocks_initialized.then_some(self.blocks.as_slice())
     }
 
     fn getBlocks(&self, start: i32, end: i32) -> io::Result<Vec<Block>> {
+        self.require_blocks()?;
         if self.blocks.is_empty() {
             return Ok(Vec::new());
         }
@@ -311,6 +349,7 @@ impl ChrIndex for LinearChrIndex {
     fn write<W: Write>(&self, output: &mut LittleEndianOutputStream<W>) -> io::Result<()> {
         output.writeString(&self.name)?;
         output.writeInt(self.bin_width)?;
+        self.require_blocks()?;
         output.writeInt(self.getNBlocks())?;
         output.writeInt(self.longest_feature)?;
         output.writeInt(0)?;
@@ -334,6 +373,7 @@ impl ChrIndex for LinearChrIndex {
                 format!("Illegal Capacity: {count}"),
             ));
         }
+        self.blocks_initialized = true;
         self.blocks.clear();
         let mut position = input.readLong()?;
         for _ in 0..count {

@@ -82,6 +82,26 @@ impl<W: Write> TabixIndexMerger<W> {
         Ok(())
     }
 
+    fn mergeBinningIndexContent(
+        reference: usize,
+        indexes: &[TabixIndex],
+        offsets: &[i64],
+    ) -> io::Result<BinningIndexContent> {
+        // Empty references still consume their part's offset.
+        let entries: Vec<_> = indexes
+            .iter()
+            .zip(offsets)
+            .filter_map(|(index, &offset)| {
+                index.getIndices()[reference].as_ref().map(|c| (c, offset))
+            })
+            .collect();
+        Ok(BinningIndexContent::new(
+            reference as i32,
+            merge_bins(&entries)?,
+            merge_linear(reference as i32, &entries)?,
+        ))
+    }
+
     pub fn finish(&mut self, _data_file_length: i64) -> io::Result<()> {
         let first = self
             .indexes
@@ -100,19 +120,11 @@ impl<W: Write> TabixIndexMerger<W> {
             .collect();
         let mut merged = Vec::with_capacity(names.len());
         for reference in 0..names.len() {
-            let entries: Vec<_> = self
-                .indexes
-                .iter()
-                .zip(&offsets)
-                .filter_map(|(index, &offset)| {
-                    index.getIndices()[reference].as_ref().map(|c| (c, offset))
-                })
-                .collect();
-            merged.push(Some(BinningIndexContent::new(
-                reference as i32,
-                merge_bins(&entries)?,
-                merge_linear(reference as i32, &entries)?,
-            )));
+            merged.push(Some(Self::mergeBinningIndexContent(
+                reference,
+                &self.indexes,
+                &offsets,
+            )?));
         }
         let index = TabixIndex::new(*first.getFormatSpec(), names, merged)?;
         let output = self

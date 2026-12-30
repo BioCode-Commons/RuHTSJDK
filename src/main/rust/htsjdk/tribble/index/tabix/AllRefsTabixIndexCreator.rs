@@ -31,7 +31,7 @@ use super::{
     TabixFormat, TabixIndex,
 };
 use crate::htsjdk::{
-    samtools::SAMSequenceDictionary,
+    samtools::{SAMSequenceDictionary, SAMSequenceRecord},
     tribble::{index::IndexCreator, Feature},
 };
 use std::io;
@@ -40,6 +40,9 @@ pub struct AllRefsTabixIndexCreator<'a> {
     dictionary: &'a SAMSequenceDictionary,
     format: TabixFormat,
     current: i32,
+    // Borrow only the canonical key that the dictionary actually resolved.
+    // The immutable dictionary also keeps the stored index stable.
+    last_lookup: Option<(&'a str, i32)>,
     pending: PendingFeatures,
 }
 
@@ -49,8 +52,22 @@ impl<'a> AllRefsTabixIndexCreator<'a> {
             dictionary,
             format,
             current: -1,
+            last_lookup: None,
             pending: PendingFeatures::default(),
         }
+    }
+
+    fn finalizeFeature(&mut self, end: i64) -> io::Result<()> {
+        self.pending.finalize_feature(end)
+    }
+
+    fn advanceToReference(&mut self, reference: i32) -> io::Result<()> {
+        self.pending.complete_reference();
+        let record=self.dictionary.getSequenceByIndex(reference).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(int)\" is null"))?;
+        self.pending
+            .begin_reference(reference, record.getSequenceLength());
+        self.current = reference;
+        Ok(())
     }
 }
 
@@ -58,23 +75,41 @@ impl IndexCreator for AllRefsTabixIndexCreator<'_> {
     type Output = TabixIndex;
     fn addFeature(&mut self, feature: &dyn Feature, file_position: i64) -> io::Result<()> {
         let name = feature.getContig();
-        let reference = self.dictionary.getSequenceIndex(name);
+        let reference = match (name, self.last_lookup) {
+            (Some(query), Some((cached, index))) if query == cached => index,
+            _ => match self.dictionary.getSequence(name) {
+                Some(record) => {
+                    let index = record.getSequenceIndex();
+                    if let Some(canonical) = record.getSequenceName() {
+                        if Some(canonical) == name {
+                            self.last_lookup = Some((canonical, index));
+                        }
+                    }
+                    index
+                }
+                None => SAMSequenceRecord::UNAVAILABLE_SEQUENCE_INDEX,
+            },
+        };
         let advance = self.current != reference || self.current == -1;
         if self.current == -1 {
             self.pending.skip_initial(reference.max(0) as usize);
+            self.current = reference;
         } else if advance && reference != self.current.wrapping_add(1) {
             return Err(invalid(format!("Sequence {} added out of order currentReferenceIndex: {}, referenceIndex:{reference}",name.unwrap_or("null"),self.current)));
         }
-        self.pending.add(reference, feature, file_position)?;
+        let next = self
+            .pending
+            .checked_feature(reference, feature, file_position)?;
+        self.finalizeFeature(file_position)?;
+        self.pending.previous = Some(next);
         if advance {
-            let record=self.dictionary.getSequenceByIndex(reference).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(int)\" is null"))?;
-            self.pending.advance(reference, record.getSequenceLength());
-            self.current = reference;
+            self.advanceToReference(reference)?;
         }
         Ok(())
     }
 
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<TabixIndex> {
+        self.finalizeFeature(final_file_position)?;
         let names = self
             .dictionary
             .getSequences()
@@ -86,6 +121,6 @@ impl IndexCreator for AllRefsTabixIndexCreator<'_> {
                     .ok_or_else(|| invalid("Unnamed sequence in dictionary"))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        self.pending.finish(self.format, names, final_file_position)
+        self.pending.finish(self.format, names)
     }
 }

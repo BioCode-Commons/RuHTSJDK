@@ -46,13 +46,7 @@ impl<'a> BetaIntegerCodec<'a> {
             limit: 1i64.wrapping_shl(bits as u32),
         }
     }
-}
-impl CRAMCodec<i32> for BetaIntegerCodec<'_> {
-    fn read(&mut self) -> io::Result<i32> {
-        let n = self.core.input("readBits(int)")?.readBits(self.bits)?;
-        Ok(n.wrapping_sub(self.offset))
-    }
-    fn write(&mut self, value: i32) -> io::Result<()> {
+    fn getAndCheckOffsetValue(&self, value: i32) -> io::Result<i32> {
         let n = value.wrapping_add(self.offset);
         if n < 0 {
             return Err(io::Error::new(
@@ -69,6 +63,16 @@ impl CRAMCodec<i32> for BetaIntegerCodec<'_> {
                 ),
             ));
         }
+        Ok(n)
+    }
+}
+impl CRAMCodec<i32> for BetaIntegerCodec<'_> {
+    fn read(&mut self) -> io::Result<i32> {
+        let n = self.core.input("readBits(int)")?.readBits(self.bits)?;
+        Ok(n.wrapping_sub(self.offset))
+    }
+    fn write(&mut self, value: i32) -> io::Result<()> {
+        let n = self.getAndCheckOffsetValue(value)?;
         self.core.output("write(int, int)")?.writeBits(n, self.bits)
     }
 }

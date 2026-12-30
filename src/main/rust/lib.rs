@@ -2438,7 +2438,7 @@ pub mod htsjdk {
             #[path = "TribbleIndexCreator.rs"]
             mod tribble_index_creator;
 
-            pub use abstract_index::{AbstractIndex, IndexType};
+            pub use abstract_index::{AbstractIndex, BlockStats, IndexType};
             pub use block::Block;
             pub use chr_index::ChrIndex;
             pub use dynamic_index_creator::DynamicIndexCreator;

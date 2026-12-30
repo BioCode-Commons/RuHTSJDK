@@ -40,7 +40,7 @@ pub(super) fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 #[derive(Debug)]
-struct TabixFeature {
+pub(super) struct TabixFeature {
     reference: i32,
     start: i32,
     end: i32,
@@ -82,19 +82,19 @@ impl fmt::Display for TabixFeature {
 pub(super) struct PendingFeatures {
     contents: Vec<Option<BinningIndexContent>>,
     builder: Option<BinningIndexBuilder>,
-    previous: Option<TabixFeature>,
+    pub(super) previous: Option<TabixFeature>,
 }
 
 impl PendingFeatures {
     pub(super) fn skip_initial(&mut self, n: usize) {
         self.contents.resize_with(n, || None);
     }
-    pub(super) fn add(
-        &mut self,
+    pub(super) fn checked_feature(
+        &self,
         reference: i32,
         feature: &dyn Feature,
         position: i64,
-    ) -> io::Result<()> {
+    ) -> io::Result<TabixFeature> {
         let next = TabixFeature {
             reference,
             start: feature.getStart(),
@@ -109,11 +109,9 @@ impl PendingFeatures {
                 )));
             }
         }
-        self.finalize_feature(position)?;
-        self.previous = Some(next);
-        Ok(())
+        Ok(next)
     }
-    fn finalize_feature(&mut self, end: i64) -> io::Result<()> {
+    pub(super) fn finalize_feature(&mut self, end: i64) -> io::Result<()> {
         if let Some(previous) = &mut self.previous {
             previous.file_end = end;
             if previous.file_start >= end {
@@ -127,28 +125,25 @@ impl PendingFeatures {
             }
             self.builder
                 .as_mut()
-                .ok_or_else(|| invalid("Missing reference index builder"))?
+                .ok_or_else(|| invalid(r#"Cannot invoke "htsjdk.samtools.BinningIndexBuilder.processFeature(htsjdk.samtools.BinningIndexBuilder$FeatureToBeIndexed)" because "this.indexBuilder" is null"#))?
                 .processFeature(previous)
                 .map_err(invalid)?;
         }
         Ok(())
     }
-    fn complete_reference(&mut self) {
+    pub(super) fn complete_reference(&mut self) {
         if let Some(builder) = &mut self.builder {
             self.contents.push(builder.generateIndexContent());
         }
     }
-    pub(super) fn advance(&mut self, reference: i32, length: i32) {
-        self.complete_reference();
+    pub(super) fn begin_reference(&mut self, reference: i32, length: i32) {
         self.builder = Some(BinningIndexBuilder::withSequenceLength(reference, length));
     }
     pub(super) fn finish(
         &mut self,
         format: TabixFormat,
         names: Vec<String>,
-        position: i64,
     ) -> io::Result<TabixIndex> {
-        self.finalize_feature(position)?;
         self.complete_reference();
         let mut indices = self.contents.clone();
         if indices.len() < names.len() {
@@ -196,6 +191,22 @@ impl<'a> TabixIndexCreator<'a> {
             pending: PendingFeatures::default(),
         }
     }
+
+    fn advanceToReference(&mut self, name: &str) -> io::Result<()> {
+        // Java appends the previous index before consulting the dictionary.
+        // A failed lookup leaves that entry in place if the caller retries.
+        self.pending.complete_reference();
+        let length = if let Some(dict) = self.dictionary.as_deref() {
+            dict.getSequence(name).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(String)\" is null"))?.getSequenceLength()
+        } else {
+            0
+        };
+        self.pending
+            .begin_reference(self.names.len() as i32, length);
+        self.names.push(name.to_owned());
+        self.seen.insert(name.to_owned());
+        Ok(())
+    }
 }
 impl IndexCreator for TabixIndexCreator<'_> {
     type Output = TabixIndex;
@@ -210,21 +221,18 @@ impl IndexCreator for TabixIndexCreator<'_> {
             )));
         }
         let reference = self.names.len() as i32 - i32::from(!advance);
-        self.pending.add(reference, feature, file_position)?;
+        let next = self
+            .pending
+            .checked_feature(reference, feature, file_position)?;
+        self.pending.finalize_feature(file_position)?;
+        self.pending.previous = Some(next);
         if advance {
-            let length = if let Some(dict) = self.dictionary.as_deref() {
-                dict.getSequence(name).ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.SAMSequenceRecord.getSequenceLength()\" because the return value of \"htsjdk.samtools.SAMSequenceDictionary.getSequence(String)\" is null"))?.getSequenceLength()
-            } else {
-                0
-            };
-            self.pending.advance(reference, length);
-            self.names.push(name.to_owned());
-            self.seen.insert(name.to_owned());
+            self.advanceToReference(name)?;
         }
         Ok(())
     }
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<TabixIndex> {
-        self.pending
-            .finish(self.format, self.names.clone(), final_file_position)
+        self.pending.finalize_feature(final_file_position)?;
+        self.pending.finish(self.format, self.names.clone())
     }
 }

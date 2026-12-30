@@ -37,9 +37,14 @@ impl CRAMByteWriter {
         let data = bytes
             .get(offset as usize..)
             .and_then(|x| x.get(..length as usize))
-            .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
+            .ok_or_else(|| invalid("ArrayIndexOutOfBoundsException"))?;
         self.writeBuffer(data);
         Ok(())
+    }
+    // Internal compression needs a temporary read-only view. Keep the
+    // independent snapshot contract of toByteArray for public callers.
+    pub(in crate::htsjdk::samtools::cram) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
     pub fn toByteArray(&self) -> Vec<u8> {
         self.bytes.clone()

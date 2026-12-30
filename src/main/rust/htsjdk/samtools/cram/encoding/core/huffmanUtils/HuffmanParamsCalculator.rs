@@ -110,7 +110,7 @@ impl<T: Copy + Ord + Into<i32>> HuffmanParamsCalculator<T> {
             let e = &self.entries[i];
             (e.symbol, e.frequency.clone())
         });
-        HuffmanTree::buildTree(entries)
+        HuffmanTree::tryBuildTree(entries)?
             .ok_or("no symbols to encode")?
             .getHuffmanParams()
     }

@@ -21,7 +21,7 @@
 use super::{
     block::{Block, BlockContentType},
     compression_header_encoding_map::{
-        invalid, read_descriptor, read_map, take, write_descriptor, write_map,
+        invalid, read_descriptor, take, write_descriptor, write_map,
     },
     CRAMEncodingStrategy, CompressionHeaderEncodingMap, EncodingDescriptor, SubstitutionMatrix,
     TagKeyCache,
@@ -101,14 +101,26 @@ impl CompressionHeader {
                 ),
             ));
         }
-        let mut inner = block.getRawContent()?;
+        Self::internalRead(block.getRawContent()?, warn)
+    }
+
+    // The raw block is already materialized. Borrow a bounded view for each
+    // map and retain the stream's EOF error on a truncated length or payload.
+    fn readHeaderMap<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+        let size = ITF8::readUnsignedITF8(input)?;
+        let n = usize::try_from(size).map_err(|_| invalid(size.to_string()))?;
+        let (map, next) = input.split_at_checked(n).ok_or(ErrorKind::UnexpectedEof)?;
+        *input = next;
+        Ok(map)
+    }
+
+    fn internalRead(mut inner: &[u8], warn: impl FnMut(&str)) -> io::Result<Self> {
         let mut ap = true;
         let mut names = true;
         let mut reference = true;
         let mut matrix = None;
         let mut dictionary = None;
-        let bytes = read_map(&mut inner)?;
-        let mut map = bytes.as_slice();
+        let mut map = Self::readHeaderMap(&mut inner)?;
         let count = ITF8::readUnsignedITF8Buffer(&mut map)?;
         for _ in 0..count {
             match take(&mut map, 2)? {
@@ -141,8 +153,7 @@ impl CompressionHeader {
         let mut header = Self::withFlags(encoding_map, ap, names, reference);
         header.setSubstitutionMatrix(matrix);
         header.setTagIdDictionary(dictionary)?;
-        let bytes = read_map(&mut inner)?;
-        let mut map = bytes.as_slice();
+        let mut map = Self::readHeaderMap(&mut inner)?;
         let count = ITF8::readUnsignedITF8Buffer(&mut map)?;
         for _ in 0..count {
             let key = ITF8::readUnsignedITF8Buffer(&mut map)?;
@@ -151,11 +162,12 @@ impl CompressionHeader {
         Ok(header)
     }
     pub fn write(&self, version: &CRAMVersion, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
+        let inner = self.internalWrite()?;
+        Block::createRawCompressionHeaderBlock(inner)?.write(version, out)
+    }
+
+    fn internalWrite(&self) -> io::Result<Vec<u8>> {
         let matrix=self.matrix.as_ref().ok_or_else(||invalid("Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.getEncodedMatrix()\" because \"this.substitutionMatrix\" is null"))?;
-        let dictionary = self
-            .dictionary
-            .as_deref()
-            .ok_or_else(|| invalid("Cannot read the array length because \"<local2>\" is null"))?;
         let mut inner = Vec::new();
         let mut map = Vec::with_capacity(16 * 1024);
         ITF8::writeUnsignedITF8(5, &mut map)?;
@@ -168,22 +180,7 @@ impl CompressionHeader {
         map.extend_from_slice(b"SM");
         map.extend_from_slice(matrix.getEncodedMatrix());
         map.extend_from_slice(b"TD");
-        let size = dictionary
-            .iter()
-            .fold(dictionary.len() as i32, |total, row| {
-                row.iter()
-                    .fold(total, |n, id| n.wrapping_add(id.len() as i32))
-            });
-        if size < 0 {
-            return Err(invalid(size.to_string()));
-        }
-        ITF8::writeUnsignedITF8(size, &mut map)?;
-        for row in dictionary {
-            for id in row {
-                map.extend_from_slice(id);
-            }
-            map.push(0);
-        }
+        self.dictionaryToByteArray(&mut map)?;
         write_map(&mut inner, &map)?;
         self.encoding_map.write(&mut inner)?;
         map.clear();
@@ -193,8 +190,34 @@ impl CompressionHeader {
             write_descriptor(&mut map, descriptor)?;
         }
         write_map(&mut inner, &map)?;
-        Block::createRawCompressionHeaderBlock(inner)?.write(version, out)
+        Ok(inner)
     }
+
+    // Append the length-prefixed dictionary to the preservation map directly.
+    fn dictionaryToByteArray(&self, map: &mut Vec<u8>) -> io::Result<()> {
+        let dictionary = self
+            .dictionary
+            .as_deref()
+            .ok_or_else(|| invalid("Cannot read the array length because \"<local2>\" is null"))?;
+        let size = dictionary
+            .iter()
+            .fold(dictionary.len() as i32, |total, row| {
+                row.iter()
+                    .fold(total, |n, id| n.wrapping_add(id.len() as i32))
+            });
+        if size < 0 {
+            return Err(invalid(size.to_string()));
+        }
+        ITF8::writeUnsignedITF8(size, map)?;
+        for row in dictionary {
+            for id in row {
+                map.extend_from_slice(id);
+            }
+            map.push(0);
+        }
+        Ok(())
+    }
+
     pub fn getEncodingMap(&self) -> &CompressionHeaderEncodingMap {
         &self.encoding_map
     }
