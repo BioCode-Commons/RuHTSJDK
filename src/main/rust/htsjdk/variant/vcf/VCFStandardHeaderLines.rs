@@ -37,7 +37,7 @@ use super::{
 use crate::htsjdk::tribble::TribbleException;
 use std::{collections::HashSet, sync::LazyLock};
 
-fn formats() -> Vec<Format> {
+fn formats() -> [Format; 8] {
     [
         Format::new(C::GENOTYPE_KEY,1,Type::String,"Genotype"),
         Format::new(C::GENOTYPE_QUALITY_KEY,1,Type::Integer,"Genotype Quality"),
@@ -47,9 +47,9 @@ fn formats() -> Vec<Format> {
         Format::new(C::GENOTYPE_FILTER_KEY,Count::UNBOUNDED,Type::String,"Genotype-level filter"),
         Format::new(C::PHASE_SET_KEY,1,Type::Integer,"Phasing set (typically the position of the first variant in the set)"),
         Format::new(C::PHASE_QUALITY_KEY,1,Type::Float,"Read-backed phasing quality"),
-    ].into_iter().collect::<Result<_,_>>().expect("valid standard FORMAT declarations")
+    ].map(|line| line.expect("valid standard FORMAT declaration"))
 }
-fn infos() -> Vec<Info> {
+fn infos() -> [Info; 10] {
     [
         Info::new(
             C::END_KEY,
@@ -97,9 +97,7 @@ fn infos() -> Vec<Info> {
         ),
         Info::new(C::SOMATIC_KEY, 0, Type::Flag, "Somatic event"),
     ]
-    .into_iter()
-    .collect::<Result<_, _>>()
-    .expect("valid standard INFO declarations")
+    .map(|line| line.expect("valid standard INFO declaration"))
 }
 
 fn missing(id: &str) -> Error {
@@ -109,26 +107,67 @@ fn missing(id: &str) -> Error {
     .into()
 }
 
-fn add_lines(
-    header: &mut Vec<Line>,
-    ids: impl IntoIterator<Item = impl AsRef<str>>,
-    throw_error_for_missing: bool,
-    lookup: impl Fn(&str) -> Option<Line>,
-) -> Result<HashSet<String>, Error> {
-    let mut absent = HashSet::new();
-    for id in ids {
-        let id = id.as_ref();
-        if let Some(line) = lookup(id) {
-            if !header.iter().any(|old| old.sameSetEntry(&line)) {
-                header.push(line);
-            }
-        } else if throw_error_for_missing {
-            return Err(missing(id));
-        } else {
-            absent.insert(id.to_owned());
+// INFO and FORMAT have independent ID namespaces. Keep each small table in
+// definition order and reject duplicate registrations before mutating it.
+#[derive(Debug)]
+struct Standards<T>(Vec<T>);
+
+impl<T: std::ops::Deref<Target = VCFCompoundHeaderLine>> Standards<T> {
+    fn add(&mut self, line: T) -> Result<(), Error> {
+        if self.0.iter().any(|x| x.getID() == line.getID()) {
+            return Err(TribbleException::new(format!(
+                "Attempting to add multiple standard header lines for ID {}",
+                line.getID()
+            ))
+            .into());
         }
+        self.0.push(line);
+        Ok(())
     }
-    Ok(absent)
+
+    fn get(&self, id: &str, throw_error_for_missing: bool) -> Result<Option<&T>, Error> {
+        let line = self.0.iter().find(|x| x.getID() == id);
+        if throw_error_for_missing && line.is_none() {
+            return Err(missing(id));
+        }
+        Ok(line)
+    }
+
+    fn addToHeader(
+        &self,
+        header: &mut Vec<Line>,
+        ids: impl IntoIterator<Item = impl AsRef<str>>,
+        throw_error_for_missing: bool,
+    ) -> Result<HashSet<String>, Error>
+    where
+        T: Clone + Into<Line> + std::ops::DerefMut,
+    {
+        let mut absent = HashSet::new();
+        for id in ids {
+            let id = id.as_ref();
+            if let Some(standard) = self.get(id, throw_error_for_missing)? {
+                let mut stored = standard.clone();
+                stored.snapshot_standard_count();
+                let line = stored.into();
+                // Entries inserted before an in-place Number promotion
+                // retain their old hash in Java. A subsequent
+                // insertion sees the new count and can add that line once.
+                if !header.iter().any(|old| {
+                    old.sameSetEntry(&line)
+                        && match old {
+                            Line::Info(x) => x.standard_count_unchanged(),
+                            Line::Format(x) => x.standard_count_unchanged(),
+                            _ => false,
+                        }
+                }) {
+                    header.push(line);
+                }
+            } else {
+                absent.insert(id.to_owned());
+            }
+        }
+        Ok(absent)
+    }
 }
 fn needs_repair(line: &VCFCompoundHeaderLine, standard: &VCFCompoundHeaderLine) -> bool {
     // A description mismatch alone never triggers repair. Only fixed
@@ -143,8 +182,8 @@ fn needs_repair(line: &VCFCompoundHeaderLine, standard: &VCFCompoundHeaderLine) 
 /// definitions even when an earlier job promoted counts to unbounded.
 #[derive(Debug)]
 pub struct VCFStandardRegistry {
-    formats: Vec<Format>,
-    infos: Vec<Info>,
+    formats: Standards<Format>,
+    infos: Standards<Info>,
 }
 impl Default for VCFStandardRegistry {
     fn default() -> Self {
@@ -153,49 +192,51 @@ impl Default for VCFStandardRegistry {
 }
 impl VCFStandardRegistry {
     pub fn new() -> Self {
-        let mut formats = formats();
-        let mut infos = infos();
-        for f in &mut formats {
-            f.share_standard_count();
+        let formats = formats();
+        let infos = infos();
+        let mut registry = Self {
+            formats: Standards(Vec::with_capacity(formats.len())),
+            infos: Standards(Vec::with_capacity(infos.len())),
+        };
+        for line in formats {
+            registry
+                .registerStandardFormat(line)
+                .expect("unique standard FORMAT IDs");
         }
-        for i in &mut infos {
-            i.share_standard_count();
+        for line in infos {
+            registry
+                .registerStandardInfo(line)
+                .expect("unique standard INFO IDs");
         }
-        Self { formats, infos }
+        registry
+    }
+    fn registerStandardInfo(&mut self, mut line: Info) -> Result<(), Error> {
+        line.share_standard_count();
+        self.infos.add(line)
+    }
+    fn registerStandardFormat(&mut self, mut line: Format) -> Result<(), Error> {
+        line.share_standard_count();
+        self.formats.add(line)
     }
     pub fn getFormatLine(&self, id: &str) -> Result<&Format, Error> {
-        self.formats
-            .iter()
-            .find(|x| x.getID() == id)
-            .ok_or_else(|| missing(id))
+        self.formats.get(id, false)?.ok_or_else(|| missing(id))
     }
     pub fn getFormatLineWithPolicy(
         &self,
         id: &str,
         throwErrorForMissing: bool,
     ) -> Result<Option<&Format>, Error> {
-        let line = self.formats.iter().find(|x| x.getID() == id);
-        if throwErrorForMissing && line.is_none() {
-            return Err(missing(id));
-        }
-        Ok(line)
+        self.formats.get(id, throwErrorForMissing)
     }
     pub fn getInfoLine(&self, id: &str) -> Result<&Info, Error> {
-        self.infos
-            .iter()
-            .find(|x| x.getID() == id)
-            .ok_or_else(|| missing(id))
+        self.infos.get(id, false)?.ok_or_else(|| missing(id))
     }
     pub fn getInfoLineWithPolicy(
         &self,
         id: &str,
         throwErrorForMissing: bool,
     ) -> Result<Option<&Info>, Error> {
-        let line = self.infos.iter().find(|x| x.getID() == id);
-        if throwErrorForMissing && line.is_none() {
-            return Err(missing(id));
-        }
-        Ok(line)
+        self.infos.get(id, throwErrorForMissing)
     }
     /// A Vec holds the ordered header set. Earlier insertions survive an
     /// error when strict lookup encounters a missing ID.
@@ -205,13 +246,8 @@ impl VCFStandardRegistry {
         throwErrorForMissing: bool,
         ids: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<HashSet<String>, Error> {
-        add_lines(headerLines, ids, throwErrorForMissing, |id| {
-            self.formats
-                .iter()
-                .find(|x| x.getID() == id)
-                .cloned()
-                .map(Line::Format)
-        })
+        self.formats
+            .addToHeader(headerLines, ids, throwErrorForMissing)
     }
     pub fn addStandardInfoLines(
         &self,
@@ -219,13 +255,8 @@ impl VCFStandardRegistry {
         throwErrorForMissing: bool,
         ids: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<HashSet<String>, Error> {
-        add_lines(headerLines, ids, throwErrorForMissing, |id| {
-            self.infos
-                .iter()
-                .find(|x| x.getID() == id)
-                .cloned()
-                .map(Line::Info)
-        })
+        self.infos
+            .addToHeader(headerLines, ids, throwErrorForMissing)
     }
     pub fn repairStandardHeaderLines(&self, oldHeader: &VCFHeader) -> Result<VCFHeader, Error> {
         let mut lines = oldHeader.getMetaDataInInputOrder();

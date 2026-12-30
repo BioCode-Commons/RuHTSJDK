@@ -245,7 +245,8 @@ impl SAMFileHeader {
     pub fn getSequenceDictionaryMut(&mut self) -> &mut SAMSequenceDictionary {
         &mut self.dictionary
     }
-    pub fn setSequenceDictionary(&mut self, dictionary: SAMSequenceDictionary) {
+    pub fn setSequenceDictionary(&mut self, mut dictionary: SAMSequenceDictionary) {
+        dictionary.inherit_filters(&mut self.dictionary);
         self.dictionary = dictionary;
     }
     pub fn addSequence(&mut self, record: SAMSequenceRecord) -> Result<(), String> {

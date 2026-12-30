@@ -25,25 +25,89 @@
 //! Human-readable BAI summaries and conversion of an existing index.
 #![allow(non_snake_case)]
 use super::{
-    util::BlockCompressedFilePointerUtil as Pointer, BAMIndexContent, BAMIndexWriter, BAMIndexer,
-    BinaryBAMIndexWriter, CachingBAMFileIndex, GenomicIndexUtil, SAMException,
+    util::BlockCompressedFilePointerUtil as Pointer, BAMIndexContent, BAMIndexMetaData,
+    BAMIndexWriter, BAMIndexer, BinaryBAMIndexWriter, CachingBAMFileIndex, GenomicIndexUtil,
+    SAMException,
 };
 use std::{
+    fmt,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, Write},
     path::Path,
 };
 
+// PrintWriter(File) buffers 8192 characters above an 8192-byte encoder.
+// Index reports contain only ASCII. Keep one full block behind the active
+// block and publish both only on an explicit flush. Dropping an unfinished
+// report must not append the pending suffix.
+struct TextOutput {
+    file: Option<File>,
+    pending: Vec<u8>,
+}
+impl TextOutput {
+    const BLOCK: usize = 8192;
+    fn new(file: File) -> Self {
+        Self {
+            file: Some(file),
+            pending: Vec::with_capacity(Self::BLOCK * 2 + 256),
+        }
+    }
+    fn publish_blocks(&mut self) -> io::Result<()> {
+        if self.pending.len() >= Self::BLOCK * 2 {
+            let count = (self.pending.len() / Self::BLOCK - 1) * Self::BLOCK;
+            if let Some(file) = self.file.as_mut() {
+                // PrintWriter records an internal error flag on file write
+                // failure. TextualBAMIndexWriter never reads that flag.
+                let _ = file.write_all(&self.pending[..count]);
+            }
+            self.pending.drain(..count);
+        }
+        Ok(())
+    }
+}
+impl Write for TextOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.file.is_some() {
+            self.pending.extend_from_slice(data);
+            self.publish_blocks()?;
+        }
+        Ok(data.len())
+    }
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
+        if self.file.is_some() {
+            self.pending.write_fmt(args)?;
+            self.publish_blocks()?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            // Flush and close failures are also silent in the Java text
+            // report. Binary index writes must still propagate I/O failures.
+            let _ = file.write_all(&self.pending);
+            self.pending.clear();
+            let _ = file.flush();
+        }
+        Ok(())
+    }
+}
+
+/// Writes an HTSJDK text index report. As with Java PrintWriter, success
+/// after opening the file does not guarantee delivery of all report bytes.
+/// For example, a full volume may leave a truncated file without an error.
 pub struct TextualBAMIndexWriter {
-    stream: Option<BufWriter<File>>,
+    stream: TextOutput,
     count: i32,
 }
 
-fn hex(number: i64) -> String {
-    if number < 0 {
-        format!("-{:x}", number.unsigned_abs())
-    } else {
-        format!("{number:x}")
+// Long.toString(value, 16) prints a leading minus for negative values.
+struct Hex(i64);
+impl fmt::Display for Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 < 0 {
+            f.write_str("-")?;
+        }
+        write!(f, "{:x}", self.0.unsigned_abs())
     }
 }
 
@@ -56,12 +120,9 @@ impl TextualBAMIndexWriter {
                 e,
             )
         })?;
-        let mut stream = BufWriter::new(file);
-        writeln!(stream, "n_ref={nRef}").map_err(SAMException::withCause)?;
-        Ok(Self {
-            stream: Some(stream),
-            count: 0,
-        })
+        let mut stream = TextOutput::new(file);
+        Self::writeHeader(&mut stream, nRef).map_err(SAMException::withCause)?;
+        Ok(Self { stream, count: 0 })
     }
     pub fn writeReference(
         &mut self,
@@ -77,8 +138,54 @@ impl TextualBAMIndexWriter {
             )));
         }
         self.count = self.count.wrapping_add(1);
-        if let Some(out) = self.stream.as_mut() {
-            Self::write(out, index).map_err(SAMException::withCause)?;
+        // PrintWriter discards writes after close, but bin validation
+        // and ordinal advancement still run before each discarded line.
+        Self::write(&mut self.stream, index).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidInput {
+                SAMException::illegalArgument(e.to_string())
+            } else {
+                SAMException::withCause(e)
+            }
+        })
+    }
+    fn writeHeader(out: &mut impl Write, references: i32) -> io::Result<()> {
+        writeln!(out, "n_ref={references}")
+    }
+    // The Java overload with no reference number is not called by writeReference.
+    #[allow(dead_code, reason = "Retain the private no-argument Java overload")]
+    fn writeNullContent(out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "Reference <unknown> has n_bin=0")?;
+        writeln!(out, "Reference <unknown> has n_intv=0")
+    }
+    fn writeNullContentForReference(out: &mut impl Write, reference: i32) -> io::Result<()> {
+        writeln!(out, "Reference {reference} has n_bin=0")?;
+        writeln!(out, "Reference {reference} has n_intv=0")
+    }
+    fn writeChunkMetaData(
+        out: &mut impl Write,
+        reference: i32,
+        meta: Option<&BAMIndexMetaData>,
+    ) -> io::Result<()> {
+        writeln!(
+            out,
+            "  Ref {reference} bin 37450 has n_chunk= {}",
+            if meta.is_some() { 2 } else { 0 }
+        )?;
+        if let Some(stats) = meta {
+            writeln!(
+                out,
+                "     Chunk:  start: {} end: {}",
+                Hex(stats.getFirstOffset()),
+                Hex(stats.getLastOffset())
+            )?;
+            writeln!(
+                out,
+                "     Chunk:  start: {} end: {}",
+                Hex(i64::from(stats.getAlignedRecordCount())),
+                Hex(i64::from(stats.getUnalignedRecordCount()))
+            )?;
+        } else {
+            writeln!(out)?;
         }
         Ok(())
     }
@@ -86,8 +193,7 @@ impl TextualBAMIndexWriter {
         let reference = index.getReferenceSequence();
         let count = index.getNumberOfNonNullBins();
         if count == 0 {
-            writeln!(out, "Reference {reference} has n_bin=0")?;
-            return writeln!(out, "Reference {reference} has n_intv=0");
+            return Self::writeNullContentForReference(out, reference);
         }
         let meta = index.getMetaData();
         writeln!(
@@ -101,8 +207,8 @@ impl TextualBAMIndexWriter {
                 break;
             }
             let chunks = bin.getChunkList();
-            let summary =
-                GenomicIndexUtil::getBinSummaryString(number).map_err(io::Error::other)?;
+            let summary = GenomicIndexUtil::getBinSummaryString(number)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             writeln!(
                 out,
                 "  Ref {reference} bin {number} ({summary}) has n_chunk= {}",
@@ -115,32 +221,12 @@ impl TextualBAMIndexWriter {
                 writeln!(
                     out,
                     "     Chunk: {chunk} start: {} end: {}",
-                    hex(chunk.getChunkStart()),
-                    hex(chunk.getChunkEnd())
+                    Hex(chunk.getChunkStart()),
+                    Hex(chunk.getChunkEnd())
                 )?;
             }
         }
-        writeln!(
-            out,
-            "  Ref {reference} bin 37450 has n_chunk= {}",
-            if meta.is_some() { 2 } else { 0 }
-        )?;
-        if let Some(stats) = meta {
-            writeln!(
-                out,
-                "     Chunk:  start: {} end: {}",
-                hex(stats.getFirstOffset()),
-                hex(stats.getLastOffset())
-            )?;
-            writeln!(
-                out,
-                "     Chunk:  start: {} end: {}",
-                hex(i64::from(stats.getAlignedRecordCount())),
-                hex(i64::from(stats.getUnalignedRecordCount()))
-            )?;
-        } else {
-            writeln!(out)?;
-        }
+        Self::writeChunkMetaData(out, reference, meta)?;
         let Some(linear) = index.getLinearIndexOrNull() else {
             return writeln!(out, "Reference {reference} has n_intv= 0");
         };
@@ -167,19 +253,18 @@ impl TextualBAMIndexWriter {
         &mut self,
         count: impl Into<Option<i64>>,
     ) -> Result<(), SAMException> {
-        if let Some(out) = self.stream.as_mut() {
+        if self.stream.file.is_some() {
             let text = count
                 .into()
                 .map_or_else(|| "null".to_owned(), |n| n.to_string());
-            writeln!(out, "No Coordinate Count={text}").map_err(SAMException::withCause)?;
+            writeln!(self.stream, "No Coordinate Count={text}").map_err(SAMException::withCause)?;
         }
         Ok(())
     }
     pub fn close(&mut self) -> Result<(), SAMException> {
-        if let Some(mut out) = self.stream.take() {
-            out.flush().map_err(SAMException::withCause)?;
-        }
-        Ok(())
+        let result = self.stream.flush().map_err(SAMException::withCause);
+        self.stream.file = None;
+        result
     }
 }
 

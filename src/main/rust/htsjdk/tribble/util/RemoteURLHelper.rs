@@ -10,7 +10,7 @@ pub struct RemoteURLHelper {
 }
 impl RemoteURLHelper {
     pub fn new(url: &str) -> Result<Self, HttpError> {
-        Self::withTransport(url, Arc::new(NativeHttpTransport))
+        Self::withTransport(url, Arc::new(NativeHttpTransport::forUrlConnection()))
     }
     pub fn withTransport(url: &str, transport: Arc<dyn HttpTransport>) -> Result<Self, HttpError> {
         let protocol = url

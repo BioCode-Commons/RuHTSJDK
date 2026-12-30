@@ -12,24 +12,32 @@ impl<S: SeekableStream> IndexStreamBuffer<S> {
     pub fn new(stream: S) -> Self {
         Self { stream }
     }
+    fn readFully(stream: &mut S, bytes: &mut [u8], length: i32) -> io::Result<()> {
+        let mut read = 0;
+        while read < length {
+            // This is SeekableStream.read, not std::io::Read. Only -1
+            // denotes end of input. A zero-byte read leaves the offset intact.
+            let n = stream.readRange(bytes, read, length - read)?;
+            if n == -1 {
+                break;
+            }
+            read = read.wrapping_add(n);
+        }
+        if read != length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("Expected to read {length} bytes, but expired stream after {read}."),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl<S: SeekableStream> IndexFileBuffer for IndexStreamBuffer<S> {
     fn readBytes(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         let length = i32::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "integer overflow"))?;
-        let mut read = 0;
-        while read < length {
-            let n = self.stream.readRange(bytes, read, length - read)?;
-            if n <= 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("Expected to read {length} bytes, but expired stream after {read}."),
-                ));
-            }
-            read += n;
-        }
-        Ok(())
+        Self::readFully(&mut self.stream, bytes, length)
     }
 
     fn skipBytes(&mut self, mut count: i32) -> io::Result<()> {

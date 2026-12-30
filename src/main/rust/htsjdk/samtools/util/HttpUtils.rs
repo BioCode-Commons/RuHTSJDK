@@ -335,7 +335,53 @@ impl HttpTransport for NativeHttpTransport {
         Self::send(request, true, None).map(|(response, _)| response)
     }
 }
+// Only legacy URLConnection readers use this adapter. Explicit transports,
+// filesystem providers and normal NativeHttpTransport requests stay strict.
+struct LegacyUrlTransport;
+struct LegacyUrlBody(Box<dyn Read + Send>);
+impl Read for LegacyUrlBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // An empty read with bytes outstanding trips ureq's short-body check.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.0.read(buf) {
+            // HttpURLConnection returns EOF on a clean close before the
+            // advertised length. Only ureq 2.12.1's fixed-length reader
+            // emits this diagnostic. Preserve framing, TLS and socket errors.
+            Err(e)
+                if e.kind() == io::ErrorKind::UnexpectedEof
+                    && e.to_string() == "response body closed before all bytes were read" =>
+            {
+                Ok(0)
+            }
+            other => other,
+        }
+    }
+}
+impl LegacyUrlTransport {
+    fn send(request: HttpRequest<'_>) -> Result<(HttpResponse, String)> {
+        let read_body = request.method == HttpMethod::Get;
+        let (mut response, url) = NativeHttpTransport::send(request, false, None)?;
+        if read_body && response.status < 400 {
+            response.body = Box::new(LegacyUrlBody(response.body));
+        }
+        Ok((response, url))
+    }
+}
+impl HttpTransport for LegacyUrlTransport {
+    fn execute(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
+        Self::send(request).map(|(response, _)| response)
+    }
+    fn executeForInputStream(&self, request: HttpRequest<'_>) -> Result<Box<dyn Read + Send>> {
+        let (response, url) = Self::send(request)?;
+        response.intoInputStream(&url)
+    }
+}
 impl NativeHttpTransport {
+    pub(crate) fn forUrlConnection() -> impl HttpTransport {
+        LegacyUrlTransport
+    }
     /// Use a single DER-encoded root certificate for this provider request
     /// and its redirects. The default trust store is left unchanged. The TLS
     /// client still verifies the chain, host name and certificate validity.

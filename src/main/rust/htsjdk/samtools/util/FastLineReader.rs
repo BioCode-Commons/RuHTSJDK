@@ -140,20 +140,40 @@ impl<R: Read> FastLineReader<R> {
         let dst = output.get_mut(start_output_index..).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Invalid output buffer index")
         })?;
+        let mut copied = 0;
+        self.read_to_eoln(dst.len(), |chunk| {
+            dst[copied..copied + chunk.len()].copy_from_slice(chunk);
+            copied += chunk.len();
+        })
+    }
+
+    /// Append into initialized storage without filling the unused capacity.
+    /// The caller's logical limit is independent of the vector allocation.
+    pub(in crate::htsjdk::samtools) fn append_to_eoln(
+        &mut self,
+        dst: &mut Vec<u8>,
+        limit: usize,
+    ) -> io::Result<()> {
+        self.read_to_eoln(limit - dst.len(), |chunk| dst.extend_from_slice(chunk))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn read_to_eoln(&mut self, limit: usize, mut copy: impl FnMut(&[u8])) -> io::Result<usize> {
         let mut total = 0;
         // Even a zero-capacity call checks for input before the final
         // lookahead, just like the first iteration of the Java do/while.
         while self.ensureBufferNotEmpty()? {
             let input = self.input()?;
             let src = input.remaining();
-            let available = src.len().min(dst.len() - total);
+            let available = src.len().min(limit - total);
             // Only search the bytes that fit. The separator remains unread,
             // even if it is just past the end of the caller's output window.
             let n = memchr::memchr2(b'\r', b'\n', &src[..available]).unwrap_or(available);
-            dst[total..total + n].copy_from_slice(&src[..n]);
+            copy(&src[..n]);
             input.next += n;
             total += n;
-            if n < available || total == dst.len() {
+            if n < available || total == limit {
                 break;
             }
         }

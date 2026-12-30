@@ -42,6 +42,37 @@ use std::{
     io::{self, Read},
 };
 
+/// Unchecked decoding errors that must survive IndexFactory's handling of
+/// I/O failures. The enclosing io::Error retains its InvalidData kind.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BEDDecodeError {
+    NumberFormat(String),
+    NegativeArraySize(i32),
+}
+
+impl BEDDecodeError {
+    pub fn getClassName(&self) -> &'static str {
+        match self {
+            Self::NumberFormat(_) => "java.lang.NumberFormatException",
+            Self::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
+        }
+    }
+
+    fn into_io(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, self)
+    }
+}
+
+impl fmt::Display for BEDDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NumberFormat(message) => f.write_str(message),
+            Self::NegativeArraySize(n) => write!(f, "{n}"),
+        }
+    }
+}
+impl std::error::Error for BEDDecodeError {}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StartOffset {
     ZERO,
@@ -216,20 +247,20 @@ impl BEDCodec {
         let cd_end = integer(tokens[7].as_ref())?;
         let n = integer(tokens[9].as_ref())?;
         if n < 0 {
-            return Err(invalid(n.to_string()));
+            return Err(BEDDecodeError::NegativeArraySize(n).into_io());
         }
         let count = n as usize;
         let sizes = exon_fields(tokens[10].as_ref(), count)?;
         let offsets = exon_fields(tokens[11].as_ref(), count)?;
         let reverse = feature.getStrand() == Strand::NEGATIVE;
         for i in 0..count {
-            let offset = offsets
-                .get(i)
-                .ok_or_else(|| invalid("Cannot parse null string"))?;
+            let offset = offsets.get(i).ok_or_else(|| {
+                BEDDecodeError::NumberFormat("Cannot parse null string".into()).into_io()
+            })?;
             let exon_start = start.wrapping_add(integer(offset)?);
-            let size = sizes
-                .get(i)
-                .ok_or_else(|| invalid("Cannot parse null string"))?;
+            let size = sizes.get(i).ok_or_else(|| {
+                BEDDecodeError::NumberFormat("Cannot parse null string".into()).into_io()
+            })?;
             let exon_end = exon_start.wrapping_add(integer(size)?).wrapping_sub(1);
             let number = if reverse { n - i as i32 } else { i as i32 + 1 };
             feature
@@ -244,7 +275,14 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 fn integer(value: &str) -> io::Result<i32> {
-    FormatUtil::new().parseInt(value).map_err(invalid)
+    // Avoid a separate ASCII scan on the usual path. The fallback preserves
+    // Java's BMP digit handling, range checks and diagnostic text.
+    match value.parse::<i32>() {
+        Ok(n) => Ok(n),
+        Err(_) => FormatUtil::new()
+            .parseInt(value)
+            .map_err(|message| BEDDecodeError::NumberFormat(message).into_io()),
+    }
 }
 
 fn exon_fields(input: &str, count: usize) -> io::Result<Vec<&str>> {

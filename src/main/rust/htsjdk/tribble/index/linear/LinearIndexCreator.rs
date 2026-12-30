@@ -105,6 +105,9 @@ impl LinearIndexCreator {
 impl IndexCreator for LinearIndexCreator {
     type Output = LinearIndex;
 
+    fn requiresIndexSequenceDictionary(&self) -> bool {
+        true
+    }
     fn setIndexSequenceDictionary(&mut self, dict: &SAMSequenceDictionary) {
         self.metadata.setIndexSequenceDictionary(dict);
     }
@@ -156,12 +159,11 @@ impl IndexCreator for LinearIndexCreator {
     }
 
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<LinearIndex> {
-        if final_file_position == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "finalFilePosition != 0, -> 0",
-            ));
-        }
+        crate::htsjdk::utils::ValidationUtils::validateArg(
+            final_file_position != 0,
+            "finalFilePosition != 0, -> 0",
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.commit(final_file_position)?;
         let mut index = LinearIndex::new(&self.input_file)?;
         // Resolve duplicate contigs before optimizing any of them. Match

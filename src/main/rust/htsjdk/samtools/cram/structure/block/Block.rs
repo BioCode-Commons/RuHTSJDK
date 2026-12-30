@@ -43,6 +43,20 @@ thread_local! {
     static FILE_HEADER_LEVEL: Cell<Option<i32>> = const { Cell::new(None) };
 }
 
+// A block checksum mismatch is a RuntimeException in Java, unlike an
+// error raised by the underlying input. Retain its type through io::Error
+// without classifying unrelated errors by the text of their diagnostics.
+#[derive(Debug)]
+struct BlockCrcMismatch(String);
+
+impl fmt::Display for BlockCrcMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlockCrcMismatch {}
+
 #[derive(Clone, Debug)]
 pub struct Block {
     method: Method,
@@ -215,6 +229,10 @@ impl Block {
         self.compressed.len() as i32
     }
 
+    pub(in crate::htsjdk::samtools) fn is_crc_mismatch(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<BlockCrcMismatch>())
+    }
+
     pub fn read(version: &CRAMVersion, input: &mut (impl CramInput + ?Sized)) -> io::Result<Self> {
         let block = if version.getMajor() >= CramVersions::CRAM_v3.getMajor() {
             let mut crc = CRC32InputStream::new(input);
@@ -226,7 +244,9 @@ impl Block {
             if expected != actual {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
-                    format!("Block CRC32 mismatch, actual: {actual:04x} expected: {expected:04x}"),
+                    BlockCrcMismatch(format!(
+                        "Block CRC32 mismatch, actual: {actual:04x} expected: {expected:04x}"
+                    )),
                 ));
             }
             block

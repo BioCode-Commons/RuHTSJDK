@@ -73,6 +73,12 @@ pub struct SAMException {
     cause: Option<Box<dyn Error + Send + Sync>>,
 }
 impl SAMException {
+    pub(crate) fn withClassName(class: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some(class),
+            ..Self::withMessage(message)
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -122,6 +128,13 @@ impl SAMException {
             ..Self::default()
         }
     }
+    pub(super) fn cramIndexError(cause: std::io::Error) -> Self {
+        Self {
+            class_name: Some("htsjdk.samtools.cram.CRAMException"),
+            message: Some(cause.to_string()),
+            cause: Some(Box::new(cause)),
+        }
+    }
     pub(crate) fn nullPointer(message: impl Into<String>) -> Self {
         Self {
             class_name: Some("java.lang.NullPointerException"),
@@ -132,6 +145,13 @@ impl SAMException {
     pub(crate) fn runtimeException(message: impl Into<String>) -> Self {
         Self {
             class_name: Some("java.lang.RuntimeException"),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn indexOutOfBounds(message: impl Into<String>) -> Self {
+        Self {
+            class_name: Some("java.lang.IndexOutOfBoundsException"),
             message: Some(message.into()),
             ..Self::default()
         }

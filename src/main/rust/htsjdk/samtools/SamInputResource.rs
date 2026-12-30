@@ -37,6 +37,8 @@
 use super::seekablestream::{
     SeekableFileStream, SeekablePathStream, SeekableStream, SeekableStreamFactory,
 };
+use super::util::IOUtil;
+use crate::htsjdk::io::{HtsPath, IOPath};
 use std::{
     fmt,
     fs::File,
@@ -136,31 +138,36 @@ fn file_url(path: &Path) -> Option<String> {
     Some(result)
 }
 
-fn file_path(url: &str) -> Option<PathBuf> {
-    let (scheme, value) = url.split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("file") || value.contains(['?', '#']) {
-        return None;
+// A URI supplied as such goes through the local file provider. A URL
+// only offers a path view when the same conversion succeeds. In particular,
+// an authority, query or fragment must never become a local file name.
+fn file_path(url: &str) -> io::Result<Option<PathBuf>> {
+    if !url
+        .split_once(':')
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("file"))
+    {
+        return Ok(None);
     }
-    let value = value.strip_prefix("//").unwrap_or(value);
-    if !value.starts_with('/') {
-        return None;
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+    let path = HtsPath::new(url).map_err(invalid)?;
+    // HtsPath also accepts raw paths. This entry point requires a URI.
+    if path.getURI() != url {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid file URI",
+        ));
     }
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        let b = if byte == b'%' {
-            let hi = char::from(bytes.next()?).to_digit(16)?;
-            let lo = char::from(bytes.next()?).to_digit(16)?;
-            ((hi << 4) | lo) as u8
-        } else {
-            byte
-        };
-        if b == 0 {
-            return None;
-        }
-        decoded.push(b);
+    path.toPath().map(|p| Some(p.to_owned())).map_err(invalid)
+}
+
+fn url_form(mut value: String) -> String {
+    if let Some(i) = value.find(':') {
+        value[..i].make_ascii_lowercase();
     }
-    Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+    if value == "file://" || (value.starts_with("file:///") && !value.starts_with("file:////")) {
+        value.replace_range(5..7, "");
+    }
+    value
 }
 
 impl<'a> InputResource<'a> {
@@ -180,29 +187,29 @@ impl<'a> InputResource<'a> {
         resource
     }
     pub fn file(path: impl Into<PathBuf>) -> Self {
-        Self::local(InputResourceType::FILE, path.into())
+        Self::local(InputResourceType::FILE, IOUtil::java_file(&path.into()))
     }
     pub fn path(path: impl Into<PathBuf>) -> Self {
-        Self::local(InputResourceType::PATH, path.into())
+        Self::local(InputResourceType::PATH, IOUtil::java_file(&path.into()))
     }
     pub fn wrappedPath<C: Read + Seek + Send + 'static>(
         path: impl Into<PathBuf>,
         wrapper: impl Fn(File) -> io::Result<C> + 'a,
     ) -> Self {
-        let mut resource = Self::path(path);
-        resource.opener = Some(Box::new(move |path| {
+        Self::path(path).wrap(wrapper)
+    }
+    fn wrap<C: Read + Seek + Send + 'static>(
+        mut self,
+        wrapper: impl Fn(File) -> io::Result<C> + 'a,
+    ) -> Self {
+        self.opener = Some(Box::new(move |path| {
             SeekablePathStream::withWrapper(path, &wrapper)
         }));
-        resource
+        self
     }
     pub fn url(value: impl Into<String>) -> Self {
-        let value = value.into();
-        let label = if let Some(path) = value.strip_prefix("file:///") {
-            format!("file:/{path}")
-        } else {
-            value
-        };
-        let path = file_path(&label);
+        let label = url_form(value.into());
+        let path = file_path(&label).ok().flatten();
         let mut resource = Self::named(InputResourceType::URL, label);
         resource.path = path;
         resource
@@ -238,7 +245,22 @@ impl<'a> InputResource<'a> {
     }
     pub fn asFile(&self) -> Option<&Path> {
         match self.kind {
-            InputResourceType::FILE | InputResourceType::PATH => self.path.as_deref(),
+            InputResourceType::FILE => self.path.as_deref(),
+            InputResourceType::PATH => {
+                let path = self.path.as_deref()?;
+                // A UnixPath created from an escaped URI can retain a
+                // final decoded separator. Path.toFile drops it.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    if let Some(bytes) = path.as_os_str().as_bytes().strip_suffix(b"/") {
+                        if !bytes.is_empty() {
+                            return Some(Path::new(std::ffi::OsStr::from_bytes(bytes)));
+                        }
+                    }
+                }
+                Some(path)
+            }
             _ => None,
         }
     }
@@ -248,8 +270,29 @@ impl<'a> InputResource<'a> {
     pub fn asUrl(&self) -> Option<String> {
         match self.kind {
             InputResourceType::URL => Some(self.label.clone()),
-            _ => file_url(self.asFile()?),
+            _ => file_url(self.asPath()?),
         }
+    }
+    // FileInputResource checks regularity on each acquisition. A previously
+    // returned stream still refers to its own open handle if the name changes.
+    fn non_regular_file(&self) -> Option<&Path> {
+        if self.kind != InputResourceType::FILE {
+            return None;
+        }
+        self.path
+            .as_deref()
+            .filter(|p| p.metadata().is_ok_and(|m| !m.is_file()))
+    }
+    fn file_input(path: &Path) -> io::Result<Input<'a>> {
+        // On Unix opening a directory may succeed until the first read.
+        // FileInputStream rejects one at construction.
+        if path.is_dir() {
+            return Err(IOUtil::fileStreamOpenFailure(
+                path,
+                io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"),
+            ));
+        }
+        Ok(Input::Owned(Box::new(File::open(path)?)))
     }
     fn open_seekable(&mut self) -> io::Result<()> {
         if self.seekable.is_some() {
@@ -277,7 +320,7 @@ impl<'a> InputResource<'a> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        if self.kind == InputResourceType::FILE && path.exists() && !path.is_file() {
+        if self.non_regular_file().is_some() {
             return Ok(());
         }
         self.seekable = Some(Cursor::Owned(if self.kind == InputResourceType::PATH {
@@ -294,6 +337,9 @@ impl<'a> InputResource<'a> {
     pub fn asUnbufferedSeekableStream(
         &mut self,
     ) -> io::Result<Option<&mut (dyn SeekableStream + 'a)>> {
+        if self.seekable.is_some() && self.non_regular_file().is_some() {
+            return Ok(None);
+        }
         self.open_seekable()?;
         Ok(self.seekable.as_mut().map(Cursor::stream))
     }
@@ -302,13 +348,16 @@ impl<'a> InputResource<'a> {
             self.open_seekable()?;
             if self.seekable.is_none() {
                 if let Some(path) = &self.path {
-                    self.input = Some(Input::Owned(Box::new(File::open(path)?)));
+                    self.input = Some(Self::file_input(path)?);
                 }
             }
         }
         Ok(())
     }
     pub fn asUnbufferedInputStream(&mut self) -> io::Result<Option<&mut dyn Read>> {
+        if self.kind == InputResourceType::FILE && self.seekable.is_some() {
+            self.input = self.non_regular_file().map(Self::file_input).transpose()?;
+        }
         self.open_input()?;
         if self.kind == InputResourceType::HTSGET {
             Ok(None)
@@ -398,8 +447,17 @@ impl<'a> SamInputResource<'a> {
         Self { data, index: None }
     }
     pub fn of(value: &str) -> Self {
-        if known_url(value) {
-            Self::ofUrl(value)
+        let text = value.trim_matches(|c: char| c <= ' ');
+        let url = if text
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("url:"))
+        {
+            &text[4..]
+        } else {
+            text
+        };
+        if known_url(url) {
+            Self::ofUrl(url)
         } else {
             Self::ofFile(value)
         }
@@ -409,12 +467,13 @@ impl<'a> SamInputResource<'a> {
     }
     /// Preserve the local non-regular path fallback used for named pipes.
     pub fn ofPath(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        if path.is_file() {
-            Self::new(InputResource::path(path))
+        let path = IOUtil::java_file(&path.into());
+        let kind = if path.is_file() {
+            InputResourceType::PATH
         } else {
-            Self::ofFile(path)
-        }
+            InputResourceType::FILE
+        };
+        Self::new(InputResource::local(kind, path))
     }
     pub fn ofPathWithWrapper<C: Read + Seek + Send + 'static>(
         path: impl Into<PathBuf>,
@@ -434,8 +493,22 @@ impl<'a> SamInputResource<'a> {
                 InputResourceType::HTSGET,
                 value.to_owned(),
             )))
-        } else if let Some(path) = file_path(value) {
-            Ok(Self::ofPath(path))
+        } else if let Some(path) = file_path(value)? {
+            // Check regularity on the provider path before File conversion.
+            // A URI with a final escaped slash can select the File fallback.
+            if path.is_file() {
+                Ok(Self::new(InputResource::local(
+                    InputResourceType::PATH,
+                    path,
+                )))
+            } else {
+                Ok(Self::ofFile(path))
+            }
+        } else if !value.contains(':') {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                r#"Cannot invoke "String.equalsIgnoreCase(String)" because the return value of "java.net.URI.getScheme()" is null"#,
+            ))
         } else if known_url(value) {
             Ok(Self::ofUrl(value))
         } else {
@@ -449,8 +522,10 @@ impl<'a> SamInputResource<'a> {
         value: &str,
         wrapper: impl Fn(File) -> io::Result<C> + 'a,
     ) -> io::Result<Self> {
-        match file_path(value) {
-            Some(path) => Ok(Self::ofPathWithWrapper(path, wrapper)),
+        match file_path(value)? {
+            Some(path) => Ok(Self::new(
+                InputResource::local(InputResourceType::PATH, path).wrap(wrapper),
+            )),
             None => Self::ofUri(value),
         }
     }

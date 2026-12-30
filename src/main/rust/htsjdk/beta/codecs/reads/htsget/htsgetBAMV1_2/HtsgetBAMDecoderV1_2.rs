@@ -40,12 +40,20 @@ impl HtsgetBAMDecoderV1_2 {
     ) -> Result<Self, Error> {
         let base = HtsgetBAMDecoder::new(bundle, options)?;
         let resource = bundle.getOrThrow(BundleResourceType::CT_ALIGNED_READS)?;
-        let path=resource.getIOPath().ok_or_else(||Error::new("java.lang.IllegalArgumentException",
-            format!("Htsget requires an IOPath input resource. The bundle resource {} doesn't contain the required IOPath.",resource.getDisplayName())))?;
+        // Java probes presence and then asks the resource for the current
+        // path. A caller-supplied resource may return a different value.
+        if resource.getIOPath().is_none() {
+            return Err(Error::new("java.lang.IllegalArgumentException",format!("Htsget requires an IOPath input resource. The bundle resource {} doesn't contain the required IOPath.",resource.getDisplayName())));
+        }
+        let current_path = || {
+            resource
+                .getIOPath()
+                .ok_or_else(|| Error::new("java.util.NoSuchElementException", "No value present"))
+        };
         // The plugin stores decoder options but explicitly constructs the
         // reader with eager decoding, default validation and synchronous I/O.
         let reader = HtsgetBAMFileReader::withTransport(
-            path.getURI(),
+            current_path()?.getURI(),
             true,
             ValidationStringency::DEFAULT_STRINGENCY,
             Arc::new(DefaultSAMRecordFactory::new()),
@@ -54,13 +62,16 @@ impl HtsgetBAMDecoderV1_2 {
             transport,
         )
         .map_err(|e| match e {
-            SamReaderError::Io(cause) => Error::io(
-                format!(
-                    "Failure opening Htsget reader on {}",
-                    path.getRawInputString()
+            SamReaderError::Io(cause) => match current_path() {
+                Ok(path) => Error::io(
+                    format!(
+                        "Failure opening Htsget reader on {}",
+                        path.getRawInputString()
+                    ),
+                    cause,
                 ),
-                cause,
-            ),
+                Err(error) => error,
+            },
             other => Utils::readError(other),
         })?;
         Ok(Self { base, reader })

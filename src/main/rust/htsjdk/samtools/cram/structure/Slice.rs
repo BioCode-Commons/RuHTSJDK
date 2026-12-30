@@ -103,7 +103,7 @@ impl Slice {
         let records = ITF8::readUnsignedITF8(&mut data)?;
         let counter = LTF8::readUnsignedLTF8(&mut data)?;
         let block_count = ITF8::readUnsignedITF8(&mut data)?;
-        let content_ids = Some(CramIntArray::arrayAsList(&mut data)?);
+        let content_ids = CramIntArray::arrayAsList(&mut data)?;
         let embedded_id = ITF8::readUnsignedITF8(&mut data)?;
         let mut md5 = [0u8; 16];
         InputStreamUtils::readFullyRange(&mut data, &mut md5, 0, 16)?;
@@ -126,16 +126,16 @@ impl Slice {
             check_embedded(external)?;
             Some(Embedded::External(embedded_id))
         };
-        Ok(Self {
+        let mut slice = Self {
             version: *version,
             alignment: AlignmentContext::new(reference, start, span),
             records,
             counter,
             block_count,
-            content_ids,
+            content_ids: None,
             embedded_id,
             md5,
-            tags,
+            tags: None,
             header,
             blocks,
             container_offset,
@@ -148,7 +148,10 @@ impl Slice {
             slice_offset: Self::UNINITIALIZED_INDEXING_PARAMETER,
             block_bytes: Self::UNINITIALIZED_INDEXING_PARAMETER,
             landmark: Self::UNINITIALIZED_INDEXING_PARAMETER,
-        })
+        };
+        slice.setContentIDs(content_ids);
+        slice.setSliceTags(tags);
+        Ok(slice)
     }
 
     /// Build and encode a slice, updating mate flags and distances on the
@@ -191,20 +194,11 @@ impl Slice {
                 _ => current,
             });
         }
-        let reference = reference.unwrap_or(ReferenceContext::UNMAPPED_UNPLACED_CONTEXT);
-        let alignment = if reference.isMappedSingleRef() {
-            let span = end.wrapping_sub(start).wrapping_add(1);
-            AlignmentContext::validateAlignmentContext(true, reference, start, span)
-                .map_err(cram)?;
-            AlignmentContext::new(reference, start, span)
-        } else if reference.isUnmappedUnplaced() {
-            AlignmentContext::UNMAPPED_UNPLACED_CONTEXT
-        } else {
-            AlignmentContext::MULTIPLE_REFERENCE_CONTEXT
-        };
+        let alignment = Self::getDerivedAlignmentContext(reference, start, end)?;
+        let reference = alignment.getReferenceContext();
         let mut context = CRAMCodecModelContext::new();
         context.populateFromRecords(records);
-        link_mates(records);
+        Self::linkMatesWithinSlice(records);
         let blocks = {
             let h = header
                 .try_borrow()
@@ -217,7 +211,7 @@ impl Slice {
             alignment,
             records: records.len() as i32,
             counter: global_counter,
-            block_count: 1 + blocks.getNumberOfExternalBlocks(),
+            block_count: Self::caclulateNumberOfBlocks(&blocks),
             content_ids: None,
             embedded_id: Self::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID,
             md5: [0; 16],
@@ -261,6 +255,85 @@ impl Slice {
     pub fn getNumberOfBlocks(&self) -> i32 {
         self.block_count
     }
+    fn linkMatesWithinSlice(records: &mut [Record]) {
+        use std::collections::hash_map::Entry;
+        // Read names are stable during pairing. Each candidate is consumed
+        // at most once, even on a template-length mismatch. Delay just the
+        // flag updates until the borrowed names have been released.
+        let mut pending: HashMap<Option<&str>, usize> = HashMap::new();
+        let mut pairs = Vec::new();
+        for (i, record) in records.iter().enumerate() {
+            if !record.isReadPaired() || record.isSecondaryAlignment() || record.isSupplementary() {
+                continue;
+            }
+            match pending.entry(record.getReadName()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(i);
+                }
+                Entry::Occupied(entry) => {
+                    let previous = entry.remove();
+                    let earlier = &records[previous];
+                    let size = Record::computeInsertSize(earlier, record);
+                    if earlier.getTemplateSize() == size
+                        && record.getTemplateSize() == size.wrapping_neg()
+                    {
+                        pairs.push((previous, i));
+                    }
+                }
+            }
+        }
+        drop(pending);
+        for (previous, i) in pairs {
+            records[previous].setDetached(false);
+            records[previous].setHasMateDownStream(true);
+            records[previous].setRecordsToNextFragment((i - previous - 1) as i32);
+            records[i].setDetached(false);
+            records[i].setHasMateDownStream(false);
+        }
+    }
+
+    fn getDerivedAlignmentContext(
+        reference: Option<ReferenceContext>,
+        start: i32,
+        end: i32,
+    ) -> io::Result<AlignmentContext> {
+        let reference = reference.unwrap_or(ReferenceContext::UNMAPPED_UNPLACED_CONTEXT);
+        let alignment = if reference.isMappedSingleRef() {
+            let span = end.wrapping_sub(start).wrapping_add(1);
+            AlignmentContext::validateAlignmentContext(true, reference, start, span)
+                .map_err(cram)?;
+            AlignmentContext::new(reference, start, span)
+        } else if reference.isUnmappedUnplaced() {
+            AlignmentContext::UNMAPPED_UNPLACED_CONTEXT
+        } else {
+            AlignmentContext::MULTIPLE_REFERENCE_CONTEXT
+        };
+        Ok(alignment)
+    }
+
+    // Preserve the spelling of the original private Slice method.
+    fn caclulateNumberOfBlocks(blocks: &SliceBlocks) -> i32 {
+        1 + blocks.getNumberOfExternalBlocks()
+    }
+
+    fn setContentIDs(&mut self, ids: Vec<i32>) -> &[i32] {
+        self.content_ids.insert(ids)
+    }
+
+    fn setSliceTags(&mut self, tags: Option<SAMBinaryTagAndValue>) {
+        self.tags = tags;
+    }
+
+    fn getMappedReadsCount(&self) -> i32 {
+        self.mapped
+    }
+    fn getUnmappedReadsCount(&self) -> i32 {
+        self.unmapped
+    }
+    fn getUnplacedReadsCount(&self) -> i32 {
+        self.unplaced
+    }
+
     pub fn getContentIDs(&self) -> Option<&[i32]> {
         self.content_ids.as_deref()
     }
@@ -478,6 +551,14 @@ impl Slice {
         version: &CRAMVersion,
         output: &mut (impl Write + ?Sized),
     ) -> io::Result<()> {
+        let data = self.createSliceHeaderBlockContent(version)?;
+        self.slice_header
+            .insert(Block::createRawSliceHeaderBlock(data)?)
+            .write(version, output)?;
+        self.blocks.writeBlocks(version, output)
+    }
+
+    fn createSliceHeaderBlockContent(&mut self, version: &CRAMVersion) -> io::Result<Vec<u8>> {
         let mut data = Vec::new();
         ITF8::writeUnsignedITF8(
             self.alignment.getReferenceContext().getReferenceContextID(),
@@ -488,7 +569,7 @@ impl Slice {
         ITF8::writeUnsignedITF8(self.records, &mut data)?;
         LTF8::writeUnsignedLTF8(self.counter, &mut data)?;
         ITF8::writeUnsignedITF8(self.block_count, &mut data)?;
-        let ids = self.content_ids.insert(self.blocks.getExternalContentIDs());
+        let ids = self.setContentIDs(self.blocks.getExternalContentIDs());
         CramIntArray::write(ids, &mut data)?;
         ITF8::writeUnsignedITF8(self.embedded_id, &mut data)?;
         data.extend_from_slice(&self.md5);
@@ -504,13 +585,10 @@ impl Slice {
                 binary.close()?;
             }
         }
-        self.slice_header
-            .insert(Block::createRawSliceHeaderBlock(data)?)
-            .write(version, output)?;
-        self.blocks.writeBlocks(version, output)
+        Ok(data)
     }
 
-    fn validate_span(
+    fn validateAlignmentSpanForReference(
         &self,
         region: &CRAMReferenceRegion<'_>,
         warn: impl FnOnce(&str),
@@ -530,11 +608,22 @@ impl Slice {
         Ok(())
     }
 
-    fn reference_digest(&self, region: &CRAMReferenceRegion<'_>) -> io::Result<[u8; 16]> {
+    fn referenceMD5IsValid(
+        region: &CRAMReferenceRegion<'_>,
+        alignment_span: i32,
+        expected: &[u8],
+    ) -> io::Result<bool> {
+        Ok(Self::reference_digest(region, alignment_span)? == expected)
+    }
+
+    fn reference_digest(
+        region: &CRAMReferenceRegion<'_>,
+        alignment_span: i32,
+    ) -> io::Result<[u8; 16]> {
         let bases = region.getCurrentReferenceBases().ok_or_else(|| {
             invalid("Cannot read the array length because \"referenceBases\" is null")
         })?;
-        let span = self.alignment.getAlignmentSpan().min(bases.len() as i32);
+        let span = alignment_span.min(bases.len() as i32);
         SequenceUtil::calculateMD5(bases, 0, span).map_err(invalid)
     }
 
@@ -549,8 +638,8 @@ impl Slice {
         if self.alignment.getReferenceContext().isMappedSingleRef()
             && self.getCompressionHeader().isReferenceRequired()
         {
-            self.validate_span(region, warn)?;
-            if self.reference_digest(region)? != self.md5 {
+            self.validateAlignmentSpanForReference(region, warn)?;
+            if !Self::referenceMD5IsValid(region, self.alignment.getAlignmentSpan(), &self.md5)? {
                 // Both the upstream format and its final argument end with a period.
                 return Err(failure(format!(
                     "The MD5 for the reference failed to validate against the expected value {}. This indicates that the supplied reference is not the one originally used to create the CRAM..",
@@ -569,19 +658,24 @@ impl Slice {
         region: &CRAMReferenceRegion<'_>,
         warn: impl FnOnce(&str),
     ) -> io::Result<()> {
-        self.validate_span(region, warn)?;
+        self.validateAlignmentSpanForReference(region, warn)?;
         self.md5 = if !self.alignment.getReferenceContext().isMappedSingleRef()
             && self.alignment.getAlignmentStart() < 1
         {
             [0; 16]
         } else {
-            self.reference_digest(region)?
+            Self::reference_digest(region, self.alignment.getAlignmentSpan())?
         };
         Ok(())
     }
 
-    fn check_index(&self, bai: bool) -> io::Result<()> {
-        let index = if bai { "BAI" } else { "CRAI" };
+    fn baiIndexInitializationCheck(&self) -> io::Result<()> {
+        self.check_index("BAI", self.landmark, "index")
+    }
+    fn craiIndexInitializationCheck(&self) -> io::Result<()> {
+        self.check_index("CRAI", self.block_bytes, "byteSize")
+    }
+    fn check_index(&self, index: &str, value: i32, label: &str) -> io::Result<()> {
         let mut errors = String::new();
         let mut check = |value, label| {
             if value == Self::UNINITIALIZED_INDEXING_PARAMETER {
@@ -591,11 +685,7 @@ impl Slice {
             }
         };
         check(self.slice_offset, "byteOffsetFromCompressionHeaderStart");
-        if bai {
-            check(self.landmark, "index");
-        } else {
-            check(self.block_bytes, "byteSize");
-        }
+        check(value, label);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -616,10 +706,22 @@ impl Slice {
         let mut spans = BTreeMap::new();
         let mut order = SpanOrder::new();
         for record in self.deserializeCRAMRecords(cache, stringency)? {
-            let start = record.getAlignmentStart();
-            let (reference, span) = if record.isSegmentUnmapped()
-                && start == SAMRecord::NO_ALIGNMENT_START
-            {
+            Self::mergeRecordSpan(&record, &mut spans, &mut order)?;
+        }
+        Ok(MultiRefAlignmentSpans {
+            keys: order.into_keys(),
+            spans,
+        })
+    }
+
+    fn mergeRecordSpan(
+        record: &Record,
+        spans: &mut BTreeMap<ReferenceContext, AlignmentSpan>,
+        order: &mut SpanOrder,
+    ) -> io::Result<()> {
+        let start = record.getAlignmentStart();
+        let (reference, span) =
+            if record.isSegmentUnmapped() && start == SAMRecord::NO_ALIGNMENT_START {
                 (
                     ReferenceContext::UNMAPPED_UNPLACED_CONTEXT,
                     AlignmentSpan::new(0, 0, 0, 1, 1),
@@ -634,23 +736,19 @@ impl Slice {
                 };
                 (reference, span)
             };
-            order.before_merge();
-            spans
-                .entry(reference)
-                .and_modify(|old| *old = AlignmentSpan::combine(old, &span))
-                .or_insert_with(|| {
-                    order.insert(reference);
-                    span
-                });
-        }
-        Ok(MultiRefAlignmentSpans {
-            keys: order.into_keys(),
-            spans,
-        })
+        order.before_merge();
+        spans
+            .entry(reference)
+            .and_modify(|old| *old = AlignmentSpan::combine(old, &span))
+            .or_insert_with(|| {
+                order.insert(reference);
+                span
+            });
+        Ok(())
     }
 
     pub fn getCRAIEntries(&self, cache: &mut CompressorCache) -> io::Result<Vec<CRAIEntry>> {
-        self.check_index(false)?;
+        self.craiIndexInitializationCheck()?;
         let entry = |reference: ReferenceContext, start, span| {
             CRAIEntry::new(
                 reference.getReferenceContextID(),
@@ -687,7 +785,7 @@ impl Slice {
     /// Preserve the span map's order for mapped entries, then append the
     /// unplaced entry when present.
     pub fn getBAIEntries(&self, cache: &mut CompressorCache) -> io::Result<Vec<BAIEntry>> {
-        self.check_index(true)?;
+        self.baiIndexInitializationCheck()?;
         let entry = |key, span| {
             BAIEntry::new(
                 key,
@@ -707,9 +805,9 @@ impl Slice {
             };
             let span = AlignmentSpan::fromAlignmentContext(
                 &alignment,
-                self.mapped,
-                self.unmapped,
-                self.unplaced,
+                self.getMappedReadsCount(),
+                self.getUnmappedReadsCount(),
+                self.getUnplacedReadsCount(),
             );
             return Ok(vec![entry(reference, span)?]);
         }
@@ -1017,32 +1115,6 @@ impl SpanOrder {
             }
         }
         keys
-    }
-}
-
-fn link_mates(records: &mut [Record]) {
-    let mut pending: HashMap<Option<String>, usize> = HashMap::new();
-    for i in 0..records.len() {
-        let record = &records[i];
-        if !record.isReadPaired() || record.isSecondaryAlignment() || record.isSupplementary() {
-            continue;
-        }
-        let name = record.getReadName().map(str::to_owned);
-        if let Some(previous) = pending.remove(&name) {
-            let earlier = &records[previous];
-            let size = Record::computeInsertSize(earlier, record);
-            if earlier.getTemplateSize() != size || record.getTemplateSize() != size.wrapping_neg()
-            {
-                continue;
-            }
-            records[previous].setDetached(false);
-            records[previous].setHasMateDownStream(true);
-            records[previous].setRecordsToNextFragment((i - previous - 1) as i32);
-            records[i].setDetached(false);
-            records[i].setHasMateDownStream(false);
-        } else {
-            pending.insert(name, i);
-        }
     }
 }
 

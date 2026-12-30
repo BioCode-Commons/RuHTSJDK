@@ -23,9 +23,9 @@
  * THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-//! Configure VCF, block-compressed VCF, and BCF output. Each build takes
-//! ownership of an installed stream and custom index creator. Paths can be
-//! reused across builds. Replace a consumed stream before building again.
+//! Configure VCF, block-compressed VCF, and BCF output. Each build consumes
+//! an installed stream. Paths and index creators persist across builds.
+//! Block-compressed VCF replaces the current creator with a new Tabix creator.
 #![allow(non_snake_case, non_camel_case_types)]
 use super::{
     super::{VariantContext, VariantContextError},
@@ -133,6 +133,22 @@ impl Default for VariantContextWriterBuilder {
     }
 }
 impl VariantContextWriterBuilder {
+    // The configured sink already carries the selected index creator,
+    // dictionary and file location for both plain and BGZF destinations.
+    fn createVCFWriter<W: Write + 'static, I: IndexCreator + 'static>(
+        base: Base<W, I>,
+        sites: bool,
+        allow_missing: bool,
+        full: bool,
+    ) -> Writer {
+        Box::new(VCFWriter::fromIndexingWriter(
+            base,
+            sites,
+            allow_missing,
+            full,
+        ))
+    }
+
     /// The initial defaults. Use defaultOptions() for the current process defaults.
     pub const DEFAULT_OPTIONS: [Opt; 1] = [Opt::INDEX_ON_THE_FLY];
     pub const NO_OPTIONS: [Opt; 0] = [];
@@ -214,7 +230,7 @@ impl VariantContextWriterBuilder {
         self.setOutputVCFStream(stream)
     }
     pub fn setIndexCreator(&mut self, creator: impl IndexCreator + Send + 'static) -> &mut Self {
-        self.creator = Some(Box::new(creator));
+        self.creator = Some(Box::new(SharedIndex(Arc::new(Mutex::new(creator)))));
         self
     }
     pub fn clearIndexCreator(&mut self) -> &mut Self {
@@ -385,6 +401,7 @@ impl VariantContextWriterBuilder {
             self.unsetOption(Opt::INDEX_ON_THE_FLY);
         }
         let config = Config {
+            implicit_path: self.path.is_none() && self.creator.is_none(),
             ty,
             output,
             digest,
@@ -396,7 +413,7 @@ impl VariantContextWriterBuilder {
             asynchronous: self.isOptionSet(Opt::USE_ASYNC_IO),
         };
         if self.isOptionSet(Opt::INDEX_ON_THE_FLY) {
-            if let Some(creator) = self.creator.take() {
+            if let Some(creator) = self.creator.as_ref() {
                 return creator.install(config);
             }
             let index = DynamicIndexCreator::new(
@@ -435,14 +452,43 @@ impl Drop for ExplicitFlush {
 // Erase only the constructor. The actual creator and its output index stay
 // strongly typed throughout indexing and sidecar serialization.
 trait Install: Send {
-    fn install(self: Box<Self>, config: Config) -> io::Result<Writer>;
+    fn install(&self, config: Config) -> io::Result<Writer>;
 }
-impl<I: IndexCreator + Send + 'static> Install for I {
-    fn install(self: Box<Self>, config: Config) -> io::Result<Writer> {
-        config.install(Some(*self))
+
+// Java passes the same creator to every writer until it is replaced or
+// cleared. A writer can outlive the builder or move to a worker thread.
+struct SharedIndex<I>(Arc<Mutex<I>>);
+impl<I> SharedIndex<I> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, I> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+impl<I: IndexCreator + Send + 'static> Install for SharedIndex<I> {
+    fn install(&self, config: Config) -> io::Result<Writer> {
+        config.install(Some(Self(Arc::clone(&self.0))))
+    }
+}
+impl<I: IndexCreator> IndexCreator for SharedIndex<I> {
+    type Output = I::Output;
+    fn addFeature(
+        &mut self,
+        feature: &dyn crate::htsjdk::tribble::Feature,
+        file_position: i64,
+    ) -> io::Result<()> {
+        self.lock().addFeature(feature, file_position)
+    }
+    fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<Self::Output> {
+        self.lock().finalizeIndex(final_file_position)
+    }
+    fn requiresIndexSequenceDictionary(&self) -> bool {
+        self.lock().requiresIndexSequenceDictionary()
+    }
+    fn setIndexSequenceDictionary(&mut self, dictionary: &SAMSequenceDictionary) {
+        self.lock().setIndexSequenceDictionary(dictionary);
     }
 }
 struct Config {
+    implicit_path: bool,
     ty: Type,
     output: Output,
     digest: Option<PathBuf>,
@@ -473,24 +519,25 @@ impl Config {
             let base = Base::withIndexCreator(name, location, sink, self.dictionary, index)
                 .withLocationAwareOutput()
                 .withCloseAction(Bgzf::close);
-            Ok(Box::new(VCFWriter::fromIndexingWriter(
+            Ok(VariantContextWriterBuilder::createVCFWriter(
                 base,
                 self.sites,
                 self.allow_missing,
                 self.full,
-            )))
+            ))
         } else {
             let base = Base::withIndexCreator(name, location, output, self.dictionary, index)
+                .withImplicitIndexPath(self.implicit_path)
                 .withCloseAction(Destination::close);
             if matches!(self.ty, Type::BCF | Type::BCF_STREAM) {
                 Ok(Box::new(BCF2Writer::fromIndexingWriter(base, self.sites)))
             } else {
-                Ok(Box::new(VCFWriter::fromIndexingWriter(
+                Ok(VariantContextWriterBuilder::createVCFWriter(
                     base,
                     self.sites,
                     self.allow_missing,
                     self.full,
-                )))
+                ))
             }
         }
     }

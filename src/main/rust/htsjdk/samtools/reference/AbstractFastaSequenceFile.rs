@@ -23,27 +23,29 @@
  */
 
 //! Shared local FASTA source metadata and dictionary lookup.
-//! The Rust reference trait borrows the resulting dictionary, so a malformed
-//! companion dictionary is reported at open time.
+//! Implicit companion dictionaries are resolved on first access. Explicit
+//! dictionaries are supplied by the caller or loaded when the reader opens.
 #![allow(non_snake_case)]
 
-use super::super::{SAMException, SAMSequenceDictionary};
+use super::super::{util::IOUtil, SAMException, SAMSequenceDictionary};
 use super::ReferenceSequenceFileFactory as Factory;
 use std::{
-    fs::File,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 pub struct AbstractFastaSequenceFile {
     path: Option<PathBuf>,
     source: String,
-    dictionary: Option<SAMSequenceDictionary>,
+    dictionary: OnceLock<Option<SAMSequenceDictionary>>,
+    lookup: Mutex<()>,
 }
 impl AbstractFastaSequenceFile {
     pub fn new(path: impl AsRef<Path>) -> Result<Self, SAMException> {
-        let path = path.as_ref();
-        let dictionary = Self::findSequenceDictionary(path)?;
-        Self::fromPaths(path, dictionary.as_deref())
+        Ok(Self {
+            dictionary: OnceLock::new(),
+            ..Self::fromPaths(path, None)?
+        })
     }
     pub fn fromPaths(
         path: impl AsRef<Path>,
@@ -58,8 +60,14 @@ impl AbstractFastaSequenceFile {
         Ok(Self {
             path: Some(path.to_owned()),
             source,
-            dictionary: Self::loadSequenceDictionary(dictionary)?,
+            dictionary: Self::loadSequenceDictionary(dictionary)?.into(),
+            lookup: Mutex::new(()),
         })
+    }
+    // Explicit indexed IOPath constructors report the URI as their source.
+    pub(super) fn with_source(mut self, source: String) -> Self {
+        self.source = source;
+        self
     }
     pub fn fromSource(
         source: impl Into<String>,
@@ -68,7 +76,8 @@ impl AbstractFastaSequenceFile {
         Self {
             path: None,
             source: source.into(),
-            dictionary,
+            dictionary: dictionary.into(),
+            lookup: Mutex::new(()),
         }
     }
     pub fn findSequenceDictionary(path: impl AsRef<Path>) -> Result<Option<PathBuf>, SAMException> {
@@ -82,27 +91,25 @@ impl AbstractFastaSequenceFile {
         let alternate = PathBuf::from(alternate);
         Ok(alternate.exists().then_some(alternate))
     }
-    pub(super) fn findAndLoadSequenceDictionary(
-        &mut self,
-        path: &Path,
-    ) -> Result<(), SAMException> {
+    fn findAndLoadSequenceDictionary(
+        &self,
+        _fasta: &Path,
+    ) -> Result<Option<SAMSequenceDictionary>, SAMException> {
+        // HTSJDK looks up the receiver's path even when the argument differs.
+        let Some(path) = self.getPath() else {
+            return Ok(None);
+        };
         let dictionary = Self::findSequenceDictionary(path)?;
-        self.dictionary = Self::loadSequenceDictionary(dictionary.as_deref())?;
-        Ok(())
+        Self::loadSequenceDictionary(dictionary.as_deref())
     }
     pub fn loadSequenceDictionary(
         path: Option<&Path>,
     ) -> Result<Option<SAMSequenceDictionary>, SAMException> {
         let Some(path) = path else { return Ok(None) };
-        let input = File::open(path).map_err(|error| {
-            SAMException::withMessageAndCause(
-                format!(
-                    "Could not open sequence dictionary file: {}",
-                    path.display()
-                ),
-                error,
-            )
-        })?;
+        IOUtil::assertFileIsReadable(path)
+            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
+        let input = IOUtil::openFileForReading(path)
+            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
         Factory::loadDictionary(input)
     }
     pub fn getPath(&self) -> Option<&Path> {
@@ -114,8 +121,26 @@ impl AbstractFastaSequenceFile {
     pub fn getAbsolutePath(&self) -> Option<&str> {
         self.path.as_ref().map(|_| self.source.as_str())
     }
+    /// Use tryGetSequenceDictionary to distinguish an absent dictionary
+    /// from a dictionary that could not be loaded.
     pub fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
-        self.dictionary.as_ref()
+        self.tryGetSequenceDictionary().ok().flatten()
+    }
+    pub fn tryGetSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
+        if let Some(dict) = self.dictionary.get() {
+            return Ok(dict.as_ref());
+        }
+        // Cache a successful lookup, including absence. If loading fails the
+        // next access must retry, as in htsjdk.samtools.util.Lazy.
+        let _guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dict) = self.dictionary.get() {
+            return Ok(dict.as_ref());
+        }
+        let Some(path) = self.getPath() else {
+            return Ok(None);
+        };
+        let loaded = self.findAndLoadSequenceDictionary(path)?;
+        Ok(self.dictionary.get_or_init(|| loaded).as_ref())
     }
     pub fn toString(&self) -> String {
         self.source.clone()

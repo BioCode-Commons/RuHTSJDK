@@ -21,15 +21,15 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct VariantsBundle(Bundle);
 impl VariantsBundle {
     pub fn new(variants: impl IOPath + Send + Sync + 'static) -> Result<Self> {
-        Self::fromResources([Self::resource(variants, Type::CT_VARIANT_CONTEXTS)?])
+        Self::fromResources([Self::toInputResource(Type::CT_VARIANT_CONTEXTS, variants)?])
     }
     pub fn withIndex(
         variants: impl IOPath + Send + Sync + 'static,
         index: impl IOPath + Send + Sync + 'static,
     ) -> Result<Self> {
         Self::fromResources([
-            Self::resource(variants, Type::CT_VARIANT_CONTEXTS)?,
-            Self::resource(index, Type::CT_VARIANTS_INDEX)?,
+            Self::toInputResource(Type::CT_VARIANT_CONTEXTS, variants)?,
+            Self::toInputResource(Type::CT_VARIANTS_INDEX, index)?,
         ])
     }
     pub fn fromResources(resources: impl IntoIterator<Item = Resource>) -> Result<Self> {
@@ -86,16 +86,24 @@ impl VariantsBundle {
         }
         Ok(None)
     }
-    fn resource(path: impl IOPath + Send + Sync + 'static, kind: &str) -> Result<Resource> {
-        if kind != Type::CT_VARIANT_CONTEXTS
-            && matches!(
-                path.getExtension(),
-                Some(Ext::VCF | Ext::COMPRESSED_VCF | Ext::COMPRESSED_VCF_BGZ)
-            )
-        {
-            Log::getInstance("VariantsBundle").warn([format!("Provided content type \"{kind}\" for \"{}\" doesn't match derived content type \"{}\"",path.getRawInputString(),Type::CT_VARIANT_CONTEXTS)]);
+    fn toInputResource(kind: &str, path: impl IOPath + Send + Sync + 'static) -> Result<Resource> {
+        // Inference runs for the primary path too. It is advisory only.
+        if let Some((inferred, _)) = Self::getInferredContentTypes(&path) {
+            if kind != inferred {
+                Log::getInstance("VariantsBundle").warn([format!(
+                    "Provided content type \"{kind}\" for \"{}\" doesn't match derived content type \"{inferred}\"",
+                    path.getRawInputString()
+                )]);
+            }
         }
         Ok(Arc::new(IOPathResource::new(path, kind, None)?))
+    }
+    fn getInferredContentTypes(path: &dyn IOPath) -> Option<(&'static str, &'static str)> {
+        let format = match path.getExtension()? {
+            Ext::VCF | Ext::COMPRESSED_VCF | Ext::COMPRESSED_VCF_BGZ => Type::FMT_VARIANTS_VCF,
+            _ => return None,
+        };
+        Some((Type::CT_VARIANT_CONTEXTS, format))
     }
     pub fn intoBundle(self) -> Bundle {
         self.0

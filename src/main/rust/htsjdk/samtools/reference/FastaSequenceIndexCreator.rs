@@ -26,11 +26,10 @@
 //! member boundary does not change the position used in the .fai file.
 #![allow(non_snake_case)]
 
-use super::super::{SAMException, SAMSequenceRecord};
+use super::super::{util::IOUtil, SAMException, SAMSequenceRecord};
 use super::{FastaSequenceIndex, FastaSequenceIndexEntry, ReferenceSequenceFileFactory};
 use crate::htsjdk::tribble::readers::AsciiLineReader;
-use flate2::read::MultiGzDecoder;
-use std::{fs::File, io::Read, path::Path};
+use std::{io, path::Path};
 
 pub struct FastaSequenceIndexCreator;
 
@@ -47,14 +46,13 @@ impl Entry {
     fn new(
         index: i32,
         header: &str,
-        first: Option<&str>,
+        first: Option<i32>,
         terminator: i32,
         location: i64,
     ) -> Result<Self, SAMException> {
-        let line = first
+        let bases = first
             .ok_or_else(|| SAMException::withMessage("Empty sequences could not be indexed"))?;
         let name = header[1..].trim_matches(|c| c <= ' ');
-        let bases = line.encode_utf16().count() as i32;
         Ok(Self {
             index,
             contig: SAMSequenceRecord::truncateSequenceName(name).to_owned(),
@@ -65,13 +63,12 @@ impl Entry {
             short: false,
         })
     }
-    fn update(&mut self, line: &str, terminator: i32) -> Result<(), SAMException> {
+    fn update(&mut self, bases: i32, terminator: i32) -> Result<(), SAMException> {
         if self.terminator != terminator {
             return Err(SAMException::withMessage(
                 "Different end of line for the same sequence was found.",
             ));
         }
-        let bases = line.encode_utf16().count() as i32;
         // These braces are literal in the upstream String.format diagnostics.
         if bases > self.bases {
             return Err(SAMException::withMessage(
@@ -119,22 +116,19 @@ impl FastaSequenceIndexCreator {
     /// FAI back through FastaSequenceIndex assigns zero-based ordinals.
     pub fn buildFromFasta(fastaFile: impl AsRef<Path>) -> Result<FastaSequenceIndex, SAMException> {
         let path = fastaFile.as_ref();
-        let file = File::open(path).map_err(SAMException::withCause)?;
-        let input: Box<dyn Read> = if [".gz", ".gzip", ".bfq"]
-            .iter()
-            .any(|ext| path.to_string_lossy().ends_with(*ext))
-        {
-            Box::new(MultiGzDecoder::new(file))
-        } else {
-            Box::new(file)
-        };
+        // Use the same extension dispatch and concatenated gzip handling
+        // as the other HTSJDK file readers. The line reader counts decoded bytes.
+        let input = IOUtil::openFileForReading(path)
+            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
         let mut lines = AsciiLineReader::new(input);
-        let mut previous = lines
-            .readLine()
-            .map_err(SAMException::withCause)?
-            .ok_or_else(|| {
-                SAMException::withMessage(format!("Cannot index empty file: {}", path.display()))
-            })?;
+        let mut previous = lines.readLine().map_err(read_error)?.ok_or_else(|| {
+            SAMException::withMessage(format!("Cannot index empty file: {}", path.display()))
+        })?;
+        if previous.is_empty() {
+            return Err(SAMException::stringIndexOutOfBounds(
+                "String index out of range: 0",
+            ));
+        }
         if !previous.starts_with('>') {
             return Err(SAMException::withMessage(format!(
                 "Wrong sequence header: {previous}"
@@ -145,7 +139,13 @@ impl FastaSequenceIndexCreator {
         let mut index = FastaSequenceIndex::new();
         let mut entry: Option<Entry> = None;
         loop {
-            let line = lines.readLine().map_err(SAMException::withCause)?;
+            let before = lines.getPosition();
+            let line = lines.readLine().map_err(read_error)?;
+            let terminator = lines.getLineTerminatorLength();
+            // The positional ASCII reader maps each source byte to one
+            // UTF-16 unit, even for high bytes. Reuse its decoded offsets.
+            let bases = lines.getPosition().wrapping_sub(before) as i32;
+            let bases = bases.wrapping_sub(terminator);
             if previous.starts_with('>') {
                 if let Some(old) = entry.take() {
                     old.finish(&mut index)?;
@@ -153,20 +153,24 @@ impl FastaSequenceIndexCreator {
                 entry = Some(Entry::new(
                     ordinal,
                     &previous,
-                    line.as_deref(),
-                    lines.getLineTerminatorLength(),
+                    line.as_ref().map(|_| bases),
+                    terminator,
                     location,
                 )?);
                 ordinal = ordinal.wrapping_add(1);
             } else if previous.is_empty() {
-                return Err(SAMException::withMessage("String index out of range: 0"));
+                return Err(SAMException::stringIndexOutOfBounds(
+                    "String index out of range: 0",
+                ));
             } else if let Some(next) = &line {
                 if next.starts_with('>') {
                     location = lines.getPosition();
                 } else if next.is_empty() {
-                    return Err(SAMException::withMessage("String index out of range: 0"));
+                    return Err(SAMException::stringIndexOutOfBounds(
+                        "String index out of range: 0",
+                    ));
                 } else if let Some(sequence) = entry.as_mut() {
-                    sequence.update(next, lines.getLineTerminatorLength())?;
+                    sequence.update(bases, terminator)?;
                 }
             }
             let Some(next) = line else { break };
@@ -177,4 +181,16 @@ impl FastaSequenceIndexCreator {
         }
         Ok(index)
     }
+}
+
+fn read_error(error: io::Error) -> SAMException {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        // The inflater reports an unfinished body with a nested error.
+        // A short read_exact in the trailer has no diagnostic in the JDK.
+        let message = error
+            .get_ref()
+            .map(|_| "Unexpected end of ZLIB input stream");
+        return SAMException::withOptionalMessageAndCause(message, Some(Box::new(error)));
+    }
+    SAMException::withMessageAndCause(error.to_string(), error)
 }

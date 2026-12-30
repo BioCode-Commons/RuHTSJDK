@@ -26,6 +26,7 @@
 #![allow(non_snake_case)]
 
 use super::super::{
+    sam_sequence_dictionary::FilterIntervals,
     util::{Interval, IntervalUtil},
     SAMAttributeError, SAMFileHeader, SAMRecord, SAMRecordError,
 };
@@ -34,13 +35,12 @@ use super::SamRecordFilter;
 /// The cursor advances monotonically. Process records in coordinate order
 /// and create a new filter when restarting a scan.
 pub struct IntervalFilter {
-    intervals: std::vec::IntoIter<(i32, i32, i32)>,
+    intervals: Option<FilterIntervals>,
     current: Option<(i32, i32, i32)>,
 }
 
 impl IntervalFilter {
-    /// Validate once, then retain just the ordered coordinates and sequence
-    /// indices. This leaves the originating header available to its reader.
+    /// Resolve the first interval now and each later one on advancement.
     pub fn new(intervals: &[Interval], header: &SAMFileHeader) -> Result<Self, SAMRecordError> {
         IntervalUtil::assertOrderedNonOverlapping(intervals, header.getSequenceDictionary())
             .map_err(|message| {
@@ -50,19 +50,22 @@ impl IntervalFilter {
                     SAMAttributeError::Sam(message).into()
                 }
             })?;
-        let mut intervals = intervals
-            .iter()
-            .map(|interval| {
-                (
-                    header.getSequenceIndex(interval.getContig()),
-                    interval.getStart(),
-                    interval.getEnd(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .into_iter();
-        let current = intervals.next();
+        let (current, intervals) = match intervals.split_first() {
+            Some((first, pending)) => (
+                Some((
+                    header.getSequenceIndex(first.getContig()),
+                    first.getStart(),
+                    first.getEnd(),
+                )),
+                header.getSequenceDictionary().filter_intervals(pending),
+            ),
+            None => (None, None),
+        };
         Ok(Self { intervals, current })
+    }
+
+    fn advanceInterval(&mut self) {
+        self.current = self.intervals.as_mut().and_then(Iterator::next);
     }
 }
 
@@ -75,7 +78,7 @@ impl SamRecordFilter for IntervalFilter {
         let reference = record.getReferenceIndex()?;
         while let Some((index, start, end)) = self.current {
             if index < reference || (index == reference && end < record.getAlignmentStart()) {
-                self.current = self.intervals.next();
+                self.advanceInterval();
             } else {
                 return Ok(index != reference || start > record.getAlignmentEnd()?);
             }

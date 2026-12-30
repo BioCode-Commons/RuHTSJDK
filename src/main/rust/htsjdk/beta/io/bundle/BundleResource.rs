@@ -45,6 +45,13 @@ impl BundleResourceError {
     pub fn getCause(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|e| e as &(dyn Error + 'static))
     }
+    pub(super) fn argument_with_cause(message: String, cause: Self) -> Self {
+        Self {
+            class: "java.lang.IllegalArgumentException",
+            message: Some(message),
+            cause: Some(Box::new(cause)),
+        }
+    }
     pub(super) fn argument(message: impl Into<String>) -> Self {
         Self::new("java.lang.IllegalArgumentException", message)
     }

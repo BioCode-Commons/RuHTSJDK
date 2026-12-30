@@ -65,7 +65,7 @@ impl IndexedFastaSequenceFile<'static> {
         index: FastaSequenceIndex,
     ) -> Result<Self, SAMException> {
         let path = path.as_ref();
-        Self::open(path, Metadata::new(path)?, index)
+        Self::open(path, Indexed::path_metadata(path, &index)?, index)
     }
     pub fn fromPaths(
         path: impl AsRef<Path>,
@@ -73,7 +73,11 @@ impl IndexedFastaSequenceFile<'static> {
         index: FastaSequenceIndex,
     ) -> Result<Self, SAMException> {
         let path = path.as_ref();
-        Self::open(path, Metadata::fromPaths(path, dictionary)?, index)
+        Self::open(
+            path,
+            Indexed::explicit_metadata(path, dictionary, &index)?,
+            index,
+        )
     }
     fn open(
         path: &Path,
@@ -96,7 +100,11 @@ impl IndexedFastaSequenceFile<'static> {
             )));
         }
         let stream = SeekableFileStream::new(path).map_err(failure)?;
-        Indexed::create(metadata, index, Plain::<_, true>(stream)).map(Self)
+        Ok(Self(Indexed::from_stream(
+            metadata,
+            index,
+            Plain::<_, true>(stream),
+        )))
     }
     pub fn canCreateIndexedFastaReader(path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();

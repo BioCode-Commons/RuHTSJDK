@@ -32,5 +32,10 @@ pub trait IndexCreator {
     type Output: Index;
     fn addFeature(&mut self, feature: &dyn Feature, file_position: i64) -> io::Result<()>;
     fn finalizeIndex(&mut self, final_file_position: i64) -> io::Result<Self::Output>;
+    /// Whether the Java implementation dereferences the dictionary at
+    /// finalization. Tabix and the default implementation accept a null one.
+    fn requiresIndexSequenceDictionary(&self) -> bool {
+        false
+    }
     fn setIndexSequenceDictionary(&mut self, _dictionary: &SAMSequenceDictionary) {}
 }

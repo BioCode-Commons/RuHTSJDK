@@ -49,7 +49,11 @@ impl SeekableHTTPStream {
         Self::withProxy(url, None)
     }
     pub fn withProxy(url: impl Into<String>, proxy: Option<HttpProxy>) -> Self {
-        Self::withTransport(url, proxy, Arc::new(NativeHttpTransport))
+        Self::withTransport(
+            url,
+            proxy,
+            Arc::new(NativeHttpTransport::forUrlConnection()),
+        )
     }
     pub fn withTransport(
         url: impl Into<String>,

@@ -308,7 +308,7 @@ fn parse_float(text: &str) -> Option<f32> {
 
 // Match the decimal spelling used by Java 17 for both scalar and B:f tags.
 // Rust's shortest decimal can differ even when it parses to the same bits.
-fn format_float(n: f32, out: &mut String) {
+pub(super) fn format_float(n: f32, out: &mut String) {
     if n.is_nan() {
         out.push_str("NaN");
         return;

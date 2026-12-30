@@ -28,5 +28,17 @@
 pub struct VCF3Codec(super::AbstractVCFCodec);
 impl VCF3Codec {
     pub const VCF3_MAGIC_HEADER: &'static str = "##fileformat=VCFv3";
+
+    /// Owned snapshot for existing Rust callers.
+    pub fn parseFilters(&self, field: &str) -> Result<Option<Vec<String>>, super::VCFCodecError> {
+        self.0.parseFilters(field)
+    }
+    /// Java-compatible list view, sharing the same cache as FILTER and FORMAT/FT.
+    pub fn parseFiltersView(
+        &self,
+        field: &str,
+    ) -> Result<Option<super::VCFFilterList>, super::VCFCodecError> {
+        self.0.parseFiltersView(field)
+    }
 }
 super::abstract_vcf_codec::codec_traits!(VCF3Codec, true, VCF3_MAGIC_HEADER);

@@ -1,3 +1,4 @@
+#![allow(non_snake_case)]
 //! Numeric projection of one sample at a variant site.
 
 use super::{variant_context_utils::Field, ExpressionError, Genotype, VariantJEXLContext};
@@ -49,5 +50,47 @@ impl GenotypeJEXLContext {
             .getFilters()
             .filter(|ft| ft.contains(key))
             .map(|_| Ok(1.0))
+    }
+}
+
+impl GenotypeJEXLContext {
+    pub fn forRecord<'a>(
+        site: &'a super::VariantContext,
+        sample: &'a Genotype,
+    ) -> super::JexlRecordContext<'a> {
+        super::JexlRecordContext {
+            site,
+            sample: Some(sample),
+        }
+    }
+
+    // The outer option distinguishes a missing name (fall back to the site)
+    // from a present attribute whose null value hides the site.
+    pub(super) fn getNamed<'a>(
+        sample: &'a Genotype,
+        name: &str,
+    ) -> Option<Option<super::JexlRecordValue<'a>>> {
+        use super::{JexlRecordContext as C, JexlRecordValue as V, VariantAttribute as A};
+        Some(Some(match name {
+            "g" => V::Sample(sample),
+            "GT" => V::Attribute(A::String(sample.getGenotypeString())),
+            "isHom" => C::flag(sample.isHom()),
+            "isHomRef" => C::flag(sample.isHomRef()),
+            "isHet" => C::flag(sample.isHet()),
+            "isHomVar" => C::flag(sample.isHomVar()),
+            "isCalled" => C::flag(sample.isCalled()),
+            "isNoCall" => C::flag(sample.isNoCall()),
+            "isMixed" => C::flag(sample.isMixed()),
+            "isAvailable" => C::flag(sample.isAvailable()),
+            "isPassFT" => C::flag(!sample.isFiltered()),
+            "FT" => V::Attribute(A::String(sample.getFilters().unwrap_or("PASS").into())),
+            "GQ" => V::Attribute(A::Integer(sample.getGQ())),
+            _ if sample.hasAnyAttribute(name) => match sample.getAnyAttribute(name) {
+                None | Some(A::Null) => return Some(None),
+                Some(value) => V::Attribute(value),
+            },
+            _ if sample.getFilters().is_some_and(|ft| ft.contains(name)) => C::flag(true),
+            _ => return None,
+        }))
     }
 }

@@ -455,7 +455,7 @@ impl ReferenceSequenceFileFactory {
         let mut lines = BufferedLineReader::new(input);
         let mut header = SAMTextHeaderCodec::new()
             .decode(&mut lines, None)
-            .map_err(|e| SAMException::withMessage(e.getMessage()))?;
+            .map_err(|e| SAMException::withClassName(e.className(), e.getMessage()))?;
         let dictionary = std::mem::take(header.getSequenceDictionaryMut());
         Ok((!dictionary.isEmpty()).then_some(dictionary))
     }

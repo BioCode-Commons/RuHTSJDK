@@ -234,6 +234,31 @@ impl VCFHeaderLine {
     pub fn isHeaderLine<'a>(line: impl Into<Option<&'a str>>) -> bool {
         line.into().is_some_and(|line| line.starts_with('#'))
     }
+    // Compound lines know their field order and can use the same escaping
+    // rules without first cloning every key and value into a temporary map.
+    pub(super) fn append_field(text: &mut String, key: &str, value: &str) {
+        text.push_str(key);
+        text.push('=');
+        if matches!(key, "Description" | "Source" | "Version") || value.contains([',', ' ']) {
+            text.push('"');
+            if value.contains('"') {
+                // Match the original non-overlapping regex. The first quote
+                // in a value has no preceding character to match.
+                let mut chars = value.chars().peekable();
+                while let Some(c) = chars.next() {
+                    text.push(c);
+                    if c != '\\' && chars.next_if_eq(&'"').is_some() {
+                        text.push_str("\\\"");
+                    }
+                }
+            } else {
+                text.push_str(value);
+            }
+            text.push('"');
+        } else {
+            text.push_str(value);
+        }
+    }
     /// Java's static mapping overload. Supply values in output order.
     pub fn toStringEncoding(keyValues: &VCFHeaderFields) -> Result<String, VCFHeaderLineError> {
         let mut text = String::from("<");
@@ -246,23 +271,7 @@ impl VCFHeaderLine {
             if i != 0 {
                 text.push(',');
             }
-            text.push_str(key);
-            text.push('=');
-            if value.contains([',', ' ']) || matches!(key, "Description" | "Source" | "Version") {
-                text.push('"');
-                // Match the original non-overlapping regex. The first quote
-                // in a value has no preceding character to match.
-                let mut chars = value.chars().peekable();
-                while let Some(c) = chars.next() {
-                    text.push(c);
-                    if c != '\\' && chars.next_if_eq(&'"').is_some() {
-                        text.push_str("\\\"");
-                    }
-                }
-                text.push('"');
-            } else {
-                text.push_str(value);
-            }
+            Self::append_field(&mut text, key, value);
         }
         text.push('>');
         Ok(text)

@@ -55,16 +55,58 @@ impl Drop for IndexFile {
     }
 }
 
+// A BufferedOutputStream can accept more index words after its file
+// channel has closed. The next nonempty flush fails. Remember only the
+// number of pending bytes, without retaining or reopening the file.
+#[derive(Default)]
+struct ClosedIndexFile(usize);
+impl Write for ClosedIndexFile {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > super::Defaults::NON_ZERO_BUFFER_SIZE as usize - self.0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.0 += data.len();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+}
+
+fn codec_error(error: io::Error) -> SAMException {
+    SAMException::withMessageAndCause(error.to_string(), error)
+}
+
+enum OutputState {
+    Owned,
+    BorrowedReusable,
+    ClosedFile,
+}
+
 pub struct BinaryBAMIndexWriter<'a> {
     codec: BinaryCodec<'a>,
     count: i32,
     references: i32,
+    state: OutputState,
 }
 impl<'a> BinaryBAMIndexWriter<'a> {
     pub fn new(nRef: i32, output: impl Write + 'a) -> Result<Self, SAMException> {
         Self::start(nRef, BinaryCodec::fromOutputStream(output))
             .map_err(|e| SAMException::withMessageAndCause("Exception opening output stream", e))
     }
+    /// Borrow a sink whose Java counterpart stays writable after close,
+    /// such as ByteArrayOutputStream. Every close flushes the sink. Ownership
+    /// remains with the caller. Use new or fromFile for closing outputs.
+    pub fn fromReusableStream(nRef: i32, output: &'a mut impl Write) -> Result<Self, SAMException> {
+        let mut writer = Self::new(nRef, output)?;
+        writer.state = OutputState::BorrowedReusable;
+        Ok(writer)
+    }
+
     pub fn fromFile(nRef: i32, path: impl AsRef<Path>) -> Result<Self, SAMException> {
         let path = path.as_ref();
         BinaryCodec::open_output(path, |writer| IndexFile(Some(writer)))
@@ -77,13 +119,20 @@ impl<'a> BinaryBAMIndexWriter<'a> {
             })
     }
     fn start(references: i32, mut codec: BinaryCodec<'a>) -> io::Result<Self> {
-        codec.writeBytes(&BAMFileConstants::BAM_INDEX_MAGIC)?;
-        codec.writeInt(references)?;
+        Self::writeHeader(&mut codec, references)?;
         Ok(Self {
             codec,
             count: 0,
             references,
+            state: OutputState::Owned,
         })
+    }
+    fn writeHeader(codec: &mut BinaryCodec<'_>, references: i32) -> io::Result<()> {
+        codec.writeBytes(&BAMFileConstants::BAM_INDEX_MAGIC)?;
+        codec.writeInt(references)
+    }
+    fn writeNullContent(&mut self) -> Result<(), SAMException> {
+        self.codec.writeLong(0).map_err(codec_error)
     }
     pub fn getNumberOfReferences(&self) -> i32 {
         self.references
@@ -96,19 +145,17 @@ impl<'a> BinaryBAMIndexWriter<'a> {
             )));
         }
         let chunks = bin.getChunkList();
-        self.codec
-            .writeInt(number)
-            .map_err(SAMException::withCause)?;
+        self.codec.writeInt(number).map_err(codec_error)?;
         self.codec
             .writeInt(chunks.len() as i32)
-            .map_err(SAMException::withCause)?;
+            .map_err(codec_error)?;
         for chunk in chunks {
             self.codec
                 .writeLong(chunk.getChunkStart())
-                .map_err(SAMException::withCause)?;
+                .map_err(codec_error)?;
             self.codec
                 .writeLong(chunk.getChunkEnd())
-                .map_err(SAMException::withCause)?;
+                .map_err(codec_error)?;
         }
         Ok(())
     }
@@ -127,7 +174,7 @@ impl<'a> BinaryBAMIndexWriter<'a> {
         content: Option<&BAMIndexContent>,
     ) -> Result<(), SAMException> {
         let Some(index) = content else {
-            self.codec.writeLong(0).map_err(SAMException::withCause)?;
+            self.writeNullContent()?;
             self.count = self.count.wrapping_add(1);
             return Ok(());
         };
@@ -141,36 +188,33 @@ impl<'a> BinaryBAMIndexWriter<'a> {
         self.count = self.count.wrapping_add(1);
         let n = index.getNumberOfNonNullBins();
         if n == 0 {
-            return self.codec.writeLong(0).map_err(SAMException::withCause);
+            return self.writeNullContent();
         }
         let meta = index.getMetaData();
         self.codec
             .writeInt(n.wrapping_add(i32::from(meta.is_some())))
-            .map_err(SAMException::withCause)?;
+            .map_err(codec_error)?;
         for bin in index.getBins().iterator() {
             if bin.getBinNumber() != GenomicIndexUtil::MAX_BINS {
                 self.writeBin(bin)?;
             }
         }
         if let Some(meta) = meta {
-            self.writeChunkMetaData(meta)
-                .map_err(SAMException::withCause)?;
+            self.writeChunkMetaData(meta).map_err(codec_error)?;
         }
         let Some(linear) = index.getLinearIndexOrNull() else {
-            return self.codec.writeInt(0).map_err(SAMException::withCause);
+            return self.codec.writeInt(0).map_err(codec_error);
         };
         let start = linear.getIndexStart();
         let entries = linear.getIndexEntries();
         self.codec
             .writeInt(start.wrapping_add(entries.len() as i32))
-            .map_err(SAMException::withCause)?;
+            .map_err(codec_error)?;
         for _ in 0..start {
-            self.codec.writeLong(0).map_err(SAMException::withCause)?;
+            self.codec.writeLong(0).map_err(codec_error)?;
         }
         for &offset in entries {
-            self.codec
-                .writeLong(offset)
-                .map_err(SAMException::withCause)?;
+            self.codec.writeLong(offset).map_err(codec_error)?;
         }
         if let Some(stream) = self.codec.getOutputStream() {
             stream.flush().map_err(|e| {
@@ -188,10 +232,31 @@ impl<'a> BinaryBAMIndexWriter<'a> {
     ) -> Result<(), SAMException> {
         self.codec
             .writeLong(count.into().unwrap_or(0))
-            .map_err(SAMException::withCause)
+            .map_err(codec_error)
     }
     pub fn close(&mut self) -> Result<(), SAMException> {
-        self.codec.close().map_err(SAMException::withCause)
+        if matches!(self.state, OutputState::BorrowedReusable) {
+            return self
+                .codec
+                .getOutputStream()
+                .expect("borrowed output")
+                .flush()
+                .map_err(codec_error);
+        }
+        if matches!(self.state, OutputState::ClosedFile) {
+            return self
+                .codec
+                .getOutputStream()
+                .expect("closed file state")
+                .flush()
+                .map_err(|e| SAMException::withOptionalMessageAndCause(None, Some(Box::new(e))));
+        }
+        self.codec.close().map_err(codec_error)?;
+        if self.codec.getOutputFileName().is_some() {
+            self.codec.setOutputStream(ClosedIndexFile::default());
+            self.state = OutputState::ClosedFile;
+        }
+        Ok(())
     }
 }
 impl BAMIndexWriter for BinaryBAMIndexWriter<'_> {

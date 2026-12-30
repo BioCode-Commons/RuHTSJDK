@@ -49,6 +49,11 @@ impl HtsgetResponseError {
             Self::UriSyntax(_) => "java.net.URISyntaxException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
             Self::Unsupported(_) => "java.lang.UnsupportedOperationException",
+            // Block.getData wraps failures while opening a URL. Reads on an
+            // already opened stream propagate the checked I/O error instead.
+            Self::Io(e) if e.getCause().is_some_and(|cause| cause.is::<io::Error>()) => {
+                "java.io.IOException"
+            }
             Self::Io(e) => e.getClassName(),
         }
     }
@@ -182,24 +187,21 @@ pub(super) fn parse_object(raw: &str) -> Result<Object> {
 struct Tokener<'a> {
     text: &'a str,
     cursor: usize,
-    orders: Option<(usize, Vec<Vec<String>>)>,
+    orders: Option<Vec<Vec<String>>>,
 }
 
-/// Retain top-level member insertion order for formats that iterate a
-/// JSONObject. Objects nested inside each document use ordinary maps.
+/// BundleJSON needs each object in source insertion order, including
+/// nested objects converted by JSONObject.optString. The lists are in
+/// preorder. An empty list means the parsed map already retains the
+/// source order. Native htsget parsing leaves order tracking disabled.
 pub(crate) fn ordered_json_documents(text: &str) -> Result<(Value, Vec<Vec<String>>)> {
-    let depth = if text.trim_start_matches(|c: char| c <= ' ').starts_with('[') {
-        2
-    } else {
-        1
-    };
     let mut parser = Tokener {
         text,
         cursor: 0,
-        orders: Some((depth, Vec::new())),
+        orders: Some(Vec::new()),
     };
     let value = parser.value(0)?;
-    Ok((value, parser.orders.unwrap().1))
+    Ok((value, parser.orders.unwrap()))
 }
 impl Tokener<'_> {
     fn peek(&self) -> Option<char> {
@@ -297,11 +299,10 @@ impl Tokener<'_> {
     }
     fn object(&mut self, depth: usize) -> Result<Object> {
         let mut object = Object::new();
-        if let Some((level, lists)) = &mut self.orders {
-            if *level == depth {
-                lists.push(Vec::new());
-            }
-        }
+        let slot = self.orders.as_mut().map(|lists| {
+            lists.push(Vec::new());
+            lists.len() - 1
+        });
         loop {
             self.skip_space();
             match self.peek() {
@@ -312,10 +313,15 @@ impl Tokener<'_> {
                 }
                 _ => {}
             }
+            let before_key = self.orders.as_ref().map_or(0, Vec::len);
             let key = match self.value(depth)? {
                 Value::String(key) => key,
                 other => json_text(&other),
             };
+            if let Some(lists) = &mut self.orders {
+                // An accepted non-string key becomes text, not a child object.
+                lists.truncate(before_key);
+            }
             self.skip_space();
             if self.next() != Some(':') {
                 return Err(self.error("Expected a ':' after a key"));
@@ -323,9 +329,15 @@ impl Tokener<'_> {
             if object.contains_key(&key) {
                 return Err(self.error(&format!("Duplicate key \"{key}\"")));
             }
-            if let Some((level, lists)) = &mut self.orders {
-                if *level == depth {
-                    lists.last_mut().unwrap().push(key.clone());
+            if let (Some(lists), Some(index)) = (&mut self.orders, slot) {
+                // A natural ordering needs no duplicate key strings. Store
+                // a permutation only from the first out-of-order key.
+                let names = &mut lists[index];
+                if !names.is_empty() {
+                    names.push(key.clone());
+                } else if object.keys().next_back().is_some_and(|last| last > &key) {
+                    names.extend(object.keys().cloned());
+                    names.push(key.clone());
                 }
             }
             object.insert(key, self.value(depth)?);
@@ -346,6 +358,7 @@ impl Tokener<'_> {
                     self.next();
                     return Ok(array);
                 }
+                None if self.orders.is_some() => return Err(self.error("Expected a ',' or ']'")),
                 Some(',') => array.push(Value::Null),
                 _ => array.push(self.value(depth)?),
             }
@@ -495,6 +508,25 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
             "Input byte[] should at least have 2 bytes for base64 bytes".into(),
         ));
     }
+    // Let the decoder validate ordinary input during decoding. Strip only
+    // complete padding units. Keep the Java diagnostic order on bad input.
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let unpadded = if bytes.len().is_multiple_of(4) {
+        bytes
+            .strip_suffix(b"==")
+            .or_else(|| bytes.strip_suffix(b"="))
+            .unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    if let Ok(decoded) = ENGINE.decode(unpadded) {
+        return Ok(decoded);
+    }
     let mut end = bytes.len();
     for (i, &c) in bytes.iter().enumerate() {
         if c == b'=' {
@@ -525,13 +557,7 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
     if end % 4 == 1 {
         return Err(bad("Last unit does not have enough valid bits".into()));
     }
-    let engine = GeneralPurpose::new(
-        &alphabet::STANDARD,
-        GeneralPurposeConfig::new()
-            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
-            .with_decode_allow_trailing_bits(true),
-    );
-    engine.decode(&bytes[..end]).map_err(|_| wrong())
+    Err(wrong())
 }
 
 /// The nested HtsgetResponse.Block value. Header fields are read-only and
@@ -763,12 +789,14 @@ impl HtsgetResponse {
 enum BlockInput {
     Inline(Cursor<Vec<u8>>),
     Http(Box<dyn Read + Send>),
+    ClosedHttp,
 }
 impl Read for BlockInput {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Inline(i) => i.read(dst),
             Self::Http(i) => i.read(dst),
+            Self::ClosedHttp => Err(io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed")),
         }
     }
 }
@@ -790,12 +818,29 @@ impl<'a> HtsgetDataStream<'a> {
         stream.advance()?;
         Ok(stream)
     }
+    fn hasMoreElements(&self) -> bool {
+        self.index < self.blocks.len()
+    }
+
+    fn nextElement(&mut self) -> Result<BlockInput> {
+        let block = &self.blocks[self.index];
+        // Enumeration.nextElement consumes the entry even if getData fails.
+        self.index += 1;
+        block.open(self.transport.as_ref())
+    }
+
     fn advance(&mut self) -> Result<()> {
-        self.current = None;
-        if let Some(block) = self.blocks.get(self.index) {
-            self.index += 1;
-            self.current = Some(block.open(self.transport.as_ref())?);
+        // SequenceInputStream closes the old input before requesting the
+        // next one but replaces it only after a successful open. Closing a
+        // ByteArrayInputStream leaves its cursor usable. HTTP closes the body.
+        if matches!(self.current, Some(BlockInput::Http(_))) {
+            self.current = Some(BlockInput::ClosedHttp);
         }
+        self.current = if self.hasMoreElements() {
+            Some(self.nextElement()?)
+        } else {
+            None
+        };
         Ok(())
     }
     /// Network readers provide no byte availability estimate through Read.

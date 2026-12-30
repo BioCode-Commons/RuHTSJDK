@@ -1,3 +1,4 @@
+#![allow(non_snake_case)]
 /*
  * Copyright (c) 2012 The Broad Institute
  *
@@ -116,5 +117,82 @@ impl VariantJEXLContext {
             .ok_or(ExpressionError::UnsupportedValue {
                 field: field.name(),
             })
+    }
+}
+
+/// A record lookup may return the original site or sample rather than a scalar.
+/// Alleles stay borrowed so callers can inspect the same records as the context.
+pub enum JexlRecordValue<'a> {
+    Site(&'a VariantContext),
+    Sample(&'a Genotype),
+    Alleles(&'a [super::Allele]),
+    Attribute(VariantAttribute),
+}
+
+/// The record-backed counterpart of Java's VariantJEXLContext and its
+/// genotype subclass. The existing numeric projections remain available.
+#[derive(Clone, Copy)]
+pub struct JexlRecordContext<'a> {
+    pub(super) site: &'a VariantContext,
+    pub(super) sample: Option<&'a Genotype>,
+}
+
+impl VariantJEXLContext {
+    pub fn forRecord(site: &VariantContext) -> JexlRecordContext<'_> {
+        JexlRecordContext { site, sample: None }
+    }
+}
+
+impl<'a> JexlRecordContext<'a> {
+    pub(super) fn flag(value: bool) -> JexlRecordValue<'a> {
+        JexlRecordValue::Attribute(VariantAttribute::String(
+            if value { "1" } else { "0" }.into(),
+        ))
+    }
+
+    pub fn get(
+        &self,
+        name: &str,
+    ) -> Result<Option<JexlRecordValue<'a>>, super::VariantContextError> {
+        if let Some(sample) = self.sample {
+            if let Some(value) = GenotypeJEXLContext::getNamed(sample, name) {
+                return Ok(value);
+            }
+        }
+        use JexlRecordValue as V;
+        use VariantAttribute as A;
+        let site = self.site;
+        let value = match name {
+            "vc" => V::Site(site),
+            "CHROM" => V::Attribute(A::String(site.getContig().into())),
+            "POS" => V::Attribute(A::Integer(site.getStart())),
+            "TYPE" => V::Attribute(A::String(site.getType().name().into())),
+            "QUAL" => V::Attribute(A::Double(-10.0 * site.getLog10PError())),
+            "ALLELES" => V::Alleles(site.getAlleles()),
+            "N_ALLELES" => V::Attribute(A::Integer(site.getNAlleles())),
+            "FILTER" => Self::flag(site.isFiltered()),
+            "homRefCount" => V::Attribute(A::Integer(site.getHomRefCount()?)),
+            "hetCount" => V::Attribute(A::Integer(site.getHetCount()?)),
+            "homVarCount" => V::Attribute(A::Integer(site.getHomVarCount()?)),
+            _ => match site.getAttribute(name) {
+                Some(A::Null) => return Ok(None),
+                Some(v) => V::Attribute(v.clone()),
+                None if site.getFilters().contains(name) => Self::flag(true),
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(value))
+    }
+
+    pub fn has(&self, name: &str) -> Result<bool, super::VariantContextError> {
+        Ok(self.get(name)?.is_some())
+    }
+
+    pub fn set<T>(&self, _name: &str, _value: T) -> Result<(), super::VariantContextError> {
+        // The upstream diagnostic really does refer to remove().
+        Err(super::VariantContextError::new(
+            "java.lang.UnsupportedOperationException",
+            "remove() not supported on a VariantJEXLContext",
+        ))
     }
 }

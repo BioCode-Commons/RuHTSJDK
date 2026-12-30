@@ -4,7 +4,10 @@
 use super::BAMCodecV1_0;
 use crate::htsjdk::{
     beta::{
-        codecs::reads::{bam::BAMEncoder, ReadsCodecUtils as Utils},
+        codecs::reads::{
+            bam::{BAMEncoder, BAMEncoderOptions},
+            ReadsCodecUtils as Utils,
+        },
         io::bundle::{Bundle, BundleResourceError as Error},
         plugin::{reads::ReadsEncoderOptions, HtsEncoder, HtsVersion},
     },
@@ -26,9 +29,13 @@ impl BAMEncoderV1_0 {
     }
     pub fn setHeaderNullable(&mut self, header: Option<Arc<SAMFileHeader>>) -> Result<(), Error> {
         let header = ValidationUtils::nonNullNamed(header, "samFileHeader")?;
-        let opts = self.getReadsEncoderOptions();
-        let bam = opts.getBAMEncoderOptions();
-        let mut factory = SAMFileWriterFactory::new();
+        self.writer = Some(self.getBAMFileWriter(self.getReadsEncoderOptions(), header)?);
+        Ok(())
+    }
+    fn bamEncoderOptionsToSamWriterFactory(
+        bam: &BAMEncoderOptions,
+        factory: &mut SAMFileWriterFactory,
+    ) -> Result<(), Error> {
         factory
             .setDeflaterFactory(bam.getDeflaterFactory())
             .map_err(Utils::writeError)?
@@ -38,14 +45,23 @@ impl BAMEncoderV1_0 {
             .setUseAsyncIo(bam.isAsyncIO())
             .setAsyncOutputBufferSize(bam.getAsyncOutputBufferSize())
             .setMaxRecordsInRam(bam.getMaxRecordsInRAM());
-        self.writer = Some(Utils::makeWriter(
+        Ok(())
+    }
+    fn getBAMFileWriter(
+        &self,
+        opts: &ReadsEncoderOptions,
+        header: Arc<SAMFileHeader>,
+    ) -> Result<FactorySAMFileWriter<'static>, Error> {
+        let mut factory = SAMFileWriterFactory::new();
+        Self::bamEncoderOptionsToSamWriterFactory(opts.getBAMEncoderOptions(), &mut factory)?;
+        Utils::makeWriter(
             factory,
             self.getOutputBundle(),
+            self.getDisplayName(),
             header,
             opts.isPreSorted(),
             true,
-        )?);
-        Ok(())
+        )
     }
     pub fn writeNullable(&mut self, record: Option<SAMRecord>) -> Result<(), Error> {
         let record = ValidationUtils::nonNullNamed(record, "record")?;

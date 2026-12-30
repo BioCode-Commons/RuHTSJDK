@@ -4,12 +4,22 @@
 use super::super::HtsEncoderOptions;
 use crate::htsjdk::samtools::Defaults;
 
+use std::sync::{
+    atomic::{AtomicBool, AtomicI32, Ordering::Relaxed},
+    Arc,
+};
+
+/// Encoders keep a handle to the caller's options until the writer is built.
+/// A writer that has already received its header keeps its original settings.
 pub struct VariantsEncoderOptions {
-    sites_only: bool,
-    full_format: bool,
-    allow_missing: bool,
-    asynchronous: bool,
-    buffer_size: i32,
+    state: Arc<OptionsState>,
+}
+struct OptionsState {
+    sites_only: AtomicBool,
+    full_format: AtomicBool,
+    allow_missing: AtomicBool,
+    asynchronous: AtomicBool,
+    buffer_size: AtomicI32,
 }
 impl HtsEncoderOptions for VariantsEncoderOptions {}
 impl Default for VariantsEncoderOptions {
@@ -20,46 +30,53 @@ impl Default for VariantsEncoderOptions {
 impl VariantsEncoderOptions {
     pub fn new() -> Self {
         Self {
-            sites_only: false,
-            full_format: false,
-            allow_missing: false,
-            asynchronous: false,
-            buffer_size: Defaults::NON_ZERO_BUFFER_SIZE,
+            state: Arc::new(OptionsState {
+                sites_only: AtomicBool::new(false),
+                full_format: AtomicBool::new(false),
+                allow_missing: AtomicBool::new(false),
+                asynchronous: AtomicBool::new(false),
+                buffer_size: AtomicI32::new(Defaults::NON_ZERO_BUFFER_SIZE),
+            }),
+        }
+    }
+    pub(crate) fn shared(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
         }
     }
     pub fn getBufferSize(&self) -> i32 {
-        self.buffer_size
+        self.state.buffer_size.load(Relaxed)
     }
     pub fn setBuffer(&mut self, size: i32) -> &mut Self {
-        self.buffer_size = size;
+        self.state.buffer_size.store(size, Relaxed);
         self
     }
     pub fn isWriteSitesOnly(&self) -> bool {
-        self.sites_only
+        self.state.sites_only.load(Relaxed)
     }
     pub fn setWriteSitesOnly(&mut self, enabled: bool) -> &mut Self {
-        self.sites_only = enabled;
+        self.state.sites_only.store(enabled, Relaxed);
         self
     }
     pub fn isAllowFieldsMissingFromHeader(&self) -> bool {
-        self.allow_missing
+        self.state.allow_missing.load(Relaxed)
     }
     pub fn setAllowFieldsMissingFromHeader(&mut self, enabled: bool) -> &mut Self {
-        self.allow_missing = enabled;
+        self.state.allow_missing.store(enabled, Relaxed);
         self
     }
     pub fn isAsyncIO(&self) -> bool {
-        self.asynchronous
+        self.state.asynchronous.load(Relaxed)
     }
     pub fn setAsyncIO(&mut self, enabled: bool) -> &mut Self {
-        self.asynchronous = enabled;
+        self.state.asynchronous.store(enabled, Relaxed);
         self
     }
     pub fn isWriteFullFormatField(&self) -> bool {
-        self.full_format
+        self.state.full_format.load(Relaxed)
     }
     pub fn setWriteFullFormatField(&mut self, enabled: bool) -> &mut Self {
-        self.full_format = enabled;
+        self.state.full_format.store(enabled, Relaxed);
         self
     }
 }

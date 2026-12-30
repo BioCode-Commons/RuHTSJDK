@@ -90,11 +90,29 @@ impl<'a> CRAMCRAIIndexer<'a> {
     /// Emit any remaining text before returning the partial index. A malformed
     /// entry still fails even if the GZIP trailer is also invalid.
     pub fn readIndex(input: impl Read) -> io::Result<CRAIIndex> {
+        Self::read_entries(Self::scanner(input)?)
+    }
+
+    pub(super) fn read_seekable_index(
+        mut input: impl Read + SeekableStream,
+    ) -> io::Result<CRAIIndex> {
+        // CRAMCRAIIndexer closes its Scanner in finally. A stream whose
+        // GZIP header failed to open never had a scanner to close.
+        let reader = Self::scanner(&mut input)?;
+        let result = Self::read_entries(reader);
+        let _ = input.close();
+        result
+    }
+
+    fn scanner(input: impl Read) -> io::Result<impl BufRead> {
         let decoded = MultiGzDecoder::new(input);
         if decoded.header().is_none() {
             return Err(failure("Error reading CRAI index from output stream"));
         }
-        let mut reader = BufReader::new(decoded);
+        Ok(BufReader::new(decoded))
+    }
+
+    fn read_entries(mut reader: impl BufRead) -> io::Result<CRAIIndex> {
         let mut result = CRAIIndex::new();
         let mut bytes = Vec::new();
         loop {

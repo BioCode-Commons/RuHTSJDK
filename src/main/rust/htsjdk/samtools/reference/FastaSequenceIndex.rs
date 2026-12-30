@@ -25,7 +25,9 @@
 //! Read, look up and write samtools faidx text indices in insertion order.
 #![allow(non_snake_case)]
 
+use super::super::util::decode_utf8;
 use super::FastaSequenceIndexEntry;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -83,7 +85,13 @@ impl FastaSequenceIndex {
         let mut pending_blank = None;
         loop {
             bytes.clear();
-            if reader.read_until(b'\n', &mut bytes)? == 0 {
+            // Scanner treats a source I/O failure as the end of the decoded
+            // prefix. It does not flush an incomplete character on failure.
+            let failed = reader.read_until(b'\n', &mut bytes).is_err();
+            if failed {
+                truncate_incomplete(&mut bytes);
+            }
+            if bytes.is_empty() {
                 break;
             }
             let terminated = bytes.last() == Some(&b'\n');
@@ -93,7 +101,10 @@ impl FastaSequenceIndex {
                     bytes.pop();
                 }
             }
-            let block = String::from_utf8_lossy(&bytes);
+            let block = match std::str::from_utf8(&bytes) {
+                Ok(text) => Cow::Borrowed(text),
+                Err(_) => Cow::Owned(decode_utf8(std::mem::take(&mut bytes))),
+            };
             let mut lines = block
                 .split(['\r', '\u{85}', '\u{2028}', '\u{2029}'])
                 .peekable();
@@ -111,6 +122,9 @@ impl FastaSequenceIndex {
                 index
                     .add(entry)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            }
+            if failed {
+                break;
             }
         }
         Ok(index)
@@ -229,6 +243,18 @@ impl IntoIterator for FastaSequenceIndex {
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.into_iter()
+    }
+}
+
+fn truncate_incomplete(bytes: &mut Vec<u8>) {
+    let tail = &bytes[bytes.len().saturating_sub(3)..];
+    if let Some(i) = tail.iter().rposition(|b| b & 0xc0 != 0x80) {
+        let suffix = &tail[i..];
+        if matches!(suffix, [0xed, 0xa0..=0xbf])
+            || std::str::from_utf8(suffix).is_err_and(|err| err.error_len().is_none())
+        {
+            bytes.truncate(bytes.len() - suffix.len());
+        }
     }
 }
 

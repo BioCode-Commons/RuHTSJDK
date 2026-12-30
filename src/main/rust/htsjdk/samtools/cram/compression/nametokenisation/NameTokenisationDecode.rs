@@ -2,13 +2,21 @@
 #![allow(non_snake_case)]
 use super::super::rans::RANSNx16Decode;
 use super::TokenStreams as T;
-use crate::htsjdk::{beta::plugin::HtsVersion, samtools::cram::CRAMException};
+use crate::htsjdk::{
+    beta::plugin::HtsVersion,
+    samtools::{cram::CRAMException, util::decode_utf8},
+};
 use std::{
     io::{self, Cursor, ErrorKind},
     rc::Rc,
 };
 
-type Tokens = Rc<Vec<String>>;
+struct DecodedName {
+    values: Vec<String>,
+    // Stable offsets into the output, excluding the separator.
+    bytes: std::ops::Range<usize>,
+}
+type Tokens = Rc<DecodedName>;
 type Stream = Cursor<Rc<[u8]>>;
 
 #[derive(Default)]
@@ -40,13 +48,7 @@ impl NameTokenisationDecode {
         let mut names = Vec::new();
         let mut out = Vec::with_capacity((length as usize).min(65536));
         for _ in 0..count {
-            let tokens = decode(&mut streams, &names)?;
-            for token in tokens.iter() {
-                if token.len() > length as usize - out.len() {
-                    return Err(overflow());
-                }
-                out.extend_from_slice(token.as_bytes());
-            }
+            let tokens = decodeSingleName(&mut streams, &names, &mut out, length as usize)?;
             if out.len() == length as usize {
                 return Err(overflow());
             }
@@ -60,12 +62,22 @@ impl NameTokenisationDecode {
     }
 }
 
-fn decode(streams: &mut T, previous: &[Tokens]) -> io::Result<Tokens> {
+fn decodeSingleName(
+    streams: &mut T,
+    previous: &[Tokens],
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<Tokens> {
     let reference_type = byte(streams, 0, T::TOKEN_TYPE)?;
     let distance = integer(streams, 0, reference_type)?;
     let reference = (previous.len() as i32).wrapping_sub(distance);
     if reference_type == T::TOKEN_DUP {
-        return Ok(Rc::clone(at(previous, reference)?));
+        let source = at(previous, reference)?;
+        if source.bytes.len() > limit - out.len() {
+            return Err(overflow());
+        }
+        out.extend_from_within(source.bytes.clone());
+        return Ok(Rc::clone(source));
     }
     if reference_type != T::TOKEN_DIFF {
         return Err(cram(format!(
@@ -86,39 +98,12 @@ fn decode(streams: &mut T, previous: &[Tokens]) -> io::Result<Tokens> {
                     .unwrap_or(char::REPLACEMENT_CHARACTER)
                     .to_string()
             }
-            T::TOKEN_STRING => string(stream(streams, pos, ty)?)?,
-            T::TOKEN_DIGITS | T::TOKEN_DIGITS0 => {
-                let value = integer(streams, pos, ty)? as u32;
-                if ty == T::TOKEN_DIGITS0 {
-                    let width = byte(streams, pos, T::TOKEN_DZLEN)? as usize;
-                    format!("{value:0width$}")
-                } else {
-                    value.to_string()
-                }
-            }
+            T::TOKEN_STRING => readString(stream(streams, pos, ty)?)?,
+            T::TOKEN_DIGITS | T::TOKEN_DIGITS0 => getDigitsToken(streams, pos, ty)?,
             T::TOKEN_DELTA | T::TOKEN_DELTA0 => {
-                let prior = at(at(previous, reference)?, pos - 1)?;
-                let number = HtsVersion::parseInt(prior).ok_or_else(|| {
-                    let expected = if ty == T::TOKEN_DELTA {
-                        "DIGITS or DELTA"
-                    } else {
-                        "DIGITS0 or DELTA0"
-                    };
-                    cram(format!(
-                        "The token in the prior name must be of type {expected}"
-                    ))
-                })?;
-                let value = number
-                    .wrapping_add(i32::from(byte(streams, pos, ty)?))
-                    .to_string();
-                if ty == T::TOKEN_DELTA0 {
-                    let width = prior.encode_utf16().count();
-                    format!("{value:0>width$}")
-                } else {
-                    value
-                }
+                getDeltaToken(streams, pos, ty, previous, reference)?
             }
-            T::TOKEN_MATCH => at(at(previous, reference)?, pos - 1)?.clone(),
+            T::TOKEN_MATCH => at(&at(previous, reference)?.values, pos - 1)?.clone(),
             T::TOKEN_END | T::TOKEN_NOP => String::new(),
             _ => {
                 return Err(cram(format!(
@@ -129,10 +114,69 @@ fn decode(streams: &mut T, previous: &[Tokens]) -> io::Result<Tokens> {
         };
         tokens.push(value);
         if ty == T::TOKEN_END {
-            return Ok(Rc::new(tokens));
+            // Finish decoding first so malformed tokens still take precedence
+            // over insufficient destination space, as in the Java reader.
+            let start = out.len();
+            for token in &tokens {
+                if token.len() > limit - out.len() {
+                    return Err(overflow());
+                }
+                out.extend_from_slice(token.as_bytes());
+            }
+            return Ok(Rc::new(DecodedName {
+                values: tokens,
+                bytes: start..out.len(),
+            }));
         }
     }
 }
+fn getDigitsToken(streams: &mut T, pos: i32, ty: u8) -> io::Result<String> {
+    let value = (integer(streams, pos, ty)? as u32).to_string();
+    Ok(if ty == T::TOKEN_DIGITS0 {
+        leftPadWith0(value, byte(streams, pos, T::TOKEN_DZLEN)? as usize)
+    } else {
+        value
+    })
+}
+
+fn getDeltaToken(
+    streams: &mut T,
+    pos: i32,
+    ty: u8,
+    previous: &[Tokens],
+    reference: i32,
+) -> io::Result<String> {
+    let prior = at(&at(previous, reference)?.values, pos - 1)?;
+    let number = HtsVersion::parseInt(prior).ok_or_else(|| {
+        let expected = if ty == T::TOKEN_DELTA {
+            "DIGITS or DELTA"
+        } else {
+            "DIGITS0 or DELTA0"
+        };
+        cram(format!(
+            "The token in the prior name must be of type {expected}"
+        ))
+    })?;
+    let value = number
+        .wrapping_add(i32::from(byte(streams, pos, ty)?))
+        .to_string();
+
+    Ok(if ty == T::TOKEN_DELTA0 {
+        leftPadWith0(value, prior.encode_utf16().count())
+    } else {
+        value
+    })
+}
+
+fn leftPadWith0(value: String, width: usize) -> String {
+    // Digits and signed decimal deltas are ASCII, including a possible minus sign.
+    if value.len() >= width {
+        value
+    } else {
+        format!("{value:0>width$}")
+    }
+}
+
 fn stream(streams: &mut T, position: i32, kind: u8) -> io::Result<&mut Stream> {
     streams
         .getStreamMut(position, i32::from(kind as i8))?
@@ -145,14 +189,14 @@ fn byte(streams: &mut T, position: i32, kind: u8) -> io::Result<u8> {
 fn integer(streams: &mut T, position: i32, kind: u8) -> io::Result<i32> {
     Ok(i32::from_le_bytes(read(stream(streams, position, kind)?)?))
 }
-fn string(stream: &mut Stream) -> io::Result<String> {
+fn readString(stream: &mut Stream) -> io::Result<String> {
     let position = stream.position() as usize;
     let remaining = &stream.get_ref()[position..];
     let count = remaining
         .iter()
         .position(|&b| b == 0)
         .ok_or_else(|| invalid("IndexOutOfBoundsException"))?;
-    let value = String::from_utf8_lossy(&remaining[..count]).into_owned();
+    let value = decode_utf8(remaining[..count].to_vec());
     stream.set_position((position + count + 1) as u64);
     Ok(value)
 }

@@ -9,10 +9,43 @@ use super::{
 use std::{
     any::Any,
     borrow::Cow,
+    cell::Cell,
     fmt::Display,
     io::{self, ErrorKind},
     rc::Rc,
 };
+
+// Mirrors the base-class method state for a compressor that determines
+// its method at runtime. A fixed codec returns its constant method directly.
+pub(super) struct MethodState(Cell<Option<Method>>);
+
+impl MethodState {
+    pub(super) const fn new(method: Option<Method>) -> Self {
+        Self(Cell::new(method))
+    }
+
+    pub(super) fn setMethod(&self, method: Option<Method>) {
+        self.0.set(method);
+    }
+
+    pub(super) fn getMethod(&self) -> io::Result<Method> {
+        self.0.get().ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "Compression method has not been determined yet — compress() must be called before getMethod()",
+            )
+        })
+    }
+}
+
+impl Display for MethodState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.get() {
+            Some(method) => method.fmt(f),
+            None => f.write_str("UNDETERMINED"),
+        }
+    }
+}
 
 pub trait ExternalCompressor: Any + Display {
     fn compress<'a>(

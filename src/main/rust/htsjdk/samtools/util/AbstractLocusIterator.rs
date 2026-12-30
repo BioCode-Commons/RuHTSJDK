@@ -128,6 +128,19 @@ pub(super) trait LocusModel: Locus + Sized {
     const EDGE: bool;
     fn new_locus(sequence: Arc<SAMSequenceRecord>, position: i32) -> Self;
     fn matching_depth(&self) -> i32;
+    type Entry;
+    fn createRecordAndOffset(
+        record: &Arc<SAMRecord>,
+        read_offset: i32,
+        length: i32,
+        ref_pos: i32,
+    ) -> LocusResult<Self::Entry>;
+    fn accumulateIndels(
+        span: &mut Accumulation<Self>,
+        record: &Arc<SAMRecord>,
+        quality: i32,
+        scores: Option<&[u8]>,
+    ) -> LocusResult<()>;
     fn accumulate(
         span: &mut Accumulation<Self>,
         targets: &mut Targets,
@@ -464,22 +477,23 @@ impl<'a, 'input, K: LocusModel> AbstractLocusIterator<'a, 'input, K> {
             .pull()?;
         Ok(())
     }
+    // Like the Java protected lookup, an absent index has no record.
+    // Callers requiring a record handle that case at their own boundary.
+    pub(super) fn getReferenceSequence(&self, index: i32) -> Option<&SAMSequenceRecord> {
+        self.targets.header.getSequenceByIndex(index)
+    }
     fn reference(&mut self, index: i32) -> LocusResult<Arc<SAMSequenceRecord>> {
         if let Some(r) = &self.reference {
             if r.getSequenceIndex() == index {
                 return Ok(r.clone());
             }
         }
-        let r = self
-            .targets
-            .header
-            .getSequenceByIndex(index)
-            .ok_or_else(|| {
-                Failure::Index(format!(
-                    "Index {index} out of bounds for length {}",
-                    self.targets.header.getSequenceDictionary().size()
-                ))
-            })?;
+        let r = self.getReferenceSequence(index).ok_or_else(|| {
+            Failure::Index(format!(
+                "Index {index} out of bounds for length {}",
+                self.targets.header.getSequenceDictionary().size()
+            ))
+        })?;
         let sequence = Arc::new(r.clone());
         self.reference = Some(sequence.clone());
         Ok(sequence)

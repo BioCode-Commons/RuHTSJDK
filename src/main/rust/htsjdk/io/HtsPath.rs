@@ -13,7 +13,7 @@
 use super::IOPath;
 use crate::htsjdk::samtools::{
     seekablestream::{SeekableHTTPStream, SeekableStream},
-    util::{HttpMethod, HttpRequest, HttpTransport, HttpUtils, NativeHttpTransport},
+    util::{decode_utf8, HttpMethod, HttpRequest, HttpTransport, HttpUtils, NativeHttpTransport},
 };
 use std::{
     fmt,
@@ -21,10 +21,7 @@ use std::{
     hash::{Hash, Hasher},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Debug)]
@@ -111,7 +108,9 @@ impl UriKey {
             return None;
         }
         let (main, fragment) = split(rest, '#');
-        if main.is_empty() || fragment.is_some_and(|f| f.contains('#')) {
+        // A relative reference can consist of just a fragment. A URI
+        // with a scheme must also have a scheme-specific part.
+        if (!scheme.is_empty() && main.is_empty()) || fragment.is_some_and(|f| f.contains('#')) {
             return None;
         }
         for (i, b) in rest.bytes().enumerate() {
@@ -124,7 +123,7 @@ impl UriKey {
                 return None;
             }
         }
-        let body = if !main.starts_with('/') {
+        let body = if !scheme.is_empty() && !main.starts_with('/') {
             Body::Opaque(escapes(main))
         } else {
             let (left, query) = split(main, '?');
@@ -287,6 +286,9 @@ fn encode(path: &str) -> String {
     out
 }
 fn clean_path(bytes: &[u8]) -> PathBuf {
+    normalize_path(bytes, true)
+}
+fn normalize_path(bytes: &[u8], strip_trailing: bool) -> PathBuf {
     // POSIX Paths.get removes repeated and trailing slashes but preserves
     // relative . and .. components without resolving symlinks.
     let mut path = Vec::with_capacity(bytes.len());
@@ -295,7 +297,7 @@ fn clean_path(bytes: &[u8]) -> PathBuf {
             path.push(b)
         }
     }
-    if path.len() > 1 && path.last() == Some(&b'/') {
+    if strip_trailing && path.len() > 1 && path.last() == Some(&b'/') {
         path.pop();
     }
     #[cfg(unix)]
@@ -335,8 +337,9 @@ fn check_scheme(raw: &str) -> Result<()> {
     }
     Ok(())
 }
-fn resolve(key: &UriKey, scheme: &str) -> Result<PathBuf> {
+fn resolve(key: &UriKey, uri: &str) -> Result<PathBuf> {
     if key.scheme != "file" {
+        let scheme = &uri[..key.scheme.len()];
         return Err(HtsPathError::new(
             "java.nio.file.FileSystemNotFoundException",
             format!("Provider \"{scheme}\" not installed"),
@@ -363,11 +366,43 @@ fn resolve(key: &UriKey, scheme: &str) -> Result<PathBuf> {
     if path.is_empty() {
         return Err(HtsPathError::argument("URI path component is empty"));
     }
+    // The Unix JDK resolves this exact prefix from the escaped bytes.
+    // Other spellings go through File(URI) and its decoded text path.
+    if !uri.starts_with("file:///") {
+        let text = decode_utf8(decode(path));
+        let native = clean_path(text.as_bytes());
+        if text.contains('\0') {
+            return Err(HtsPathError::new(
+                "java.nio.file.InvalidPathException",
+                format!("Nul character not allowed: {}", native.display()),
+            ));
+        }
+        return Ok(native);
+    }
+    // UnixUriUtils drops one literal trailing slash before percent
+    // decoding. A decoded slash or the second of a pair survives.
+    let path = if path.len() > 1 {
+        path.strip_suffix('/').unwrap_or(path)
+    } else {
+        path
+    };
+    if !path.is_ascii() {
+        // A percent-encoded NUL can be the first invalid byte.
+        let prefix = path
+            .as_bytes()
+            .split(|b| !b.is_ascii())
+            .next()
+            .unwrap_or_default();
+        if prefix.windows(3).any(|b| b == b"%00") {
+            return Err(HtsPathError::argument("Nul character not allowed"));
+        }
+        return Err(HtsPathError::argument("Bad escape"));
+    }
     let bytes = decode(path);
     if bytes.contains(&0) {
         return Err(HtsPathError::argument("Nul character not allowed"));
     }
-    Ok(clean_path(&bytes))
+    Ok(normalize_path(&bytes, false))
 }
 
 /// The two basic file types exposed by Google's storage NIO provider.
@@ -513,39 +548,41 @@ pub struct HtsPath {
     uri: String,
     key: UriKey,
     decoded: Option<String>,
-    provider_path: Result<PathBuf>,
-    http_provider: bool,
+    cached_path: OnceLock<PathBuf>,
+    // The provider's transport target is independent of any local override.
+    http_path: Option<Arc<Result<PathBuf>>>,
     transport: Option<ProviderTransport>,
-    reported: AtomicBool,
+    failure: OnceLock<String>,
 }
 impl HtsPath {
     pub fn new(raw: &str) -> Result<Self> {
         if let Some((scheme, rest)) = raw.split_once(':').filter(|(s, _)| valid_scheme(s)) {
             if let Some(key) = UriKey::parse(scheme, rest) {
                 let decoded = match &key.body {
-                    Body::Hierarchical { path, .. } => {
-                        Some(String::from_utf8_lossy(&decode(path)).into_owned())
-                    }
+                    Body::Hierarchical { path, .. } => Some(decode_utf8(decode(path))),
                     Body::Opaque(_) => None,
                 };
-                let local = resolve(&key, scheme);
                 return Ok(Self {
                     raw: raw.into(),
                     uri: raw.into(),
                     key,
                     decoded,
-                    provider_path: local,
-                    http_provider: false,
+                    cached_path: OnceLock::new(),
+                    http_path: None,
                     transport: None,
-                    reported: AtomicBool::new(false),
+                    failure: OnceLock::new(),
                 });
             }
             check_scheme(raw)?;
-        } else if raw
-            .find("://")
-            .is_some_and(|i| !raw[..i].contains(['/', '?', '#']))
-        {
-            check_scheme(raw)?;
+        } else if raw.contains("://") {
+            // HTSJDK checks for a problematic scheme only after URI
+            // parsing fails. The separator can be part of a relative
+            // path, query or fragment, including an otherwise invalid one.
+            let first = raw.find([':', '/', '?', '#']);
+            if first.is_some_and(|i| raw.as_bytes()[i] == b':') || UriKey::parse("", raw).is_none()
+            {
+                check_scheme(raw)?;
+            }
         }
         if let Some(index) = raw.find('\0') {
             let units = raw[..index].encode_utf16().count();
@@ -581,10 +618,10 @@ impl HtsPath {
             uri,
             key,
             decoded: Some(decoded),
-            provider_path: Ok(path),
-            http_provider: false,
+            cached_path: OnceLock::from(path),
+            http_path: None,
             transport: None,
-            reported: AtomicBool::new(false),
+            failure: OnceLock::new(),
         })
     }
     /// Resolve HTTP(S) URI metadata using GATK's HTTP filesystem conventions.
@@ -594,8 +631,7 @@ impl HtsPath {
     pub fn withHttpPathProvider(raw: &str) -> Result<Self> {
         let mut path = Self::new(raw)?;
         if matches!(path.key.scheme.as_str(), "http" | "https") {
-            path.http_provider = true;
-            path.provider_path = match &path.key.body {
+            path.http_path = Some(Arc::new(match &path.key.body {
                 Body::Hierarchical {
                     authority: Some(_), ..
                 } => {
@@ -618,7 +654,7 @@ impl HtsPath {
                     Ok(PathBuf::from(name))
                 }
                 _ => Err(HtsPathError::argument("HTTP path requires an authority")),
-            };
+            }));
         }
         Ok(path)
     }
@@ -632,7 +668,7 @@ impl HtsPath {
     /// Path copies retain the transport. Metadata-only identifiers are unchanged.
     pub fn withHttpTransport(raw: &str, transport: Arc<dyn HttpTransport>) -> Result<Self> {
         let mut path = Self::withHttpPathProvider(raw)?;
-        if path.http_provider {
+        if path.http_path.is_some() {
             path.toPath()?;
             path.transport = Some(ProviderTransport(transport));
         }
@@ -650,14 +686,10 @@ impl HtsPath {
             uri: original.uri.clone(),
             key: original.key.clone(),
             decoded: original.decoded.clone(),
-            provider_path: if original.http_provider {
-                original.provider_path.clone()
-            } else {
-                resolve(&original.key, original.getScheme())
-            },
-            http_provider: original.http_provider,
+            cached_path: OnceLock::new(),
+            http_path: original.http_path.clone(),
             transport: original.transport.clone(),
-            reported: AtomicBool::new(false),
+            failure: OnceLock::new(),
         }
     }
     pub fn hashCode(&self) -> i32 {
@@ -666,15 +698,26 @@ impl HtsPath {
     pub fn equals(&self, other: &Self) -> bool {
         self == other
     }
+    /// Return the resolved path without triggering provider resolution.
+    /// As in HtsPath's protected getter, a copy starts with an empty cache.
+    pub fn getCachedPath(&self) -> Option<&Path> {
+        self.cached_path.get().map(PathBuf::as_path)
+    }
+    /// Replace or clear the cached path without changing the URI or the
+    /// failure message recorded by an earlier isPath call. Exclusive access
+    /// prevents invalidating a path borrowed by another caller.
+    pub fn setCachedPath(&mut self, path: Option<PathBuf>) {
+        self.cached_path = path.map_or_else(OnceLock::new, OnceLock::from);
+    }
     fn provider_uri(&self) -> &str {
-        self.provider_path
-            .as_ref()
-            .ok()
+        self.http_path
+            .as_deref()
+            .and_then(|p| p.as_ref().ok())
             .and_then(|path| path.to_str())
             .unwrap_or(&self.uri)
     }
     fn access(&self) -> Result<&Path> {
-        if self.http_provider {
+        if self.http_path.is_some() {
             return Err(HtsPathError::new(
                 "java.lang.UnsupportedOperationException",
                 format!("No native transport installed for {}", self.getScheme()),
@@ -721,22 +764,39 @@ impl IOPath for HtsPath {
         self.decoded.as_deref()
     }
     fn hasFileSystemProvider(&self) -> bool {
-        self.key.scheme == "file" || self.http_provider
+        self.key.scheme == "file" || self.http_path.is_some()
     }
     fn isPath(&self) -> bool {
-        let valid = self.provider_path.is_ok();
-        if !valid {
-            self.reported.store(true, Ordering::Relaxed)
+        match self.toPath() {
+            Ok(_) => true,
+            Err(error) => {
+                let _ = self.failure.set(error.message);
+                false
+            }
         }
-        valid
     }
     fn toPath(&self) -> Result<&Path> {
-        self.provider_path.as_deref().map_err(Clone::clone)
+        if let Some(path) = self.getCachedPath() {
+            return Ok(path);
+        }
+        // Cache only successful lookups. Path failures are retried, and
+        // only isPath records a persistent diagnostic.
+        let path = match self.http_path.as_deref() {
+            Some(provider) => provider.clone()?,
+            None => resolve(&self.key, &self.uri)?,
+        };
+        Ok(self.cached_path.get_or_init(|| path).as_path())
     }
     fn getToPathFailureReason(&self) -> String {
-        match &self.provider_path {
+        if let Some(message) = self.failure.get() {
+            return message.clone();
+        }
+        match self.toPath() {
             Ok(_) => format!("'{}' appears to be a valid Path", self.raw),
-            Err(e) if self.reported.load(Ordering::Relaxed) => e.message.clone(),
+            // Java catches InvalidPathException through its parent type.
+            Err(e) if e.class == "java.nio.file.InvalidPathException" => {
+                format!("IllegalArgumentException: {e}")
+            }
             Err(e) => {
                 let kind = e.class.rsplit('.').next().unwrap_or("UserException");
                 format!("{kind}: {e}")
@@ -753,7 +813,7 @@ impl IOPath for HtsPath {
     }
 
     fn providerSibling(&self, uri: &str) -> Result<Self> {
-        if !self.http_provider {
+        if self.http_path.is_none() {
             return Self::new(uri);
         }
         let mut sibling = Self::withHttpPathProvider(uri)?;

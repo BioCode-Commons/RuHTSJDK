@@ -37,6 +37,12 @@ fn close_error(error: io::Error) -> Error {
 }
 
 impl FASTADecoderV1_0 {
+    // The decoder tests READS_INDEX even though the file factory
+    // selects its sidecar using REFERENCE_INDEX in HTSJDK 5.0.0.
+    fn bundleContainsIndex(inputBundle: &Bundle) -> bool {
+        inputBundle.get(Kind::CT_READS_INDEX).is_some()
+    }
+
     pub fn new(bundle: &Bundle) -> Result<Self, Error> {
         let display_name = bundle.getPrimaryResource().getDisplayName().to_owned();
         let resource = bundle.getOrThrow(Kind::CT_HAPLOID_REFERENCE)?;
@@ -112,9 +118,7 @@ impl HtsQuery<ReferenceSequence> for FASTADecoderV1_0 {
         self.hasIndex()
     }
     fn hasIndex(&self) -> bool {
-        // HTSJDK 5.0.0 checks READS_INDEX here, even though its reference
-        // file factory opens the index using REFERENCE_INDEX.
-        self.bundle.get(Kind::CT_READS_INDEX).is_some() && self.reference.isIndexed()
+        Self::bundleContainsIndex(&self.bundle) && self.reference.isIndexed()
     }
 }
 

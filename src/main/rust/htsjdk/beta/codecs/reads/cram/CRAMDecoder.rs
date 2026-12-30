@@ -16,8 +16,8 @@ use crate::htsjdk::{
     samtools::{
         cram::r#ref::{CRAMReferenceSource, ReferenceSource},
         util::CloseableIterator,
-        FactorySamReader, SAMFileHeader, SAMRecord, SAMRecordError, SamReader, SamReaderError,
-        SamReaderFactory,
+        FactorySamReader, SAMFileHeader, SAMRecord, SAMRecordError, SamReadIterator, SamReader,
+        SamReaderError, SamReaderFactory,
     },
     utils::ValidationUtils,
 };
@@ -26,22 +26,65 @@ use std::sync::Arc;
 
 type Cursor<'a> = HtsQueryResult<'a, SAMRecord, Error>;
 
+fn toggleIteratorExists(active: &mut bool, next: bool, name: &str) -> Result<(), Error> {
+    if *active == next {
+        return Err(Error::new(
+            "java.lang.IllegalStateException",
+            if next {
+                format!(
+                    "The previous iterator must be closed before starting a new iterator on {name}"
+                )
+            } else {
+                format!("No outstanding iterator exists for {name}")
+            },
+        ));
+    }
+    *active = next;
+    Ok(())
+}
+
 pub struct CRAMIteratorMonitor<'a> {
-    cursor: Box<dyn CloseableIterator<Item = Result<SAMRecord, Error>> + 'a>,
+    cursor: SamReadIterator<'a>,
     active: &'a mut bool,
     name: &'a str,
 }
 impl CRAMIteratorMonitor<'_> {
+    fn cursorError(error: SamReaderError) -> Error {
+        if let SamReaderError::Io(cause) = &error {
+            if crate::htsjdk::samtools::seekablestream::SeekableFileStream::is_closed_read(cause) {
+                return Error::new(
+                    "htsjdk.samtools.util.RuntimeIOException",
+                    "java.io.IOException: Stream Closed",
+                );
+            }
+            if cause
+                .get_ref()
+                .is_some_and(|inner| inner.is::<crate::htsjdk::samtools::cram::CRAMException>())
+            {
+                return Error::withOptionalMessage(
+                    "htsjdk.samtools.cram.CRAMException",
+                    error.getMessage(),
+                );
+            }
+        }
+        Utils::readError(error)
+    }
+
+    /// Probe the underlying CRAM reader without taking a record. A queued
+    /// error from the boolean probe is returned before another read attempt.
+    pub fn tryHasNext(&mut self) -> Result<bool, Error> {
+        self.cursor.try_has_next_cram().map_err(Self::cursorError)
+    }
+    /// Borrow the current CRAM row without advancing the cursor. Validation
+    /// still runs on next. Auto-detected non-CRAM readers have no such view.
+    pub fn tryPeek(&mut self) -> Result<Option<&SAMRecord>, Error> {
+        self.cursor.try_peek_cram().map_err(Self::cursorError)
+    }
+
     /// CloseableIterator has an infallible close method. This overload
     /// exposes the Java exception when the same monitor is closed twice.
     pub fn tryClose(&mut self) -> Result<(), Error> {
-        if !*self.active {
-            return Err(Error::new(
-                "java.lang.IllegalStateException",
-                format!("No outstanding iterator exists for {}", self.name),
-            ));
-        }
-        *self.active = false;
+        toggleIteratorExists(self.active, false, self.name)?;
         self.cursor.close();
         Ok(())
     }
@@ -49,7 +92,7 @@ impl CRAMIteratorMonitor<'_> {
 impl Iterator for CRAMIteratorMonitor<'_> {
     type Item = Result<SAMRecord, Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.cursor.next()
+        self.cursor.next().map(|row| row.map_err(Self::cursorError))
     }
 }
 impl CloseableIterator for CRAMIteratorMonitor<'_> {
@@ -75,15 +118,7 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
             .getOrThrow(Type::CT_ALIGNED_READS)?
             .getDisplayName()
             .to_owned();
-        let input = Utils::bundleToSamInputResource(bundle, options)?;
-        let mut factory = SamReaderFactory::makeDefault();
-        Utils::readsDecoderOptionsToSamReaderFactory(options, &mut factory);
-        factory.setReferenceSource(Some(Self::getCRAMReferenceSource(
-            options.getCRAMDecoderOptions(),
-        )?));
-        let reader = factory
-            .openResource(input)
-            .map_err(|e| Error::new(e.className(), e.getMessage().unwrap_or_default()))?;
+        let reader = Self::getSamReaderForCRAM(bundle, options)?;
         Ok(Self {
             bundle: bundle.clone(),
             options: options.clone(),
@@ -110,22 +145,32 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
             Ok(ReferenceSource::getDefaultCRAMReferenceSource())
         }
     }
-    fn monitor<'a>(
+    fn getSamReaderForCRAM(
+        bundle: &Bundle,
+        options: &ReadsDecoderOptions,
+    ) -> Result<FactorySamReader<'static>, Error> {
+        let input = Utils::bundleToSamInputResource(bundle, options)?;
+        let mut factory = SamReaderFactory::makeDefault();
+        Utils::readsDecoderOptionsToSamReaderFactory(options, &mut factory);
+        Self::cramDecoderOptionsToSamReaderFactory(&mut factory, options.getCRAMDecoderOptions())?;
+        factory
+            .openResource(input)
+            .map_err(|e| Error::new(e.className(), e.getMessage().unwrap_or_default()))
+    }
+    fn cramDecoderOptionsToSamReaderFactory(
+        factory: &mut SamReaderFactory,
+        options: &CRAMDecoderOptions,
+    ) -> Result<(), Error> {
+        factory.setReferenceSource(Some(Self::getCRAMReferenceSource(options)?));
+        Ok(())
+    }
+    fn getIteratorMonitor<'a>(
         &'a mut self,
-        open: impl FnOnce(&'a mut FactorySamReader<'static>) -> Cursor<'a>,
+        open: impl FnOnce(&'a mut FactorySamReader<'static>) -> Result<SamReadIterator<'a>, Error>,
     ) -> Result<CRAMIteratorMonitor<'a>, Error> {
-        if self.active {
-            return Err(Error::new(
-                "java.lang.IllegalStateException",
-                format!(
-                    "The previous iterator must be closed before starting a new iterator on {}",
-                    self.name
-                ),
-            ));
-        }
         // Upstream flips this flag before invoking the supplier. A supplier
         // failure also leaves the decoder in the outstanding-iterator state.
-        self.active = true;
+        toggleIteratorExists(&mut self.active, true, &self.name)?;
         let cursor = open(&mut self.reader)?;
         Ok(CRAMIteratorMonitor {
             cursor,
@@ -134,21 +179,47 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
         })
     }
     pub fn iteratorMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
-        self.monitor(|r| Utils::records(r.iterator()))
+        self.getIteratorMonitor(|r| r.iterator().map_err(Utils::readError))
     }
     pub fn queryNullable(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,
     ) -> Cursor<'_> {
+        Ok(Box::new(self.queryMonitor(intervals, rule)?))
+    }
+    /// Concrete query cursor with fallible lookahead and close.
+    pub fn queryMonitor(
+        &mut self,
+        intervals: Option<&[&dyn HtsInterval]>,
+        rule: Option<HtsQueryRule>,
+    ) -> Result<CRAMIteratorMonitor<'_>, Error> {
         let intervals = ValidationUtils::nonNullNamed(intervals, "intervals")?;
         let rule = ValidationUtils::nonNullNamed(rule, "queryRule")?;
         let dict = self.getHeader().map(|h| h.getSequenceDictionary());
         let query = HtsIntervalUtils::toQueryIntervalArrayNullable(Some(intervals), dict)
             .map_err(|e| Error::new(e.className(), e.getMessage()))?;
-        Ok(Box::new(self.monitor(|r| {
-            Utils::records(r.query(&query, rule == HtsQueryRule::CONTAINED))
-        })?))
+        self.getIteratorMonitor(|r| {
+            r.query(&query, rule == HtsQueryRule::CONTAINED)
+                .map_err(Utils::readError)
+        })
+    }
+    /// Concrete alignment-start cursor with fallible lookahead and close.
+    pub fn queryStartMonitor(
+        &mut self,
+        name: Option<&str>,
+        start: i64,
+    ) -> Result<CRAMIteratorMonitor<'_>, Error> {
+        let name = ValidationUtils::nonNullNamed(name, "queryName")?;
+        self.getIteratorMonitor(|r| {
+            let start = HtsIntervalUtils::toIntegerSafe(start)
+                .map_err(|e| Error::new(e.className(), e.getMessage()))?;
+            r.queryAlignmentStart(name, start).map_err(Utils::readError)
+        })
+    }
+    /// Concrete unmapped cursor with fallible lookahead and close.
+    pub fn queryUnmappedMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
+        self.getIteratorMonitor(|r| r.queryUnmapped().map_err(Utils::readError))
     }
     pub fn queryMateNullable(
         &mut self,
@@ -176,16 +247,16 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
         let mut it = if rec.getMateReferenceIndex().map_err(bad)?
             == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX
         {
-            self.queryUnmapped()?
+            self.queryUnmappedMonitor()?
         } else {
-            self.queryStart(
+            self.queryStartMonitor(
                 Some(rec.getMateReferenceName()),
                 i64::from(rec.getMateAlignmentStart()),
             )?
         };
         let result = (|| {
             let mut mate = None;
-            while it.hasNext() {
+            while it.tryHasNext()? {
                 let Some(next) = it.next() else { break };
                 let next = next?;
                 let paired = next.getReadPairedFlag();
@@ -222,8 +293,8 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
             }
             Ok(mate)
         })();
-        it.close();
-        result
+        let closed = it.tryClose();
+        result.and_then(|value| closed.map(|()| value))
     }
 }
 impl<const MAJOR: i32, const MINOR: i32> HtsDecoder<SAMFileHeader, SAMRecord>
@@ -268,20 +339,13 @@ impl<const MAJOR: i32, const MINOR: i32> HtsQuery<SAMRecord> for CRAMDecoder<MAJ
         self.queryNullable(Some(intervals), Some(rule))
     }
     fn queryStart(&mut self, name: Option<&str>, start: i64) -> Cursor<'_> {
-        let name = ValidationUtils::nonNullNamed(name, "queryName")?;
-        Ok(Box::new(self.monitor(|r| {
-            let start = HtsIntervalUtils::toIntegerSafe(start)
-                .map_err(|e| Error::new(e.className(), e.getMessage()))?;
-            Utils::records(r.queryAlignmentStart(name, start))
-        })?))
+        Ok(Box::new(self.queryStartMonitor(name, start)?))
     }
 }
 impl<const MAJOR: i32, const MINOR: i32> ReadsQuery<SAMRecord> for CRAMDecoder<MAJOR, MINOR> {
     type Error = Error;
     fn queryUnmapped(&mut self) -> Cursor<'_> {
-        Ok(Box::new(
-            self.monitor(|r| Utils::records(r.queryUnmapped()))?,
-        ))
+        Ok(Box::new(self.queryUnmappedMonitor()?))
     }
     fn queryMate(&mut self, rec: &SAMRecord) -> Result<Option<SAMRecord>, Error> {
         self.queryMateNullable(Some(rec))

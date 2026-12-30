@@ -120,6 +120,11 @@ impl<S: CramInput> CramContainerIterator<S> {
     }
 
     /// The SAM header remains available after closing the iterator.
+    // CRAMIterator owns its header and only closes the counting stream.
+    // Its caller may later resume reading from a buffered seekable source.
+    pub(in crate::htsjdk::samtools) fn close_input(&mut self) -> io::Result<()> {
+        self.input.close()
+    }
     pub fn close(&mut self) -> io::Result<()> {
         self.pending = None;
         self.header = None;

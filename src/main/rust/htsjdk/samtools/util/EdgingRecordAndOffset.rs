@@ -89,13 +89,28 @@ impl EdgingRecordAndOffset {
         length: i32,
         ref_pos: i32,
     ) -> Result<Self, &'static str> {
-        let record = record.into();
-        if length > record.getReadLength() {
+        Self::newStart(record.into(), offset, length, ref_pos)
+    }
+
+    // EdgingRecordAndOffset(SAMRecord, int) initializes the inherited state.
+    fn newBase(record: Arc<SAMRecord>, offset: i32) -> AbstractRecordAndOffset {
+        AbstractRecordAndOffset::new(record, offset)
+    }
+
+    // StartEdgingRecordAndOffset(SAMRecord, int, int, int).
+    fn newStart(
+        record: Arc<SAMRecord>,
+        offset: i32,
+        length: i32,
+        ref_pos: i32,
+    ) -> Result<Self, &'static str> {
+        let base = Self::newBase(record, offset);
+        if length > base.getRecord().getReadLength() {
             return Err("Block length cannot be larger than whole read length");
         }
         Ok(Self {
             block: Arc::new(Block {
-                base: AbstractRecordAndOffset::new(record, offset),
+                base,
                 length,
                 reference: ref_pos,
                 hash: AtomicI32::new(0),
@@ -104,6 +119,12 @@ impl EdgingRecordAndOffset {
         })
     }
     pub fn createEndRecord(start: &Self) -> Self {
+        Self::newEnd(start)
+    }
+
+    // EndEdgingRecordAndOffset(EdgingRecordAndOffset). The immutable block
+    // already carries the same record and offset, including for nested ends.
+    fn newEnd(start: &Self) -> Self {
         Self {
             block: Arc::clone(&start.block),
             start: Some(Arc::new(start.clone())),
@@ -126,17 +147,34 @@ impl EdgingRecordAndOffset {
         self.block.reference
     }
 
+    fn getRelativeOffset(&self, position: i32) -> i32 {
+        position
+            .wrapping_sub(self.getRefPos())
+            .wrapping_add(self.getOffset())
+    }
+
     /// Java getBaseQuality(int position) validates the offset against the
     /// read's entire quality array, even outside the current block.
+    #[inline]
     pub fn getBaseQualityAt(&self, position: i32) -> Result<i8, String> {
-        let offset = position
-            .wrapping_sub(self.getRefPos())
-            .wrapping_add(self.getOffset());
-        let qualities = self
-            .getBaseQualities()
-            .ok_or("Cannot read the array length because \"array\" is null")?;
-        self.validate_for(offset, qualities, "StartEdgingRecordAndOffset")?;
+        let offset = self.getRelativeOffset(position);
+        let Some(qualities) = self.getBaseQualities() else {
+            return Err(self.qualityReadError());
+        };
+        if offset < 0 || offset as usize >= qualities.len() {
+            self.validate_for(offset, qualities, "StartEdgingRecordAndOffset")?;
+        }
         Ok(qualities[offset as usize] as i8)
+    }
+
+    #[cold]
+    fn qualityReadError(&self) -> String {
+        // A missing array can also mean lazy BAM decoding failed. Recover
+        // that error before reporting a Java null-array access.
+        match self.getRecord().tryGetBaseQualities() {
+            Err(error) => error.to_string(),
+            Ok(_) => "Cannot read the array length because \"array\" is null".into(),
+        }
     }
 
     pub fn hashCode(&self) -> Result<i32, String> {

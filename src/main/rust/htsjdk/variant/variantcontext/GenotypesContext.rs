@@ -509,6 +509,17 @@ impl GenotypesContext {
     pub fn contains(&self, g: &Arc<Genotype>) -> Result<bool, Error> {
         Ok(self.indexOf(g)? != -1)
     }
+    // An empty collection must not trigger lazy decoding.
+    #[allow(dead_code)]
+    fn containsAny(&self, genotypes: &[Arc<Genotype>]) -> Result<bool, Error> {
+        for genotype in genotypes {
+            if self.contains(genotype)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn containsAll(&self, genotypes: &[Arc<Genotype>]) -> Result<bool, Error> {
         let items = self.getGenotypes()?;
         Ok(genotypes

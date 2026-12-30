@@ -179,6 +179,15 @@ impl LocusModel for LocusInfo {
     fn matching_depth(&self) -> i32 {
         self.base.size()
     }
+    type Entry = RecordAndOffset;
+    fn createRecordAndOffset(
+        record: &Arc<SAMRecord>,
+        read_offset: i32,
+        _: i32,
+        _: i32,
+    ) -> Result<Self::Entry, LocusIteratorError> {
+        Ok(RecordAndOffset::new(record.clone(), read_offset))
+    }
     fn accumulate(
         span: &mut Accumulation<Self>,
         _: &mut Targets,
@@ -208,13 +217,22 @@ impl LocusModel for LocusInfo {
                 let offset = block.getReadStart().wrapping_add(i).wrapping_sub(1);
                 if passes(scores, offset, quality)? {
                     span.at(block.getReferenceStart().wrapping_add(i))?
-                        .add(RecordAndOffset::new(record.clone(), offset));
+                        .add(Self::createRecordAndOffset(record, offset, 1, -1)?);
                 }
             }
         }
-        if !indels {
-            return Ok(());
+        if indels {
+            Self::accumulateIndels(span, record, quality, scores)?;
         }
+        Ok(())
+    }
+    fn accumulateIndels(
+        span: &mut Accumulation<Self>,
+        record: &Arc<SAMRecord>,
+        quality: i32,
+        scores: Option<&[u8]>,
+    ) -> Result<(), LocusIteratorError> {
+        let start = record.getAlignmentStart();
         if span.first().is_none() {
             return Err(LocusIteratorError::Index(
                 "Index 0 out of bounds for length 0".into(),

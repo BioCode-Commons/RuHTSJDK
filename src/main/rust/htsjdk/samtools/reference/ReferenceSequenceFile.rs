@@ -33,6 +33,11 @@ use std::io;
 /// is represented by `None`. Subsequence coordinates are one-based and inclusive.
 pub trait ReferenceSequenceFile {
     fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary>;
+    /// Fallible access for readers that discover the dictionary lazily.
+    /// The original Option getter cannot propagate a lookup failure.
+    fn tryGetSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
+        Ok(self.getSequenceDictionary())
+    }
     fn nextSequence(&mut self) -> Result<Option<ReferenceSequence>, SAMException>;
     fn reset(&mut self) -> Result<(), SAMException>;
     fn isIndexed(&self) -> bool;

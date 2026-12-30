@@ -5,7 +5,7 @@
 
 use super::{Gff3BaseData, Gff3Constants as Keys, Gff3Feature, Gff3FeatureImpl, SequenceRegion};
 use crate::htsjdk::{
-    samtools::util::{decode_utf8, FileExtensions, FormatUtil, Locatable},
+    samtools::util::{decode_utf8, FileExtensions, FormatUtil, Locatable, StringUtil},
     tribble::{
         annotation::Strand,
         index::tabix::TabixFormat,
@@ -62,6 +62,12 @@ impl DecodeDepth {
         [Self::DEEP, Self::SHALLOW]
     }
 }
+// Directive.encode takes an Object in Java. The built-in writer supplies
+// only version strings, sequence regions or null.
+pub(super) enum DirectiveValue<'a> {
+    Version(&'a str),
+    Region(&'a SequenceRegion),
+}
 impl Gff3Directive {
     pub const fn values() -> [Self; 4] {
         [
@@ -93,8 +99,57 @@ impl Gff3Directive {
                 let (head, end) = rest.rsplit_once(' ')?;
                 let (name, start) = head.rsplit_once(' ')?;
                 let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-                (name.len() > 1 && digits(start) && digits(end))
+                // Java matches \s+.+ here. CR and LF are legal in the leading
+                // whitespace only. The dot still needs at least one character.
+                let valid_name = match name.rfind(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']) {
+                    Some(i) => {
+                        let (prefix, end) = name.split_at(i);
+                        matches!(end.as_bytes()[0], b'\r' | b'\n')
+                            && end.len() > 1
+                            && prefix.chars().all(java_space)
+                    }
+                    None => name.len() > 1,
+                };
+                (valid_name && digits(start) && digits(end))
                     .then_some(Self::SEQUENCE_REGION_DIRECTIVE)
+            }
+        }
+    }
+    pub(super) fn encode(
+        self,
+        value: Option<DirectiveValue<'_>>,
+    ) -> Result<String, TribbleException> {
+        use DirectiveValue::{Region, Version};
+        match (self, value) {
+            (Self::FLUSH_DIRECTIVE, _) => Ok("###".to_owned()),
+            (Self::FASTA_DIRECTIVE, _) => Ok("##FASTA".to_owned()),
+            (_, None) => Err(TribbleException::new(format!(
+                "Cannot encode null in {self}"
+            ))),
+            (Self::VERSION3_DIRECTIVE, Some(Version(v))) => {
+                let line = format!("##gff-version {v}");
+                if Self::toDirective(&line) == Some(self) {
+                    Ok(line)
+                } else {
+                    Err(TribbleException::new(format!(
+                        "Version {v} is not a valid version"
+                    )))
+                }
+            }
+            (Self::SEQUENCE_REGION_DIRECTIVE, Some(Region(r))) => Ok(format!(
+                "##sequence-region {} {} {}",
+                super::Gff3Writer::encodeString(r.getContig().unwrap()),
+                r.getStart(),
+                r.getEnd()
+            )),
+            (_, Some(other)) => {
+                let class = match other {
+                    Version(_) => "java.lang.String",
+                    Region(_) => "htsjdk.tribble.gff.SequenceRegion",
+                };
+                Err(TribbleException::new(format!(
+                    "Cannot encode object of type class {class} in {self}"
+                )))
             }
         }
     }
@@ -124,18 +179,33 @@ fn unescape(value: &str) -> io::Result<String> {
             '%' => {
                 let mut bytes = Vec::new();
                 loop {
-                    let (Some(a), Some(b)) = (chars.next(), chars.next()) else {
-                        return Err(problem(
-                            "URLDecoder: Incomplete trailing escape (%) pattern",
-                        ));
+                    let incomplete =
+                        || problem("URLDecoder: Incomplete trailing escape (%) pattern");
+                    let invalid_pair = |index, pair: String| {
+                        problem(format!("URLDecoder: Illegal hex characters in escape (%) pattern - Error at index {index} in: \"{pair}\""))
                     };
-                    let index = usize::from(a.is_ascii_hexdigit() || a == '+' || a == '-');
-                    let number=i32::from_str_radix(&format!("{a}{b}"),16)
-                        .map_err(|_|problem(format!("URLDecoder: Illegal hex characters in escape (%) pattern - Error at index {index} in: \"{a}{b}\"")))?;
-                    if number < 0 {
+                    // URLDecoder parses exactly two UTF-16 code units through
+                    // Integer.parseInt, including a leading sign and BMP digits.
+                    let a = chars.next().ok_or_else(incomplete)?;
+                    if a.len_utf16() == 2 {
+                        return Err(invalid_pair(0, a.to_string()));
+                    }
+                    let b = chars.next().ok_or_else(incomplete)?;
+                    let bad = |index| {
+                        invalid_pair(
+                            index,
+                            format!("{a}{}", if b.len_utf16() == 2 { '?' } else { b }),
+                        )
+                    };
+                    let high = match a {
+                        '+' | '-' => 0,
+                        _ => StringUtil::fromHexDigit(a).map_err(|_| bad(0))?,
+                    };
+                    let low = StringUtil::fromHexDigit(b).map_err(|_| bad(1))?;
+                    if a == '-' && low != 0 {
                         return Err(problem("URLDecoder: Illegal hex characters in escape (%) pattern - negative value"));
                     }
-                    bytes.push(number as u8);
+                    bytes.push((high << 4) | low);
                     if chars.next_if_eq(&'%').is_none() {
                         break;
                     }
@@ -169,7 +239,7 @@ impl Pending {
                 }
             }
             let waiting = self.awaiting_parent.entry(id.clone()).or_default();
-            if !waiting.contains(feature) {
+            if !feature.present_in(waiting).map_err(invalid)? {
                 waiting.push(feature.clone());
             }
         }
@@ -178,7 +248,7 @@ impl Pending {
             for partner in partners.iter() {
                 feature.addCoFeature(partner).map_err(invalid)?;
             }
-            if !partners.contains(feature) {
+            if !feature.present_in(partners).map_err(invalid)? {
                 partners.push(feature.clone());
             }
             if let Some(children) = self.awaiting_parent.get(id) {

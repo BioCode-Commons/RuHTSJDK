@@ -26,11 +26,12 @@
 //! block-compressed files. FAI offsets refer to the uncompressed byte stream.
 #![allow(non_snake_case)]
 
-use super::super::{Defaults, SAMException, SAMSequenceDictionary};
+use super::super::{util::IOUtil, Defaults, SAMException, SAMSequenceDictionary};
 use super::{
     AbstractFastaSequenceFile as Metadata, FastaSequenceIndex, ReferenceSequence,
     ReferenceSequenceFile, ReferenceSequenceFileFactory as Factory,
 };
+use crate::htsjdk::io::{HtsPath, IOPath};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -50,17 +51,35 @@ pub struct AbstractIndexedFastaSequenceFile<'a> {
     channel: Box<dyn Positioned + 'a>,
 }
 impl<'a> AbstractIndexedFastaSequenceFile<'a> {
-    pub(super) fn create(
-        metadata: Metadata,
-        index: FastaSequenceIndex,
-        channel: impl Positioned + 'a,
-    ) -> Result<Self, SAMException> {
-        if metadata.getPath().is_some() {
-            if let Some(dictionary) = metadata.getSequenceDictionary() {
-                Self::sanityCheckDictionaryAgainstIndex(metadata.getSource(), dictionary, &index)?;
-            }
+    // The superclass validates the dictionary before the concrete class
+    // checks compression or opens its channel. Path uses lazy discovery,
+    // whereas IOPath loads the explicit dictionary first.
+    pub(super) fn path_metadata(
+        path: &Path,
+        index: &FastaSequenceIndex,
+    ) -> Result<Metadata, SAMException> {
+        IOUtil::assertFileIsReadable(path)
+            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
+        let metadata = Metadata::new(path)?;
+        if let Some(dictionary) = metadata.tryGetSequenceDictionary()? {
+            Self::sanityCheckDictionaryAgainstIndex(metadata.getSource(), dictionary, index)?;
         }
-        Ok(Self::from_stream(metadata, index, channel))
+        Ok(metadata)
+    }
+    pub(super) fn explicit_metadata(
+        path: &Path,
+        dictionary: Option<&Path>,
+        index: &FastaSequenceIndex,
+    ) -> Result<Metadata, SAMException> {
+        let metadata = Metadata::fromPaths(path, dictionary)?;
+        IOUtil::assertFileIsReadable(path)
+            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
+        if let Some(dictionary) = metadata.getSequenceDictionary() {
+            Self::sanityCheckDictionaryAgainstIndex(&path.to_string_lossy(), dictionary, index)?;
+        }
+        let source = HtsPath::new(metadata.getSource())
+            .map_err(|e| SAMException::withMessage(e.to_string()))?;
+        Ok(metadata.with_source(source.getURIString().to_owned()))
     }
     pub(super) fn from_stream(
         metadata: Metadata,
@@ -158,7 +177,10 @@ impl<'a> AbstractIndexedFastaSequenceFile<'a> {
             })? as usize;
         let bases = i64::from(entry.getBasesPerLine());
         let width = i64::from(entry.getBytesPerLine());
-        if bases <= 0 || width < bases {
+        if bases == 0 {
+            return Err(SAMException::withMessage("/ by zero"));
+        }
+        if bases < 0 || width < bases {
             return Err(SAMException::withMessage("Invalid FASTA index line width"));
         }
         let capacity = ((length as i64 / bases + 2) * width)

@@ -32,13 +32,16 @@ use std::{
     collections::VecDeque,
     io::Read,
     rc::{Rc, Weak},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 type Result<T> = std::result::Result<T, SamReaderError>;
 type Factory = Arc<dyn SAMRecordFactory + Send + Sync>;
 type Source = Arc<dyn Any + Send + Sync>;
-type Active = RefCell<Box<dyn CloseableIterator<Item = Result<SAMRecord>>>>;
+trait ActiveIterator: CloseableIterator<Item = Result<SAMRecord>> {
+    fn try_close(&mut self) -> Result<()>;
+}
+type Active = RefCell<Box<dyn ActiveIterator>>;
 
 #[derive(Clone)]
 struct Options {
@@ -177,17 +180,28 @@ impl HtsgetBAMFileReader {
             let stream = response
                 .intoDataStreamWithTransport(transport.clone())
                 .map_err(HtsgetRequestError::from)?;
-            if asynchronous {
+            let data = TicketInput::new(stream);
+            let header = if asynchronous {
                 read_header(
-                    &mut AsyncBlockCompressedInputStream::withInflaterFactory(stream, inflater),
+                    &mut <AsyncBlockCompressedInputStream as Blocks>::open(
+                        data.clone(),
+                        inflater,
+                        false,
+                    ),
                     policy,
                 )?
             } else {
                 read_header(
-                    &mut BlockCompressedInputStream::withInflaterFactory(stream, inflater),
+                    &mut <BlockCompressedInputStream<'static> as Blocks>::open(
+                        data.clone(),
+                        inflater,
+                        false,
+                    ),
                     policy,
                 )?
-            }
+            };
+            data.close()?;
+            header
         };
         let use_post = match HtsgetPOSTRequest::new(source)?
             .withDataClass(HtsgetClass::header)
@@ -363,7 +377,7 @@ impl HtsgetBAMFileReader {
         )
     }
     fn open(&mut self, tasks: VecDeque<Task>, prefetch: bool) -> Result<SamReadIterator<'static>> {
-        let iter: Box<dyn CloseableIterator<Item = Result<SAMRecord>>> = if self.asynchronous {
+        let iter: Box<dyn ActiveIterator> = if self.asynchronous {
             let iter =
                 Records::<AsyncBlockCompressedInputStream>::new(self.settings.clone(), tasks)?;
             if prefetch {
@@ -386,11 +400,14 @@ impl HtsgetBAMFileReader {
         let active = Rc::new(RefCell::new(iter));
         self.iterators.retain(|w| w.strong_count() != 0);
         self.iterators.push(Rc::downgrade(&active));
-        Ok(SamReadIterator::new(Tracked(active)))
+        Ok(SamReadIterator::from_htsget(Tracked(active)))
     }
     pub fn close(&mut self) -> Result<()> {
-        for iter in self.iterators.drain(..).filter_map(|w| w.upgrade()) {
-            iter.borrow_mut().close();
+        // A live GET chain can open its next interval after a close.
+        // Subsequent reader closes must still reach that active stream.
+        self.iterators.retain(|weak| weak.strong_count() != 0);
+        for iter in self.iterators.iter().filter_map(Weak::upgrade) {
+            iter.borrow_mut().try_close()?;
         }
         Ok(())
     }
@@ -409,7 +426,11 @@ fn contigs_match(interval: &Interval, record: &SAMRecord) -> bool {
     let contig = record.getContig();
     contig.is_some() && interval.getContig() == contig
 }
-fn accepts<E>(
+fn acceptUnmappedRecord(interval: &Interval, same_contig: bool, start: i32) -> bool {
+    same_contig && CoordMath::encloses(interval.getStart(), interval.getEnd(), start, start)
+}
+
+fn acceptRecord<E>(
     interval: &Interval,
     same_contig: bool,
     start: i32,
@@ -428,7 +449,16 @@ fn accepts<E>(
 }
 
 fn accepts_bam(interval: &Interval, record: &mut BAMRecord, contained: bool) -> Result<bool> {
-    Ok(accepts(
+    if record.encodingFields().getReadUnmappedFlag()
+        && record.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START
+    {
+        return Ok(acceptUnmappedRecord(
+            interval,
+            contigs_match(interval, record.encodingFields()),
+            record.getAlignmentStart(),
+        ));
+    }
+    Ok(acceptRecord(
         interval,
         contigs_match(interval, record.encodingFields()),
         record.getAlignmentStart(),
@@ -485,7 +515,14 @@ impl HtsgetBAMQueryMultipleIntervalsIteratorFilter {
 impl SamRecordFilter for HtsgetBAMQueryMultipleIntervalsIteratorFilter {
     fn filterOut(&mut self, record: &SAMRecord) -> std::result::Result<bool, SAMRecordError> {
         self.filter_using(|i, contained| {
-            accepts(
+            if record.getReadUnmappedFlag() && record.getStart() != SAMRecord::NO_ALIGNMENT_START {
+                return Ok(acceptUnmappedRecord(
+                    i,
+                    contigs_match(i, record),
+                    record.getStart(),
+                ));
+            }
+            acceptRecord(
                 i,
                 contigs_match(i, record),
                 record.getStart(),
@@ -571,32 +608,63 @@ impl Task {
     }
 }
 
-trait Blocks: Read + Sized {
-    fn open(stream: HtsgetDataStream<'static>, factory: InflaterFactory, crc: bool) -> Self;
-}
-macro_rules! block_reader {
-    ($reader:ty) => {
-        impl Blocks for $reader {
-            fn open(
-                stream: HtsgetDataStream<'static>,
-                factory: InflaterFactory,
-                crc: bool,
-            ) -> Self {
-                let mut input = Self::withInflaterFactory(stream, factory);
-                input.setCheckCrcs(crc);
-                input
-            }
+// The decompressor owns the reader. Keep access to its SequenceInputStream
+// so an explicit close can advance through any still unopened data blocks.
+type TicketBuffer = std::io::BufReader<HtsgetDataStream<'static>>;
+#[derive(Clone)]
+struct TicketInput(Arc<Mutex<Option<TicketBuffer>>>);
+impl TicketInput {
+    fn new(input: HtsgetDataStream<'static>) -> Self {
+        Self(Arc::new(Mutex::new(Some(
+            std::io::BufReader::with_capacity(128 * 1024, input),
+        ))))
+    }
+    fn close(&self) -> Result<()> {
+        // BufferedInputStream discards its compressed byte buffer before
+        // invoking the underlying close, even when that call throws.
+        let input = self.0.lock().unwrap().take();
+        if let Some(mut reader) = input {
+            reader.get_mut().close().map_err(HtsgetRequestError::from)?;
         }
-    };
+        Ok(())
+    }
 }
-block_reader!(BlockCompressedInputStream<'static>);
-block_reader!(AsyncBlockCompressedInputStream);
+impl Read for TicketInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut state = self.0.lock().unwrap();
+        match state.as_mut() {
+            Some(input) => input.read(buf),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Stream closed",
+            )),
+        }
+    }
+}
+trait Blocks: Read + Sized {
+    fn open(stream: TicketInput, factory: InflaterFactory, crc: bool) -> Self;
+}
+impl Blocks for BlockCompressedInputStream<'static> {
+    fn open(stream: TicketInput, factory: InflaterFactory, crc: bool) -> Self {
+        let mut input = Self::withOptions(stream, false, factory);
+        input.setCheckCrcs(crc);
+        input
+    }
+}
+impl Blocks for AsyncBlockCompressedInputStream {
+    fn open(stream: TicketInput, factory: InflaterFactory, crc: bool) -> Self {
+        let mut input = Self::withInflaterFactory(stream, factory);
+        input.setCheckCrcs(crc);
+        input
+    }
+}
 
 /// The unfiltered stream keeps one decoded record ahead. FilteringSamIterator
 /// wraps it in another PeekableIterator. Account for those reads before
 /// applying filters, including validation errors from the lookahead.
 struct Response<S> {
-    stream: S,
+    stream: Option<S>,
+    data: TicketInput,
     ordinal: i32,
     factory: Factory,
     lookahead: VecDeque<BAMRecord>,
@@ -604,8 +672,10 @@ struct Response<S> {
     filter: Filter,
 }
 impl<S: Blocks> Response<S> {
-    fn new(settings: &Settings, task: Task) -> Result<Self> {
-        let (request, filter) = task.request(&settings.endpoint)?;
+    fn getRequestStream(
+        settings: &Settings,
+        request: HtsgetHttpRequest,
+    ) -> Result<(S, TicketInput)> {
         let response = request.sendWithTransport(settings.transport.as_ref())?;
         if response.getFormat() != Some(HtsgetFormat::BAM) {
             return Err(SamReaderError::illegal_state(format!(
@@ -617,34 +687,55 @@ impl<S: Blocks> Response<S> {
             .intoDataStreamWithTransport(settings.transport.clone())
             .map_err(HtsgetRequestError::from)?;
         let crc = settings.options.read().unwrap().crc;
-        let mut stream = S::open(input, settings.inflater, crc);
+        let data = TicketInput::new(input);
+        let mut stream = S::open(data.clone(), settings.inflater, crc);
         read_header(&mut stream, ValidationStringency::SILENT)?;
+        Ok((stream, data))
+    }
+    fn close(&mut self) -> Result<()> {
+        // If SequenceInputStream.close fails while retrieving a block,
+        // Java leaves buffered bytes and the current record available.
+        self.data.close()?;
+        self.stream = None;
+        Ok(())
+    }
+    fn new(settings: &Settings, filter: Filter, stream: S, data: TicketInput) -> Self {
         let factory = settings.options.read().unwrap().factory.clone();
-        Ok(Self {
-            stream,
+        Self {
+            stream: Some(stream),
+            data,
             ordinal: 0,
             factory,
             lookahead: VecDeque::new(),
             eof: false,
             filter,
-        })
+        }
+    }
+    fn getNextRecord(
+        &mut self,
+        settings: &Settings,
+    ) -> Result<Option<(BAMRecord, ValidationStringency, bool)>> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(None);
+        };
+        let codec = BAMRecordCodec::withFactory(settings.header.clone(), self.factory.clone());
+        let Some(mut record) = codec.decodeFrom(stream).map_err(BAMFileReaderError::from)? else {
+            return Ok(None);
+        };
+        let options = settings.options.read().unwrap();
+        if let Some(reader) = &options.origin {
+            record.setFileSource(Arc::new(SAMFileSource::new(Some(reader.clone()), None)));
+        }
+        Ok(Some((record, options.policy, options.eager)))
     }
     fn decode(&mut self, settings: &Settings) -> Result<Option<BAMRecord>> {
-        let codec = BAMRecordCodec::withFactory(settings.header.clone(), self.factory.clone());
-        let Some(mut record) = codec
-            .decodeFrom(&mut self.stream)
-            .map_err(BAMFileReaderError::from)?
-        else {
+        let Some((mut record, policy, eager)) = self.getNextRecord(settings)? else {
             return Ok(None);
         };
         self.ordinal = self.ordinal.wrapping_add(1);
-        let options = settings.options.read().unwrap().clone();
-        if let Some(reader) = options.origin {
-            record.setFileSource(Arc::new(SAMFileSource::new(Some(reader), None)));
-        }
-        record.setValidationStringency(options.policy);
-        if options.policy != ValidationStringency::SILENT {
-            let strict = options.policy == ValidationStringency::STRICT;
+        record.setValidationStringency(policy);
+        if policy != ValidationStringency::SILENT {
+            let strict = policy == ValidationStringency::STRICT;
             if let Some(errors) = record
                 .asSAMRecord()
                 .map_err(BAMFileReaderError::from)?
@@ -662,7 +753,7 @@ impl<S: Blocks> Response<S> {
                 }
             }
         }
-        if options.eager {
+        if eager {
             record.eagerDecode().map_err(BAMFileReaderError::from)?;
         }
         Ok(Some(record))
@@ -717,31 +808,57 @@ impl<S: Blocks> Records<S> {
         iter.advance()?;
         Ok(iter)
     }
+    fn advanceIterator(&mut self) -> Result<bool> {
+        let Some(task) = self.tasks.pop_front() else {
+            return Ok(false);
+        };
+        let (request, filter) = task.request(&self.settings.endpoint)?;
+        let (stream, data) = match Response::<S>::getRequestStream(&self.settings, request) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.failed_filter(filter);
+                return Err(e);
+            }
+        };
+        self.current = Some(Response::new(&self.settings, filter, stream, data));
+        Ok(true)
+    }
+    fn failed_filter(&mut self, mut filter: Filter) {
+        // Lazy.next() consumed the failed request, but Java increments
+        // currentIntervalIndex only after the filtering iterator was built.
+        for task in &mut self.tasks {
+            if let Task::Get(_, next) = task {
+                std::mem::swap(next, &mut filter);
+            }
+        }
+    }
     fn advance(&mut self) -> Result<()> {
         loop {
-            if self.current.is_none() {
-                let Some(task) = self.tasks.pop_front() else {
-                    return Ok(());
-                };
-                self.current = Some(Response::new(&self.settings, task)?);
-            }
-            let response = self.current.as_mut().unwrap();
-            // A GET chain retains both its own next record and the next
-            // accepted record from its current FilteringSamIterator.
-            let depth = if matches!(response.filter, Filter::Single { .. }) {
-                2
-            } else {
-                1
-            };
-            while self.accepted.len() < depth {
-                let Some(record) = response.advance(&self.settings)? else {
-                    break;
-                };
-                self.accepted.push_back(record);
-            }
-            if !self.accepted.is_empty() {
+            let opening = self.current.is_none();
+            if opening && !self.advanceIterator()? {
                 return Ok(());
             }
+            let response = self.current.as_mut().unwrap();
+            let chained = matches!(response.filter, Filter::Single { .. });
+            let depth = if chained { 2 } else { 1 };
+            while self.accepted.len() < depth {
+                let next = match response.advance(&self.settings) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if opening && self.accepted.is_empty() && chained {
+                            let previous = self.current.take().unwrap();
+                            self.failed_filter(previous.filter);
+                        }
+                        return Err(e);
+                    }
+                };
+                let Some(record) = next else { break };
+                self.accepted.push_back(record);
+            }
+            if !self.accepted.is_empty() || !chained {
+                return Ok(());
+            }
+            response.close()?;
             self.current = None;
         }
     }
@@ -751,10 +868,19 @@ impl<S: Blocks> Iterator for Records<S> {
     fn next(&mut self) -> Option<Self::Item> {
         let record = self.accepted.pop_front()?;
         if let Err(e) = self.advance() {
-            self.close();
+            // Java replaces the current record only once advance succeeds.
+            self.accepted.push_front(record);
             return Some(Err(e));
         }
         Some(Ok(record))
+    }
+}
+impl<S: Blocks> ActiveIterator for Records<S> {
+    fn try_close(&mut self) -> Result<()> {
+        if let Some(response) = self.current.as_mut() {
+            response.close()?;
+        }
+        Ok(())
     }
 }
 impl<S: Blocks> CloseableIterator for Records<S> {
@@ -762,9 +888,9 @@ impl<S: Blocks> CloseableIterator for Records<S> {
         !self.accepted.is_empty()
     }
     fn close(&mut self) {
-        self.current = None;
-        self.tasks.clear();
-        self.accepted.clear();
+        // Java closes only the active stream. Already decoded records
+        // and lazy interval requests remain observable on subsequent next().
+        let _ = self.try_close();
     }
     fn remove(&mut self) -> std::result::Result<(), IteratorError> {
         let msg = if self
@@ -799,7 +925,18 @@ impl CloseableIterator for Prefetch {
     }
 }
 
-struct Tracked(Rc<Active>);
+impl ActiveIterator for Prefetch {
+    fn try_close(&mut self) -> Result<()> {
+        self.close();
+        Ok(())
+    }
+}
+pub(super) struct Tracked(Rc<Active>);
+impl Tracked {
+    pub(super) fn tryClose(&mut self) -> Result<()> {
+        self.0.borrow_mut().try_close()
+    }
+}
 impl Iterator for Tracked {
     type Item = Result<SAMRecord>;
     fn next(&mut self) -> Option<Self::Item> {

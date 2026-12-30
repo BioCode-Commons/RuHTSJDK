@@ -38,8 +38,8 @@ use crate::htsjdk::{
         cram::io::InputStreamUtils,
         seekablestream::SeekableFileStream,
         util::{
-            file_uri, BlockCompressedInputStream, FileExtensions, Locatable, LocationAware,
-            RuntimeIOException,
+            file_uri, BlockCompressedInputStream, CloseableIterator, FileExtensions, IteratorError,
+            Locatable, LocationAware, RuntimeIOException,
         },
         Defaults, FileTruncatedException, SAMFormatException, SAMSequenceDictionary,
     },
@@ -211,7 +211,8 @@ fn checked_error(e: io::Error, convert: impl FnOnce(io::Error) -> TribbleExcepti
     // IndexFactory catches java.io.IOException. A BGZF reader can also
     // raise unchecked exceptions during detection or later in the payload.
     if e.get_ref().is_some_and(|p| {
-        p.is::<TribbleException>()
+        p.is::<crate::htsjdk::tribble::bed::BEDDecodeError>()
+            || p.is::<TribbleException>()
             || p.is::<RuntimeIOException>()
             || p.is::<FileTruncatedException>()
             || p.is::<SAMFormatException>()
@@ -568,40 +569,106 @@ fn header_error(e: io::Error) -> io::Error {
     })
 }
 
-fn next_feature<C: FeatureCodec, S: CodecSource<C> + LocationAware>(
-    codec: &mut C,
-    source: &mut S,
-    path: &Path,
-) -> io::Result<Option<(i64, C::Record)>> {
-    // Cache before skipping any null records. This is the start of the
-    // whole group consumed by a single call to readNextFeature.
-    let position = source.getPosition();
-    let failed = |e| {
-        checked_error(e, |e| {
-            TribbleException::malformedFeatureFileWithCause(
-                "Unable to read a line from the file",
-                &path.to_string_lossy(),
-                e,
-            )
-        })
-    };
-    while !codec.isDone(source).map_err(failed)? {
-        if let Some(feature) = codec.decodeLoc(source).map_err(failed)? {
-            return Ok(Some((position, feature)));
+// Package-local cursor used by every IndexFactory creator. The blanket
+// CloseableTribbleIterator implementation returns this same cursor.
+struct FeatureIterator<'a, C: FeatureCodec, S> {
+    codec: &'a mut C,
+    source: S,
+    path: &'a Path,
+    cachedPosition: i64,
+    nextFeature: Option<C::Record>,
+}
+
+impl<'a, C: FeatureCodec, S: CodecSource<C> + LocationAware> FeatureIterator<'a, C, S> {
+    fn new(codec: &'a mut C, mut source: S, path: &'a Path) -> io::Result<Self> {
+        codec.readHeader(&mut source).map_err(header_error)?;
+        let mut cursor = Self {
+            codec,
+            source,
+            path,
+            cachedPosition: 0,
+            nextFeature: None,
+        };
+        cursor.readNextFeature()?;
+        Ok(cursor)
+    }
+
+    #[inline]
+    fn readNextFeature(&mut self) -> io::Result<()> {
+        // The cached position belongs to the whole group, including skipped
+        // lines that decode to null before the first feature.
+        self.cachedPosition = self.source.getPosition();
+        self.nextFeature = None;
+        let path = self.path;
+        let failed = |e| {
+            checked_error(e, |e| {
+                TribbleException::malformedFeatureFileWithCause(
+                    "Unable to read a line from the file",
+                    &path.to_string_lossy(),
+                    e,
+                )
+            })
+        };
+        while !self.codec.isDone(&mut self.source).map_err(failed)? {
+            self.nextFeature = self.codec.decodeLoc(&mut self.source).map_err(failed)?;
+            if self.nextFeature.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<C: FeatureCodec, S: CodecSource<C> + LocationAware> Iterator for FeatureIterator<'_, C, S> {
+    type Item = io::Result<C::Record>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        // A failing lookahead prevents publication of the previous record.
+        let current = self.nextFeature.take();
+        match self.readNextFeature() {
+            Ok(()) => current.map(Ok),
+            Err(e) => Some(Err(e)),
         }
     }
-    Ok(None)
+}
+
+impl<C: FeatureCodec, S: CodecSource<C> + LocationAware> CloseableIterator
+    for FeatureIterator<'_, C, S>
+{
+    fn hasNext(&mut self) -> bool {
+        self.nextFeature.is_some()
+    }
+
+    fn close(&mut self) {
+        self.codec.close(&mut self.source);
+    }
+
+    fn remove(&mut self) -> Result<(), IteratorError> {
+        Err(IteratorError::UnsupportedOperationException(Some(
+            "We cannot remove",
+        )))
+    }
+}
+
+impl<C: FeatureCodec, S: LocationAware> LocationAware for FeatureIterator<'_, C, S> {
+    fn getPosition(&self) -> i64 {
+        if self.nextFeature.is_some() {
+            self.cachedPosition
+        } else {
+            self.source.getPosition()
+        }
+    }
 }
 
 fn build<C: FeatureCodec, S: CodecSource<C> + LocationAware, I: IndexCreator>(
     input: &Path,
     actual: &Path,
     codec: &mut C,
-    mut source: S,
+    source: S,
     creator: &mut I,
 ) -> io::Result<I::Output> {
-    codec.readHeader(&mut source).map_err(header_error)?;
-    let mut pending = next_feature(codec, &mut source, actual)?;
+    let mut cursor = FeatureIterator::new(codec, source, actual)?;
     let mut visited = HashMap::<String, (i32, i32)>::new();
     let mut last: Option<C::Record> = None;
     let malformed = |message| {
@@ -610,9 +677,9 @@ fn build<C: FeatureCodec, S: CodecSource<C> + LocationAware, I: IndexCreator>(
             &input.to_string_lossy(),
         ))
     };
-    while let Some((position, current)) = pending {
-        // FeatureIterator.next() advances before returning the current record.
-        pending = next_feature(codec, &mut source, actual)?;
+    while cursor.hasNext() {
+        let position = cursor.getPosition();
+        let current = cursor.next().expect("hasNext checked above")?;
         let chr = current
             .getContig()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Feature has no contig"))?;
@@ -638,8 +705,8 @@ fn build<C: FeatureCodec, S: CodecSource<C> + LocationAware, I: IndexCreator>(
         creator.addFeature(&current, position)?;
         last = Some(current);
     }
-    let end = source.getPosition();
-    codec.close(&mut source);
+    let end = cursor.getPosition();
+    cursor.close();
     creator.finalizeIndex(end)
 }
 

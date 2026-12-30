@@ -2,7 +2,7 @@
 //! fixed span, then retry with half the weight on preceding trials.
 #![allow(non_snake_case)]
 use super::super::structure::{block::BlockCompressionMethod as Method, CRAMCodecModelContext};
-use super::ExternalCompressor;
+use super::{external_compressor::MethodState, ExternalCompressor};
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -19,7 +19,7 @@ pub struct TrialCompressor {
     winner: Cell<Option<usize>>,
     remaining: Cell<i32>,
     until_retrial: Cell<i32>,
-    method: Cell<Option<Method>>,
+    method: MethodState,
 }
 
 impl TrialCompressor {
@@ -38,7 +38,7 @@ impl TrialCompressor {
             winner: Cell::new(None),
             remaining: Cell::new(3),
             until_retrial: Cell::new(0),
-            method: Cell::new(None),
+            method: MethodState::new(None),
         })
     }
     pub fn setNTrials(&mut self, n: i32) -> &mut Self {
@@ -52,7 +52,7 @@ impl TrialCompressor {
     }
     fn select(&self, index: usize) -> io::Result<&dyn ExternalCompressor> {
         let codec = &*self.candidates[index];
-        self.method.set(Some(codec.getMethod()?));
+        self.method.setMethod(Some(codec.getMethod()?));
         Ok(codec)
     }
 }
@@ -115,19 +115,11 @@ impl ExternalCompressor for TrialCompressor {
         self.candidates[self.winner.get().unwrap_or(0)].uncompress(data)
     }
     fn getMethod(&self) -> io::Result<Method> {
-        self.method.get().ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                "Compression method has not been determined yet — compress() must be called before getMethod()",
-            )
-        })
+        self.method.getMethod()
     }
 }
 impl fmt::Display for TrialCompressor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.method.get() {
-            Some(method) => method.fmt(f),
-            None => f.write_str("UNDETERMINED"),
-        }
+        self.method.fmt(f)
     }
 }

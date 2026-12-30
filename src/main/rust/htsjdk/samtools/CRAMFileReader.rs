@@ -26,7 +26,7 @@ use super::{
     },
     cram_iterator::Reference,
     seekablestream::{SeekableFileStream, SeekableStream},
-    util::{CloseableIterator, FileExtensions, IteratorError, Log, LogLevel},
+    util::{CloseableIterator, FileExtensions, IOUtil, IteratorError, Log, LogLevel},
     BAMFileSpan, BAMIndex, BAMIteratorFilter, BAMQueryMultipleIntervalsIteratorFilter,
     BAMReaderIndex, BAMStartingAtIteratorFilter, CRAMIterator, CachingBAMFileIndex, Chunk,
     DiskBasedBAMFileIndex, FilteringIteratorState, PrimitiveSamReader, QueryInterval,
@@ -36,7 +36,7 @@ use super::{
 };
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::File,
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
@@ -48,6 +48,19 @@ type Result<T> = std::result::Result<T, SamReaderError>;
 type Input<'a> = Box<dyn SeekableStream + 'a>;
 type Factory = Arc<dyn SAMRecordFactory + Send + Sync>;
 type Source = Arc<dyn Any + Send + Sync>;
+
+// A malformed row escapes the CRAI scanner as a CRAMException. Failures
+// opening the input or constructing the gzip stream are still I/O errors.
+fn index_read_error(error: io::Error) -> SamReaderError {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<super::cram::CRAMException>())
+    {
+        SAMException::cramIndexError(error).into()
+    } else {
+        SamReaderError::Io(error)
+    }
+}
 
 /// Keep the same input across queries when the constructor received a
 /// seekable stream. File-backed queries get separate streams.
@@ -142,6 +155,7 @@ pub struct CRAMFileReader<'a> {
     path: Option<PathBuf>,
     reference: Reference<'a>,
     stream: Option<SharedStream<'a>>,
+    deferred_query: Cell<bool>,
     iterator: CRAMIterator<'a>,
     index: Option<LoadedIndex<'a>>,
     index_path: Option<PathBuf>,
@@ -160,7 +174,13 @@ impl<'a> CRAMFileReader<'a> {
         index: Option<&Path>,
         reference: &'a mut dyn CRAMReferenceSource,
     ) -> Result<Self> {
-        Self::open_file(path.as_ref(), index, Reference::borrowed(reference), None, false)
+        Self::open_file(
+            path.as_ref(),
+            index,
+            Reference::borrowed(reference),
+            None,
+            false,
+        )
     }
     pub fn withOptions(
         path: impl AsRef<Path>,
@@ -199,10 +219,14 @@ impl<'a> CRAMFileReader<'a> {
         if let Some(idx) = index_path.as_ref() {
             if let Ok(cram_date) = path.metadata().and_then(|m| m.modified()) {
                 // java.io.File.lastModified() returns zero for a missing file.
-                let index_date = idx.metadata().and_then(|m| m.modified())
+                let index_date = idx
+                    .metadata()
+                    .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
                 // File.lastModified() compares millisecond timestamps.
-                let millis = |time: std::time::SystemTime| match time.duration_since(std::time::UNIX_EPOCH) {
+                let millis = |time: std::time::SystemTime| match time
+                    .duration_since(std::time::UNIX_EPOCH)
+                {
                     Ok(t) => t.as_millis() as i128,
                     Err(e) => (-(e.duration().as_nanos() as i128)).div_euclid(1_000_000),
                 };
@@ -322,8 +346,9 @@ impl<'a> CRAMFileReader<'a> {
         let iterator = CRAMIterator::shared(input, reference.clone(), policy)?;
         let index = if let Some(stream) = index {
             let dictionary = iterator.getSAMFileHeader().getSequenceDictionary();
-            let bai =
-                SamIndexes::asBaiSeekableStreamOrNull(stream, dictionary)?.ok_or_else(|| {
+            let bai = SamIndexes::asBaiSeekableStreamOrNull(stream, dictionary)
+                .map_err(index_read_error)?
+                .ok_or_else(|| {
                     SamReaderError::illegal_argument("CRAM index must be a BAI or CRAI stream")
                 })?;
             Some(LoadedIndex::Cached(Box::new(
@@ -336,6 +361,7 @@ impl<'a> CRAMFileReader<'a> {
             path: None,
             reference,
             stream: None,
+            deferred_query: Cell::new(false),
             iterator,
             index,
             index_path: None,
@@ -383,7 +409,8 @@ impl<'a> CRAMFileReader<'a> {
                 }
             } else if name.ends_with(FileExtensions::CRAM_INDEX) {
                 let stream =
-                    SamIndexes::asBaiSeekableStreamOrNull(SeekableFileStream::new(path)?, dict)?
+                    SamIndexes::asBaiSeekableStreamOrNull(SeekableFileStream::new(path)?, dict)
+                        .map_err(index_read_error)?
                         .ok_or_else(|| {
                             SamReaderError::illegal_argument(
                                 "CRAM index must be a BAI or CRAI stream",
@@ -429,9 +456,12 @@ impl<'a> CRAMFileReader<'a> {
     }
     pub fn getIterator(&mut self) -> Result<&mut CRAMIterator<'a>> {
         if let Some(path) = self.path.as_ref() {
-            let input = InputStreamUtils::fromReader(BufReader::new(File::open(path)?));
+            let input = InputStreamUtils::fromReader(BufReader::new(
+                File::open(path).map_err(|error| IOUtil::fileStreamOpenFailure(path, error))?,
+            ));
             self.iterator = CRAMIterator::shared(input, self.reference.clone(), self.policy)?;
         }
+        self.iterator.prepare_reuse();
         Ok(&mut self.iterator)
     }
     pub fn getFilePointerSpanningReads(&self) -> BAMFileSpan {
@@ -442,11 +472,23 @@ impl<'a> CRAMFileReader<'a> {
     }
     fn seekable(&self) -> Result<SharedStream<'a>> {
         if let Some(path) = self.path.as_ref() {
-            return Ok(SharedStream::new(SeekableFileStream::new(path)?));
+            // Java reopens the path for each span. Only this seekable
+            // constructor wraps a missing source in RuntimeException.
+            let stream = SeekableFileStream::new(path).map_err(|error| {
+                SAMException::runtimeException(
+                    IOUtil::fileStreamOpenFailure(path, error).to_string(),
+                )
+            })?;
+            return Ok(SharedStream::new(stream));
         }
-        let mut stream = self.stream.clone().ok_or(SamReaderError::Unsupported(Some(
-            "Random access requires a seekable CRAM stream.",
-        )))?;
+        let mut stream = self.stream.clone().ok_or_else(|| {
+            // The Java helper returns null for a nonseekable source. Only a
+            // query with actual coordinates reaches the seek that fails.
+            SAMException::nullPointer(
+                r#"Cannot invoke "htsjdk.samtools.seekablestream.SeekableStream.seek(long)" because "seekableStream" is null"#,
+            )
+        })?;
+        self.deferred_query.set(true);
         stream.deferred = true;
         Ok(stream)
     }
@@ -544,6 +586,14 @@ impl<'a> CRAMFileReader<'a> {
         CRAMIntervalIterator::new(stream, filter)
     }
     pub fn close(&mut self) -> Result<()> {
+        // For a supplied seekable stream Java closes the deferred delegate
+        // first, then the iterator and input. A custom stream can observe
+        // each call, including when a previous close reported an I/O error.
+        if self.deferred_query.get() {
+            if let Some(stream) = &mut self.stream {
+                let _ = stream.close();
+            }
+        }
         self.iterator.close();
         if let Some(stream) = &mut self.stream {
             let _ = stream.close();
@@ -605,7 +655,7 @@ impl<'a> CRAMIntervalIterator<'a> {
             };
             match state {
                 FilteringIteratorState::MATCHES_FILTER => {
-                    self.next = Some(record.clone());
+                    self.next = Some(stream.take_interval_record());
                     break;
                 }
                 FilteringIteratorState::CONTINUE_ITERATION => continue,
@@ -632,10 +682,24 @@ impl<'a> CRAMIntervalIterator<'a> {
         }
         Ok(self.next.is_some())
     }
+    pub(super) fn peek_record(&mut self) -> Result<Option<&SAMRecord>> {
+        if matches!(self.filter, Filter::Raw) {
+            if let Some(stream) = self.stream.as_mut() {
+                return stream.peek_record();
+            }
+        }
+        Ok(self.next.as_ref())
+    }
     pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>> {
         if matches!(self.filter, Filter::Raw) {
             return match self.stream.as_mut() {
-                Some(stream) => stream.nextRecord(),
+                Some(stream) => {
+                    if stream.nextRecordMut()?.is_some() {
+                        Ok(Some(stream.take_interval_record()))
+                    } else {
+                        Ok(None)
+                    }
+                }
                 None => Ok(None),
             };
         }
@@ -745,24 +809,24 @@ impl<'a> PrimitiveSamReader<'a> for CRAMFileReader<'a> {
         Some(self.sharedFileHeader())
     }
     fn getIterator(&mut self) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::getIterator(self)?))
+        Ok(SamReadIterator::from_cram(Self::getIterator(self)?))
     }
     fn query(
         &mut self,
         intervals: &[QueryInterval],
         contained: bool,
     ) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::query(
+        Ok(SamReadIterator::from_cram_interval(Self::query(
             self, intervals, contained,
         )?))
     }
     fn queryAlignmentStart(&mut self, sequence: &str, start: i32) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::queryAlignmentStart(
-            self, sequence, start,
-        )?))
+        Ok(SamReadIterator::from_cram_interval(
+            Self::queryAlignmentStart(self, sequence, start)?,
+        ))
     }
     fn queryUnmapped(&mut self) -> Result<SamReadIterator<'_>> {
-        Ok(SamReadIterator::new(Self::queryUnmapped(self)?))
+        Ok(SamReadIterator::from_cram(Self::queryUnmapped(self)?))
     }
     fn close(&mut self) -> Result<()> {
         Self::close(self)

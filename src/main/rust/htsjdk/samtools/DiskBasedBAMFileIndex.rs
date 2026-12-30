@@ -77,12 +77,13 @@ impl<'a> DiskBasedBAMFileIndex<'a> {
         startPos: i32,
         endPos: i32,
     ) -> Result<Option<BAMFileSpan>> {
-        let Some(content) = self.index.query(referenceIndex, startPos, endPos)? else {
+        let Some((mut chunks, linear)) =
+            self.index
+                .query_for_span(referenceIndex, startPos, endPos)?
+        else {
             return Ok(None);
         };
-        let mut chunks = content.getAllChunks();
-        let minimum = content
-            .getLinearIndex()
+        let minimum = linear
             .getMinimumOffset(startPos)
             .map_err(BAMIndexError::Index)?;
         // The disk implementation returns an empty span for a valid region

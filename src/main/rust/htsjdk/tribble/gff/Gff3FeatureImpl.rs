@@ -128,6 +128,225 @@ impl Gff3FeatureImpl {
             .collect()
     }
 
+    // Java sets use the immutable base-data hash, then compare the current
+    // graphs. Compare under a shared arena borrow before editing either side.
+    fn same_node(graph: &Graph, g: &Component, a: u64, b: u64) -> Result<bool, TribbleException> {
+        if a == b {
+            return Ok(true);
+        }
+        if g.nodes[&a].data != g.nodes[&b].data {
+            return Ok(false);
+        }
+        let node = |key| Self {
+            key,
+            data: g.nodes[&key].data.clone(),
+            graph: graph.clone(),
+        };
+        node(a).checked_equals(&node(b))
+    }
+    fn has_link(
+        graph: &Graph,
+        owner: u64,
+        select: fn(&Node) -> &[u64],
+        candidate: u64,
+    ) -> Result<bool, TribbleException> {
+        let g = graph.borrow();
+        for &key in select(&g.nodes[&owner]) {
+            if Self::same_node(graph, &g, key, candidate)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Java builds a LinkedHashSet during flattening. Equal base data on
+    // distinct handles forces another comparison of their enclosing graphs.
+    fn comparisons(features: Vec<Self>) -> Vec<(Self, Self)> {
+        let mut first = HashMap::new();
+        let mut pairs = Vec::new();
+        for node in features {
+            let seen = first
+                .entry(node.data.clone())
+                .or_insert_with(|| node.clone());
+            if seen.key != node.key {
+                pairs.push((seen.clone(), node));
+            }
+        }
+        pairs
+    }
+
+    // Walk comparison dependencies iteratively. A pair already on the
+    // active path is the recursive Java error. A completed pair shared
+    // across branches is harmless. Never recurse on the Rust call stack.
+    fn check_comparisons(pairs: Vec<(Self, Self)>) -> Result<(), TribbleException> {
+        let mut work: Vec<_> = pairs.into_iter().map(|(a, b)| (a, b, false)).collect();
+        let mut active = HashSet::new();
+        let mut complete = HashSet::new();
+        while let Some((a, b, done)) = work.pop() {
+            let pair = (a.key.min(b.key), a.key.max(b.key));
+            if done {
+                active.remove(&pair);
+                complete.insert(pair);
+            } else if !complete.contains(&pair) {
+                if !active.insert(pair) {
+                    return Err(Self::recursion_error());
+                }
+                let mut roots = a.getTopLevelFeatures();
+                roots.extend(b.getTopLevelFeatures());
+                work.push((a, b, true));
+                for root in roots {
+                    let mut nodes = vec![root.clone()];
+                    nodes.extend(root.collect_descendants()?);
+                    for (x, y) in Self::comparisons(nodes) {
+                        work.push((x, y, false));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn checked_equals(&self, other: &Self) -> Result<bool, TribbleException> {
+        if self.key == other.key {
+            return Ok(true);
+        }
+        if self.data != other.data {
+            return Ok(false);
+        }
+        Self::check_comparisons(vec![(self.clone(), other.clone())])?;
+        Ok(self == other)
+    }
+
+    pub(super) fn present_in(&self, others: &[Self]) -> Result<bool, TribbleException> {
+        for other in others {
+            if self.checked_equals(other)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn recursion_error() -> TribbleException {
+        TribbleException::new("java.lang.StackOverflowError")
+    }
+
+    /// Fallible equivalent of Java equals for graphs with recursive equality.
+    pub fn tryEquals(&self, other: &Self) -> Result<bool, TribbleException> {
+        self.checked_equals(other)
+    }
+    /// Preserve the Java error when malformed relationships form a cycle.
+    /// The infallible trait accessor returns an empty list on that error.
+    pub fn tryGetAncestors(&self) -> Result<Vec<Self>, TribbleException> {
+        self.collect_ancestors(true)
+    }
+    /// Expose recursive descent and membership errors to the caller.
+    /// The infallible accessor returns an empty list on a cycle.
+    pub fn tryGetDescendents(&self) -> Result<Vec<Self>, TribbleException> {
+        let nodes = self.collect_descendants()?;
+        Self::check_comparisons(Self::comparisons(nodes.clone()))?;
+        Ok(nodes)
+    }
+    /// Flatten the graph and report recursive membership errors.
+    pub fn tryFlatten(&self) -> Result<Vec<Self>, TribbleException> {
+        let mut nodes = vec![self.clone()];
+        nodes.extend(self.collect_descendants()?);
+        Self::check_comparisons(Self::comparisons(nodes.clone()))?;
+        Ok(nodes)
+    }
+    fn collect_ancestors(&self, checked: bool) -> Result<Vec<Self>, TribbleException> {
+        // Resolve each parent's ancestry first so Derives_from can select
+        // the matching branch without changing the direct parent set.
+        let mut resolved: HashMap<u64, Vec<Self>> = HashMap::new();
+        let mut active = HashSet::new();
+        let mut work = vec![(self.clone(), false)];
+        while let Some((node, ready)) = work.pop() {
+            if resolved.contains_key(&node.key) {
+                continue;
+            }
+            let parents = node.getParents();
+            if !ready {
+                if !active.insert(node.key) {
+                    return Err(Self::recursion_error());
+                }
+                work.push((node, true));
+                work.extend(parents.into_iter().map(|p| (p, false)));
+                continue;
+            }
+            active.remove(&node.key);
+            let mut ancestors = parents.clone();
+            let filter = node.derives_from();
+            for p in parents {
+                if filter.is_empty() {
+                    ancestors.extend(resolved[&p.key].iter().cloned());
+                } else {
+                    for candidate in p.getParents() {
+                        let prior = &resolved[&candidate.key];
+                        if candidate.id_in(filter) || prior.iter().any(|a| a.id_in(filter)) {
+                            ancestors.push(candidate);
+                            ancestors.extend(prior.iter().cloned());
+                        }
+                    }
+                }
+            }
+            // Two distinct ancestors can become equal after both edges
+            // have been attached. The returned LinkedHashSet keeps the first.
+            let mut seen: HashMap<i32, Vec<Self>> = HashMap::new();
+            let mut unique = Vec::new();
+            for p in ancestors {
+                let bucket = seen.entry(p.hashCode()).or_default();
+                let duplicate = if checked {
+                    p.present_in(bucket)?
+                } else {
+                    bucket.contains(&p)
+                };
+                if !duplicate {
+                    bucket.push(p.clone());
+                    unique.push(p);
+                }
+            }
+            resolved.insert(node.key, unique);
+        }
+        Ok(resolved.remove(&self.key).unwrap_or_default())
+    }
+
+    fn collect_descendants(&self) -> Result<Vec<Self>, TribbleException> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        let mut active = Vec::new();
+        let mut work = vec![(self.clone(), None::<Rc<HashSet<String>>>, 0)];
+        while let Some((node, path, depth)) = work.pop() {
+            active.truncate(depth);
+            if active.contains(&node.key) {
+                return Err(Self::recursion_error());
+            }
+            active.push(node.key);
+            let mut children = node.getChildren();
+            if let Some(path) = &path {
+                children.retain(|child| {
+                    child.derives_from().is_empty()
+                        || child.derives_from().iter().any(|id| path.contains(id))
+                });
+            }
+            let mut lineage = path.as_deref().cloned().unwrap_or_default();
+            if let Some(id) = node.getID() {
+                lineage.insert(id.to_owned());
+            }
+            for child in &children {
+                if seen.insert(child.key) {
+                    result.push(child.clone());
+                }
+                if let Some(id) = child.getID() {
+                    lineage.insert(id.to_owned());
+                }
+            }
+            let lineage = Rc::new(lineage);
+            for child in children.into_iter().rev() {
+                if child.hasChildren() {
+                    work.push((child, Some(lineage.clone()), depth + 1));
+                }
+            }
+        }
+        Ok(result)
+    }
     fn derives_from(&self) -> &[String] {
         self.getAttribute(DERIVES)
     }
@@ -139,54 +358,106 @@ impl Gff3FeatureImpl {
     /// descendants from the provisional root to the newly attached roots.
     pub fn addParent(&self, parent: &Self) -> Result<(), TribbleException> {
         let mut roots = parent.getTopLevelFeatures();
-        let derives = self.derives_from();
-        if !derives.is_empty() {
-            roots.retain(|root| {
-                root.id_in(derives) || root.getDescendents().iter().any(|f| f.id_in(derives))
-            });
-        }
-        let graph = self.join(parent);
-        let mut g = graph.borrow_mut();
-        // Invalid cyclic input would cause unbounded recursion in the Java
-        // root propagation routine. Reject it before modifying any links.
-        let mut stack = vec![parent.key];
-        let mut visited = HashSet::new();
-        while let Some(key) = stack.pop() {
-            if key == self.key {
-                return Err(TribbleException::new("Cyclic GFF3 parent relationship"));
-            }
-            if visited.insert(key) {
-                stack.extend(g.nodes[&key].parents.iter().copied());
-            }
-        }
-        let child = self.key;
-        let p = parent.key;
-        if !g.nodes[&child]
-            .parents
-            .iter()
-            .any(|id| g.nodes[id].data == parent.data)
-        {
-            g.nodes.get_mut(&child).unwrap().parents.push(p);
-        }
-        if !g.nodes[&p]
-            .children
-            .iter()
-            .any(|id| g.nodes[id].data == self.data)
-        {
-            g.nodes.get_mut(&p).unwrap().children.push(child);
-        }
-        let mut work = vec![(child, Vec::new())];
-        while let Some((key, mut former_roots)) = work.pop() {
-            let node = g.nodes.get_mut(&key).unwrap();
-            for root in &roots {
-                if !node.roots.contains(&root.key) {
-                    node.roots.push(root.key);
+        // Java copies the parent's current root set before it changes any
+        // links. Distinct roots can have become equal since insertion.
+        if roots.len() > 1 {
+            let mut copy = Vec::with_capacity(roots.len());
+            for root in roots {
+                if !root.present_in(&copy)? {
+                    copy.push(root);
                 }
             }
-            node.roots.retain(|id| !former_roots.contains(id));
-            former_roots.push(key);
-            for &next in &node.children {
-                work.push((next, former_roots.clone()));
+            roots = copy;
+        }
+        let derives = self.derives_from();
+        if !derives.is_empty() {
+            let mut selected = Vec::new();
+            for root in roots {
+                if root.id_in(derives) {
+                    selected.push(root);
+                } else {
+                    let descendants = root.tryGetDescendents()?;
+                    let found = descendants.iter().any(|f| f.id_in(derives));
+                    if found {
+                        selected.push(root);
+                    }
+                }
+            }
+            roots = selected;
+        }
+        let graph = self.join(parent);
+        let child = self.key;
+        let p = parent.key;
+        if !Self::has_link(&graph, child, |n| &n.parents, p)? {
+            graph
+                .borrow_mut()
+                .nodes
+                .get_mut(&child)
+                .unwrap()
+                .parents
+                .push(p);
+        }
+        if !Self::has_link(&graph, p, |n| &n.children, child)? {
+            graph
+                .borrow_mut()
+                .nodes
+                .get_mut(&p)
+                .unwrap()
+                .children
+                .push(child);
+        }
+        // A child first inherits the new roots through its entire subtree.
+        // Removal of the old root starts only once that operation succeeds.
+        // Java inserts both links before propagating roots. A cycle
+        // aborts that operation with the earlier changes still visible.
+        // Track the active path only. Shared subtrees are not cycles.
+        let mut active = Vec::new();
+        let mut work = vec![(child, None, 0)];
+        while let Some((key, remove, depth)) = work.pop() {
+            if let Some(old) = remove {
+                let g = graph.borrow();
+                let mut matched = None;
+                for (i, &id) in g.nodes[&key].roots.iter().enumerate() {
+                    if Self::same_node(&graph, &g, id, old)? {
+                        matched = Some(i);
+                        break;
+                    }
+                }
+                drop(g);
+                if let Some(index) = matched {
+                    graph
+                        .borrow_mut()
+                        .nodes
+                        .get_mut(&key)
+                        .unwrap()
+                        .roots
+                        .remove(index);
+                }
+            } else {
+                if !graph.borrow().nodes[&key].children.is_empty() {
+                    active.truncate(depth);
+                    if active.contains(&key) {
+                        return Err(Self::recursion_error());
+                    }
+                    active.push(key);
+                }
+                for root in &roots {
+                    if !Self::has_link(&graph, key, |n| &n.roots, root.key)? {
+                        graph
+                            .borrow_mut()
+                            .nodes
+                            .get_mut(&key)
+                            .unwrap()
+                            .roots
+                            .push(root.key);
+                    }
+                }
+            }
+            for &next in graph.borrow().nodes[&key].children.iter().rev() {
+                work.push((next, Some(remove.unwrap_or(key)), depth + 1));
+                if remove.is_none() {
+                    work.push((next, None, depth + 1));
+                }
             }
         }
         Ok(())
@@ -195,7 +466,16 @@ impl Gff3FeatureImpl {
     pub fn addCoFeature(&self, other: &Self) -> Result<(), TribbleException> {
         let parents = self.getParents();
         let others = other.getParents();
-        if parents.len() != others.len() || !parents.iter().all(|p| others.contains(p)) {
+        let mut same = parents.len() == others.len();
+        if same {
+            for parent in others {
+                if !parent.present_in(&parents)? {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if !same {
             return Err(TribbleException::new(format!(
                 "Co-features {} do not have same parents",
                 self.getID().unwrap_or("null")
@@ -210,19 +490,21 @@ impl Gff3FeatureImpl {
     }
     fn add_co_shallow(&self, other: &Self) -> Result<(), TribbleException> {
         let graph = self.join(other);
-        let mut g = graph.borrow_mut();
-        if !g.nodes[&self.key]
-            .co_features
-            .iter()
-            .any(|id| g.nodes[id].data == other.data)
-        {
-            g.nodes
+        if !Self::has_link(&graph, self.key, |n| &n.co_features, other.key)? {
+            graph
+                .borrow_mut()
+                .nodes
                 .get_mut(&self.key)
                 .unwrap()
                 .co_features
                 .push(other.key);
         }
-        if other.getID() != self.getID() || other.getID().is_none() {
+        if other.getID().is_none() {
+            return Err(TribbleException::new(
+                r#"Cannot invoke "String.equals(Object)" because the return value of "htsjdk.tribble.gff.Gff3FeatureImpl.getID()" is null"#,
+            ));
+        }
+        if other.getID() != self.getID() {
             return Err(TribbleException::new(format!(
                 "Attempting to add co-feature with id {} to feature with id {}",
                 other.getID().unwrap_or("null"),
@@ -294,74 +576,10 @@ impl Gff3Feature for Gff3FeatureImpl {
     }
 
     fn getAncestors(&self) -> Vec<Self> {
-        // Resolve each parent's ancestry first so Derives_from can select
-        // the matching branch without changing the direct parent set.
-        let mut resolved: HashMap<u64, Vec<Self>> = HashMap::new();
-        let mut work = vec![(self.clone(), false)];
-        while let Some((node, ready)) = work.pop() {
-            if resolved.contains_key(&node.key) {
-                continue;
-            }
-            let parents = node.getParents();
-            if !ready {
-                work.push((node, true));
-                work.extend(parents.into_iter().map(|p| (p, false)));
-                continue;
-            }
-            let mut ancestors = parents.clone();
-            let filter = node.derives_from();
-            for p in parents {
-                if filter.is_empty() {
-                    ancestors.extend(resolved[&p.key].iter().cloned());
-                } else {
-                    for candidate in p.getParents() {
-                        let prior = &resolved[&candidate.key];
-                        if candidate.id_in(filter) || prior.iter().any(|a| a.id_in(filter)) {
-                            ancestors.push(candidate);
-                            ancestors.extend(prior.iter().cloned());
-                        }
-                    }
-                }
-            }
-            let mut seen = HashSet::new();
-            ancestors.retain(|p| seen.insert(p.key));
-            resolved.insert(node.key, ancestors);
-        }
-        resolved.remove(&self.key).unwrap_or_default()
+        self.collect_ancestors(false).unwrap_or_default()
     }
-
     fn getDescendents(&self) -> Vec<Self> {
-        let mut result = Vec::new();
-        let mut seen = HashSet::new();
-        let mut work = vec![(self.clone(), None::<Rc<HashSet<String>>>)];
-        while let Some((node, path)) = work.pop() {
-            let mut children = node.getChildren();
-            if let Some(path) = &path {
-                children.retain(|child| {
-                    child.derives_from().is_empty()
-                        || child.derives_from().iter().any(|id| path.contains(id))
-                });
-            }
-            let mut lineage = path.as_deref().cloned().unwrap_or_default();
-            if let Some(id) = node.getID() {
-                lineage.insert(id.to_owned());
-            }
-            for child in &children {
-                if seen.insert(child.key) {
-                    result.push(child.clone());
-                }
-                if let Some(id) = child.getID() {
-                    lineage.insert(id.to_owned());
-                }
-            }
-            let lineage = Rc::new(lineage);
-            for child in children.into_iter().rev() {
-                if child.hasChildren() {
-                    work.push((child, Some(lineage.clone())));
-                }
-            }
-        }
-        result
+        self.collect_descendants().unwrap_or_default()
     }
     fn flatten(&self) -> Vec<Self> {
         let mut result = vec![self.clone()];

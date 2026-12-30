@@ -64,9 +64,7 @@ fn add_edges(
     exclusive_end: i32,
 ) -> Result<(), LocusIteratorError> {
     let length = exclusive_end.wrapping_sub(start);
-    let begin =
-        EdgingRecordAndOffset::createBeginRecord(record.clone(), read_offset, length, start)
-            .map_err(|s| SAMRecordError::IllegalArgument(s.into()))?;
+    let begin = EdgeInfo::createRecordAndOffset(record, read_offset, length, start)?;
     let end = EdgingRecordAndOffset::createEndRecord(&begin);
     // HTSJDK indexes the queue relative to the record's alignment start,
     // even if the previous reference position is still in the accumulator.
@@ -87,6 +85,27 @@ impl LocusModel for EdgeInfo {
     }
     fn matching_depth(&self) -> i32 {
         self.size()
+    }
+    type Entry = EdgingRecordAndOffset;
+    fn createRecordAndOffset(
+        record: &Arc<SAMRecord>,
+        read_offset: i32,
+        length: i32,
+        ref_pos: i32,
+    ) -> Result<Self::Entry, LocusIteratorError> {
+        EdgingRecordAndOffset::createBeginRecord(record.clone(), read_offset, length, ref_pos)
+            .map_err(|s| SAMRecordError::IllegalArgument(s.into()).into())
+    }
+    fn accumulateIndels(
+        _: &mut Accumulation<Self>,
+        _: &Arc<SAMRecord>,
+        _: i32,
+        _: Option<&[u8]>,
+    ) -> Result<(), LocusIteratorError> {
+        Err(SAMRecordError::UnsupportedOperation(
+            "Indels accumulation is not supported for EdgeReadIterator.".into(),
+        )
+        .into())
     }
     fn accumulate(
         span: &mut Accumulation<Self>,

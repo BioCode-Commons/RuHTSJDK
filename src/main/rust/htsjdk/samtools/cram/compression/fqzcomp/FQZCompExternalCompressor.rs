@@ -19,6 +19,51 @@ impl FQZCompExternalCompressor {
             encoder: RefCell::new(encoder),
         }
     }
+
+    // The single fallback lives on the caller's stack. Preserve the Java
+    // signed int sum when deciding whether the supplied boundaries apply.
+    fn getRecordLengths<'a>(
+        single: &'a [i32; 1],
+        context: Option<&'a CRAMCodecModelContext>,
+    ) -> &'a [i32] {
+        context
+            .and_then(CRAMCodecModelContext::getQualityScoreLengths)
+            .filter(|lengths| lengths.iter().copied().fold(0, i32::wrapping_add) == single[0])
+            .unwrap_or(single)
+    }
+
+    fn filterNonZero(values: &[i32]) -> Cow<'_, [i32]> {
+        if !values.contains(&0) {
+            return Cow::Borrowed(values);
+        }
+        let count = values.iter().filter(|&&n| n != 0).count();
+        let mut result = Vec::with_capacity(count);
+        result.extend(values.iter().copied().filter(|&n| n != 0));
+        Cow::Owned(result)
+    }
+
+    // Reuse the number of surviving lengths instead of rescanning the
+    // filter. The fallback case intentionally retains the original flags.
+    fn filterByNonZero<'a>(
+        values: &'a [i32],
+        filter: &[i32],
+        count: usize,
+    ) -> io::Result<Cow<'a, [i32]>> {
+        if count == filter.len() {
+            return Ok(Cow::Borrowed(values));
+        }
+        let mut result = Vec::with_capacity(count);
+        for (i, &length) in filter.iter().enumerate() {
+            if length != 0 {
+                result.push(
+                    *values
+                        .get(i)
+                        .ok_or_else(|| FQZUtils::bounds(i as i32, values.len()))?,
+                );
+            }
+        }
+        Ok(Cow::Owned(result))
+    }
 }
 
 impl ExternalCompressor for FQZCompExternalCompressor {
@@ -36,36 +81,16 @@ impl ExternalCompressor for FQZCompExternalCompressor {
                 "Input exceeds Java array length",
             )
         })?];
-        let lengths = context
-            .and_then(CRAMCodecModelContext::getQualityScoreLengths)
-            .filter(|values| values.iter().copied().fold(0, i32::wrapping_add) == single[0])
-            .unwrap_or(&single);
-        let flags = context.and_then(CRAMCodecModelContext::getBamFlags);
-        let mut encoder = self
-            .encoder
+        let all_lengths = Self::getRecordLengths(&single, context);
+        let all_flags = context.and_then(CRAMCodecModelContext::getBamFlags);
+        let lengths = Self::filterNonZero(all_lengths);
+        let flags = all_flags
+            .map(|values| Self::filterByNonZero(values, all_lengths, lengths.len()))
+            .transpose()?;
+        self.encoder
             .try_borrow_mut()
-            .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))?;
-        if !lengths.contains(&0) {
-            return encoder
-                .compressWithFlags(data, lengths, flags)
-                .map(Cow::Owned);
-        }
-        let mut filtered = Vec::with_capacity(lengths.len());
-        let mut kept_flags = flags.map(|_| Vec::with_capacity(lengths.len()));
-        for (i, &length) in lengths.iter().enumerate() {
-            if length != 0 {
-                filtered.push(length);
-                if let (Some(source), Some(kept)) = (flags, &mut kept_flags) {
-                    kept.push(
-                        *source
-                            .get(i)
-                            .ok_or_else(|| FQZUtils::bounds(i as i32, source.len()))?,
-                    );
-                }
-            }
-        }
-        encoder
-            .compressWithFlags(data, &filtered, kept_flags.as_deref())
+            .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))?
+            .compressWithFlags(data, &lengths, flags.as_deref())
             .map(Cow::Owned)
     }
     fn uncompress<'a>(&self, data: &'a [u8]) -> io::Result<Cow<'a, [u8]>> {

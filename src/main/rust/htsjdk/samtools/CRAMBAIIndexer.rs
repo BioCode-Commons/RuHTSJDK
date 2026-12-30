@@ -47,11 +47,12 @@ use super::{
         BAIEntry,
     },
     cram_indexer::{read_container, read_headers, sam_error},
+    sam_sequence_dictionary::IndexLengths,
     seekablestream::SeekableStream,
     util::{Log, ProgressLogger},
     AbstractBAMFileIndex, BAMIndexContent, BAMIndexMetaData, Bin, BinaryBAMIndexWriter,
-    CRAMIndexer, Chunk, GenomicIndexUtil, LinearIndex, SAMException, SAMFileHeader, SortOrder,
-    ValidationStringency,
+    BinningIndexContentBinList, CRAMIndexer, Chunk, GenomicIndexUtil, LinearIndex, SAMException,
+    SAMFileHeader, SortOrder, ValidationStringency,
 };
 use std::{
     io::{self, ErrorKind, Write},
@@ -61,9 +62,10 @@ use std::{
 pub struct CRAMBAIIndexer<'a> {
     writer: BinaryBAMIndexWriter<'a>,
     cache: CompressorCache,
-    lengths: Vec<i32>,
+    lengths: IndexLengths,
+    bin_limit: Option<i32>,
     current: i32,
-    bins: Vec<Option<Bin>>,
+    bins: Vec<Option<Box<Bin>>>,
     seen: i32,
     linear: Vec<i64>,
     largest: i32,
@@ -79,27 +81,40 @@ fn bounds(index: i32, length: i32) -> io::Error {
 
 impl<'a> CRAMBAIIndexer<'a> {
     pub fn new(output: impl Write + 'a, header: &SAMFileHeader) -> io::Result<Self> {
+        Self::check_stream_header(header)?;
+        let writer = BinaryBAMIndexWriter::new(header.getSequenceDictionary().size(), output)
+            .map_err(sam_error)?;
+        Ok(Self::with_writer(writer, header))
+    }
+
+    /// Use for an output such as ByteArrayOutputStream whose close does
+    /// not release the underlying storage. Each finish still flushes it.
+    pub fn fromReusableStream(
+        output: &'a mut impl Write,
+        header: &SAMFileHeader,
+    ) -> io::Result<Self> {
+        Self::check_stream_header(header)?;
+        let writer =
+            BinaryBAMIndexWriter::fromReusableStream(header.getSequenceDictionary().size(), output)
+                .map_err(sam_error)?;
+        Ok(Self::with_writer(writer, header))
+    }
+
+    fn check_stream_header(header: &SAMFileHeader) -> io::Result<()> {
         if header.getSortOrder() != SortOrder::coordinate {
             // The public stream constructor has this spelling upstream.
             return Err(sam_error(SAMException::withMessage(
                 "CRAM file mut be coordinate-sorted for indexing.",
             )));
         }
-        let writer = BinaryBAMIndexWriter::new(header.getSequenceDictionary().size(), output)
-            .map_err(sam_error)?;
-        Ok(Self::with_writer(writer, header))
+        Ok(())
     }
 
     fn with_writer(writer: BinaryBAMIndexWriter<'a>, header: &SAMFileHeader) -> Self {
-        let lengths = header
-            .getSequenceDictionary()
-            .getSequences()
-            .iter()
-            .map(|s| s.getSequenceLength())
-            .collect();
         Self {
             writer,
-            lengths,
+            lengths: header.getSequenceDictionary().index_lengths(),
+            bin_limit: None,
             cache: CompressorCache::new(),
             current: 0,
             bins: Vec::new(),
@@ -130,36 +145,47 @@ impl<'a> CRAMBAIIndexer<'a> {
         }
         if context.isMappedSingleRef() {
             let reference = context.getReferenceContextID();
-            self.advance(reference)?;
+            self.advanceToReference(reference)?;
             if reference != self.current {
                 return Err(sam_error(SAMException::withMessage(format!(
                     "Unexpected reference {reference} when constructing index for reference {} for slice",self.current
                 ))));
             }
         }
-        self.stats.recordBAIEntry(entry);
+        self.recordBAIEntryIndexMetadata(entry);
         if context.isMappedSingleRef() {
             self.record_mapped(entry)?;
         }
         Ok(())
     }
 
-    fn record_mapped(&mut self, entry: &BAIEntry) -> io::Result<()> {
-        let start = entry.getAlignmentStart();
-        let end = start.wrapping_add(entry.getAlignmentSpan());
-        let first = start.wrapping_sub(1);
-        let mut past = end.wrapping_sub(1);
+    fn recordBAIEntryIndexMetadata(&mut self, entry: &BAIEntry) {
+        self.stats.recordBAIEntry(entry);
+    }
+    fn computeIndexingBin(entry: &BAIEntry) -> i32 {
+        let first = entry.getAlignmentStart().wrapping_sub(1);
+        let mut past = entry
+            .getAlignmentStart()
+            .wrapping_add(entry.getAlignmentSpan())
+            .wrapping_sub(1);
         if past <= first {
             past = first.wrapping_add(1);
         }
-        let number = GenomicIndexUtil::regionToBin(first, past);
-        let limit = self
-            .lengths
-            .get(self.current as usize)
-            .copied()
-            .map(AbstractBAMFileIndex::getMaxBinNumberForSequenceLength)
-            .unwrap_or(GenomicIndexUtil::MAX_BINS)
-            + 1;
+        GenomicIndexUtil::regionToBin(first, past)
+    }
+    fn record_mapped(&mut self, entry: &BAIEntry) -> io::Result<()> {
+        let start = entry.getAlignmentStart();
+        let end = start.wrapping_add(entry.getAlignmentSpan());
+        let number = Self::computeIndexingBin(entry);
+        // Java allocates this reference's bin array once, before its first
+        // bounds check. Later header edits cannot resize an allocated array.
+        let limit = *self.bin_limit.get_or_insert_with(|| {
+            self.lengths
+                .get(self.current)
+                .map(AbstractBAMFileIndex::getMaxBinNumberForSequenceLength)
+                .unwrap_or(GenomicIndexUtil::MAX_BINS)
+                + 1
+        });
         if limit < 0 {
             return Err(io::Error::new(ErrorKind::InvalidInput, limit.to_string()));
         }
@@ -175,7 +201,7 @@ impl<'a> CRAMBAIIndexer<'a> {
         if self.bins[i].is_none() {
             self.seen += 1;
         }
-        let bin = self.bins[i].get_or_insert_with(|| Bin::new(self.current, number));
+        let bin = self.bins[i].get_or_insert_with(|| Box::new(Bin::new(self.current, number)));
         let offset =
             (entry.getContainerStartByteOffset() << 16) | i64::from(entry.getLandmarkIndex());
         bin.addChunk(Chunk::new(offset, offset.wrapping_add(1)))
@@ -183,7 +209,7 @@ impl<'a> CRAMBAIIndexer<'a> {
 
         // The linear index includes start + span, even on a 16 KiB boundary.
         let (lo, hi) = if end == 0 {
-            let w = LinearIndex::convertToLinearIndexOffset(first);
+            let w = LinearIndex::convertToLinearIndexOffset(start.wrapping_sub(1));
             (w, w)
         } else {
             (
@@ -204,51 +230,61 @@ impl<'a> CRAMBAIIndexer<'a> {
         Ok(())
     }
 
-    fn advance(&mut self, next: i32) -> io::Result<()> {
+    fn advanceToReference(&mut self, next: i32) -> io::Result<()> {
         while self.current < next {
-            if self.seen == 0 {
-                self.writer.writeReference(None).map_err(sam_error)?;
-            } else {
-                if self.largest >= LinearIndex::MAX_LINEAR_INDEX_SIZE {
-                    return Err(bounds(
-                        LinearIndex::MAX_LINEAR_INDEX_SIZE,
-                        LinearIndex::MAX_LINEAR_INDEX_SIZE,
-                    ));
-                }
-                let mut previous = 0;
-                let used = &mut self.linear[..(self.largest + 1) as usize];
-                for offset in used.iter_mut() {
-                    if *offset == 0 {
-                        *offset = previous;
-                    } else {
-                        previous = *offset;
-                    }
-                }
-                let linear = LinearIndex::new(self.current, 0, used.to_vec());
-                let content = BAMIndexContent::fromBins(
-                    self.current,
-                    std::mem::take(&mut self.bins),
-                    self.seen,
-                    self.stats,
-                    linear,
-                );
-                self.writer
-                    .writeReference(Some(&content))
-                    .map_err(sam_error)?;
-                used.fill(0);
-            }
+            let content = self.processCurrentReference()?;
+            self.writer
+                .writeReference(content.as_ref())
+                .map_err(sam_error)?;
             self.current += 1;
-            self.seen = 0;
-            self.largest = -1;
-            self.stats.newReference();
+            self.startNewReference();
         }
         Ok(())
     }
+    fn processCurrentReference(&mut self) -> io::Result<Option<BAMIndexContent>> {
+        if self.seen == 0 {
+            return Ok(None);
+        }
+        if self.largest >= LinearIndex::MAX_LINEAR_INDEX_SIZE {
+            return Err(bounds(
+                LinearIndex::MAX_LINEAR_INDEX_SIZE,
+                LinearIndex::MAX_LINEAR_INDEX_SIZE,
+            ));
+        }
+        let mut previous = 0;
+        let used = &mut self.linear[..(self.largest + 1) as usize];
+        for offset in used.iter_mut() {
+            if *offset == 0 {
+                *offset = previous;
+            } else {
+                previous = *offset;
+            }
+        }
+        let linear = LinearIndex::new(self.current, 0, used.to_vec());
+        // Transfer the sparse slots directly. Building the same
+        // pointer array again would copy all the unused slots.
+        let bins =
+            BinningIndexContentBinList::from_sparse(std::mem::take(&mut self.bins), self.seen);
+        let content = BAMIndexContent::new(self.current, bins, self.stats, linear);
+        Ok(Some(content))
+    }
+    fn getNoCoordinateRecordCount(&self) -> i64 {
+        self.stats.getNoCoordinateRecordCount()
+    }
+    fn startNewReference(&mut self) {
+        if self.seen != 0 {
+            self.linear[..(self.largest + 1) as usize].fill(0);
+        }
+        self.bin_limit = None;
+        self.seen = 0;
+        self.largest = -1;
+        self.stats.newReference();
+    }
 
     pub fn finish(&mut self) -> io::Result<()> {
-        self.advance(self.writer.getNumberOfReferences())?;
+        self.advanceToReference(self.writer.getNumberOfReferences())?;
         self.writer
-            .writeNoCoordinateRecordCount(self.stats.getNoCoordinateRecordCount())
+            .writeNoCoordinateRecordCount(self.getNoCoordinateRecordCount())
             .map_err(sam_error)?;
         self.writer.close().map_err(sam_error)
     }

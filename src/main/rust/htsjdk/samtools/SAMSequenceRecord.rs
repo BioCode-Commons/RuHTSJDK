@@ -35,7 +35,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicI32, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -79,6 +79,8 @@ pub struct SAMSequenceRecord {
     attributes: Attributes,
     // Only records in a dictionary returned by an interval decoder publish length changes.
     published_length: Option<Arc<AtomicI32>>,
+    // Only interval filters that still have this reference ahead need an index.
+    published_index: OnceLock<Arc<AtomicI32>>,
 }
 
 // A cloned record owns its values. Only changes to the actual header are visible
@@ -91,6 +93,7 @@ impl Clone for SAMSequenceRecord {
             index: self.index,
             attributes: self.attributes.clone(),
             published_length: None,
+            published_index: OnceLock::new(),
         }
     }
 }
@@ -133,6 +136,7 @@ impl SAMSequenceRecord {
             index: Self::UNAVAILABLE_SEQUENCE_INDEX,
             attributes: Attributes::default(),
             published_length: None,
+            published_index: OnceLock::new(),
         })
     }
     pub fn withUnknownLength(name: &str) -> Result<Self, SAMException> {
@@ -162,8 +166,16 @@ impl SAMSequenceRecord {
     pub fn getSequenceIndex(&self) -> i32 {
         self.index
     }
+    pub(super) fn publish_index(&self) -> Arc<AtomicI32> {
+        self.published_index
+            .get_or_init(|| Arc::new(AtomicI32::new(self.index)))
+            .clone()
+    }
     pub fn setSequenceIndex(&mut self, value: i32) -> &mut Self {
         self.index = value;
+        if let Some(index) = self.published_index.get() {
+            index.store(value, Ordering::Relaxed);
+        }
         self
     }
     pub fn getAssembly(&self) -> Option<&str> {

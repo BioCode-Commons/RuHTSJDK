@@ -30,11 +30,14 @@
 use super::{
     block::{Block, BlockCompressionMethod as Method},
     CRAMCodecModelContext as Context, CRAMEncodingStrategy, CompressorCache, CompressorDescriptor,
-    DataSeries, DataSeriesType, EncodingDescriptor, EncodingID,
+    DataSeries, DataSeriesType, EncodingDescriptor, EncodingID, TrialCandidatesMap,
 };
 use crate::htsjdk::samtools::{
     cram::{
-        compression::{ExternalCompressor, TrialCompressor},
+        compression::{
+            nametokenisation::NameTokenisationDecode, range::RangeParams, rans::RANSOrder,
+            ExternalCompressor, TrialCompressor,
+        },
         encoding::{
             external::{
                 ByteArrayStopEncoding, ExternalByteEncoding, ExternalIntegerEncoding,
@@ -83,27 +86,14 @@ impl CompressionHeaderEncodingMap {
         })?;
         let mut out = Self::empty();
         for (&series, descriptor) in map {
-            let primary = out.compressor(descriptor)?;
-            let trials = strategy
-                .getTrialCandidatesMap()
-                .and_then(|m| m.get(&series))
-                .filter(|v| !v.is_empty());
-            let codec: Compressor = if let Some(trials) = trials {
-                let mut candidates = Vec::with_capacity(trials.len() + 1);
-                candidates.push(primary);
-                for desc in trials.iter() {
-                    candidates.push(out.compressor(desc)?);
-                }
-                Rc::new(TrialCompressor::new(candidates)?)
-            } else {
-                primary
-            };
+            let codec =
+                out.buildCompressor(series, descriptor, strategy.getTrialCandidatesMap())?;
             match series {
                 DataSeries::RN_ReadName | DataSeries::IN_Insertion | DataSeries::SC_SoftClip => {
                     let delimiter = if series == DataSeries::RN_ReadName
                         && descriptor.method() == Method::NAME_TOKENISER
                     {
-                        0
+                        NameTokenisationDecode::NAME_SEPARATOR as i8
                     } else {
                         b'\t' as i8
                     };
@@ -115,6 +105,26 @@ impl CompressionHeaderEncodingMap {
             }
         }
         Ok(out)
+    }
+    fn buildCompressor(
+        &mut self,
+        series: DataSeries,
+        descriptor: &CompressorDescriptor,
+        trial_map: Option<&TrialCandidatesMap>,
+    ) -> io::Result<Compressor> {
+        let primary = self.compressor(descriptor)?;
+        let Some(trials) = trial_map
+            .and_then(|m| m.get(&series))
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(primary);
+        };
+        let mut candidates = Vec::with_capacity(trials.len() + 1);
+        candidates.push(primary);
+        for desc in trials.iter() {
+            candidates.push(self.compressor(desc)?);
+        }
+        Ok(Rc::new(TrialCompressor::new(candidates)?))
     }
     fn compressor(&mut self, d: &CompressorDescriptor) -> io::Result<Compressor> {
         match self
@@ -278,11 +288,14 @@ impl CompressionHeaderEncodingMap {
                 "Attempt to use an external encoding as a core encoding",
             ));
         }
-        self.entries.borrow_mut().insert(series, descriptor);
+        self.putEncoding(series, descriptor);
         self.compressors
             .borrow_mut()
             .remove(&series.getExternalBlockContentId());
         Ok(())
+    }
+    fn putEncoding(&self, series: DataSeries, descriptor: EncodingDescriptor) {
+        self.entries.borrow_mut().insert(series, descriptor);
     }
     pub fn putExternalEncoding(
         &mut self,
@@ -295,7 +308,7 @@ impl CompressionHeaderEncodingMap {
                 "Attempt to use an external encoding as a core encoding",
             ));
         }
-        self.entries.borrow_mut().insert(series, descriptor);
+        self.putEncoding(series, descriptor);
         self.compressors
             .borrow_mut()
             .insert(series.getExternalBlockContentId(), codec);
@@ -400,4 +413,83 @@ pub(super) fn read_map(input: &mut (impl CramInput + ?Sized)) -> io::Result<Vec<
 pub(super) fn write_map(out: &mut (impl Write + ?Sized), data: &[u8]) -> io::Result<()> {
     ITF8::writeUnsignedITF8(data.len() as i32, out)?;
     out.write_all(data)
+}
+
+// These private helpers are retained for source correspondence. The Java
+// constructor uses the profile map directly, including trial compressors.
+#[allow(
+    dead_code,
+    reason = "These private HTSJDK methods have no production callers"
+)]
+impl CompressionHeaderEncodingMap {
+    fn putExternalByteArrayStopTabGzipEncoding<M>(
+        &mut self,
+        strategy: &CRAMEncodingStrategy<M>,
+        series: DataSeries,
+    ) -> io::Result<()> {
+        let descriptor =
+            ByteArrayStopEncoding::new(b'\t' as i8, series.getExternalBlockContentId())
+                .toEncodingDescriptor()?;
+        let codec = self.compressor(&CompressorDescriptor::withArg(
+            Method::GZIP,
+            strategy.getGZIPCompressionLevel(),
+        ))?;
+        self.putExternalEncoding(series, descriptor, codec)
+    }
+    fn putByteArrayStopNameTokEncoding<M>(
+        &mut self,
+        _strategy: &CRAMEncodingStrategy<M>,
+        series: DataSeries,
+    ) -> io::Result<()> {
+        let descriptor = ByteArrayStopEncoding::new(
+            NameTokenisationDecode::NAME_SEPARATOR as i8,
+            series.getExternalBlockContentId(),
+        )
+        .toEncodingDescriptor()?;
+        let codec = self.compressor(&CompressorDescriptor::withArg(Method::NAME_TOKENISER, 0))?;
+        self.putExternalEncoding(series, descriptor, codec)
+    }
+    fn putExternalGzipEncoding<M>(
+        &mut self,
+        strategy: &CRAMEncodingStrategy<M>,
+        series: DataSeries,
+    ) -> io::Result<()> {
+        let codec = self.compressor(&CompressorDescriptor::withArg(
+            Method::GZIP,
+            strategy.getGZIPCompressionLevel(),
+        ))?;
+        self.putDefaultExternalEncoding(series, codec)
+    }
+    fn putExternalRansOrderOneEncoding(&mut self, series: DataSeries) -> io::Result<()> {
+        let codec = self.compressor(&CompressorDescriptor::withArg(
+            Method::RANSNx16,
+            RANSOrder::ONE.ordinal(),
+        ))?;
+        self.putDefaultExternalEncoding(series, codec)
+    }
+    fn putExternalRansOrderZeroEncoding(&mut self, series: DataSeries) -> io::Result<()> {
+        let codec = self.compressor(&CompressorDescriptor::withArg(
+            Method::RANSNx16,
+            RANSOrder::ZERO.ordinal(),
+        ))?;
+        self.putDefaultExternalEncoding(series, codec)
+    }
+    fn putExternalFQZCompEncoding(&mut self, series: DataSeries) -> io::Result<()> {
+        let codec = self.compressor(&CompressorDescriptor::withArg(Method::FQZCOMP, 0))?;
+        self.putDefaultExternalEncoding(series, codec)
+    }
+    fn putExternalRangeOrderOneEncoding(&mut self, series: DataSeries) -> io::Result<()> {
+        let codec = self.compressor(&CompressorDescriptor::withArg(
+            Method::ADAPTIVE_ARITHMETIC,
+            RangeParams::ORDER_FLAG_MASK,
+        ))?;
+        self.putDefaultExternalEncoding(series, codec)
+    }
+    fn putExternalRangeOrderZeroEncoding(&mut self, series: DataSeries) -> io::Result<()> {
+        let codec = self.compressor(&CompressorDescriptor::withArg(
+            Method::ADAPTIVE_ARITHMETIC,
+            0,
+        ))?;
+        self.putDefaultExternalEncoding(series, codec)
+    }
 }

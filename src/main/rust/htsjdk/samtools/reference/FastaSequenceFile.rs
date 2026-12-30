@@ -37,7 +37,6 @@ use crate::htsjdk::{
 use flate2::read::MultiGzDecoder;
 use std::{
     cell::RefCell,
-    fs::File,
     io::{self, Read},
     path::Path,
     rc::Rc,
@@ -62,16 +61,20 @@ pub struct FastaSequenceFile<'a> {
     closed: bool,
 }
 
+// Java FastLineReader wraps input failures without replacing their cause.
+fn input_error(error: io::Error) -> SAMException {
+    SAMException::withMessageAndCause("Exception reading InputStream", error)
+}
+
 fn open(path: &Path) -> Result<Lines<'static>, SAMException> {
-    let input = File::open(path).map_err(|err| {
-        SAMException::withMessageAndCause(format!("Error opening file: {}", path.display()), err)
-    })?;
-    let reader: Box<dyn Read> = if path.to_string_lossy().ends_with(".gz") {
-        Box::new(MultiGzDecoder::new(input))
+    use super::super::util::IOUtil;
+    let reader = if IOUtil::hasGzipFileExtension(path) {
+        IOUtil::open_gzip(path, true)
     } else {
-        Box::new(input)
-    };
-    FastLineReader::new(reader).map_err(SAMException::withCause)
+        IOUtil::openFileForReading(path)
+    }
+    .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
+    FastLineReader::new(reader).map_err(input_error)
 }
 
 impl FastaSequenceFile<'static> {
@@ -82,21 +85,8 @@ impl FastaSequenceFile<'static> {
         path: impl AsRef<Path>,
         truncateNamesAtWhitespace: bool,
     ) -> Result<(Self, Option<ReferenceSequence>), SAMException> {
-        use super::super::util::IOUtil;
-        let path = path.as_ref();
-        let metadata = Metadata::fromPaths(path, None)?;
-        let reader = IOUtil::openFileForReading(path)
-            .map_err(|e| SAMException::withMessageAndCause(e.to_string(), e))?;
-        let mut file = Self {
-            metadata,
-            truncate: truncateNamesAtWhitespace,
-            stream: None,
-            provider: None,
-            lines: FastLineReader::new(reader).map_err(SAMException::withCause)?,
-            ordinal: -1,
-            closed: false,
-        };
-        let first = file.next_sequence(Some(path))?;
+        let mut file = Self::new(path, truncateNamesAtWhitespace)?;
+        let first = file.nextSequence()?;
         Ok((file, first))
     }
 
@@ -167,7 +157,7 @@ impl FastaSequenceFile<'static> {
         } else {
             input
         };
-        FastLineReader::new(reader).map_err(SAMException::withCause)
+        FastLineReader::new(reader).map_err(input_error)
     }
 
     pub fn new(
@@ -224,14 +214,14 @@ impl<'a> FastaSequenceFile<'a> {
     }
     fn stream_lines(stream: &Shared<'a>) -> Result<Lines<'a>, SAMException> {
         let input: Box<dyn Read + 'a> = Box::new(AsRead(Rc::clone(stream)));
-        FastLineReader::new(input).map_err(SAMException::withCause)
+        FastLineReader::new(input).map_err(input_error)
     }
-    fn read_name(&mut self) -> Result<Option<String>, SAMException> {
-        self.lines.skipNewlines().map_err(SAMException::withCause)?;
+    fn readSequenceName(&mut self) -> Result<Option<String>, SAMException> {
+        self.lines.skipNewlines().map_err(input_error)?;
         if self.lines.eof() {
             return Ok(None);
         }
-        let marker = self.lines.getByte().map_err(SAMException::withCause)?;
+        let marker = self.lines.getByte().map_err(input_error)?;
         let source = self.metadata.getSource();
         if marker != b'>' {
             return Err(SAMException::withMessage(format!("Format exception reading FASTA {source}.  Expected > but saw chr({}) at start of sequence with index {}",marker as i8,self.ordinal)));
@@ -240,8 +230,8 @@ impl<'a> FastaSequenceFile<'a> {
         let n = self
             .lines
             .readToEndOfOutputBufferOrEoln(&mut data, 0)
-            .map_err(SAMException::withCause)?;
-        if n == data.len() && !self.lines.atEoln().map_err(SAMException::withCause)? {
+            .map_err(input_error)?;
+        if n == data.len() && !self.lines.atEoln().map_err(input_error)? {
             return Err(SAMException::withMessage(format!(
                 "Sequence name too long in FASTA {source}"
             )));
@@ -262,70 +252,51 @@ impl<'a> FastaSequenceFile<'a> {
             .to_owned(),
         ))
     }
-    fn read_bases(&mut self, known: Option<usize>) -> io::Result<Vec<u8>> {
+    fn skipToEoln(&mut self) -> io::Result<()> {
+        let mut discard = [0; 1024];
+        while !self.lines.eof() && !self.lines.atEoln()? {
+            self.lines.readToEndOfOutputBufferOrEoln(&mut discard, 0)?;
+        }
+        Ok(())
+    }
+    fn readSequence(&mut self, known: Option<usize>) -> Result<Vec<u8>, SAMException> {
         let initial = Defaults::NON_ZERO_BUFFER_SIZE as usize;
-        let mut data = vec![0u8; known.map_or(initial, |n| n.min(initial))];
-        let mut len = 0;
+        // Java trims only after a complete logical read. Unknown lengths
+        // use a doubling window, while dictionary lengths use a single window.
+        // Grow storage only for bytes actually present, including when a
+        // dictionary advertises a large length for a short or missing record.
+        let mut limit = known.unwrap_or(initial);
+        let mut data = Vec::with_capacity(limit.min(initial));
         while !self.lines.eof() {
-            let line_start = self.lines.skipNewlines()?;
-            if self.lines.eof() || (line_start && self.lines.peekByte()? == b'>') {
+            let line_start = self.lines.skipNewlines().map_err(input_error)?;
+            if self.lines.eof()
+                || (line_start && self.lines.peekByte().map_err(input_error)? == b'>')
+            {
                 break;
             }
-            len += self.lines.readToEndOfOutputBufferOrEoln(&mut data, len)?;
-            while len > 0 && matches!(data[len-1],9..=13|28..=32) {
-                len -= 1;
+            self.lines
+                .append_to_eoln(&mut data, limit)
+                .map_err(input_error)?;
+            while matches!(data.last(), Some(9..=13 | 28..=32)) {
+                data.pop();
             }
-            if known == Some(len) {
-                let mut discard = [0; 1024];
-                while !self.lines.eof() && !self.lines.atEoln()? {
-                    self.lines.readToEndOfOutputBufferOrEoln(&mut discard, 0)?;
-                }
+            if known == Some(data.len()) {
+                self.skipToEoln().map_err(input_error)?;
                 break;
             }
-            if len == data.len() {
-                let next = len
-                    .saturating_mul(2)
-                    .min(known.unwrap_or(i32::MAX as usize));
-                if next <= len {
-                    return Err(io::Error::new(
+            if data.len() == limit {
+                let next = limit.saturating_mul(2).min(i32::MAX as usize);
+                if next <= limit {
+                    return Err(SAMException::withCause(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "FASTA sequence too long",
-                    ));
+                    )));
                 }
-                data.resize(next, 0);
+                limit = next;
             }
         }
-        data.truncate(len);
         data.shrink_to_fit();
         Ok(data)
-    }
-    fn next_sequence(
-        &mut self,
-        lookup: Option<&Path>,
-    ) -> Result<Option<ReferenceSequence>, SAMException> {
-        self.ordinal = self.ordinal.wrapping_add(1);
-        if self.closed {
-            return Ok(None);
-        }
-        let Some(name) = self.read_name()? else {
-            self.close().map_err(SAMException::withCause)?;
-            return Ok(None);
-        };
-        if let Some(path) = lookup {
-            self.metadata.findAndLoadSequenceDictionary(path)?;
-        }
-        let known = if let Some(dict) = self.getSequenceDictionary() {
-            let sequence = dict.getSequenceByIndex(self.ordinal).ok_or_else(|| {
-                SAMException::withMessage(
-                    "Sequence dictionary contains fewer sequences than the FASTA file",
-                )
-            })?;
-            usize::try_from(sequence.getSequenceLength()).ok()
-        } else {
-            None
-        };
-        let bases = self.read_bases(known).map_err(SAMException::withCause)?;
-        Ok(Some(ReferenceSequence::new(name, self.ordinal, bases)))
     }
 }
 
@@ -333,8 +304,42 @@ impl ReferenceSequenceFile for FastaSequenceFile<'_> {
     fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
         self.metadata.getSequenceDictionary()
     }
+    fn tryGetSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
+        self.metadata.tryGetSequenceDictionary()
+    }
     fn nextSequence(&mut self) -> Result<Option<ReferenceSequence>, SAMException> {
-        self.next_sequence(None)
+        self.ordinal = self.ordinal.wrapping_add(1);
+        if self.closed {
+            // FastLineReader.close clears both the backing array and stream.
+            return Err(SAMException::nullPointer(if self.lines.eof() {
+                r#"Cannot invoke "java.io.InputStream.read(byte[])" because "this.in" is null"#
+            } else {
+                r#"Cannot load from byte/boolean array because "this.fileBuffer" is null"#
+            }));
+        }
+        let Some(name) = self.readSequenceName()? else {
+            self.close().map_err(SAMException::withCause)?;
+            return Ok(None);
+        };
+        let known = if let Some(dict) = self.tryGetSequenceDictionary()? {
+            let sequence = dict.getSequenceByIndex(self.ordinal).ok_or_else(|| {
+                SAMException::nullPointer(r#"Cannot invoke "htsjdk.samtools.SAMSequenceRecord.getSequenceLength()" because the return value of "htsjdk.samtools.SAMSequenceDictionary.getSequence(int)" is null"#)
+            })?;
+            match sequence.getSequenceLength() {
+                -1 => None,
+                n if n < 0 => {
+                    return Err(SAMException::withClassName(
+                        "java.lang.NegativeArraySizeException",
+                        n.to_string(),
+                    ))
+                }
+                n => Some(n as usize),
+            }
+        } else {
+            None
+        };
+        let bases = self.readSequence(known)?;
+        Ok(Some(ReferenceSequence::new(name, self.ordinal, bases)))
     }
     fn reset(&mut self) -> Result<(), SAMException> {
         self.ordinal = -1;

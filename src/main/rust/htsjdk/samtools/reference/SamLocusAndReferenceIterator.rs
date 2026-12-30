@@ -123,7 +123,9 @@ impl<'a, 'reference, 'reader, 'input>
         loci: &'a mut SamLocusIterator<'reader, 'input>,
     ) -> Result<Self> {
         let header = loci.getHeader().getSequenceDictionary();
-        let dictionary = source.getSequenceDictionary();
+        let dictionary = source
+            .tryGetSequenceDictionary()
+            .map_err(Failure::Reference)?;
         if !SequenceUtil::areSequenceDictionariesEqual(header, dictionary)
             .map_err(|e| Failure::Dictionary(Box::new(e)))?
         {

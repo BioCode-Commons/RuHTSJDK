@@ -13,6 +13,7 @@ use crate::htsjdk::{
             HtsDecoder, HtsVersion,
         },
     },
+    io::IOPath,
     samtools::util::{CloseableIterator, IteratorError},
     tribble::{AbstractFeatureReader, CloseableTribbleIterator, FeatureReader},
     variant::{
@@ -36,6 +37,25 @@ pub struct VCFDecoder<const MAJOR: i32, const MINOR: i32> {
 
 impl<const MAJOR: i32, const MINOR: i32> VCFDecoder<MAJOR, MINOR> {
     pub fn new(bundle: &Bundle, options: &VariantsDecoderOptions) -> Result<Self, Error> {
+        let display = bundle
+            .getOrThrow(Resource::CT_VARIANT_CONTEXTS)?
+            .getDisplayName()
+            .to_owned();
+        let mut reader = Self::getVCFReader(bundle, &display)?;
+        let queryable = Utils::bundleContainsIndex(bundle)
+            && reader
+                .isQueryable()
+                .map_err(|e| Utils::convert(e, "Exception opening VCF index"))?;
+        Ok(Self {
+            bundle: bundle.clone(),
+            options: options.clone(),
+            display,
+            reader,
+            queryable,
+        })
+    }
+
+    fn getVCFReader(bundle: &Bundle, display: &str) -> Result<Reader, Error> {
         let resource = bundle.getOrThrow(Resource::CT_VARIANT_CONTEXTS)?;
         if !resource.hasInputType() {
             return Err(Utils::argument(format!(
@@ -43,31 +63,19 @@ impl<const MAJOR: i32, const MINOR: i32> VCFDecoder<MAJOR, MINOR> {
                 Resource::CT_VARIANT_CONTEXTS
             )));
         }
+        // A resource may supply a different path on the second lookup.
+        // Java checks presence before asking for the path itself.
+        if resource.getIOPath().is_none() {
+            return Err(Utils::unsupported("VCF reader from stream not implemented"));
+        }
         let variants = resource
             .getIOPath()
-            .ok_or_else(|| Utils::unsupported("VCF reader from stream not implemented"))?;
-        let index = if let Some(index) = bundle.get(Resource::CT_VARIANTS_INDEX) {
-            if !index.hasInputType() {
-                return Err(Utils::argument(format!(
-                    "The provided {} index resource ({index}) must be a readable/input resource",
-                    Resource::CT_VARIANTS_INDEX
-                )));
-            }
-            let path = index.getIOPath().ok_or_else(|| {
-                Utils::unsupported("Reading a VCF index from a stream not implemented")
-            })?;
-            Some(path.getURIString())
-        } else {
-            None
-        };
+            .ok_or_else(|| Error::new("java.util.NoSuchElementException", "No value present"))?;
+        let index = Self::getIndexIOPath(bundle)?;
         let uri = variants.getURIString();
-        let display = resource.getDisplayName().to_owned();
-        // Local and file URI readers bypass channel wrappers in ParsingUtils.
-        // Keep the caller's transformers available through the options getter.
-        let mut captured = VariantsDecoderOptions::new();
-        captured.setVariantsChannelTransformer(options.getVariantsChannelTransformer().cloned());
-        captured.setIndexChannelTransformer(options.getIndexChannelTransformer().cloned());
-        let mut reader: Reader = if MAJOR == 3 {
+        let index = index.map(IOPath::getURIString);
+        // ParsingUtils bypasses channel transformers on local paths and file URIs.
+        if MAJOR == 3 {
             AbstractFeatureReader::getFeatureReaderWithOptions(
                 uri,
                 index,
@@ -87,24 +95,35 @@ impl<const MAJOR: i32, const MINOR: i32> VCFDecoder<MAJOR, MINOR> {
                 e,
                 format!("Exception creating variant context iterator for {display}"),
             )
-        })?;
-        let queryable = index.is_some()
-            && reader
-                .isQueryable()
-                .map_err(|e| Utils::convert(e, "Exception opening VCF index"))?;
-        Ok(Self {
-            bundle: bundle.clone(),
-            options: captured,
-            display,
-            reader,
-            queryable,
         })
+    }
+
+    fn getIndexIOPath(bundle: &Bundle) -> Result<Option<&dyn IOPath>, Error> {
+        let Some(index) = bundle.get(Resource::CT_VARIANTS_INDEX) else {
+            return Ok(None);
+        };
+        if !index.hasInputType() {
+            return Err(Utils::argument(format!(
+                "The provided {} index resource ({index}) must be a readable/input resource",
+                Resource::CT_VARIANTS_INDEX
+            )));
+        }
+        if index.getIOPath().is_none() {
+            return Err(Utils::unsupported(
+                "Reading a VCF index from a stream not implemented",
+            ));
+        }
+        Ok(index.getIOPath())
     }
     pub fn getInputBundle(&self) -> &Bundle {
         &self.bundle
     }
     pub fn getReadsDecoderOptions(&self) -> &VariantsDecoderOptions {
         &self.options
+    }
+    /// Mutate the options shared with the creator of this decoder.
+    pub fn getReadsDecoderOptionsMut(&mut self) -> &mut VariantsDecoderOptions {
+        &mut self.options
     }
     fn interval_error(e: HtsIntervalError) -> Error {
         Error::new(e.className(), e.getMessage())

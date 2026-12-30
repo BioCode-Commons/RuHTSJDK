@@ -137,7 +137,20 @@ pub(super) struct SliceStaging<'a> {
     records: Vec<Record>,
     // Starts stay valid when the single-entry list is resized. The last
     // entry always extends to the current end of the record vector.
-    starts: Vec<usize>,
+    entries: Vec<SliceStagingEntry>,
+}
+
+// Keep the supplied context even for an empty entry. It can differ from
+// the context later computed from the records when creating a Slice.
+struct SliceStagingEntry {
+    start: usize,
+    reference_context: Context,
+}
+
+impl SliceStagingEntry {
+    fn getReferenceContext(&self) -> &Context {
+        &self.reference_context
+    }
 }
 
 /// A factory-created writer can own both its source and its header. Keep
@@ -227,12 +240,12 @@ impl<'a> SliceStaging<'a> {
             minimum: strategy.getMinimumSingleReferenceSliceSize(),
             counter,
             records: Vec::new(),
-            starts: Vec::new(),
+            entries: Vec::new(),
         }
     }
 
     pub(super) fn count(&self) -> i32 {
-        self.starts.len() as i32
+        self.entries.len() as i32
     }
 
     pub(super) fn add_entry<M, R: Deref<Target = SAMRecord>>(
@@ -272,14 +285,18 @@ impl<'a> SliceStaging<'a> {
         })?;
         // ReferenceContext construction follows conversion. A failed entry
         // leaves earlier entries intact, including any updates to the cache.
-        Context::new(current).map_err(cram)?;
-        self.starts.push(self.records.len());
+        let entry = SliceStagingEntry {
+            start: self.records.len(),
+            reference_context: Context::new(current).map_err(cram)?,
+        };
+        debug_assert_eq!(entry.getReferenceContext().getReferenceContextID(), current);
+        self.entries.push(entry);
         self.records.append(&mut converted);
         Ok(index)
     }
 
     pub(super) fn all_records(&mut self) -> io::Result<&mut [Record]> {
-        if self.starts.is_empty() {
+        if self.entries.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "Index 0 out of bounds for length 0",
@@ -289,12 +306,13 @@ impl<'a> SliceStaging<'a> {
     }
 
     pub(super) fn slices(&mut self, header: Header, offset: i64) -> io::Result<Vec<Slice>> {
-        let mut result = Vec::with_capacity(self.starts.len());
-        for (i, &begin) in self.starts.iter().enumerate() {
+        let mut result = Vec::with_capacity(self.entries.len());
+        for (i, entry) in self.entries.iter().enumerate() {
+            let begin = entry.start;
             let end = self
-                .starts
+                .entries
                 .get(i + 1)
-                .copied()
+                .map(|next| next.start)
                 .unwrap_or(self.records.len());
             let mut slice = Slice::new(
                 &mut self.records[begin..end],
@@ -314,7 +332,7 @@ impl<'a> SliceStaging<'a> {
             result.push(slice);
         }
         self.records.clear();
-        self.starts.clear();
+        self.entries.clear();
         Ok(result)
     }
 
@@ -372,7 +390,7 @@ impl<'a> SliceStaging<'a> {
                     next
                 }
             }
-            _ if count < self.minimum && self.starts.is_empty() => multi,
+            _ if count < self.minimum && self.entries.is_empty() => multi,
             _ => flush,
         };
         Ok(context)

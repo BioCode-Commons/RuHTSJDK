@@ -67,12 +67,15 @@ impl ReadsCodecUtils {
     pub(crate) fn makeWriter(
         mut factory: SAMFileWriterFactory,
         bundle: &Bundle,
+        display_name: &str,
         header: Arc<SAMFileHeader>,
         presorted: bool,
         bam: bool,
     ) -> Result<FactorySAMFileWriter<'static>> {
         let reads = bundle.getOrThrow(Type::CT_ALIGNED_READS)?;
-        if let Some(index) = bundle.get(Type::CT_READS_INDEX) {
+        let index = bundle.get(Type::CT_READS_INDEX);
+        let md5 = bundle.get(Type::CT_MD5);
+        if let Some(index) = index {
             if index.getIOPath().is_none() {
                 return Err(Self::unsupported(
                     "Writing a BAM index to a stream is not yet supported",
@@ -80,14 +83,15 @@ impl ReadsCodecUtils {
             }
             factory.setCreateIndex(true);
         }
-        if bundle.get(Type::CT_MD5).is_some() {
+        if md5.is_some() {
             return Err(Self::unsupported(format!(
-                "Specifying an an MD5 resource name not yet implemented on {}",
-                reads.getDisplayName()
+                "Specifying an an MD5 resource name not yet implemented on {display_name}"
             )));
         }
-        if let Some(path) = reads.getIOPath() {
-            let output = path.toPath()?;
+        // The presence test and value lookup are separate calls on a
+        // live resource. The path may change or disappear between them.
+        if reads.getIOPath().is_some() {
+            let output = reads.getIOPath().ok_or_else(no_value)?.toPath()?;
             if bam {
                 factory.makeBAMWriter(header, presorted, output)
             } else {
@@ -113,8 +117,8 @@ impl ReadsCodecUtils {
         bundle: &Bundle,
         options: &ReadsDecoderOptions,
     ) -> Result<SamInputResource<'static>> {
-        let mut resource = Self::reads(bundle, options)?;
-        Self::index(bundle, options, &mut resource)?;
+        let mut resource = Self::readsToSamInputResource(bundle, Type::CT_ALIGNED_READS, options)?;
+        Self::indexToSamInputResource(bundle, Type::CT_READS_INDEX, options, &mut resource)?;
         Ok(resource)
     }
     pub fn readsDecoderOptionsToSamReaderFactory(
@@ -166,8 +170,11 @@ impl ReadsCodecUtils {
                 options.isValidateCRCChecksums(),
             );
     }
-    fn reads(bundle: &Bundle, options: &ReadsDecoderOptions) -> Result<SamInputResource<'static>> {
-        let content_type = Type::CT_ALIGNED_READS;
+    fn readsToSamInputResource(
+        bundle: &Bundle,
+        content_type: &str,
+        options: &ReadsDecoderOptions,
+    ) -> Result<SamInputResource<'static>> {
         let input = bundle.getOrThrow(content_type)?;
         if !input.hasInputType() {
             return Err(Error::new(
@@ -176,17 +183,19 @@ impl ReadsCodecUtils {
             ));
         }
         if input.hasSeekableStream() {
-            if let Some(path) = input.getIOPath() {
-                let path = path.toPath()?;
-                return Ok(match options.getReadsChannelTransformer() {
-                    Some(transform) => {
-                        let transform = transform.clone();
-                        SamInputResource::ofPathWithWrapper(path, move |file| {
-                            transform(Box::new(file))
-                        })
-                    }
-                    None => SamInputResource::ofPath(path),
-                });
+            if input.getIOPath().is_some() {
+                let wrap = options.getReadsChannelTransformer().is_some();
+                let path = input.getIOPath().ok_or_else(no_value)?.toPath()?;
+                if wrap {
+                    let transform = options
+                        .getReadsChannelTransformer()
+                        .ok_or_else(no_value)?
+                        .clone();
+                    return Ok(SamInputResource::ofPathWithWrapper(path, move |file| {
+                        transform(Box::new(file))
+                    }));
+                }
+                return Ok(SamInputResource::ofPath(path));
             }
             if input.getSeekableStream()?.is_some() {
                 return Ok(SamInputResource::ofOwnedSeekableStream(
@@ -198,12 +207,13 @@ impl ReadsCodecUtils {
             input.getDecoderInputStream()?.ok_or_else(no_value)?,
         ))
     }
-    fn index(
+    fn indexToSamInputResource(
         bundle: &Bundle,
+        content_type: &str,
         options: &ReadsDecoderOptions,
         resource: &mut SamInputResource<'static>,
     ) -> Result<()> {
-        let Some(index) = bundle.get(Type::CT_READS_INDEX) else {
+        let Some(index) = bundle.get(content_type) else {
             return Ok(());
         };
         // The Java implementation checks for an IOPath twice. In particular,
@@ -211,12 +221,13 @@ impl ReadsCodecUtils {
         if index.getIOPath().is_none() {
             return Ok(());
         }
-        if let Some(path) = index.getIOPath() {
+        if index.getIOPath().is_some() {
             if options.getIndexChannelTransformer().is_some() {
                 // The wrapped input is constructed and discarded unopened.
                 // Only the plain index path is attached, and the transform
                 // does not run, even when the decoder opens the index.
-                path.toPath()?;
+                index.getIOPath().ok_or_else(no_value)?.toPath()?;
+                options.getIndexChannelTransformer().ok_or_else(no_value)?;
                 resource.indexPath(index.getIOPath().ok_or_else(no_value)?.toPath()?);
             } else if index.getSeekableStream()?.is_some() {
                 resource.indexSeekableStream(index.getSeekableStream()?.ok_or_else(no_value)?);

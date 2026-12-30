@@ -107,7 +107,7 @@ impl<S: CramInput> Containers for CramContainerIterator<S> {
         })
     }
     fn close(&mut self) {
-        let _ = Self::close(self);
+        let _ = self.close_input();
     }
 }
 impl<S: SeekableStream> Containers for CramSpanContainerIterator<S> {
@@ -123,6 +123,17 @@ impl<S: SeekableStream> Containers for CramSpanContainerIterator<S> {
     }
 }
 
+// SamReaderFactory wraps ordinary input and seekable input differently.
+// A closed BufferedInputStream fails, but SeekableBufferedStream closes only
+// the delegate, leaving its buffer readable. File-backed iterators reopen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferedInput {
+    Other,
+    Open,
+    Seekable,
+    ClosedBeforeRead,
+}
+
 pub struct CRAMIterator<'a> {
     stream: Box<dyn Containers + 'a>,
     header: CramHeader,
@@ -132,12 +143,13 @@ pub struct CRAMIterator<'a> {
     cache: CompressorCache,
     intervals: Option<Vec<QueryInterval>>,
     policy: Option<ValidationStringency>,
-    records: Vec<SAMRecord>,
+    records: std::vec::IntoIter<SAMRecord>,
     cursor: usize,
     number: i64,
     first: i64,
     reader: Option<Source>,
     done: bool,
+    buffered_input: BufferedInput,
     pending_error: Option<SamReaderError>,
 }
 impl<'a> CRAMIterator<'a> {
@@ -232,12 +244,13 @@ impl<'a> CRAMIterator<'a> {
             cache: CompressorCache::new(),
             intervals,
             policy,
-            records: Vec::new(),
+            records: Vec::new().into_iter(),
             cursor: 0,
             number: 0,
             first,
             reader: None,
             done: false,
+            buffered_input: BufferedInput::Other,
             pending_error: None,
         }
     }
@@ -289,14 +302,22 @@ impl<'a> CRAMIterator<'a> {
     }
     fn fill(&mut self) -> Result<bool> {
         while !self.done && self.cursor >= self.records.len() {
+            if self.buffered_input == BufferedInput::ClosedBeforeRead {
+                return Err(SamReaderError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "java.io.IOException: Stream closed",
+                )));
+            }
             let Some(container) = self.stream.take_container()? else {
-                self.records.clear();
+                // A previously observed EOF stays an EOF after close.
+                self.buffered_input = BufferedInput::Other;
+                self.records = Vec::new().into_iter();
                 self.cursor = 0;
                 return Ok(false);
             };
             if container.isEOF() {
                 self.done = true;
-                self.records.clear();
+                self.records = Vec::new().into_iter();
                 return Ok(false);
             }
             if !self.containerMatchesQuery(&container) {
@@ -331,7 +352,8 @@ impl<'a> CRAMIterator<'a> {
                         }
                     }
                     SamReaderError::Io(error)
-                })?;
+                })?
+                .into_iter();
             self.cursor = 0;
         }
         Ok(!self.done && self.cursor < self.records.len())
@@ -342,7 +364,7 @@ impl<'a> CRAMIterator<'a> {
             return Ok(false);
         }
         let mut i = 0;
-        for record in &self.records {
+        for record in self.records.as_slice() {
             // The Java counter skips records from other references. It
             // counts matching references, not positions in the full list.
             if reference != SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX
@@ -368,13 +390,20 @@ impl<'a> CRAMIterator<'a> {
         }
         self.fill()
     }
+    pub(super) fn peek_record(&mut self) -> Result<Option<&SAMRecord>> {
+        if self.hasNext()? {
+            Ok(self.records.as_slice().get(self.cursor))
+        } else {
+            Ok(None)
+        }
+    }
     /// Borrow the current record directly from the container cache.
     /// A subsequent advance may return to the same record.
     pub fn nextRecordMut(&mut self) -> Result<Option<&mut SAMRecord>> {
         if !self.hasNext()? {
             return Ok(None);
         }
-        let record = &mut self.records[self.cursor];
+        let record = &mut self.records.as_mut_slice()[self.cursor];
         self.cursor += 1;
         if self.policy != Some(ValidationStringency::SILENT) {
             let mut errors = record.isValid()?;
@@ -392,6 +421,15 @@ impl<'a> CRAMIterator<'a> {
         }
         Ok(Some(record))
     }
+    /// Private interval iterators only move forward. Move out the last
+    /// validated match and discard any records skipped by the filter.
+    /// A public iterator keeps the entire container for repositioning.
+    pub(super) fn take_interval_record(&mut self) -> SAMRecord {
+        let consumed = std::mem::take(&mut self.cursor);
+        self.records
+            .nth(consumed - 1)
+            .expect("validated interval record")
+    }
     /// Return an owned record. Use nextRecordMut to retain changes if the
     /// same container is revisited with advanceToAlignmentInContainer.
     pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>> {
@@ -402,11 +440,31 @@ impl<'a> CRAMIterator<'a> {
             "Removal of records not implemented.",
         ))
     }
+    pub(super) fn mark_buffered_input(&mut self) {
+        self.buffered_input = BufferedInput::Open;
+    }
+    pub(super) fn mark_buffered_seekable(&mut self) {
+        self.buffered_input = BufferedInput::Seekable;
+    }
+    pub(super) fn prepare_reuse(&mut self) {
+        if self.buffered_input == BufferedInput::ClosedBeforeRead {
+            // Iterator::next terminates after an I/O failure, but a fresh
+            // traversal of this same closed input must see the error again.
+            self.done = false;
+        }
+    }
     pub fn close(&mut self) {
-        self.records.clear();
-        self.done = true;
+        // Java clears the current list without resetting its iterator. If
+        // the cursor is still zero, hasNext tries the following container.
+        // After a consumed record the cleared list instead reports EOF.
+        if self.buffered_input == BufferedInput::Open && self.cursor == 0 && !self.done {
+            self.buffered_input = BufferedInput::ClosedBeforeRead;
+        }
+        self.records = Vec::new().into_iter();
+        self.done |= self.buffered_input != BufferedInput::Seekable || self.cursor != 0;
         self.pending_error = None;
         self.stream.close();
+        self.prepare_reuse();
     }
     pub fn getFirstContainerOffset(&self) -> i64 {
         self.first

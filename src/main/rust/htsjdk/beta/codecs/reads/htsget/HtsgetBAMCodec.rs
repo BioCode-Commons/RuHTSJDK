@@ -30,6 +30,9 @@ impl HtsgetBAMCodec {
         0
     }
     pub fn ownsURI(&self, path: &dyn IOPath) -> bool {
+        self.matchesScheme(path)
+    }
+    fn matchesScheme(&self, path: &dyn IOPath) -> bool {
         matches!(
             path.getScheme(),
             HtsgetBAMFileReader::HTSGET_SCHEME | "https" | "http"
@@ -37,7 +40,7 @@ impl HtsgetBAMCodec {
     }
     pub fn handlesURI(&self, path: &dyn IOPath) -> Result<bool, Error> {
         let extension = path.hasExtension(FileExtensions::BAM)?;
-        let scheme = self.ownsURI(path);
+        let scheme = self.matchesScheme(path);
         let request = HtsgetRequest::new(path.getURI())
             .map_err(|e| Error::new(e.className(), e.getMessage().unwrap_or_default()))?;
         Ok(extension && scheme && matches!(request.getFormat(), None | Some(HtsgetFormat::BAM)))

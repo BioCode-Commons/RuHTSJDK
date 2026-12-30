@@ -36,7 +36,7 @@ use super::{
 };
 use crate::htsjdk::{
     samtools::{
-        util::{BlockCompressedInputStream, FormatUtil, IOUtil, TupleElement},
+        util::{BlockCompressedInputStream, FormatUtil, GzipInput, IOUtil, TupleElement},
         Defaults,
     },
     tribble::{
@@ -149,6 +149,133 @@ impl From<Error> for GenotypesContextError {
     }
 }
 
+type SharedFilters = Arc<Mutex<Vec<String>>>;
+
+/// Live view of a codec's filter list. The first parsed list is mutable.
+/// VCF 3 returns copies on a cache hit. VCF 4 returns a read-only view
+/// that observes subsequent changes through the original list.
+#[derive(Clone, Debug)]
+pub struct VCFFilterList {
+    // None is the immutable empty list returned for VCF 4 PASS.
+    storage: Option<SharedFilters>,
+    writable: bool,
+    array_list: bool,
+}
+
+impl VCFFilterList {
+    fn mutable(values: Vec<String>, array_list: bool) -> Self {
+        Self {
+            storage: Some(Arc::new(Mutex::new(values))),
+            writable: true,
+            array_list,
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.storage.as_ref().map_or_else(Vec::new, |list| {
+            list.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        })
+    }
+
+    /// Java reference identity, distinct from equality of contents.
+    pub fn isSameList(&self, other: &Self) -> bool {
+        match (&self.storage, &other.storage) {
+            (None, None) => true,
+            (Some(a), Some(b)) => self.writable == other.writable && Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn write(&self) -> Result<MutexGuard<'_, Vec<String>>, Error> {
+        if let Some(list) = self.storage.as_ref().filter(|_| self.writable) {
+            return Ok(list.lock().unwrap_or_else(|err| err.into_inner()));
+        }
+        Err(Error {
+            class: "java.lang.UnsupportedOperationException".into(),
+            message: None,
+        })
+    }
+
+    pub fn add(&self, value: impl Into<String>) -> Result<bool, Error> {
+        let value = value.into();
+        self.write()?.push(value);
+        Ok(true)
+    }
+
+    pub fn set(&self, index: i32, value: impl Into<String>) -> Result<String, Error> {
+        let value = value.into();
+        let mut list = self.write()?;
+        let size = list.len();
+        let item = list
+            .get_mut(index as usize)
+            .ok_or_else(|| self.bad_index(index, size))?;
+        Ok(std::mem::replace(item, value))
+    }
+
+    fn bad_index(&self, index: i32, size: usize) -> Error {
+        let msg = if self.array_list {
+            format!("Index {index} out of bounds for length {size}")
+        } else {
+            format!("Index: {index}, Size: {size}")
+        };
+        Error::new("java.lang.IndexOutOfBoundsException", msg)
+    }
+    pub fn removeAt(&self, index: i32) -> Result<String, Error> {
+        let mut list = self.write()?;
+        if index as usize >= list.len() {
+            return Err(self.bad_index(index, list.len()));
+        }
+        Ok(list.remove(index as usize))
+    }
+    pub fn clear(&self) -> Result<(), Error> {
+        // Collections.emptyList().clear() is a no-op. The unmodifiable
+        // cache wrapper rejects clear even when its backing list is empty.
+        if self.storage.is_some() {
+            self.write()?.clear();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FilterCache(HashMap<String, VCFFilterList>);
+
+impl FilterCache {
+    fn insert(&mut self, field: &str, legacy: bool) -> &VCFFilterList {
+        let text = field.trim_end_matches(';');
+        let values = if text.is_empty() {
+            Vec::new()
+        } else {
+            text.split(';').map(str::to_owned).collect()
+        };
+        self.0
+            .entry(field.to_owned())
+            .or_insert_with(|| VCFFilterList::mutable(values, legacy))
+    }
+
+    fn snapshot(&mut self, field: &str, legacy: bool) -> Vec<String> {
+        if let Some(list) = self.0.get(field) {
+            return list.snapshot();
+        }
+        self.insert(field, legacy).snapshot()
+    }
+
+    fn view(&mut self, field: &str, legacy: bool) -> VCFFilterList {
+        let Some(list) = self.0.get(field) else {
+            return self.insert(field, legacy).clone();
+        };
+        if legacy {
+            VCFFilterList::mutable(list.snapshot(), true)
+        } else {
+            VCFFilterList {
+                storage: list.storage.clone(),
+                writable: false,
+                array_list: false,
+            }
+        }
+    }
+}
+
 struct SampleLookup {
     offsets: Arc<HashMap<String, i32>>,
     ordered: Arc<Vec<Option<String>>>,
@@ -156,6 +283,7 @@ struct SampleLookup {
 
 #[derive(Default)]
 struct ParserState {
+    filters: FilterCache,
     // Per-codec interning retains the same immutable string across
     // successive records and header changes, without global state.
     strings: HashSet<Arc<str>>,
@@ -499,7 +627,37 @@ impl AbstractVCFCodec {
         self.position().cached_string(text)
     }
     pub fn parseFilters(&self, field: &str) -> Result<Option<Vec<String>>, Error> {
-        parse_filters(field, self.legacy, self.position().line)
+        let mut state = self.position();
+        parse_filters(
+            field,
+            self.legacy,
+            state.line,
+            |v| state.filters.snapshot(v, self.legacy),
+            Vec::new,
+        )
+    }
+
+    /// Use the live result to retain Java list identity and mutation semantics.
+    /// The existing parseFilters method returns an owned snapshot.
+    pub fn parseFiltersView(&self, field: &str) -> Result<Option<VCFFilterList>, Error> {
+        let mut state = self.position();
+        parse_filters(
+            field,
+            self.legacy,
+            state.line,
+            |v| state.filters.view(v, self.legacy),
+            || {
+                if self.legacy {
+                    VCFFilterList::mutable(Vec::new(), true)
+                } else {
+                    VCFFilterList {
+                        storage: None,
+                        writable: false,
+                        array_list: false,
+                    }
+                }
+            },
+        )
     }
     pub fn decode(&mut self, line: &str) -> Result<Option<VariantContext>, Error> {
         self.decode_line(line, true)
@@ -573,7 +731,9 @@ impl AbstractVCFCodec {
             (length, state.line, state.cached_string(parts[0]))
         };
         let mut builder = VariantContextBuilder::new();
-        builder.source(self.getName()).shared_chr(Arc::clone(&contig));
+        builder
+            .source(self.getName())
+            .shared_chr(Arc::clone(&contig));
         let pos = parse_integer(parts[1]).map_err(|_| {
             Error::malformed(
                 line_no,
@@ -603,7 +763,13 @@ impl AbstractVCFCodec {
             }
         };
         builder.log10PError(Self::parseQual(parts[5])?);
-        if let Some(mut filters) = parse_filters(parts[6], self.legacy, line_no)? {
+        if let Some(mut filters) = parse_filters(
+            parts[6],
+            self.legacy,
+            line_no,
+            |s| self.position().filters.snapshot(s, self.legacy),
+            Vec::new,
+        )? {
             // new HashSet<>(filters) exposes the order of its hash buckets.
             let capacity = (filters.len().saturating_mul(4) / 3 + 1)
                 .next_power_of_two()
@@ -884,19 +1050,37 @@ impl AbstractVCFCodec {
         let Ok(path) = IOUtil::getPath(potentialInput) else {
             return false;
         };
-        let mut bytes = vec![0; magic.encode_utf16().count()];
-        let mut matches = |r: &mut dyn Read| {
-            bytes.fill(0);
-            r.read(&mut bytes).is_ok() && bytes == magic.as_bytes()
+        let Ok(plain) = File::open(&path) else {
+            return false;
         };
-        if File::open(&path).is_ok_and(|mut f| matches(&mut f)) {
+        if Self::isVCFStream(plain, magic) {
             return true;
         }
-        if File::open(&path).is_ok_and(|f| matches(&mut flate2::read::MultiGzDecoder::new(f))) {
-            return true;
-        }
-        File::open(&path).is_ok_and(|f| matches(&mut BlockCompressedInputStream::new(f)))
+        // A malformed GZIP header fails during construction. Only a
+        // successfully constructed stream can fall through to BGZF.
+        let Ok(gzip) = File::open(&path).and_then(GzipInput::for_probe) else {
+            return false;
+        };
+        Self::isVCFStream(gzip, magic)
+            || File::open(path)
+                .is_ok_and(|f| Self::isVCFStream(BlockCompressedInputStream::new(f), magic))
     }
+
+    fn isVCFStream(mut stream: impl Read, magic: &str) -> bool {
+        // HTSJDK does one read, compares the entire zero-filled Java
+        // byte array, and closes the stream even on a short read or error.
+        let len = magic.encode_utf16().count();
+        let mut short = [0; 32];
+        let mut long;
+        let buf = if len <= short.len() {
+            &mut short[..len]
+        } else {
+            long = vec![0; len];
+            &mut long[..]
+        };
+        stream.read(buf).is_ok() && buf == magic.as_bytes()
+    }
+
     pub fn createGenotypeMap(
         &self,
         text: &str,
@@ -915,11 +1099,17 @@ fn decode_text(value: &str, version: Option<Version>) -> Cow<'_, str> {
         Cow::Borrowed(value)
     }
 }
-fn parse_filters(field: &str, legacy: bool, line: i32) -> Result<Option<Vec<String>>, Error> {
+fn parse_filters<T>(
+    field: &str,
+    legacy: bool,
+    line: i32,
+    codes: impl FnOnce(&str) -> T,
+    passing: impl FnOnce() -> T,
+) -> Result<Option<T>, Error> {
     match field {
         C::UNFILTERED => Ok(None),
-        C::PASSES_FILTERS_v3 if legacy => Ok(Some(Vec::new())),
-        C::PASSES_FILTERS_v4 if !legacy => Ok(Some(Vec::new())),
+        C::PASSES_FILTERS_v3 if legacy => Ok(Some(passing())),
+        C::PASSES_FILTERS_v4 if !legacy => Ok(Some(passing())),
         C::PASSES_FILTERS_v3 => Err(Error::malformed(
             line,
             "0 is an invalid filter name in vcf4",
@@ -932,14 +1122,7 @@ fn parse_filters(field: &str, legacy: bool, line: i32) -> Result<Option<Vec<Stri
             line,
             "The VCF specification requires a valid filter status: filter was ",
         )),
-        _ => {
-            let text = field.trim_end_matches(';');
-            Ok(Some(if text.is_empty() {
-                Vec::new()
-            } else {
-                text.split(';').map(str::to_owned).collect()
-            }))
-        }
+        _ => Ok(Some(codes(field))),
     }
 }
 
@@ -1078,7 +1261,13 @@ impl ParserState {
                     continue;
                 };
                 if key == C::GENOTYPE_FILTER_KEY {
-                    if let Some(filters) = parse_filters(value, legacy, self.line)? {
+                    if let Some(filters) = parse_filters(
+                        value,
+                        legacy,
+                        self.line,
+                        |s| self.filters.snapshot(s, legacy),
+                        Vec::new,
+                    )? {
                         gb.filters(filters);
                     }
                 } else if value != C::MISSING_VALUE_v4 {
@@ -1090,7 +1279,10 @@ impl ParserState {
                                 // Unsigned decimal input up to 9 digits fits exactly
                                 // in i32 and f64. Preserve the Java rounding path for
                                 // signed, decimal-point, exponent and other tokens.
-                                if value.len() <= 9 && !value.is_empty() && value.as_bytes().iter().all(u8::is_ascii_digit) {
+                                if value.len() <= 9
+                                    && !value.is_empty()
+                                    && value.as_bytes().iter().all(u8::is_ascii_digit)
+                                {
                                     gb.GQ(value.parse::<i32>().expect("bounded unsigned GQ"));
                                     continue;
                                 }
@@ -1140,7 +1332,10 @@ impl ParserState {
                             gb.DP(depth);
                         }
                         _ => {
-                            if self.retained_format.is_none_or(|wanted| wanted.contains(&key)) {
+                            if self
+                                .retained_format
+                                .is_none_or(|wanted| wanted.contains(&key))
+                            {
                                 gb.attribute(key, value)?;
                             }
                         }

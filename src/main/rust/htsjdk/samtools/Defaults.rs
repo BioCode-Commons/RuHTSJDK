@@ -95,28 +95,12 @@ impl Defaults {
                     .map(|k| (k.to_owned(), value.as_ref().to_owned()))
             })
             .collect::<BTreeMap<_, _>>();
-        let get = |name: &str| properties.get(name).map(String::as_str);
-        let flag = |name: &str, default: bool| {
-            get(name).map_or(default, |value| value.eq_ignore_ascii_case("true"))
-        };
-        let number = |name: &str, default: i32| {
-            get(name).map_or(Ok(default), |v| FormatUtil::new().parseInt(v))
-        };
-        let compression = number("compression_level", Self::COMPRESSION_LEVEL)?;
-        let size = number("buffer_size", Self::BUFFER_SIZE)?;
-        let reference = get("reference_fasta").map(PathBuf::from);
-        if let Some(path) = reference.as_ref() {
-            let log = Log::getInstance("htsjdk.samtools.Defaults");
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            if path.exists() {
-                log.info([format!(
-                    "Found file for property samjdk.reference_fasta: {} ",
-                    absolute.display()
-                )]);
-            } else {
-                log.warn([format!("File property for samjdk.reference_fasta has value {}. However file {} doesn't exist.",path.display(),absolute.display())]);
-            }
-        }
+        let get = |name: &str| Self::getStringProperty(&properties, name, None);
+        let flag = |name: &str, default: bool| Self::getBooleanProperty(&properties, name, default);
+        let compression =
+            Self::getIntProperty(&properties, "compression_level", Self::COMPRESSION_LEVEL)?;
+        let size = Self::getIntProperty(&properties, "buffer_size", Self::BUFFER_SIZE)?;
+        let reference = Self::getFileProperty(&properties, "reference_fasta", None);
         let format = SamFlagField::valueOf(
             get("sam_flag_field_format").unwrap_or(Self::SAM_FLAG_FIELD_FORMAT.name()),
         )?;
@@ -162,6 +146,83 @@ impl Defaults {
             ),
             OPTIMISTIC_VCF_4_4: flag(Self::OPTIMISTIC_VCF_4_4_PROPERTY, Self::OPTIMISTIC_VCF_4_4),
         })
+    }
+    // The caller strips the samjdk. prefix when constructing the snapshot.
+    fn getStringProperty<'a>(
+        properties: &'a BTreeMap<String, String>,
+        name: &str,
+        default: Option<&'a str>,
+    ) -> Option<&'a str> {
+        properties.get(name).map(String::as_str).or(default)
+    }
+
+    fn hasProperty(properties: &BTreeMap<String, String>, name: &str) -> bool {
+        properties.contains_key(name)
+    }
+
+    fn getBooleanProperty(
+        properties: &BTreeMap<String, String>,
+        name: &str,
+        default: bool,
+    ) -> bool {
+        Self::getStringProperty(properties, name, None)
+            .map_or(default, |v| v.eq_ignore_ascii_case("true"))
+    }
+
+    fn getIntProperty(
+        properties: &BTreeMap<String, String>,
+        name: &str,
+        default: i32,
+    ) -> Result<i32, String> {
+        Self::getStringProperty(properties, name, None)
+            .map_or(Ok(default), |v| FormatUtil::new().parseInt(v))
+    }
+
+    fn getFileProperty(
+        properties: &BTreeMap<String, String>,
+        name: &str,
+        default: Option<&str>,
+    ) -> Option<PathBuf> {
+        if default.is_none() && !Self::hasProperty(properties, name) {
+            return None;
+        }
+        let raw = Self::getStringProperty(properties, name, default)?;
+        // java.io.File on Unix collapses repeated separators and drops a
+        // trailing separator, while preserving literal "." and ".." segments.
+        let mut text = raw.to_owned();
+        #[cfg(unix)]
+        {
+            let mut slash = false;
+            text.retain(|c| {
+                let keep = c != '/' || !slash;
+                slash = c == '/';
+                keep
+            });
+            if text.len() > 1 && text.ends_with('/') {
+                text.pop();
+            }
+        }
+        let path = PathBuf::from(text);
+        let log = Log::getInstance("htsjdk.samtools.Defaults");
+        let absolute = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .map(|p| p.join(&path))
+                .unwrap_or_else(|_| path.clone())
+        };
+        if path.exists() {
+            log.info([format!(
+                "Found file for property samjdk.{name}: {} ",
+                absolute.display()
+            )]);
+        } else {
+            log.warn([format!(
+                "File property for samjdk.{name} has value {raw}. However file {} doesn't exist.",
+                absolute.display()
+            )]);
+        }
+        Some(path)
     }
     pub fn allDefaults() -> BTreeMap<&'static str, DefaultValue> {
         DefaultSettings::default().allDefaults()

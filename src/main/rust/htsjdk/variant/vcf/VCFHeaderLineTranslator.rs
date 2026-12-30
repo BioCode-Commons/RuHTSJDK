@@ -30,6 +30,21 @@ use crate::htsjdk::tribble::TribbleException;
 
 pub struct VCFHeaderLineTranslator;
 impl VCFHeaderLineTranslator {
+    /// Parse with the bounds errors of a Java ArrayList of expected tags.
+    /// Existing slice-based entry points keep Arrays.asList semantics.
+    pub fn parseLineWithArrayList(
+        version: Version,
+        valueLine: &str,
+        expectedTagOrder: Option<&[&str]>,
+        recommendedTags: &[&str],
+    ) -> Result<Fields, Error> {
+        if matches!(version, Version::VCF3_2 | Version::VCF3_3) {
+            VCF3Parser.parseLineWithArrayList(valueLine, expectedTagOrder, recommendedTags)
+        } else {
+            Self::parseLineWithRecommended(version, valueLine, expectedTagOrder, recommendedTags)
+        }
+    }
+
     pub fn parseLine(
         version: Version,
         valueLine: &str,
@@ -77,6 +92,19 @@ fn invalid(message: String) -> Error {
 fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c <= ' ')
 }
+// Positions are delimited by ASCII bytes, so all slice boundaries are
+// UTF-8 boundaries. Only a token split by quotes or escapes needs a join.
+fn append_run<'a>(token: &mut std::borrow::Cow<'a, str>, run: &'a str) {
+    if run.is_empty() {
+        return;
+    }
+    if token.is_empty() {
+        *token = std::borrow::Cow::Borrowed(run);
+    } else {
+        token.to_mut().push_str(run);
+    }
+}
+
 impl VCFLineParser for VCF4Parser {
     fn parseLineWithRecommended(
         &self,
@@ -85,47 +113,35 @@ impl VCFLineParser for VCF4Parser {
         recommendedTags: &[&str],
     ) -> Result<Fields, Error> {
         let mut fields = Fields::new();
-        let mut token = String::new();
-        let mut key = String::new();
+        use std::borrow::Cow;
+        let mut token = Cow::Borrowed("");
+        let mut key = Cow::Borrowed("");
         let mut quoted = false;
-        let mut escape = false;
-        for (pos, c) in valueLine.char_indices() {
-            if c == '"' {
-                if escape {
-                    token.push(c);
-                    escape = false;
-                } else {
-                    quoted = !quoted;
+        let mut start = 0;
+        let mut bytes = valueLine.bytes().enumerate();
+        while let Some((pos, c)) = bytes.next() {
+            if quoted && c == b'\\' {
+                // Inside quotes, keep an unknown escape verbatim. For a
+                // literal quote or backslash, drop only the leading slash.
+                if matches!(bytes.next(), Some((_, b'"' | b'\\'))) {
+                    append_run(&mut token, &valueLine[start..pos]);
+                    start = pos + 1;
                 }
-            } else if quoted {
-                if escape {
-                    if c != '\\' {
-                        token.push('\\');
-                    }
-                    token.push(c);
-                    escape = false;
-                } else if c == '\\' {
-                    escape = true;
-                } else {
-                    token.push(c);
-                }
-            } else {
-                match c {
-                    '<' if pos == 0 => {}
-                    '<' | '>' => {
-                        if pos + 1 == valueLine.len() {
-                            fields.insert(&key, trim(&token));
-                        }
-                    }
-                    '=' => {
-                        key = trim(&token).to_owned();
-                        token.clear();
-                    }
-                    ',' => {
-                        fields.insert(&key, trim(&token));
-                        token.clear();
-                    }
-                    _ => token.push(c),
+                continue;
+            }
+            if c != b'"' && (quoted || !matches!(c, b'<' | b'>' | b'=' | b',')) {
+                continue;
+            }
+            append_run(&mut token, &valueLine[start..pos]);
+            start = pos + 1;
+            match c {
+                b'"' => quoted = !quoted,
+                b'<' if pos == 0 => {}
+                b'<' | b'>' if start != valueLine.len() => {}
+                b'=' => key = std::mem::replace(&mut token, Cow::Borrowed("")),
+                _ => {
+                    fields.insert(trim(&key), trim(&token));
+                    token = Cow::Borrowed("");
                 }
             }
         }
@@ -165,6 +181,25 @@ impl VCFLineParser for VCF4Parser {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VCF3Parser;
+impl VCF3Parser {
+    /// Parse an expected-tag sequence supplied by an ArrayList in Java.
+    /// The representation matters only when a field indexes past the end.
+    pub fn parseLineWithArrayList(
+        &self,
+        valueLine: &str,
+        expectedTagOrder: Option<&[&str]>,
+        recommendedTags: &[&str],
+    ) -> Result<Fields, Error> {
+        self.parseLineWithRecommended(valueLine, expectedTagOrder, recommendedTags)
+            .map_err(|error| match error {
+                Error::ArrayIndexOutOfBounds(message) => {
+                    crate::htsjdk::samtools::SAMException::indexOutOfBounds(message).into()
+                }
+                other => other,
+            })
+    }
+}
+
 impl VCFLineParser for VCF3Parser {
     fn parseLineWithRecommended(
         &self,

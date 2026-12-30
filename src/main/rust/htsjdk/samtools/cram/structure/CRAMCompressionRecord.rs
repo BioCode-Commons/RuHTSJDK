@@ -75,17 +75,6 @@ pub struct CRAMCompressionRecord {
     normalized: bool,
 }
 
-const PAIRED_BITS: i32 =
-    Flag::PROPER_PAIR.intValue() | Flag::FIRST_OF_PAIR.intValue() | Flag::SECOND_OF_PAIR.intValue();
-const MATE_BITS: i32 = Flag::MATE_UNMAPPED.intValue() | Flag::MATE_REVERSE_STRAND.intValue();
-const COPIED_BITS: i32 = Flag::READ_PAIRED.intValue()
-    | Flag::READ_UNMAPPED.intValue()
-    | Flag::READ_REVERSE_STRAND.intValue()
-    | Flag::SECONDARY_ALIGNMENT.intValue()
-    | Flag::READ_FAILS_VENDOR_QUALITY_CHECK.intValue()
-    | Flag::DUPLICATE_READ.intValue()
-    | Flag::SUPPLEMENTARY_ALIGNMENT.intValue();
-
 impl CRAMCompressionRecord {
     pub const CF_QS_PRESERVED_AS_ARRAY: i32 = 1;
     pub const CF_DETACHED: i32 = 2;
@@ -185,8 +174,6 @@ impl CRAMCompressionRecord {
         let paired = record.getReadPairedFlag();
         let unmapped = record.getReadUnmappedFlag();
         let flags = record.getFlags();
-        let bam_flags = flags & (COPIED_BITS | if paired { PAIRED_BITS | MATE_BITS } else { 0 });
-        let mut cram_flags = Self::CF_DETACHED;
         let reference_index = record.getReferenceIndex().map_err(message)?;
         let read_length = record.getReadLength();
         let alignment_start = record.getAlignmentStart();
@@ -212,14 +199,7 @@ impl CRAMCompressionRecord {
             let end = f.getAlignmentEnd(alignment_start, read_length)?;
             (f, end)
         };
-        let mut mate_flags = 0;
         let (mate_start, mate_reference) = if paired {
-            if Flag::MATE_UNMAPPED.isSet(flags) {
-                mate_flags |= Self::MF_MATE_UNMAPPED;
-            }
-            if Flag::MATE_REVERSE_STRAND.isSet(flags) {
-                mate_flags |= Self::MF_MATE_NEG_STRAND;
-            }
             (
                 record.getMateAlignmentStart(),
                 record.getMateReferenceIndex().map_err(message)?,
@@ -233,26 +213,22 @@ impl CRAMCompressionRecord {
         // Java byte[].equals tests array identity. An empty array obtained
         // from deepCopy has the same contents as NULL_SEQUENCE but does not
         // set the unknown-bases bit.
-        if version.compatibleWith(&CramVersions::CRAM_v3) {
-            if original.is_none() {
-                return Err("Cannot invoke \"Object.equals(Object)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadBases()\" is null".into());
-            }
-            if missing_sequence {
-                cram_flags |= Self::CF_UNKNOWN_BASES;
-            }
+        let v3 = version.compatibleWith(&CramVersions::CRAM_v3);
+        if v3 && original.is_none() {
+            return Err("Cannot invoke \"Object.equals(Object)\" because the return value of \"htsjdk.samtools.SAMRecord.getReadBases()\" is null".into());
         }
 
         let mut qualities = record.qualityBuffer().ok_or(
             "Cannot invoke \"Object.equals(Object)\" because \"this.qualityScores\" is null",
         )?;
-        if !record.isNullQualitiesSentinel() {
-            cram_flags |= Self::CF_QS_PRESERVED_AS_ARRAY;
-        } else if !features.getReadFeaturesList().is_empty() {
+        let missing_qualities = record.isNullQualitiesSentinel();
+        let synthesize = missing_qualities && !features.getReadFeaturesList().is_empty();
+        let preserve = !missing_qualities || synthesize;
+        if synthesize {
             qualities = RecordBytes::from_array(vec![
                 Self::MISSING_QUALITY_SCORE as u8;
                 read_length as usize
             ]);
-            cram_flags |= Self::CF_QS_PRESERVED_AS_ARRAY;
         }
         let group = if let Some(rg) = record.getReadGroup().map_err(message)? {
             *rg.getId().and_then(|id|group_ids.get(id)).ok_or("Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Map.get(Object)\" is null")?
@@ -293,7 +269,7 @@ impl CRAMCompressionRecord {
             }
             Some(out)
         };
-        Ok(Self {
+        let mut out = Self {
             reference_index,
             alignment_start,
             alignment_end,
@@ -303,8 +279,8 @@ impl CRAMCompressionRecord {
             group,
             tags,
             index,
-            bam_flags,
-            cram_flags,
+            bam_flags: 0,
+            cram_flags: Self::CF_DETACHED,
             template_size: record.getInferredInsertSize(),
             name: record.getReadName().map(str::to_owned),
             bases: if missing_sequence {
@@ -315,14 +291,31 @@ impl CRAMCompressionRecord {
             qualities,
             cached_cigar: None,
             tag_ids: Some(Arc::new(Mutex::new(MutableInt::new()))),
-            mate_flags,
+            mate_flags: 0,
             mate_start,
             mate_reference,
             distance: -1,
             next: None,
             previous: None,
             normalized: false,
-        })
+        };
+        out.setMultiFragment(paired);
+        out.setProperPair(paired && Flag::PROPER_PAIR.isSet(flags));
+        out.setSegmentUnmapped(unmapped);
+        out.setFirstSegment(paired && Flag::FIRST_OF_PAIR.isSet(flags));
+        out.setLastSegment(paired && Flag::SECOND_OF_PAIR.isSet(flags));
+        out.setNegativeStrand(Flag::READ_REVERSE_STRAND.isSet(flags));
+        out.setSecondaryAlignment(Flag::SECONDARY_ALIGNMENT.isSet(flags));
+        out.setSupplementary(Flag::SUPPLEMENTARY_ALIGNMENT.isSet(flags));
+        out.setVendorFiltered(Flag::READ_FAILS_VENDOR_QUALITY_CHECK.isSet(flags));
+        out.setDuplicate(Flag::DUPLICATE_READ.isSet(flags));
+        if paired {
+            out.setMateUnmapped(Flag::MATE_UNMAPPED.isSet(flags));
+            out.setMateNegativeStrand(Flag::MATE_REVERSE_STRAND.isSet(flags));
+        }
+        out.setUnknownBases(v3 && missing_sequence);
+        out.setForcePreserveQualityScores(preserve);
+        Ok(out)
     }
     /// Borrow the fields that a normalized record would expose to a mismatch
     /// counter. Reject any case where conversion can still fail, so the caller
@@ -368,7 +361,7 @@ impl CRAMCompressionRecord {
         }
         let mut record = SAMRecord::new(header.clone());
         record.setReadName(self.getReadName());
-        let mut flags = self.bam_flags & (COPIED_BITS | PAIRED_BITS);
+        self.copyFlags(&mut record);
         record
             .setReferenceIndex(self.reference_index)
             .map_err(message)?;
@@ -393,19 +386,14 @@ impl CRAMCompressionRecord {
                 .setMateReferenceIndex(self.mate_reference)
                 .map_err(message)?;
             record.setMateAlignmentStart(self.mate_start.max(SAMRecord::NO_ALIGNMENT_START));
-            if self.mate_flags & Self::MF_MATE_NEG_STRAND != 0 {
-                flags |= Flag::MATE_REVERSE_STRAND.intValue();
-            }
-            if self.mate_flags & Self::MF_MATE_UNMAPPED != 0 {
-                flags |= Flag::MATE_UNMAPPED.intValue();
-            }
+            record.setMateNegativeStrandFlag(self.isMateNegativeStrand());
+            record.setMateUnmappedFlag(self.isMateUnmapped());
         } else {
             record
                 .setMateReferenceIndex(SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX)
                 .map_err(message)?;
             record.setMateAlignmentStart(SAMRecord::NO_ALIGNMENT_START);
         }
-        record.setFlags(flags);
         record.setInferredInsertSize(self.template_size);
         record.setSharedBuffers(self.bases.clone(), self.qualities.clone());
         if let Some(tags) = &self.tags {
@@ -608,22 +596,12 @@ impl CRAMCompressionRecord {
             mate.alignment_start
         };
         let unmapped = mate.isSegmentUnmapped();
-        let reverse = Flag::READ_REVERSE_STRAND.isSet(mate.bam_flags);
+        let reverse = mate.isNegativeStrand();
         let current = &mut records[index];
         current.mate_reference = reference;
         current.mate_start = start;
-        flag(&mut current.mate_flags, Self::MF_MATE_UNMAPPED, unmapped);
-        flag(&mut current.mate_flags, Self::MF_MATE_NEG_STRAND, reverse);
-        flag(
-            &mut current.bam_flags,
-            Flag::MATE_UNMAPPED.intValue(),
-            unmapped,
-        );
-        flag(
-            &mut current.bam_flags,
-            Flag::MATE_REVERSE_STRAND.intValue(),
-            reverse,
-        );
+        current.setMateUnmapped(unmapped);
+        current.setMateNegativeStrand(reverse);
         Ok(())
     }
     pub fn setToDetachedState(&mut self) {
@@ -794,6 +772,104 @@ impl CRAMCompressionRecord {
     pub fn isSupplementary(&self) -> bool {
         Flag::SUPPLEMENTARY_ALIGNMENT.isSet(self.bam_flags)
     }
+    fn setSecondaryAlignment(&mut self, value: bool) {
+        flag(
+            &mut self.bam_flags,
+            Flag::SECONDARY_ALIGNMENT.intValue(),
+            value,
+        );
+    }
+    fn setMultiFragment(&mut self, value: bool) {
+        flag(&mut self.bam_flags, Flag::READ_PAIRED.intValue(), value);
+    }
+    fn setSegmentUnmapped(&mut self, value: bool) {
+        flag(&mut self.bam_flags, Flag::READ_UNMAPPED.intValue(), value);
+    }
+    fn setFirstSegment(&mut self, value: bool) {
+        flag(&mut self.bam_flags, Flag::FIRST_OF_PAIR.intValue(), value);
+    }
+    fn setLastSegment(&mut self, value: bool) {
+        flag(&mut self.bam_flags, Flag::SECOND_OF_PAIR.intValue(), value);
+    }
+    fn isVendorFiltered(&self) -> bool {
+        Flag::READ_FAILS_VENDOR_QUALITY_CHECK.isSet(self.bam_flags)
+    }
+    fn setVendorFiltered(&mut self, value: bool) {
+        flag(
+            &mut self.bam_flags,
+            Flag::READ_FAILS_VENDOR_QUALITY_CHECK.intValue(),
+            value,
+        );
+    }
+    fn isProperPair(&self) -> bool {
+        Flag::PROPER_PAIR.isSet(self.bam_flags)
+    }
+    fn setProperPair(&mut self, value: bool) {
+        flag(&mut self.bam_flags, Flag::PROPER_PAIR.intValue(), value);
+    }
+    fn isDuplicate(&self) -> bool {
+        Flag::DUPLICATE_READ.isSet(self.bam_flags)
+    }
+    fn setDuplicate(&mut self, value: bool) {
+        flag(&mut self.bam_flags, Flag::DUPLICATE_READ.intValue(), value);
+    }
+    fn isNegativeStrand(&self) -> bool {
+        Flag::READ_REVERSE_STRAND.isSet(self.bam_flags)
+    }
+    fn setNegativeStrand(&mut self, value: bool) {
+        flag(
+            &mut self.bam_flags,
+            Flag::READ_REVERSE_STRAND.intValue(),
+            value,
+        );
+    }
+    fn setSupplementary(&mut self, value: bool) {
+        flag(
+            &mut self.bam_flags,
+            Flag::SUPPLEMENTARY_ALIGNMENT.intValue(),
+            value,
+        );
+    }
+
+    // Read mate flags from MF. Updates must also keep the redundant BAM bits
+    // in sync when the mate is reconstructed from another segment.
+    fn isMateUnmapped(&self) -> bool {
+        self.mate_flags & Self::MF_MATE_UNMAPPED != 0
+    }
+    fn setMateUnmapped(&mut self, value: bool) {
+        flag(&mut self.mate_flags, Self::MF_MATE_UNMAPPED, value);
+        flag(&mut self.bam_flags, Flag::MATE_UNMAPPED.intValue(), value);
+    }
+    fn isMateNegativeStrand(&self) -> bool {
+        self.mate_flags & Self::MF_MATE_NEG_STRAND != 0
+    }
+    fn setMateNegativeStrand(&mut self, value: bool) {
+        flag(&mut self.mate_flags, Self::MF_MATE_NEG_STRAND, value);
+        flag(
+            &mut self.bam_flags,
+            Flag::MATE_REVERSE_STRAND.intValue(),
+            value,
+        );
+    }
+    fn setUnknownBases(&mut self, value: bool) {
+        flag(&mut self.cram_flags, Self::CF_UNKNOWN_BASES, value);
+    }
+    fn setForcePreserveQualityScores(&mut self, value: bool) {
+        flag(&mut self.cram_flags, Self::CF_QS_PRESERVED_AS_ARRAY, value);
+    }
+    fn copyFlags(&self, record: &mut SAMRecord) {
+        record.setReadPairedFlag(self.isReadPaired());
+        record.setProperPairFlag(self.isProperPair());
+        record.setReadUnmappedFlag(self.isSegmentUnmapped());
+        record.setReadNegativeStrandFlag(self.isNegativeStrand());
+        record.setFirstOfPairFlag(self.isFirstSegment());
+        record.setSecondOfPairFlag(self.isLastSegment());
+        record.setSecondaryAlignment(self.isSecondaryAlignment());
+        record.setReadFailsVendorQualityCheckFlag(self.isVendorFiltered());
+        record.setDuplicateReadFlag(self.isDuplicate());
+        record.setSupplementaryAlignmentFlag(self.isSupplementary());
+    }
+
     fn tag_index(&self) -> Option<i32> {
         self.tag_ids
             .as_ref()

@@ -27,9 +27,9 @@
 //! cardinality and the VCF 3 and 4 encodings of an unbounded count.
 #![allow(non_snake_case)]
 use super::{
-    VCFConstants as C, VCFHeaderFields, VCFHeaderLine, VCFHeaderLineCount as Count,
-    VCFHeaderLineError as Error, VCFHeaderLineTranslator, VCFHeaderLineType as Type,
-    VCFHeaderVersion as Version, VCFIDHeaderLine,
+    VCFConstants as C, VCFHeaderLine, VCFHeaderLineCount as Count, VCFHeaderLineError as Error,
+    VCFHeaderLineTranslator, VCFHeaderLineType as Type, VCFHeaderVersion as Version,
+    VCFIDHeaderLine,
 };
 use crate::htsjdk::{
     samtools::util::{FormatUtil, JavaComparable, TupleElement},
@@ -159,7 +159,7 @@ impl VCFCompoundHeaderLine {
         version: Version,
     ) -> Result<Self, Error> {
         let extended = version.isAtLeastAsRecentAs(Version::VCF4_2);
-        let fields = VCFHeaderLineTranslator::parseLineWithRecommended(
+        let fields = VCFHeaderLineTranslator::parseLineWithArrayList(
             version,
             line,
             Some(&["ID", "Number", "Type", "Description"]),
@@ -243,6 +243,17 @@ impl VCFCompoundHeaderLine {
             (self.count_type, self.count)
         }
     }
+    // A Java LinkedHashSet retains the insertion hash when an aliased
+    // standard line is promoted to unbounded. Keep the insertion count in
+    // the stored copy. Public access continues to read the shared value.
+    pub(super) fn snapshot_standard_count(&mut self) {
+        (self.count_type, self.count) = self.count_fields();
+    }
+
+    pub(super) fn standard_count_unchanged(&self) -> bool {
+        (self.count_type, self.count) == self.count_fields()
+    }
+
     pub fn getCountType(&self) -> Count {
         self.count_fields().0
     }
@@ -319,27 +330,37 @@ impl VCFCompoundHeaderLine {
         true
     }
     pub fn toStringEncoding(&self) -> String {
-        let mut fields = VCFHeaderFields::new();
-        fields.insert("ID", &self.name);
-        let number = match self.getCountType() {
-            Count::A => C::PER_ALTERNATE_COUNT.to_owned(),
-            Count::R => C::PER_ALLELE_COUNT.to_owned(),
-            Count::G => C::PER_GENOTYPE_COUNT.to_owned(),
-            Count::UNBOUNDED => C::UNBOUNDED_ENCODING_v4.to_owned(),
-            Count::INTEGER => self.count.to_string(),
-        };
-        fields.insert("Number", number);
-        fields.insert("Type", self.ty.name());
-        fields.insert("Description", &self.description);
+        let mut text = String::with_capacity(
+            64 + self.name.len()
+                + self.description.len()
+                + self.source.as_ref().map_or(0, String::len)
+                + self.version.as_ref().map_or(0, String::len),
+        );
+        text.push_str(self.line_type.name());
+        text.push_str("=<");
+        VCFHeaderLine::append_field(&mut text, "ID", &self.name);
+        text.push_str(",Number=");
+        match self.getCountType() {
+            Count::A => text.push_str(C::PER_ALTERNATE_COUNT),
+            Count::R => text.push_str(C::PER_ALLELE_COUNT),
+            Count::G => text.push_str(C::PER_GENOTYPE_COUNT),
+            Count::UNBOUNDED => text.push_str(C::UNBOUNDED_ENCODING_v4),
+            Count::INTEGER => text.push_str(&self.count.to_string()),
+        }
+        text.push_str(",Type=");
+        text.push_str(self.ty.name());
+        text.push(',');
+        VCFHeaderLine::append_field(&mut text, "Description", &self.description);
         if let Some(source) = &self.source {
-            fields.insert("Source", source);
+            text.push(',');
+            VCFHeaderLine::append_field(&mut text, "Source", source);
         }
         if let Some(version) = &self.version {
-            fields.insert("Version", version);
+            text.push(',');
+            VCFHeaderLine::append_field(&mut text, "Version", version);
         }
-        let encoded = VCFHeaderLine::toStringEncoding(&fields)
-            .expect("all compound metadata values are bound");
-        format!("{}={encoded}", self.line_type)
+        text.push('>');
+        text
     }
     pub fn toString(&self) -> String {
         self.toStringEncoding()

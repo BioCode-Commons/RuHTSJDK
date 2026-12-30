@@ -69,7 +69,13 @@ impl CRAIIndex {
         input: impl Read,
         dictionary: &SAMSequenceDictionary,
     ) -> io::Result<SeekableMemoryStream> {
-        let mut index = CRAMCRAIIndexer::readIndex(input)?;
+        Self::as_bai_stream(CRAMCRAIIndexer::readIndex(input)?, dictionary)
+    }
+
+    pub(in crate::htsjdk::samtools) fn as_bai_stream(
+        mut index: Self,
+        dictionary: &SAMSequenceDictionary,
+    ) -> io::Result<SeekableMemoryStream> {
         index.entries.sort_by(|a, b| a.compareTo(b).cmp(&0));
         let mut header = SAMFileHeader::withSequenceDictionary(dictionary.clone());
         header.setSortOrder(SortOrder::coordinate);

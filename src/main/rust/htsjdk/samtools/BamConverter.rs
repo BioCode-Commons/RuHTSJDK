@@ -143,7 +143,10 @@ impl Job<'_> {
                         // The converter drops this record after writing. Keep only the two
                         // values inspected by coordinate file-order comparison.
                         let sorted = if order == SortOrder::coordinate {
-                            let pos = (view.getReferenceIndex().map_err(message)?, view.getAlignmentStart());
+                            let pos = (
+                                view.getReferenceIndex().map_err(message)?,
+                                view.getAlignmentStart(),
+                            );
                             previous_position.replace(pos).is_none_or(|prev| {
                                 SAMRecordCoordinateComparator::compare_positions(prev, pos) <= 0
                             })
@@ -226,11 +229,11 @@ impl BamConverter {
         Self::run(args, &mut io::stdout().lock(), &mut io::stderr().lock())
     }
     pub fn run(args: &[&str], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-        if args.contains(&"--help") || args.contains(&"-h") {
+        if Self::hasFlag(args, "--help") || Self::hasFlag(args, "-h") {
             let _ = writeln!(out, "{}", Self::USAGE);
             return 0;
         }
-        let eager = args.contains(&"--eager");
+        let eager = Self::hasFlag(args, "--eager");
         // Double-hyphen flags are ignored when collecting positional paths.
         let mut paths = args.iter().copied().filter(|s| !s.starts_with("--"));
         let Some(input) = paths.next() else {
@@ -254,8 +257,7 @@ impl BamConverter {
         };
         let start = Instant::now();
         if let Err(error) = job.convert() {
-            let _ = writeln!(err, "ERROR: Error: {error}\n\n{}", Self::USAGE);
-            return 1;
+            return Self::die(err, &format!("Error: {error}"));
         }
         let tenths = (start.elapsed().as_millis() + 50) / 100;
         let input_size = size(input);
@@ -278,5 +280,17 @@ impl BamConverter {
             let _ = writeln!(err, "{message}");
         }
         0
+    }
+
+    fn hasFlag(args: &[&str], flag: &str) -> bool {
+        args.contains(&flag)
+    }
+
+    // Return the exit status to the CLI host so embedded callers can recover.
+    fn die(err: &mut dyn Write, message: &str) -> i32 {
+        let _ = writeln!(err, "ERROR: {message}");
+        let _ = writeln!(err);
+        let _ = writeln!(err, "{}", Self::USAGE);
+        1
     }
 }

@@ -21,12 +21,65 @@ const DELTA_SHIFT: i32 = 14;
 pub struct FQZCompEncode {
     buffer: Vec<u8>,
     quality: Vec<Option<ByteModel>>,
+    used: Vec<u16>,
+    length: Vec<ByteModel>,
+    reverse: Option<ByteModel>,
+    duplicate: Option<ByteModel>,
     symbols: i32,
 }
 
 impl FQZCompEncode {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // Each 16-bit context has its own adaptive model. Retain a single
+    // direct lookup in the hot path and reset only initialized contexts.
+    fn getOrCreateQualityModels(&mut self, symbols: i32) {
+        if self.quality.is_empty() {
+            self.quality.resize_with(1 << 16, || None);
+        }
+        if self.symbols != symbols {
+            for context in self.used.drain(..) {
+                self.quality[context as usize] = None;
+            }
+            self.symbols = symbols;
+        } else {
+            for &context in &self.used {
+                if let Some(model) = &mut self.quality[context as usize] {
+                    model.reset();
+                }
+            }
+        }
+    }
+
+    fn getOrCreateLengthModels(pool: &mut Vec<ByteModel>) -> io::Result<&mut [ByteModel]> {
+        if pool.is_empty() {
+            *pool = vec![ByteModel::new(256)?; 4];
+        } else {
+            for model in &mut *pool {
+                model.reset();
+            }
+        }
+        Ok(pool)
+    }
+
+    fn getOrCreateReverseModel(pool: &mut Option<ByteModel>) -> io::Result<&mut ByteModel> {
+        if let Some(model) = pool {
+            model.reset();
+            Ok(model)
+        } else {
+            Ok(pool.insert(ByteModel::new(2)?))
+        }
+    }
+
+    fn getOrCreateDupModel(pool: &mut Option<ByteModel>) -> io::Result<&mut ByteModel> {
+        if let Some(model) = pool {
+            model.reset();
+            Ok(model)
+        } else {
+            Ok(pool.insert(ByteModel::new(2)?))
+        }
     }
 
     pub fn compress(&mut self, data: &[u8], lengths: &[i32]) -> io::Result<Vec<u8>> {
@@ -56,39 +109,29 @@ impl FQZCompEncode {
         let size = i32::try_from(data.len()).map_err(|_| {
             io::Error::new(ErrorKind::InvalidInput, "Input exceeds Java buffer length")
         })?;
-        let params = Params::build(data, lengths, flags.is_some())?;
+        let params = Self::buildParameters(data, lengths, flags.is_some())?;
         let capacity = size.wrapping_add((lengths.len() as i32).wrapping_mul(5));
         let capacity = ((f64::from(capacity) * 1.1) as i32).wrapping_add(10000);
         let mut out = CompressionUtils::allocateByteBuffer(capacity)?;
         let mut destination = out.as_mut_slice();
         CompressionUtils::writeUint7(size, &mut destination)?;
-        params.write(&mut destination)?;
+        Self::writeParameters(&mut destination, &params)?;
         let header = capacity - destination.len() as i32;
         if self.buffer.len() < data.len() {
             self.buffer.resize(data.len(), 0);
         }
         self.buffer[..data.len()].copy_from_slice(std::mem::take(data));
         if let Some(flags) = flags {
-            reverse(&mut self.buffer, lengths, flags)?;
+            Self::reverseQualitiesInPlace(&mut self.buffer, lengths, flags)?;
         }
-        // The context space is 16 bits wide. Only allocate a model the
-        // first time its context occurs, then reset it on subsequent calls.
-        let symbols = params.max_symbol + 1;
-        if self.symbols != symbols {
-            self.quality = vec![None; 1 << 16];
-            self.symbols = symbols;
-        } else {
-            for model in self.quality.iter_mut().flatten() {
-                model.reset();
-            }
-        }
+        self.getOrCreateQualityModels(params.max_symbol + 1);
         let mut coder = RangeCoder::new();
         coder.setOutput(&mut out, header);
         self.encode(&mut coder, &params, size, lengths, flags)?;
         coder.rangeEncodeEnd()?;
         let written = coder.getOutputPosition() as usize;
         if let Some(flags) = flags {
-            reverse(&mut self.buffer, lengths, flags)?;
+            Self::reverseQualitiesInPlace(&mut self.buffer, lengths, flags)?;
         }
         out.truncate(written);
         Ok(out)
@@ -102,9 +145,9 @@ impl FQZCompEncode {
         lengths: &[i32],
         flags: Option<&[i32]>,
     ) -> io::Result<()> {
-        let mut length_models = vec![ByteModel::new(256)?; 4];
-        let mut reverse_model = ByteModel::new(2)?;
-        let mut duplicate_model = ByteModel::new(2)?;
+        let length_models = Self::getOrCreateLengthModels(&mut self.length)?;
+        let reverse_model = Self::getOrCreateReverseModel(&mut self.reverse)?;
+        let duplicate_model = Self::getOrCreateDupModel(&mut self.duplicate)?;
         let mask = (1 << params.qbits) - 1;
         let mut record = 0;
         let mut previous_len = 0;
@@ -128,8 +171,15 @@ impl FQZCompEncode {
                 }
                 record += 1;
                 if params.flags & DEDUP != 0 {
-                    let duplicate =
-                        i > 0 && len == previous_len && matches_previous(&self.buffer, i, len)?;
+                    let duplicate = i > 0
+                        && len == previous_len
+                        && Self::arraysEqual(
+                            &self.buffer,
+                            i.wrapping_sub(len),
+                            &self.buffer,
+                            i,
+                            len,
+                        )?;
                     duplicate_model.modelEncode(coder, i32::from(duplicate))?;
                     if duplicate {
                         i = i.wrapping_add(len);
@@ -145,13 +195,16 @@ impl FQZCompEncode {
             }
             let raw = get(&self.buffer, i)?;
             let q = params.map[raw as usize];
-            let model = &mut self.quality[last];
-            if model.is_none() {
-                *model = Some(ByteModel::new(self.symbols)?);
-            }
-            if let Some(model) = model {
-                model.modelEncode(coder, q)?;
-            }
+            let slot = &mut self.quality[last];
+            let model = match slot {
+                Some(model) => model,
+                None => {
+                    let model = ByteModel::new(self.symbols)?;
+                    self.used.push(last as u16);
+                    slot.insert(model)
+                }
+            };
+            model.modelEncode(coder, q)?;
             history = (history << params.qshift).wrapping_add(q);
             let position = get(&params.position, remaining.min(1023))? << POSITION_SHIFT;
             let delta = params.delta[changes.min(255)] << DELTA_SHIFT;
@@ -223,38 +276,50 @@ fn get<T: Copy>(data: &[T], index: i32) -> io::Result<T> {
         .ok_or_else(|| FQZUtils::bounds(index, data.len()))
 }
 
-fn matches_previous(data: &[u8], offset: i32, length: i32) -> io::Result<bool> {
-    let prev = offset.wrapping_sub(length);
-    for i in 0..length {
-        if get(data, prev.wrapping_add(i))? != get(data, offset.wrapping_add(i))? {
-            return Ok(false);
+impl FQZCompEncode {
+    fn arraysEqual(a: &[u8], a_off: i32, b: &[u8], b_off: i32, length: i32) -> io::Result<bool> {
+        if length <= 0 {
+            return Ok(true);
         }
-    }
-    Ok(true)
-}
-
-fn reverse(data: &mut [u8], lengths: &[i32], flags: &[i32]) -> io::Result<()> {
-    let mut start = 0i32;
-    for (index, &length) in lengths.iter().enumerate() {
-        let end = start.wrapping_add(length);
-        if get(flags, index as i32)? & REVERSE != 0 {
-            let mut lo = start;
-            let mut hi = end.wrapping_sub(1);
-            while lo < hi {
-                if lo as usize >= data.len() {
-                    return Err(FQZUtils::bounds(lo, data.len()));
-                }
-                if hi as usize >= data.len() {
-                    return Err(FQZUtils::bounds(hi, data.len()));
-                }
-                data.swap(lo as usize, hi as usize);
-                lo += 1;
-                hi -= 1;
+        if let (Some(a), Some(b)) = (
+            a.get(a_off as usize..)
+                .and_then(|x| x.get(..length as usize)),
+            b.get(b_off as usize..)
+                .and_then(|x| x.get(..length as usize)),
+        ) {
+            return Ok(a == b);
+        }
+        // A short range is not necessarily an error. Java stops at the first
+        // mismatch, even if a later comparison would cross a bound.
+        for i in 0..length {
+            if get(a, a_off.wrapping_add(i))? != get(b, b_off.wrapping_add(i))? {
+                return Ok(false);
             }
         }
-        start = end;
+        Ok(true)
     }
-    Ok(())
+
+    fn reverseQualitiesInPlace(data: &mut [u8], lengths: &[i32], flags: &[i32]) -> io::Result<()> {
+        let mut start = 0i32;
+        for (index, &length) in lengths.iter().enumerate() {
+            let end = start.wrapping_add(length);
+            if get(flags, index as i32)? & REVERSE != 0 {
+                let lo = start;
+                let hi = end.wrapping_sub(1);
+                if lo < hi {
+                    if lo as usize >= data.len() {
+                        return Err(FQZUtils::bounds(lo, data.len()));
+                    }
+                    if hi as usize >= data.len() {
+                        return Err(FQZUtils::bounds(hi, data.len()));
+                    }
+                    data[lo as usize..=hi as usize].reverse();
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
 }
 struct Params {
     flags: u8,
@@ -267,8 +332,8 @@ struct Params {
     position: [i32; 1024],
     delta: [i32; 256],
 }
-impl Params {
-    fn build(data: &[u8], lengths: &[i32], reverse: bool) -> io::Result<Self> {
+impl FQZCompEncode {
+    fn buildParameters(data: &[u8], lengths: &[i32], reverse: bool) -> io::Result<Params> {
         let mut present = [false; 256];
         let mut max_symbol = 0;
         for &value in data {
@@ -320,7 +385,7 @@ impl Params {
                 if index > 0
                     && length == previous
                     && offset >= length
-                    && matches_previous(data, offset, length)?
+                    && Self::arraysEqual(data, offset.wrapping_sub(length), data, offset, length)?
                 {
                     duplicates += 1;
                 }
@@ -339,7 +404,7 @@ impl Params {
             4..=8 => 2,
             _ => 3,
         });
-        Ok(Self {
+        Ok(Params {
             flags,
             reverse,
             qbits,
@@ -352,22 +417,22 @@ impl Params {
         })
     }
 
-    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+    fn writeParameters(out: &mut impl Write, params: &Params) -> io::Result<()> {
         // One parameter block, zero initial context and quality location.
         out.write_all(&[
             5,
-            if self.reverse { 4 } else { 0 },
+            if params.reverse { 4 } else { 0 },
             0,
             0,
-            self.flags,
-            self.max_symbol as u8,
-            ((self.qbits << 4) | self.qshift) as u8,
+            params.flags,
+            params.max_symbol as u8,
+            ((params.qbits << 4) | params.qshift) as u8,
             14,
             ((POSITION_SHIFT << 4) | DELTA_SHIFT) as u8,
         ])
         .map_err(overflow)?;
-        out.write_all(&self.inverse).map_err(overflow)?;
-        FQZCompEncode::storeArray(out, &self.position, 1024)?;
-        FQZCompEncode::storeArray(out, &self.delta, 256)
+        out.write_all(&params.inverse).map_err(overflow)?;
+        FQZCompEncode::storeArray(out, &params.position, 1024)?;
+        FQZCompEncode::storeArray(out, &params.delta, 256)
     }
 }

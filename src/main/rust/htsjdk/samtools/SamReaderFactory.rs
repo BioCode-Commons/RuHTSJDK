@@ -719,7 +719,9 @@ impl SamReaderFactory {
             let stream = SeekableBufferedStream::withBufferSize(stream, Defaults::BUFFER_SIZE)?;
             let missing_stream = index_defined && index.is_none() && Defaults::BUFFER_SIZE > 0;
             let index = index.map(|i| Box::new(i) as Box<dyn SeekableStream + 'a>);
-            let reader = CRAMFileReader::shared_seekable(stream, index, reference, self.policy)?;
+            let mut reader =
+                CRAMFileReader::shared_seekable(stream, index, reference, self.policy)?;
+            reader.getIterator()?.mark_buffered_seekable();
             // HTSJDK wraps even a null seekable index in a buffered stream
             // for CRAM. Its first read fails after the data header is read.
             if missing_stream {
@@ -861,7 +863,9 @@ impl SamReaderFactory {
                 // only a file index. Replay all bytes consumed by detection.
                 let index = CRAMFileReader::open_index_stream(index_file)?;
                 let input = InputStreamUtils::fromReader(Cursor::new(prefix).chain(data));
-                CRAMFileReader::create(input, reference, policy, index)?
+                let mut reader = CRAMFileReader::create(input, reference, policy, index)?;
+                reader.getIterator()?.mark_buffered_input();
+                reader
             };
             return Ok(Reader::Cram(Box::new(reader)));
         }

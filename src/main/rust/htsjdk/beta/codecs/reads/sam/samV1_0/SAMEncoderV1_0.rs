@@ -23,6 +23,20 @@ impl SAMEncoderV1_0 {
             writer: None,
         })
     }
+    fn getSAMFileWriter(
+        &self,
+        opts: &ReadsEncoderOptions,
+        header: Arc<SAMFileHeader>,
+    ) -> Result<FactorySAMFileWriter<'static>, Error> {
+        Utils::makeWriter(
+            SAMFileWriterFactory::new(),
+            self.getOutputBundle(),
+            self.getDisplayName(),
+            header,
+            opts.isPreSorted(),
+            false,
+        )
+    }
 }
 impl Deref for SAMEncoderV1_0 {
     type Target = SAMEncoder;
@@ -41,13 +55,7 @@ impl HtsEncoder<SAMFileHeader, SAMRecord> for SAMEncoderV1_0 {
         self.base.getDisplayName()
     }
     fn setHeader(&mut self, header: Arc<SAMFileHeader>) -> Result<(), Error> {
-        self.writer = Some(Utils::makeWriter(
-            SAMFileWriterFactory::new(),
-            self.getOutputBundle(),
-            header,
-            self.getReadsEncoderOptions().isPreSorted(),
-            false,
-        )?);
+        self.writer = Some(self.getSAMFileWriter(self.getReadsEncoderOptions(), header)?);
         Ok(())
     }
     fn write(&mut self, record: SAMRecord) -> Result<(), Error> {

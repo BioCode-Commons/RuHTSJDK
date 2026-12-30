@@ -558,9 +558,26 @@ impl IOUtil {
         }
     }
     pub fn openGzipFileForReading(path: impl AsRef<Path>) -> Result<Box<dyn Read>> {
-        let path = path.as_ref();
+        Self::open_gzip(path.as_ref(), false)
+    }
+    pub(in crate::htsjdk::samtools) fn open_gzip(
+        path: &Path,
+        sequential: bool,
+    ) -> Result<Box<dyn Read>> {
         let file = File::open(path).map_err(read_failure(path))?;
-        let reader = GzipInput::new(BufReader::new(file)).map_err(read_failure(path))?;
+        // Only read ahead on long, sequential, regular files. Keep the
+        // default refill size for stream probes and general IOUtil callers.
+        const READ_AHEAD: usize = 128 * 1024;
+        let input = if sequential
+            && file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() >= READ_AHEAD as u64)
+        {
+            BufReader::with_capacity(READ_AHEAD, file)
+        } else {
+            BufReader::new(file)
+        };
+        let reader = GzipInput::new(input).map_err(read_failure(path))?;
         Ok(Box::new(reader))
     }
     pub fn openFileForWriting(path: impl AsRef<Path>) -> Result<IOUtilOutput> {
@@ -705,20 +722,20 @@ impl IOUtil {
         remove_one(path)
     }
     pub fn recursiveDelete(path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let result = match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(path),
-            Ok(_) => fs::remove_file(path),
-            Err(e) => Err(e),
-        };
-        result.map_err(|e| {
-            let description = if e.kind() == io::ErrorKind::NotFound {
-                format!("java.nio.file.NoSuchFileException: {}", path.display())
-            } else {
-                format!("java.io.IOException: {e}")
+        let path = Self::java_file(path.as_ref());
+        #[cfg(unix)]
+        {
+            delete_visitor::walk(&path)
+        }
+        #[cfg(not(unix))]
+        {
+            let result = match path.symlink_metadata() {
+                Ok(m) if m.is_dir() => fs::remove_dir_all(&path),
+                Ok(_) => fs::remove_file(&path),
+                Err(e) => Err(e),
             };
-            IOUtilError::runtime(description).caused(e)
-        })
+            result.map_err(|e| delete_failure(&path, e))
+        }
     }
     pub fn sizeOfTree(path: impl AsRef<Path>) -> i64 {
         fn sum(path: &Path, ancestors: &mut Vec<PathBuf>) -> i64 {
@@ -1293,13 +1310,43 @@ pub(crate) struct GzipInput<R: BufRead> {
     finished: bool,
 }
 
+impl GzipInput<BufReader<File>> {
+    pub(crate) fn for_probe(mut input: File) -> io::Result<Self> {
+        use std::io::Seek;
+
+        // GZIPInputStream starts its first 512-byte fill just after the
+        // header. Avoid prefetching body bytes for fixed-length headers.
+        let mut fixed = [0; 10];
+        input.read_exact(&mut fixed)?;
+        if fixed[3] & 0x1e == 0 {
+            GzipInput::header(&mut fixed.as_slice())?;
+        } else {
+            // Buffer names and comments on seekable files to avoid a
+            // system call per byte. Leave pipes and length-delimited
+            // metadata at their exact read position without seeking.
+            let buffered = fixed[3] & (8 | 16) != 0 && input.stream_position().is_ok();
+            let mut tail = BufReader::with_capacity(if buffered { 512 } else { 1 }, &mut input);
+            GzipInput::header(&mut fixed.as_slice().chain(&mut tail))?;
+            let unread = tail.buffer().len() as i64;
+            if unread > 0 {
+                input.seek_relative(-unread)?;
+            }
+        }
+        Ok(Self::from_body(BufReader::with_capacity(512, input)))
+    }
+}
+
 impl<R: BufRead> GzipInput<R> {
     pub(crate) fn new(mut input: R) -> io::Result<Self> {
         Self::header(&mut input)?;
-        Ok(Self {
+        Ok(Self::from_body(input))
+    }
+
+    fn from_body(input: R) -> Self {
+        Self {
             body: CrcReader::new(DeflateDecoder::new(input)),
             finished: false,
-        })
+        }
     }
 
     fn header(input: &mut R) -> io::Result<()> {
@@ -1505,6 +1552,131 @@ fn canonical_path(input: &Path) -> io::Result<PathBuf> {
     }
     Ok(full)
 }
+fn delete_failure(path: &Path, error: io::Error) -> IOUtilError {
+    let class = match error.kind() {
+        io::ErrorKind::PermissionDenied => "AccessDeniedException",
+        io::ErrorKind::NotFound => "NoSuchFileException",
+        io::ErrorKind::DirectoryNotEmpty => "DirectoryNotEmptyException",
+        _ => "FileSystemException",
+    };
+    let mut detail = format!("java.nio.file.{class}: {}", path.display());
+    if class == "FileSystemException" {
+        detail.push_str(": ");
+        detail.push_str(&IOUtil::osReason(&error));
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            detail.push_str(" or unable to access attributes of symbolic link");
+        }
+    }
+    IOUtilError::runtime(detail).caused(error)
+}
+
+// Keep each parent open while walking its children. Resolve each child
+// relative to that descriptor and never descend through a symbolic link.
+#[cfg(unix)]
+mod delete_visitor {
+    use super::{delete_failure, Result};
+    use rustix::{
+        fd::BorrowedFd,
+        fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, CWD},
+        io::Errno,
+    };
+    use std::{
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
+        path::{Path, PathBuf},
+    };
+
+    struct Frame {
+        path: PathBuf,
+        children: Dir,
+    }
+
+    // The initial attribute lookup must fail for a missing input. Only
+    // deleteIfExists tolerates an entry disappearing after the lookup.
+    fn delete_if_exists(
+        parent: BorrowedFd<'_>,
+        name: &Path,
+        flags: AtFlags,
+    ) -> rustix::io::Result<()> {
+        match unlinkat(parent, name, flags) {
+            Err(Errno::NOENT) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn visitFile(parent: BorrowedFd<'_>, name: &Path) -> rustix::io::Result<()> {
+        delete_if_exists(parent, name, AtFlags::empty())
+    }
+
+    fn postVisitDirectory(parent: BorrowedFd<'_>, name: &Path) -> rustix::io::Result<()> {
+        delete_if_exists(parent, name, AtFlags::REMOVEDIR)
+    }
+
+    fn visit(parent: BorrowedFd<'_>, name: &Path) -> rustix::io::Result<Option<Dir>> {
+        let attrs = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(attrs.st_mode) != FileType::Directory {
+            visitFile(parent, name)?;
+            return Ok(None);
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Dir::new(openat(parent, name, flags, Mode::empty())?).map(Some)
+    }
+
+    pub(super) fn walk(path: &Path) -> Result<()> {
+        let Some(root) = visit(CWD, path).map_err(|e| delete_failure(path, e.into()))? else {
+            return Ok(());
+        };
+        let mut stack = vec![Frame {
+            path: path.to_owned(),
+            children: root,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            // An enumeration failure aborts before the post-visit deletion.
+            if let Some(entry) = frame.children.read() {
+                let entry = entry.map_err(|e| delete_failure(&frame.path, e.into()))?;
+                let raw = entry.file_name().to_bytes();
+                if matches!(raw, b"." | b"..") {
+                    continue;
+                }
+                let name = Path::new(OsStr::from_bytes(raw));
+                let parent = frame
+                    .children
+                    .fd()
+                    .map_err(|e| delete_failure(&frame.path, e.into()))?;
+                // A directory entry that already identifies a regular file
+                // needs no second lookup. unlinkat cannot descend into a
+                // directory, even if the entry has since been replaced.
+                if entry.file_type() == FileType::RegularFile {
+                    visitFile(parent, name)
+                        .map_err(|e| delete_failure(&frame.path.join(name), e.into()))?;
+                    continue;
+                }
+                if let Some(children) = visit(parent, name)
+                    .map_err(|e| delete_failure(&frame.path.join(name), e.into()))?
+                {
+                    let path = frame.path.join(name);
+                    stack.push(Frame { path, children });
+                }
+            } else {
+                let Frame { path, children } = stack.pop().expect("open directory");
+                drop(children);
+                let result = if let Some(parent) = stack.last() {
+                    let name = path.file_name().expect("directory entry");
+                    parent
+                        .children
+                        .fd()
+                        .and_then(|fd| postVisitDirectory(fd, Path::new(name)))
+                } else {
+                    postVisitDirectory(CWD, &path)
+                };
+                result.map_err(|e| delete_failure(&path, e.into()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn remove_one(path: &Path) -> bool {
     if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         fs::remove_dir(path).is_ok()

@@ -28,6 +28,7 @@ use crate::htsjdk::samtools::{
         build::{CRAMReferenceRegion, CramIO},
         common::{CRAMVersion, CramVersions},
         io::{CramInput, InputStreamUtils},
+        r#ref::ReferenceContext,
         BAIEntry, CRAIEntry, CRAMException,
     },
     util::{BufferedLineReader, RuntimeEOFException},
@@ -63,7 +64,10 @@ impl Container {
         offset: i64,
         counter: i64,
     ) -> io::Result<Self> {
-        let alignment = Self::derived_alignment(&slices)?;
+        let alignment = Self::getDerivedAlignmentContext(
+            &slices,
+            Self::getDerivedReferenceContextFromSlices(&slices)?,
+        )?;
         let (mut blocks, mut records, mut bases) = (0i32, 0i32, 0i32);
         for slice in &slices {
             blocks = blocks.wrapping_add(slice.getNumberOfBlocks());
@@ -77,7 +81,12 @@ impl Container {
             slices,
             offset,
         };
-        container.check_references()?;
+        container.checkSliceReferenceContexts(
+            container
+                .getAlignmentContext()
+                .getReferenceContext()
+                .getReferenceContextID(),
+        )?;
         Ok(container)
     }
 
@@ -124,8 +133,13 @@ impl Container {
             slices,
             offset,
         };
-        container.assign_landmarks();
-        container.check_references()?;
+        container.distributeIndexingParametersToSlices();
+        container.checkSliceReferenceContexts(
+            container
+                .getAlignmentContext()
+                .getReferenceContext()
+                .getReferenceContextID(),
+        )?;
         Ok(container)
     }
 
@@ -150,7 +164,7 @@ impl Container {
         }
         self.header.setLandmarks(landmarks);
         self.header.setContainerBlocksByteSize(data.len() as i32);
-        self.assign_landmarks();
+        self.distributeIndexingParametersToSlices();
         let size = self.header.write(version, output)?;
         output.write_all(&data)?;
         Ok(size.wrapping_add(self.header.getContainerBlocksByteSize()))
@@ -301,7 +315,7 @@ impl Container {
         Ok(entries)
     }
 
-    fn assign_landmarks(&mut self) {
+    fn distributeIndexingParametersToSlices(&mut self) {
         let offsets = self.header.getLandmarks();
         let end = self.header.getContainerBlocksByteSize();
         for (i, slice) in self.slices.iter_mut().enumerate() {
@@ -313,12 +327,8 @@ impl Container {
         }
     }
 
-    fn check_references(&self) -> io::Result<()> {
-        if self
-            .getAlignmentContext()
-            .getReferenceContext()
-            .isMultiRef()
-        {
+    fn checkSliceReferenceContexts(&self, actualReferenceContextID: i32) -> io::Result<()> {
+        if actualReferenceContextID == ReferenceContext::MULTIPLE_REFERENCE_ID {
             for slice in &self.slices {
                 let reference = slice.getAlignmentContext().getReferenceContext();
                 if !reference.isMultiRef() {
@@ -332,29 +342,43 @@ impl Container {
         Ok(())
     }
 
-    fn derived_alignment(slices: &[Slice]) -> io::Result<AlignmentContext> {
+    fn getDerivedReferenceContextFromSlices(slices: &[Slice]) -> io::Result<ReferenceContext> {
         let first = slices.first().ok_or_else(|| {
             cram(CRAMException::withMessage(
                 "Cannot construct a container without any slices",
             ))
         })?;
         let reference = first.getAlignmentContext().getReferenceContext();
+        // A second distinct reference is sufficient. No set allocation is needed.
+        if slices[1..]
+            .iter()
+            .any(|slice| slice.getAlignmentContext().getReferenceContext() != reference)
+        {
+            return Ok(ReferenceContext::MULTIPLE_REFERENCE_CONTEXT);
+        }
+        Ok(reference)
+    }
+
+    fn getDerivedAlignmentContext(
+        slices: &[Slice],
+        reference: ReferenceContext,
+    ) -> io::Result<AlignmentContext> {
+        if reference.isMultiRef() {
+            return Ok(AlignmentContext::MULTIPLE_REFERENCE_CONTEXT);
+        }
+        if reference.isUnmappedUnplaced() {
+            return Ok(AlignmentContext::UNMAPPED_UNPLACED_CONTEXT);
+        }
         let mut start = i32::MAX;
         let mut past_end = i32::MIN;
         for slice in slices {
             let context = slice.getAlignmentContext();
-            if context.getReferenceContext() != reference || reference.isMultiRef() {
-                return Ok(AlignmentContext::MULTIPLE_REFERENCE_CONTEXT);
-            }
             start = start.min(context.getAlignmentStart());
             past_end = past_end.max(
                 context
                     .getAlignmentStart()
                     .wrapping_add(context.getAlignmentSpan()),
             );
-        }
-        if reference.isUnmappedUnplaced() {
-            return Ok(AlignmentContext::UNMAPPED_UNPLACED_CONTEXT);
         }
         let span = past_end.wrapping_sub(start);
         AlignmentContext::validateAlignmentContext(true, reference, start, span).map_err(cram)?;

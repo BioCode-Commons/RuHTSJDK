@@ -312,31 +312,48 @@ impl Shuffle {
 
 // HashSet uses HashMap.put, which appends to collision chains, grows after
 // the load exceeds 3/4, and may grow earlier on a ninth colliding key.
-struct Name<'a> {
-    key: Option<&'a str>,
-    hash: i32,
+// Other insertion-ordered sets of distinct Java Comparable keys can
+// reuse the same bin walk. Ties compare keys only when hashes coincide.
+pub(crate) trait JavaTraversalKey: Copy {
+    fn key_hash(self) -> i32;
+    fn greater(self, other: Self) -> bool;
 }
-impl Name<'_> {
-    fn greater(&self, other: &Self) -> bool {
-        if self.hash != other.hash {
-            return self.hash > other.hash;
-        }
-        match (self.key, other.key) {
+impl JavaTraversalKey for Option<&str> {
+    fn key_hash(self) -> i32 {
+        self.javaHashCode()
+    }
+    fn greater(self, other: Self) -> bool {
+        match (self, other) {
             (Some(a), Some(b)) => a.encode_utf16().cmp(b.encode_utf16()).is_gt(),
             (Some(_), None) => true,
             _ => false,
         }
     }
 }
+struct Entry<K> {
+    key: K,
+    hash: i32,
+}
+impl<K: JavaTraversalKey> Entry<K> {
+    fn greater(&self, other: &Self) -> bool {
+        if self.hash != other.hash {
+            return self.hash > other.hash;
+        }
+        self.key.greater(other.key)
+    }
+}
 pub(crate) fn traversal_order(keys: &[Option<&str>]) -> Vec<usize> {
+    java_hash_order(keys)
+}
+pub(crate) fn java_hash_order<K: JavaTraversalKey>(keys: &[K]) -> Vec<usize> {
     if keys.len() <= 1 {
         return (0..keys.len()).collect();
     }
     let entries: Vec<_> = keys
         .iter()
         .map(|&key| {
-            let h = key.javaHashCode();
-            Name {
+            let h = key.key_hash();
+            Entry {
                 key,
                 hash: h ^ ((h as u32 >> 16) as i32),
             }
@@ -376,7 +393,7 @@ fn empty_bins(n: usize) -> Vec<Bin> {
     std::iter::repeat_with(Bin::default).take(n).collect()
 }
 
-fn split_bins(old: Vec<Bin>, entries: &[Name<'_>]) -> Vec<Bin> {
+fn split_bins<K: JavaTraversalKey>(old: Vec<Bin>, entries: &[Entry<K>]) -> Vec<Bin> {
     let size = old.len();
     let mut out = empty_bins(2 * size);
     for (low, mut bin) in old.into_iter().enumerate() {
@@ -415,7 +432,7 @@ struct Bin {
     tree: Option<Box<CollisionTree>>,
 }
 impl Bin {
-    fn treeify(&mut self, entries: &[Name<'_>]) {
+    fn treeify<K: JavaTraversalKey>(&mut self, entries: &[Entry<K>]) {
         let mut tree = CollisionTree {
             links: vec![Link::default()],
             root: 0,
@@ -454,7 +471,7 @@ struct CollisionTree {
     root: usize,
 }
 impl CollisionTree {
-    fn insert(&mut self, id: usize, entries: &[Name<'_>]) -> usize {
+    fn insert<K: JavaTraversalKey>(&mut self, id: usize, entries: &[Entry<K>]) -> usize {
         let mut up = 0;
         let mut side = 0;
         let mut at = self.root;

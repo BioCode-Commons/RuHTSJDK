@@ -63,6 +63,18 @@ impl<T: AsRef<[u8]>> SeekableStream for SeekableMemoryStream<T> {
         Ok(())
     }
 
+    fn skip(&mut self, count: i64) -> io::Result<i64> {
+        // InputStream.skip reads and discards up to count bytes. The buffer
+        // is already in memory, so advance by the same amount without copying.
+        if count <= 0 {
+            return Ok(0);
+        }
+        let remaining = self.bytes.as_ref().len() - self.position;
+        let skipped = count.min(remaining as i64);
+        self.position += skipped as usize;
+        Ok(skipped)
+    }
+
     fn readNullable(
         &mut self,
         buffer: Option<&mut [u8]>,

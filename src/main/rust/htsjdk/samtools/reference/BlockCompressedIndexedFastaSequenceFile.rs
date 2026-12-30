@@ -49,7 +49,11 @@ impl Positioned for Compressed<'_> {
             .seekWithIndex(&self.gzi, position)
             .and_then(|_| self.stream.readBuffer(output));
         self.stream.seek(old)?;
-        Ok(result?.max(0) as usize)
+        // Java reads into a fresh zero-filled array and copies the entire
+        // array into the caller's buffer, even after a short read or EOF.
+        let count = result?.max(0) as usize;
+        output[count..].fill(0);
+        Ok(count)
     }
     fn close(&mut self) -> io::Result<()> {
         self.stream.close()
@@ -80,7 +84,7 @@ impl BlockCompressedIndexedFastaSequenceFile<'static> {
         gzi: GZIIndex,
     ) -> Result<Self, SAMException> {
         let path = path.as_ref();
-        Self::open(path, Metadata::new(path)?, index, gzi)
+        Self::open(path, Indexed::path_metadata(path, &index)?, index, gzi)
     }
     pub fn fromPaths(
         path: impl AsRef<Path>,
@@ -89,7 +93,12 @@ impl BlockCompressedIndexedFastaSequenceFile<'static> {
         gzi: GZIIndex,
     ) -> Result<Self, SAMException> {
         let path = path.as_ref();
-        Self::open(path, Metadata::fromPaths(path, dictionary)?, index, gzi)
+        Self::open(
+            path,
+            Indexed::explicit_metadata(path, dictionary, &index)?,
+            index,
+            gzi,
+        )
     }
     fn open(
         path: &Path,
@@ -112,7 +121,11 @@ impl BlockCompressedIndexedFastaSequenceFile<'static> {
                 e,
             )
         })?;
-        Indexed::create(metadata, index, Compressed { stream, gzi }).map(Self)
+        Ok(Self(Indexed::from_stream(
+            metadata,
+            index,
+            Compressed { stream, gzi },
+        )))
     }
 }
 impl<'a> BlockCompressedIndexedFastaSequenceFile<'a> {

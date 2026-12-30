@@ -30,14 +30,17 @@
 //! lookup-only aliases.
 #![allow(non_snake_case)]
 
-use super::{util::ListMap, SAMSequenceRecord};
+use super::{
+    util::{Interval, ListMap},
+    SAMSequenceRecord,
+};
 use crate::htsjdk::beta::plugin::HtsHeader;
 use md5::{Digest, Md5};
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicI32, Ordering},
-        Arc, RwLock, Weak,
+        Arc, Mutex, RwLock, Weak,
     },
 };
 
@@ -54,12 +57,114 @@ impl SequenceView {
     }
 }
 
+// A CRAM indexer reads a reference length when its first slice is seen.
+// Keep untouched lengths inline. Only a mutable record borrow needs the
+// same live length cell already used by the interval decoder.
+#[derive(Debug)]
+enum SequenceLength {
+    Fixed(i32),
+    Shared(Arc<AtomicI32>),
+}
+
+pub(super) struct IndexLengths(Arc<RwLock<HeaderView>>);
+impl IndexLengths {
+    pub(super) fn get(&self, index: i32) -> Option<i32> {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        Some(match state.lengths.as_ref()?.get(index as usize)? {
+            SequenceLength::Fixed(length) => *length,
+            SequenceLength::Shared(cell) => cell.load(Ordering::Relaxed),
+        })
+    }
+}
+
+// A filter looks up a reference only when advancing to its interval.
+// Track only requested names, including names absent at construction.
+// The view outlives the header when necessary, without retaining its records.
+#[derive(Debug, Default)]
+struct HeaderView {
+    named: HashMap<String, usize>,
+    unnamed: Option<usize>,
+    indices: Vec<Option<Arc<AtomicI32>>>,
+    lengths: Option<Vec<SequenceLength>>,
+}
+
+impl HeaderView {
+    fn slot(&self, name: Option<&str>) -> Option<usize> {
+        match name {
+            Some(name) => self.named.get(name).copied(),
+            None => self.unnamed,
+        }
+    }
+
+    fn track(&mut self, dictionary: &SAMSequenceDictionary, name: Option<&str>) -> usize {
+        if let Some(i) = self.slot(name) {
+            return i;
+        }
+        let i = self.indices.len();
+        self.indices.push(
+            dictionary
+                .getSequence(name)
+                .map(SAMSequenceRecord::publish_index),
+        );
+        match name {
+            Some(name) => {
+                self.named.insert(name.to_owned(), i);
+            }
+            None => self.unnamed = Some(i),
+        }
+        i
+    }
+
+    fn refresh(&mut self, dictionary: &SAMSequenceDictionary) {
+        if self.lengths.is_some() {
+            self.lengths = Some(dictionary.fixed_lengths());
+        }
+        for (name, &i) in &self.named {
+            self.indices[i] = dictionary
+                .getSequence(name.as_str())
+                .map(SAMSequenceRecord::publish_index);
+        }
+        if let Some(i) = self.unnamed {
+            self.indices[i] = dictionary
+                .getSequence(None)
+                .map(SAMSequenceRecord::publish_index);
+        }
+    }
+
+    fn update(&mut self, name: Option<&str>, record: &SAMSequenceRecord) {
+        if let Some(i) = self.slot(name) {
+            self.indices[i] = Some(record.publish_index());
+        }
+    }
+}
+
+pub(super) struct FilterIntervals {
+    names: Arc<RwLock<HeaderView>>,
+    pending: std::vec::IntoIter<(usize, i32, i32)>,
+}
+
+impl Iterator for FilterIntervals {
+    type Item = (i32, i32, i32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (slot, start, end) = self.pending.next()?;
+        let names = self.names.read().unwrap_or_else(|e| e.into_inner());
+        let index = names.indices[slot]
+            .as_ref()
+            .map_or(SAMSequenceRecord::UNAVAILABLE_SEQUENCE_INDEX, |value| {
+                value.load(Ordering::Relaxed)
+            });
+        Some((index, start, end))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SAMSequenceDictionary {
     sequences: Vec<SAMSequenceRecord>,
     names: HashMap<String, usize>,
     unnamed: Option<usize>,
     view: Weak<RwLock<Names>>,
+    observers: Mutex<Weak<RwLock<HeaderView>>>,
 }
 impl Clone for SAMSequenceDictionary {
     fn clone(&self) -> Self {
@@ -68,6 +173,7 @@ impl Clone for SAMSequenceDictionary {
             names: self.names.clone(),
             unnamed: self.unnamed,
             view: Weak::new(),
+            observers: Mutex::default(),
         }
     }
 }
@@ -96,6 +202,63 @@ impl SAMSequenceDictionary {
         dictionary.setSequences(records)?;
         Ok(dictionary)
     }
+    fn header_view(&self) -> Arc<RwLock<HeaderView>> {
+        let mut slot = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        slot.upgrade().unwrap_or_else(|| {
+            let view = Arc::new(RwLock::new(HeaderView::default()));
+            *slot = Arc::downgrade(&view);
+            view
+        })
+    }
+    fn fixed_lengths(&self) -> Vec<SequenceLength> {
+        self.sequences
+            .iter()
+            .map(|record| SequenceLength::Fixed(record.getSequenceLength()))
+            .collect()
+    }
+    pub(super) fn index_lengths(&self) -> IndexLengths {
+        let view = self.header_view();
+        view.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .lengths
+            .get_or_insert_with(|| self.fixed_lengths());
+        IndexLengths(view)
+    }
+    pub(super) fn filter_intervals(&self, intervals: &[Interval]) -> Option<FilterIntervals> {
+        if intervals.is_empty() {
+            return None;
+        }
+        let view = self.header_view();
+        let mut names = view.write().unwrap_or_else(|e| e.into_inner());
+        // Adjacent intervals on the same contig share one late-bound slot.
+        let mut pending = Vec::with_capacity(intervals.len());
+        for run in intervals.chunk_by(|a, b| a.getContig() == b.getContig()) {
+            let slot = names.track(self, run[0].getContig());
+            pending.extend(run.iter().map(|i| (slot, i.getStart(), i.getEnd())));
+        }
+        drop(names);
+        Some(FilterIntervals {
+            names: view,
+            pending: pending.into_iter(),
+        })
+    }
+
+    fn active_view(&mut self) -> Option<Arc<RwLock<HeaderView>>> {
+        self.observers
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    pub(super) fn inherit_filters(&mut self, previous: &mut Self) {
+        if let Some(view) = previous.active_view() {
+            view.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .refresh(self);
+            self.observers = Mutex::new(Arc::downgrade(&view));
+        }
+    }
+
     pub(crate) fn interval_view(&mut self) -> SequenceView {
         if let Some(view) = self.view.upgrade() {
             return SequenceView(view);
@@ -138,10 +301,18 @@ impl SAMSequenceDictionary {
         name: impl Into<Option<&'a str>>,
     ) -> Option<&mut SAMSequenceRecord> {
         let i = self.position(name.into())?;
-        self.sequences.get_mut(i)
+        self.getSequenceByIndexMut(i as i32)
     }
     pub fn getSequenceByIndexMut(&mut self, index: i32) -> Option<&mut SAMSequenceRecord> {
-        self.sequences.get_mut(index as usize)
+        let view = self.active_view();
+        let record = self.sequences.get_mut(index as usize)?;
+        if let Some(view) = view {
+            let mut state = view.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(lengths) = &mut state.lengths {
+                lengths[index as usize] = SequenceLength::Shared(record.publish_length());
+            }
+        }
+        Some(record)
     }
     pub fn getSequenceIndex<'a>(&self, name: impl Into<Option<&'a str>>) -> i32 {
         self.getSequence(name).map_or(
@@ -171,6 +342,13 @@ impl SAMSequenceDictionary {
         self.sequences.clear();
         self.names.clear();
         self.unnamed = None;
+        if let Some(view) = self.active_view() {
+            let mut state = view.write().unwrap_or_else(|e| e.into_inner());
+            state.indices.fill(None);
+            if let Some(lengths) = &mut state.lengths {
+                lengths.clear();
+            }
+        }
         if let Some(view) = self.view.upgrade() {
             view.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -201,6 +379,13 @@ impl SAMSequenceDictionary {
                 view.write()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(name, record.publish_length());
+            }
+        }
+        if let Some(view) = self.active_view() {
+            let mut state = view.write().unwrap_or_else(|e| e.into_inner());
+            state.update(record.getSequenceName(), &record);
+            if let Some(lengths) = &mut state.lengths {
+                lengths.push(SequenceLength::Fixed(record.getSequenceLength()));
             }
         }
         self.sequences.push(record);
@@ -242,6 +427,11 @@ impl SAMSequenceDictionary {
                 }
             } else {
                 self.names.insert(alias.to_owned(), i);
+                if let Some(view) = self.active_view() {
+                    view.write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update(Some(alias), &self.sequences[i]);
+                }
                 if let Some(view) = self.view.upgrade() {
                     view.write()
                         .unwrap_or_else(|e| e.into_inner())
@@ -249,7 +439,9 @@ impl SAMSequenceDictionary {
                 }
             }
         }
-        Ok(&mut self.sequences[i])
+        Ok(self
+            .getSequenceByIndexMut(i as i32)
+            .expect("existing sequence"))
     }
     /// HTSJDK registers the alias before the AN tag's syntax check. A rejected
     /// name can consequently still resolve through getSequence.

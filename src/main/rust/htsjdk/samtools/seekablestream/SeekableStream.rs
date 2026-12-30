@@ -76,12 +76,19 @@ pub trait SeekableStream {
     }
 
     /// Default InputStream.skip consumes at most the available input.
+    /// This interface follows Java's signed read count. A zero-byte
+    /// read leaves the same request pending in both skip and readFully.
     fn skip(&mut self, count: i64) -> io::Result<i64> {
-        let mut buffer = [0u8; 2048];
+        if count <= 0 {
+            return Ok(0);
+        }
+        let mut storage = [0u8; 2048];
+        // InputStream passes the same min(request, 2048) array to every read.
+        let buffer = &mut storage[..count.min(2048) as usize];
         let mut skipped = 0;
         while skipped < count {
-            let n = self.readRange(&mut buffer, 0, (count - skipped).min(2048) as i32)?;
-            if n <= 0 {
+            let n = self.readRange(buffer, 0, (count - skipped).min(2048) as i32)?;
+            if n < 0 {
                 break;
             }
             skipped += i64::from(n);
@@ -94,7 +101,7 @@ pub trait SeekableStream {
         let mut n = 0;
         while n < len {
             let count = self.readRange(buffer, n, len - n)?;
-            if count <= 0 {
+            if count < 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
             n += count;
@@ -324,11 +331,17 @@ pub(super) struct Handle<T: 'static> {
 }
 impl<T: 'static> Handle<T> {
     pub(super) fn with<V>(&self, f: impl FnOnce(&mut T) -> io::Result<V>) -> io::Result<V> {
+        self.with_closed(f, || {
+            io::Error::new(ErrorKind::NotConnected, "ClosedChannelException")
+        })
+    }
+    pub(super) fn with_closed<V>(
+        &self,
+        f: impl FnOnce(&mut T) -> io::Result<V>,
+        closed: impl FnOnce() -> io::Error,
+    ) -> io::Result<V> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let value = slot
-            .as_mut()
-            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "ClosedChannelException"))?;
-        f(value)
+        f(slot.as_mut().ok_or_else(closed)?)
     }
     pub(super) fn close(&self) {
         let value = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();

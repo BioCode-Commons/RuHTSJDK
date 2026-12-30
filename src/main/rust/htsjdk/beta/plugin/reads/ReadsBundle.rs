@@ -23,15 +23,15 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct ReadsBundle(Bundle);
 impl ReadsBundle {
     pub fn new(reads: impl IOPath + Send + Sync + 'static) -> Result<Self> {
-        Self::fromResources([Self::resource(reads, Type::CT_ALIGNED_READS)?])
+        Self::fromResources([Self::toInputResource(Type::CT_ALIGNED_READS, reads)?])
     }
     pub fn withIndex(
         reads: impl IOPath + Send + Sync + 'static,
         index: impl IOPath + Send + Sync + 'static,
     ) -> Result<Self> {
         Self::fromResources([
-            Self::resource(reads, Type::CT_ALIGNED_READS)?,
-            Self::resource(index, Type::CT_READS_INDEX)?,
+            Self::toInputResource(Type::CT_ALIGNED_READS, reads)?,
+            Self::toInputResource(Type::CT_READS_INDEX, index)?,
         ])
     }
     pub fn fromResources(resources: impl IntoIterator<Item = Resource>) -> Result<Self> {
@@ -75,13 +75,26 @@ impl ReadsBundle {
         }
         Self::new(reads)
     }
-    fn resource(path: impl IOPath + Send + Sync + 'static, kind: &str) -> Result<Resource> {
-        if kind != Type::CT_ALIGNED_READS
-            && matches!(path.getExtension(), Some(Ext::BAM | Ext::CRAM | Ext::SAM))
-        {
-            Log::getInstance("ReadsBundle").warn([format!("Provided content type \"{kind}\" for \"{}\" doesn't match derived content type \"{}\"",path.getRawInputString(),Type::CT_ALIGNED_READS)]);
+    fn toInputResource(kind: &str, path: impl IOPath + Send + Sync + 'static) -> Result<Resource> {
+        // Inference runs for the primary path too. It is advisory only.
+        if let Some((inferred, _)) = Self::getInferredContentTypes(&path) {
+            if kind != inferred {
+                Log::getInstance("ReadsBundle").warn([format!(
+                    "Provided content type \"{kind}\" for \"{}\" doesn't match derived content type \"{inferred}\"",
+                    path.getRawInputString()
+                )]);
+            }
         }
         Ok(Arc::new(IOPathResource::new(path, kind, None)?))
+    }
+    fn getInferredContentTypes(path: &dyn IOPath) -> Option<(&'static str, &'static str)> {
+        let format = match path.getExtension()? {
+            Ext::BAM => Type::FMT_READS_BAM,
+            Ext::CRAM => Type::FMT_READS_CRAM,
+            Ext::SAM => Type::FMT_READS_SAM,
+            _ => return None,
+        };
+        Some((Type::CT_ALIGNED_READS, format))
     }
     pub fn intoBundle(self) -> Bundle {
         self.0

@@ -117,6 +117,9 @@ impl IndexCreator for DynamicIndexCreator {
         Ok(())
     }
 
+    fn requiresIndexSequenceDictionary(&self) -> bool {
+        true
+    }
     fn setIndexSequenceDictionary(&mut self, dict: &SAMSequenceDictionary) {
         self.linear.setIndexSequenceDictionary(dict);
         self.interval.setIndexSequenceDictionary(dict);

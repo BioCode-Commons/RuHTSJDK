@@ -77,7 +77,6 @@ pub struct CompressionHeaderFactory<M = ()> {
     map: EncodingMap,
     trials: BTreeMap<i32, Compressor>,
     descriptors: BTreeMap<i32, EncodingDescriptor>,
-    scratch: Vec<u8>,
 }
 
 impl CompressionHeaderFactory {
@@ -185,7 +184,6 @@ impl<M> CompressionHeaderFactory<M> {
             map,
             trials: BTreeMap::new(),
             descriptors: BTreeMap::new(),
-            scratch: Vec::new(),
         }
     }
 
@@ -204,18 +202,9 @@ impl<M> CompressionHeaderFactory<M> {
     ) -> io::Result<CompressionHeader> {
         let mut header =
             CompressionHeader::withFlags(self.map.clone(), coordinate_sorted, true, true);
-        let (dictionary, ids) = tag_dictionary(records)?;
+        let (dictionary, ids) = buildTagIdDictionary(records)?;
         header.setTagIdDictionary(dictionary)?;
-        for id in ids {
-            let compressor = self.trial_compressor(id)?;
-            if let Some(descriptor) = self.descriptors.get(&id) {
-                header.addTagEncoding(id, compressor, descriptor.clone())?;
-            } else {
-                let descriptor = self.descriptor(records, id)?;
-                header.addTagEncoding(id, compressor, descriptor.clone())?;
-                self.descriptors.insert(id, descriptor);
-            }
-        }
+        self.buildTagEncodings(records, &mut header, ids)?;
         let matrix = SubstitutionMatrix::fromSubstitutions(
             records
                 .iter()
@@ -234,16 +223,36 @@ impl<M> CompressionHeaderFactory<M> {
         Ok(header)
     }
 
-    pub fn getDataForTag(&mut self, records: &[Record], id: i32) -> io::Result<Vec<u8>> {
-        self.scratch.clear();
-        for tag in values(records, id) {
-            self.scratch
-                .extend_from_slice(&tag.getValueAsByteArray().map_err(invalid)?);
+    fn buildTagEncodings(
+        &mut self,
+        records: &[Record],
+        header: &mut CompressionHeader,
+        ids: Vec<i32>,
+    ) -> io::Result<()> {
+        for id in ids {
+            let compressor = self.getTagTrialCompressor(id)?;
+            if let Some(descriptor) = self.descriptors.get(&id) {
+                header.addTagEncoding(id, compressor, descriptor.clone())?;
+            } else {
+                let descriptor = self.buildEncodingForTag(records, id)?;
+                header.addTagEncoding(id, compressor, descriptor.clone())?;
+                self.descriptors.insert(id, descriptor);
+            }
         }
-        Ok(self.scratch.clone())
+        Ok(())
     }
 
-    fn trial_compressor(&mut self, id: i32) -> io::Result<Compressor> {
+    pub fn getDataForTag(&mut self, records: &[Record], id: i32) -> io::Result<Vec<u8>> {
+        // The caller owns the resulting bytes. No second full-size buffer
+        // needs to survive the return or a failure partway through the tags.
+        let mut bytes = Vec::new();
+        for tag in values(records, id) {
+            bytes.extend_from_slice(&tag.getValueAsByteArray().map_err(invalid)?);
+        }
+        Ok(bytes)
+    }
+
+    fn getTagTrialCompressor(&mut self, id: i32) -> io::Result<Compressor> {
         if let Some(codec) = self.trials.get(&id) {
             return Ok(Rc::clone(codec));
         }
@@ -263,44 +272,61 @@ impl<M> CompressionHeaderFactory<M> {
         Ok(trial)
     }
 
-    fn descriptor(&mut self, records: &[Record], id: i32) -> io::Result<EncodingDescriptor> {
+    fn buildEncodingForTag(
+        &mut self,
+        records: &[Record],
+        id: i32,
+    ) -> io::Result<EncodingDescriptor> {
         match id as u8 {
-            b'A' | b'c' | b'C' => fixed_width(1, id),
-            b's' | b'S' => fixed_width(2, id),
-            b'I' | b'i' | b'f' => fixed_width(4, id),
+            b'A' | b'c' | b'C' => buildTagEncodingForSize(1, id),
+            b's' | b'S' => buildTagEncodingForSize(2, id),
+            b'I' | b'i' | b'f' => buildTagEncodingForSize(4, id),
             b'Z' => ByteArrayStopEncoding::new(b'\t' as i8, id).toEncodingDescriptor(),
-            b'B' => {
-                self.scratch.clear();
-                let mut range = ByteSizeRange::default();
-                for tag in values(records, id) {
-                    range.observe(CompressionHeaderFactory::getTagValueByteSize(
-                        id as i8,
-                        tag.getValue(),
-                    )?);
-                    self.scratch
-                        .extend_from_slice(&tag.getValueAsByteArray().map_err(invalid)?);
-                }
-                if range.min == range.max {
-                    return fixed_width(range.min, id);
-                }
-                if range.min > 100 {
-                    let unused = CompressionHeaderFactory::getUnusedByte(&self.scratch);
-                    if unused > CompressionHeaderFactory::ALL_BYTES_USED {
-                        return ByteArrayStopEncoding::new(unused as i8, id).toEncodingDescriptor();
-                    }
-                }
-                ByteArrayLenEncoding::new(
-                    ExternalIntegerEncoding::new(id),
-                    ExternalByteArrayEncoding::new(id),
-                )
-                .toEncodingDescriptor()
-            }
+            b'B' => self.buildEncodingForVariableLengthTag(records, id),
             _ => Err(unknown_type(id as i8)),
         }
     }
+    fn buildEncodingForVariableLengthTag(
+        &mut self,
+        records: &[Record],
+        id: i32,
+    ) -> io::Result<EncodingDescriptor> {
+        let mut range = ByteSizeRange::default();
+        // A variable array can use a stop byte only when *all* values exceed
+        // 100 bytes. Track occupancy instead of concatenating every payload.
+        // Preserve serialization and its errors in the original record order.
+        let mut used = [false; 256];
+        let mut first_unused = 0;
+        for tag in values(records, id) {
+            range.observe(CompressionHeaderFactory::getTagValueByteSize(
+                id as i8,
+                tag.getValue(),
+            )?);
+            let bytes = tag.getValueAsByteArray().map_err(invalid)?;
+            if range.min > 100 && first_unused < used.len() {
+                for byte in bytes {
+                    used[usize::from(byte)] = true;
+                }
+                while first_unused < used.len() && used[first_unused] {
+                    first_unused += 1;
+                }
+            }
+        }
+        if range.min == range.max {
+            return buildTagEncodingForSize(range.min, id);
+        }
+        if range.min > 100 && first_unused < used.len() {
+            return ByteArrayStopEncoding::new(first_unused as i8, id).toEncodingDescriptor();
+        }
+        ByteArrayLenEncoding::new(
+            ExternalIntegerEncoding::new(id),
+            ExternalByteArrayEncoding::new(id),
+        )
+        .toEncodingDescriptor()
+    }
 }
 
-fn fixed_width(width: i32, id: i32) -> io::Result<EncodingDescriptor> {
+fn buildTagEncodingForSize(width: i32, id: i32) -> io::Result<EncodingDescriptor> {
     // A single Huffman symbol consumes no bits from the core stream.
     ByteArrayLenEncoding::new(
         CanonicalHuffmanIntegerEncoding::new([width], [0]),
@@ -327,7 +353,7 @@ fn unknown_type(kind: i8) -> io::Error {
 /// Java's dictionary comparator uses length before signed byte order.
 /// Sorting each record's tags and assigning a shared MutableInt are visible
 /// effects even when a later encoding step rejects one of the values.
-fn tag_dictionary(records: &mut [Record]) -> io::Result<(Dictionary, Vec<i32>)> {
+fn buildTagIdDictionary(records: &mut [Record]) -> io::Result<(Dictionary, Vec<i32>)> {
     let mut rows = BTreeMap::new();
     rows.insert(
         (0, Vec::<i8>::new()),
@@ -372,16 +398,214 @@ fn tag_dictionary(records: &mut [Record]) -> io::Result<(Dictionary, Vec<i32>)> 
         );
     }
 
-    // A HashSet<Integer> enumerates ordinary bins in ascending bucket order.
-    // Preserve insertion order for ties. Iteration is visible if an invalid
-    // tag interrupts the registration of compressors in the shared map.
+    order_tag_ids(&mut ids);
+    Ok((dictionary, ids))
+}
+
+fn tag_hash(id: i32) -> i32 {
+    id ^ ((id as u32 >> 16) as i32)
+}
+
+// HashSet iteration controls the first invalid tag, and which trial compressors
+// remain registered after an error. Ordinary bins preserve insertion order.
+// A ninth entry in a bin can force an early resize even at low global load.
+fn order_tag_ids(ids: &mut Vec<i32>) {
+    let mut counts = [0u8; 16];
+    for &id in ids.iter() {
+        let count = &mut counts[(tag_hash(id) as usize) & 15];
+        *count += 1;
+        if *count > 8 {
+            order_colliding_ids(ids);
+            return;
+        }
+    }
     let mut capacity = 16;
     while ids.len() > capacity / 4 * 3 {
         capacity *= 2;
     }
-    ids.sort_by_key(|&id| {
-        let hash = id as u32;
-        (hash ^ (hash >> 16)) as usize & (capacity - 1)
-    });
-    Ok((dictionary, ids))
+    ids.sort_by_key(|&id| tag_hash(id) as usize & (capacity - 1));
+}
+
+#[derive(Default)]
+struct TagBucket {
+    ids: Vec<i32>,
+    tree: Option<Box<CollisionTree>>,
+}
+impl TagBucket {
+    fn treeify(&mut self) {
+        let mut tree = CollisionTree::new();
+        for &id in &self.ids {
+            tree.insert(tag_hash(id), id);
+        }
+        self.tree = Some(Box::new(tree));
+        self.front();
+    }
+    fn front(&mut self) {
+        if let Some(tree) = &self.tree {
+            let root = tree.nodes[tree.root].entry;
+            let at = self
+                .ids
+                .iter()
+                .position(|x| *x == root)
+                .expect("tree root in bucket");
+            self.ids[..=at].rotate_right(1);
+        }
+    }
+    fn push(&mut self, id: i32, capacity: usize) -> bool {
+        if let Some(tree) = &mut self.tree {
+            let parent = tree.insert(tag_hash(id), id);
+            let at = self
+                .ids
+                .iter()
+                .position(|x| *x == parent)
+                .expect("tree parent in bucket");
+            self.ids.insert(at + 1, id);
+            self.front();
+        } else {
+            self.ids.push(id);
+            if self.ids.len() > 8 {
+                if capacity < 64 {
+                    return true;
+                }
+                self.treeify();
+            }
+        }
+        false
+    }
+}
+
+// Java splits a tree bin by the next hash bit. A partition of at most six
+// entries becomes a list, and an unsplit larger partition keeps its tree.
+fn order_colliding_ids(ids: &mut Vec<i32>) {
+    let mut bins: Vec<TagBucket> = (0..16).map(|_| TagBucket::default()).collect();
+    for (index, &id) in ids.iter().enumerate() {
+        let n = bins.len();
+        let resize = bins[tag_hash(id) as usize & (n - 1)].push(id, n);
+        if resize || index + 1 > n / 4 * 3 {
+            bins.resize_with(2 * n, TagBucket::default);
+            for slot in 0..n {
+                if bins[slot].ids.is_empty() {
+                    continue;
+                }
+                let mut bin = std::mem::take(&mut bins[slot]);
+                let (low, high): (Vec<_>, Vec<_>) = bin
+                    .ids
+                    .into_iter()
+                    .partition(|id| tag_hash(*id) as usize & n == 0);
+                let split = !low.is_empty() && !high.is_empty();
+                for (dest, list) in [(slot, low), (slot + n, high)] {
+                    let bucket = &mut bins[dest];
+                    bucket.ids = list;
+                    if bin.tree.is_some() && bucket.ids.len() > 6 {
+                        if split {
+                            bucket.treeify();
+                        } else {
+                            bucket.tree = bin.tree.take();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids.clear();
+    ids.extend(bins.into_iter().flat_map(|b| b.ids));
+}
+
+// Highly colliding integer keys use a red-black tree. Its topology matters
+// because new keys follow their parent in traversal order and the root
+// moves to the front after rebalancing. Index zero is the black sentinel.
+#[derive(Default)]
+struct Link {
+    hash: i32,
+    entry: i32,
+    parent: usize,
+    child: [usize; 2],
+    red: bool,
+}
+struct CollisionTree {
+    nodes: Vec<Link>,
+    root: usize,
+}
+impl CollisionTree {
+    fn new() -> Self {
+        Self {
+            nodes: vec![Link::default()],
+            root: 0,
+        }
+    }
+    fn insert(&mut self, hash: i32, entry: i32) -> i32 {
+        let mut parent = 0;
+        let mut side = 0;
+        let mut at = self.root;
+        while at != 0 {
+            parent = at;
+            // Integer hash spreading is one-to-one for distinct values.
+            side = usize::from(hash > self.nodes[parent].hash);
+            at = self.nodes[parent].child[side];
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Link {
+            hash,
+            entry,
+            parent,
+            red: true,
+            child: [0; 2],
+        });
+        if parent == 0 {
+            self.root = id;
+        } else {
+            self.nodes[parent].child[side] = id;
+        }
+        self.balance(id);
+        self.nodes[parent].entry
+    }
+    // Promote child[side], moving its inner subtree to the old root.
+    fn rotate(&mut self, top: usize, side: usize) {
+        let n = &mut self.nodes;
+        let next = n[top].child[side];
+        let parent = n[top].parent;
+        let middle = n[next].child[1 - side];
+        n[top].child[side] = middle;
+        if middle != 0 {
+            n[middle].parent = top;
+        }
+        n[next].parent = parent;
+        if parent == 0 {
+            self.root = next;
+        } else {
+            let index = usize::from(n[parent].child[1] == top);
+            n[parent].child[index] = next;
+        }
+        n[next].child[1 - side] = top;
+        n[top].parent = next;
+    }
+    fn balance(&mut self, mut id: usize) {
+        loop {
+            let parent = self.nodes[id].parent;
+            if !self.nodes[parent].red {
+                break;
+            }
+            let grand = self.nodes[parent].parent;
+            let side = usize::from(self.nodes[grand].child[1] == parent);
+            let uncle = self.nodes[grand].child[1 - side];
+            if self.nodes[uncle].red {
+                self.nodes[uncle].red = false;
+                self.nodes[parent].red = false;
+                self.nodes[grand].red = true;
+                id = grand;
+                continue;
+            }
+            let pivot = if self.nodes[parent].child[side] == id {
+                parent
+            } else {
+                self.rotate(parent, 1 - side);
+                id
+            };
+            self.nodes[pivot].red = false;
+            self.nodes[grand].red = true;
+            self.rotate(grand, side);
+            break;
+        }
+        self.nodes[self.root].red = false;
+    }
 }

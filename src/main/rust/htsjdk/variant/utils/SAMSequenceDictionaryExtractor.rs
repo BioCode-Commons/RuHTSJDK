@@ -44,6 +44,20 @@ use std::{
     path::Path,
 };
 
+// Path.toUri appends a slash only when the target is an existing
+// directory. A directory ending in ".sam" therefore has no file type.
+fn path_uri(path: &Path) -> io::Result<String> {
+    let mut uri = if path.as_os_str().is_empty() {
+        file_uri(&std::env::current_dir()?)?
+    } else {
+        file_uri(path)?
+    };
+    if !uri.ends_with('/') && (path.as_os_str().is_empty() || path.is_dir()) {
+        uri.push('/');
+    }
+    Ok(uri)
+}
+
 /// SAMSequenceDictionaryExtractor.TYPE in declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DictionaryType {
@@ -89,7 +103,7 @@ impl DictionaryType {
         }
     }
     pub fn forFile(path: impl AsRef<Path>) -> io::Result<Self> {
-        let uri = file_uri(path.as_ref())?;
+        let uri = path_uri(&IOUtil::java_file(path.as_ref()))?;
         for ty in Self::values() {
             if ty.applicableExtensions().iter().any(|s| uri.ends_with(s)) {
                 return Ok(ty);
@@ -108,7 +122,8 @@ impl DictionaryType {
         self,
         path: impl AsRef<Path>,
     ) -> io::Result<Option<SAMSequenceDictionary>> {
-        let path = path.as_ref();
+        let normalized = IOUtil::java_file(path.as_ref());
+        let path = normalized.as_path();
         let name = path.to_string_lossy();
         let header = match self {
             Self::FASTA => {
@@ -119,11 +134,11 @@ impl DictionaryType {
                 }
                 return Err(io::Error::other(SAMException::withMessage(format!(
                     "Could not find dictionary next to reference file {}",
-                    file_uri(path)?
+                    path_uri(path)?
                 ))));
             }
             Self::DICTIONARY => {
-                let file = ParsingUtils::openInputStream(&file_uri(path)?).map_err(|e| {
+                let file = ParsingUtils::openInputStream(&path_uri(path)?).map_err(|e| {
                     io::Error::other(SAMException::withMessageAndCause(
                         format!("Could not open sequence dictionary file: {name}"),
                         e,

@@ -28,6 +28,22 @@ use std::path::{Path, PathBuf};
 
 static FILES: Registry<File> = Registry::new();
 
+// RandomAccessFile and a path channel have different closed-read
+// diagnostics in Java. Keep this marker private so direct Rust users retain
+// the same I/O kind and text, without comparing foreign error strings.
+#[derive(Debug)]
+struct ClosedFileRead;
+
+impl std::fmt::Display for ClosedFileRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClosedChannelException")
+    }
+}
+impl std::error::Error for ClosedFileRead {}
+fn closed_file_read() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, ClosedFileRead)
+}
+
 pub struct SeekableFileStream {
     path: PathBuf,
     source: String,
@@ -51,6 +67,9 @@ impl SeekableFileStream {
         })
     }
 
+    pub(crate) fn is_closed_read(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<ClosedFileRead>())
+    }
     pub fn closeAllInstances() {
         FILES.close_all();
     }
@@ -68,12 +87,17 @@ impl SeekableStream for SeekableFileStream {
         Ok(fs::metadata(&self.path).map_or(0, |m| m.len() as i64))
     }
     fn position(&self) -> io::Result<i64> {
-        self.file.with(|file| Ok(file.stream_position()? as i64))
+        self.file
+            .with_closed(|file| Ok(file.stream_position()? as i64), closed_file_read)
     }
     fn eof(&self) -> io::Result<bool> {
         // EOF is equality here. A seek beyond EOF is legal and distinct.
-        self.file
-            .with(|file| Ok(file.metadata()?.len() == file.stream_position()?))
+        // A short buffered read calls available(), which checks EOF
+        // and position before attempting to refill from the delegate.
+        self.file.with_closed(
+            |file| Ok(file.metadata()?.len() == file.stream_position()?),
+            closed_file_read,
+        )
     }
     fn seek(&mut self, position: i64) -> io::Result<()> {
         if position < 0 {
@@ -102,12 +126,14 @@ impl SeekableStream for SeekableFileStream {
             return Ok(0);
         }
         let output = range(buffer, offset, length)?;
-        self.file.with(|file| read_file(file, output, true))
+        self.file
+            .with_closed(|file| read_file(file, output, true), closed_file_read)
     }
     /// The single-array overload delegates to one RandomAccessFile read.
     fn readBuffer(&mut self, buffer: &mut [u8]) -> io::Result<i32> {
         array_len(buffer)?;
-        self.file.with(|file| read_file(file, buffer, false))
+        self.file
+            .with_closed(|file| read_file(file, buffer, false), closed_file_read)
     }
     fn close(&mut self) -> io::Result<()> {
         self.file.close();

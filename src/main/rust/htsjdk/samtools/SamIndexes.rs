@@ -141,7 +141,8 @@ impl SamIndexes {
                 buffered.seek(0)?;
                 return Ok(Some(match idx {
                     Self::CRAI => {
-                        Box::new(CRAIIndex::openCraiFileAsBaiStream(buffered, dictionary)?)
+                        let index = super::CRAMCRAIIndexer::read_seekable_index(buffered)?;
+                        Box::new(CRAIIndex::as_bai_stream(index, dictionary)?)
                     }
                     _ => Box::new(buffered),
                 }));

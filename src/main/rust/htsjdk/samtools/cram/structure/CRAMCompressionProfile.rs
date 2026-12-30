@@ -67,15 +67,58 @@ impl CRAMCompressionProfile {
         Ok(())
     }
 
+    fn getWrittenDataSeries() -> &'static [DataSeries] {
+        use DataSeries::*;
+        &[
+            AP_AlignmentPositionOffset,
+            BA_Base,
+            BF_BitFlags,
+            BS_BaseSubstitutionCode,
+            CF_CompressionBitFlags,
+            DL_DeletionLength,
+            FC_FeatureCode,
+            FN_NumberOfReadFeatures,
+            FP_FeaturePosition,
+            HC_HardClip,
+            IN_Insertion,
+            MF_MateBitFlags,
+            MQ_MappingQualityScore,
+            NF_RecordsToNextFragment,
+            NP_NextFragmentAlignmentStart,
+            NS_NextFragmentReferenceSequenceID,
+            PD_padding,
+            QS_QualityScore,
+            RG_ReadGroup,
+            RI_RefId,
+            RL_ReadLength,
+            RN_ReadName,
+            RS_RefSkip,
+            SC_SoftClip,
+            TL_TagIdList,
+            TS_InsertSize,
+        ]
+    }
     fn buildCompressorMap(self, level: i32) -> CompressorMap {
+        let mut map = CompressorMap::new();
+        match self {
+            Self::FAST => self.buildFastMap(&mut map, level),
+            Self::NORMAL => self.buildNormalMap(&mut map, level),
+            Self::SMALL => self.buildSmallMap(&mut map, level),
+            Self::ARCHIVE => self.buildArchiveMap(&mut map, level),
+        }
+        map
+    }
+    fn buildFastMap(self, map: &mut CompressorMap, level: i32) {
+        let gzip = Descriptor::withArg(Method::GZIP, level);
+        for &series in Self::getWrittenDataSeries() {
+            map.insert(series, gzip);
+        }
+    }
+    fn buildNormalMap(self, map: &mut CompressorMap, level: i32) {
         use DataSeries::*;
         let gzip = Descriptor::withArg(Method::GZIP, level);
-        let mut map = CompressorMap::new();
-        for &series in DataSeries::values() {
+        for &series in Self::getWrittenDataSeries() {
             let descriptor = match series {
-                TC_TagCount | TN_TagNameAndType | BB_Bases | QQ_scores | TM_TestMark
-                | TV_TestMark => continue,
-                _ if self == Self::FAST => gzip,
                 AP_AlignmentPositionOffset | RI_RefId => {
                     Descriptor::withArg(Method::RANSNx16, RANSOrder::ZERO.ordinal())
                 }
@@ -98,8 +141,14 @@ impl CRAMCompressionProfile {
             };
             map.insert(series, descriptor);
         }
-        map
     }
+    fn buildSmallMap(self, map: &mut CompressorMap, level: i32) {
+        self.buildNormalMap(map, level);
+    }
+    fn buildArchiveMap(self, map: &mut CompressorMap, level: i32) {
+        self.buildNormalMap(map, level);
+    }
+
     fn buildTrialCandidatesMap(self, level: i32) -> Option<TrialCandidatesMap> {
         use DataSeries::*;
         if !matches!(self, Self::ARCHIVE | Self::SMALL) {

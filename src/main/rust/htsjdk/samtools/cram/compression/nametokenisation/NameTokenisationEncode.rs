@@ -6,11 +6,12 @@ use super::super::{
     CompressionUtils,
 };
 use super::{
-    tokens::{DupOrDiffToken, EncodeToken, EndToken},
+    tokens::{EncodeToken, EndToken},
     TokenStreams as T,
 };
-use crate::htsjdk::samtools::cram::CRAMException;
+use crate::htsjdk::samtools::{cram::CRAMException, util::decode_utf8};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{self, ErrorKind},
 };
@@ -77,31 +78,38 @@ impl NameTokenisationEncode {
         *position = input.len();
         let size =
             i32::try_from(input.len()).map_err(|_| invalid("Input exceeds Java buffer length"))?;
-        let mut names = data.split(|&b| b == separator);
-        // split always has a final fragment, either empty or unterminated.
-        names.next_back();
+        let names = extractInputNames(data, separator);
         let mut rows = Vec::new();
         let mut seen = HashMap::new();
         let mut frequencies = [0i32; 256];
         let mut width = 0;
-        for raw in names {
-            let name = String::from_utf8_lossy(raw);
-            let index = rows.len();
-            let tokens = if let Some(&first) = seen.get(name.as_ref()) {
+        // Position zero contains only integer distances. Emit them directly
+        // and keep rows for the name fragments only. A duplicate occupies no
+        // later columns and cannot act as a fragment source for the next row.
+        let mut distances = Column::default();
+        let mut after_duplicate = false;
+        for (index, name) in names.enumerate() {
+            if let Some(&first) = seen.get(name.as_ref()) {
                 let distance: usize = index - first;
-                vec![
-                    DupOrDiffToken::new(T::TOKEN_DUP, Some(&distance.to_string()))
-                        .map_err(cram)?
-                        .into(),
-                ]
+                distances[0].push(T::TOKEN_DUP);
+                distances[T::TOKEN_DUP as usize]
+                    .extend_from_slice(&(distance as i32).to_le_bytes());
+                after_duplicate = true;
+                continue;
+            }
+            distances[0].push(T::TOKEN_DIFF);
+            distances[T::TOKEN_DIFF as usize]
+                .extend_from_slice(&i32::from(index != 0).to_le_bytes());
+            let previous = if after_duplicate {
+                &[]
             } else {
-                let previous = rows.last().map(Vec::as_slice).unwrap_or_default();
-                let tokens = tokenise(&name, index, previous, &mut frequencies)?;
-                seen.insert(name, index);
-                width = width.max(tokens.len());
-                tokens
+                rows.last().map(Vec::as_slice).unwrap_or_default()
             };
+            let tokens = tokeniseName(&name, index, previous, &mut frequencies)?;
+            seen.insert(name, index);
+            width = width.max(tokens.len());
             rows.push(tokens);
+            after_duplicate = false;
         }
         if rows.is_empty() {
             return Err(cram(CRAMException::withMessage(
@@ -113,46 +121,70 @@ impl NameTokenisationEncode {
         }
         let mut out = Vec::new();
         out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&(rows.len() as i32).to_le_bytes());
+        out.extend_from_slice(&(distances[0].len() as i32).to_le_bytes());
         out.push(u8::from(use_arith));
         let mut registry = HashMap::<Vec<u8>, (u8, u8)>::new();
-        for pos in 0..width {
-            let column = distribute(&rows, pos)?;
-            let types = &column[0];
-            let omit_type = types.len() > 1
-                && types[1..].iter().all(|&x| x == T::TOKEN_MATCH)
-                && column[1..].iter().any(|value| !value.is_empty());
-            let mut prefix = T::NEW_POSITION_FLAG_MASK;
-            for (kind, stream) in column.iter().enumerate() {
-                if stream.is_empty() || (kind == 0 && omit_type) {
-                    continue;
-                }
-                let encoded = self.smallest(stream, use_arith, kind)?;
-                let header = prefix | kind as u8;
-                prefix = 0;
-                if let Some(&(previous, ty)) = registry.get(&encoded) {
-                    out.extend_from_slice(&[
-                        header | T::DUP_PREVIOUS_STREAM_FLAG_MASK,
-                        previous,
-                        ty,
-                    ]);
-                } else {
-                    out.push(header);
-                    CompressionUtils::writeUint7(encoded.len() as i32, &mut out)?;
-                    out.extend_from_slice(&encoded);
-                    if encoded.len() > 4 {
-                        registry.insert(encoded, (pos as u8, kind as u8));
-                    }
-                }
-                if out.len() > limit as usize {
-                    return Err(overflow());
-                }
-            }
+        self.serializeTokenStreams(
+            &distances,
+            &mut out,
+            use_arith,
+            0,
+            &mut registry,
+            limit as usize,
+        )?;
+        for pos in 1..=width {
+            let column = distributeTokensForPosition(&rows, pos)?;
+            self.serializeTokenStreams(
+                &column,
+                &mut out,
+                use_arith,
+                pos,
+                &mut registry,
+                limit as usize,
+            )?;
         }
         Ok(out)
     }
 
-    fn smallest(&mut self, input: &[u8], use_arith: bool, kind: usize) -> io::Result<Vec<u8>> {
+    fn serializeTokenStreams(
+        &mut self,
+        column: &Column,
+        out: &mut Vec<u8>,
+        use_arith: bool,
+        pos: usize,
+        registry: &mut HashMap<Vec<u8>, (u8, u8)>,
+        limit: usize,
+    ) -> io::Result<()> {
+        let types = &column[0];
+        let omit_type = types.len() > 1
+            && types[1..].iter().all(|&x| x == T::TOKEN_MATCH)
+            && column[1..].iter().any(|value| !value.is_empty());
+        let mut prefix = T::NEW_POSITION_FLAG_MASK;
+        for (kind, stream) in column.iter().enumerate() {
+            if stream.is_empty() || (kind == 0 && omit_type) {
+                continue;
+            }
+            let encoded = self.tryCompress(stream, use_arith, kind)?;
+            let header = prefix | kind as u8;
+            prefix = 0;
+            if let Some(&(previous, ty)) = registry.get(&encoded) {
+                out.extend_from_slice(&[header | T::DUP_PREVIOUS_STREAM_FLAG_MASK, previous, ty]);
+            } else {
+                out.push(header);
+                CompressionUtils::writeUint7(encoded.len() as i32, out)?;
+                out.extend_from_slice(&encoded);
+                if encoded.len() > 4 {
+                    registry.insert(encoded, (pos as u8, kind as u8));
+                }
+            }
+            if out.len() > limit {
+                return Err(overflow());
+            }
+        }
+        Ok(())
+    }
+
+    fn tryCompress(&mut self, input: &[u8], use_arith: bool, kind: usize) -> io::Result<Vec<u8>> {
         let mut best = None::<Vec<u8>>;
         for &flags in FLAGS[kind] {
             if flags & ORDER != 0 && input.len() < 100 {
@@ -182,23 +214,43 @@ impl NameTokenisationEncode {
     }
 }
 
-fn tokenise(
+fn extractInputNames(data: &[u8], separator: u8) -> impl Iterator<Item = Cow<'_, str>> {
+    let mut names = data.split(move |&b| b == separator);
+    // Only complete names are encoded. Keep valid input borrowed. Java
+    // treats an encoded surrogate as one replacement, even at the end.
+    names.next_back();
+    names.map(|raw| match std::str::from_utf8(raw) {
+        Ok(name) => Cow::Borrowed(name),
+        Err(_) => Cow::Owned(decode_utf8(raw.to_vec())),
+    })
+}
+
+fn isAlphanumeric(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+fn isAllDigits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn isAllDigitsLeadingZero(value: &str) -> bool {
+    value.starts_with('0') && isAllDigits(value)
+}
+
+fn tokeniseName(
     name: &str,
     index: usize,
     previous: &[EncodeToken],
     frequencies: &mut [i32; 256],
 ) -> io::Result<Vec<EncodeToken>> {
-    let distance = if index == 0 { "0" } else { "1" };
-    let mut tokens = vec![EncodeToken::from(
-        DupOrDiffToken::new(T::TOKEN_DIFF, Some(distance)).map_err(cram)?,
-    )];
+    let mut tokens = Vec::new();
     let bytes = name.as_bytes();
     let mut offset = 0;
     while offset < bytes.len() {
         let start = offset;
-        let word = bytes[start].is_ascii_alphanumeric();
+        let word = isAlphanumeric(bytes[start]);
         while offset < bytes.len()
-            && bytes[offset].is_ascii_alphanumeric() == word
+            && isAlphanumeric(bytes[offset]) == word
             && (!word || offset - start < 9)
         {
             offset += 1;
@@ -206,21 +258,18 @@ fn tokenise(
         // Non-ASCII bytes belong to the same non-alphanumeric group, so
         // no UTF-8 code point is split across the resulting boundaries.
         let fragment = &name[start..offset];
-        let numeric = fragment.bytes().all(|c| c.is_ascii_digit());
-        let mut kind = if numeric {
-            if fragment.starts_with('0') {
-                T::TOKEN_DIGITS0
-            } else {
-                T::TOKEN_DIGITS
-            }
+        let mut kind = if isAllDigitsLeadingZero(fragment) {
+            T::TOKEN_DIGITS0
+        } else if isAllDigits(fragment) {
+            T::TOKEN_DIGITS
         } else if fragment.encode_utf16().count() == 1 {
             T::TOKEN_CHAR
         } else {
             T::TOKEN_STRING
         };
-        let pos = tokens.len();
-        if previous.len() > pos + 1 {
-            let prior = &previous[pos];
+        let pos = tokens.len() + 1;
+        if previous.len() > pos {
+            let prior = &previous[pos - 1];
             let value = prior.getActualValue().map_err(cram)?.unwrap_or_default();
             let prior_type = prior.getTokenType();
             if value == fragment {
@@ -260,17 +309,35 @@ fn number(value: &str) -> io::Result<i32> {
         .map_err(|_| invalid(format!("For input string: \"{value}\"")))
 }
 
-fn distribute(rows: &[Vec<EncodeToken>], pos: usize) -> io::Result<Column> {
+// Empty Vec slots allocate lazily on first use.
+fn getByteBufferFor(column: &mut Column, kind: u8) -> &mut Vec<u8> {
+    &mut column[kind as usize]
+}
+
+fn writeString(slot: &mut Vec<u8>, value: &str) {
+    if value.is_ascii() {
+        slot.extend_from_slice(value.as_bytes());
+    } else {
+        slot.extend(
+            value
+                .chars()
+                .map(|c| if c.is_ascii() { c as u8 } else { b'?' }),
+        );
+    }
+    slot.push(0);
+}
+
+fn distributeTokensForPosition(rows: &[Vec<EncodeToken>], pos: usize) -> io::Result<Column> {
     let mut column = Column::default();
     for row in rows {
-        let Some(token) = row.get(pos) else {
+        let Some(token) = row.get(pos - 1) else {
             continue;
         };
         let kind = token.getTokenType();
         column[0].push(kind);
-        let slot = &mut column[kind as usize];
+        let slot = getByteBufferFor(&mut column, kind);
         match kind {
-            T::TOKEN_DIFF | T::TOKEN_DUP | T::TOKEN_DIGITS | T::TOKEN_DIGITS0 => {
+            T::TOKEN_DIGITS | T::TOKEN_DIGITS0 => {
                 slot.extend_from_slice(&token.getRelativeValueAsInt()?.to_le_bytes());
                 if kind == T::TOKEN_DIGITS0 {
                     let digits = token.getRelativeValue().map_err(cram)?.unwrap_or_default();
@@ -283,12 +350,7 @@ fn distribute(rows: &[Vec<EncodeToken>], pos: usize) -> io::Result<Column> {
             }
             T::TOKEN_STRING => {
                 let value = token.getRelativeValue().map_err(cram)?.unwrap_or_default();
-                slot.extend(
-                    value
-                        .chars()
-                        .map(|c| if c.is_ascii() { c as u8 } else { b'?' }),
-                );
-                slot.push(0);
+                writeString(slot, value);
             }
             T::TOKEN_DELTA | T::TOKEN_DELTA0 => slot.push(token.getRelativeValueAsInt()? as u8),
             T::TOKEN_NOP | T::TOKEN_MATCH | T::TOKEN_END => {}

@@ -81,12 +81,15 @@ impl fmt::Display for PartialLiftover {
             self.fromInterval.length()
         )?;
         if let Some(to) = &self.toInterval {
+            // Use the same Java 17 float spelling as the SAM tag writer.
+            let mut percent = String::new();
+            super::super::text_tag_codec::format_float(self.percentLiftedOver, &mut percent);
             write!(
                 f,
                 "{to}({}) using chain {} ; pct matched {}",
                 to.getStrand().encode(),
                 self.chainId,
-                number_text(self.percentLiftedOver)
+                percent
             )
         } else {
             write!(f, "null using chain {}", self.chainId)
@@ -99,13 +102,20 @@ struct Intersection {
     start: i32,
     end: i32,
 }
-impl Intersection {
-    fn target(&self, chain: &Chain, source: &Interval) -> Result<Interval> {
-        let (mut start, mut end) = (self.start, self.end);
+impl LiftOver {
+    // The intersection already carries the offsets applied to the two
+    // target blocks. Strand reversal happens before conversion to 1-based.
+    fn createToInterval(
+        intervalName: Option<&str>,
+        sourceNegativeStrand: bool,
+        chain: &Chain,
+        hit: &Intersection,
+    ) -> Result<Interval> {
+        let (mut start, mut end) = (hit.start, hit.end);
         if end <= start || start < 0 {
             return Err(ChainError::sam(format!(
                 "Something strange lifting over interval {}",
-                source.getName().unwrap_or("null")
+                intervalName.unwrap_or("null")
             )));
         }
         if chain.toOppositeStrand {
@@ -118,52 +128,53 @@ impl Intersection {
             chain.toSequenceName.as_str(),
             start.wrapping_add(1),
             end,
-            chain.toOppositeStrand ^ source.isNegativeStrand(),
-            source.getName(),
+            chain.toOppositeStrand ^ sourceNegativeStrand,
+            intervalName,
         ))
     }
-}
-fn intersect(chain: &Chain, interval: &Interval) -> Result<Option<Intersection>> {
-    let start = interval.getStart().wrapping_sub(1);
-    let end = interval.getEnd();
-    let blocks = chain.getBlocks();
-    // Validation establishes monotone block ends for ordinary chains.
-    // Preserve the linear scan for unusual non-positive or wrapping blocks.
-    let first = if chain.sorted_blocks {
-        blocks.partition_point(|b| b.getFromEnd() <= start)
-    } else {
-        0
-    };
-    let mut result = Intersection {
-        length: 0,
-        start: 0,
-        end: 0,
-    };
-    let mut found = false;
-    for block in &blocks[first..] {
-        if block.fromStart >= end {
-            break;
+
+    fn targetIntersection(chain: &Chain, interval: &Interval) -> Result<Option<Intersection>> {
+        let start = interval.getStart().wrapping_sub(1);
+        let end = interval.getEnd();
+        let blocks = chain.getBlocks();
+        // Validation establishes monotone block ends for ordinary chains.
+        // Preserve the linear scan for unusual non-positive or wrapping blocks.
+        let first = if chain.sorted_blocks {
+            blocks.partition_point(|b| b.getFromEnd() <= start)
+        } else {
+            0
+        };
+        let mut result = Intersection {
+            length: 0,
+            start: 0,
+            end: 0,
+        };
+        let mut found = false;
+        for block in &blocks[first..] {
+            if block.fromStart >= end {
+                break;
+            }
+            let block_end = block.getFromEnd();
+            if block_end <= start {
+                continue;
+            }
+            let begin = start.max(block.fromStart);
+            let stop = end.min(block_end);
+            if !found {
+                result.start = block
+                    .toStart
+                    .wrapping_add(begin.wrapping_sub(block.fromStart));
+                found = true;
+            }
+            result.end = block.getToEnd().wrapping_sub(block_end.wrapping_sub(stop));
+            let n = stop.wrapping_sub(begin);
+            if n <= 0 {
+                return Err(ChainError::sam("Should have been some intersection."));
+            }
+            result.length = result.length.wrapping_add(n);
         }
-        let block_end = block.getFromEnd();
-        if block_end <= start {
-            continue;
-        }
-        let begin = start.max(block.fromStart);
-        let stop = end.min(block_end);
-        if !found {
-            result.start = block
-                .toStart
-                .wrapping_add(begin.wrapping_sub(block.fromStart));
-            found = true;
-        }
-        result.end = block.getToEnd().wrapping_sub(block_end.wrapping_sub(stop));
-        let n = stop.wrapping_sub(begin);
-        if n <= 0 {
-            return Err(ChainError::sam("Should have been some intersection."));
-        }
-        result.length = result.length.wrapping_add(n);
+        Ok((result.length != 0).then_some(result))
     }
-    Ok((result.length != 0).then_some(result))
 }
 fn check(interval: &Interval) -> Result<()> {
     if interval.length() == 0 {
@@ -255,7 +266,7 @@ impl LiftOver {
         let mut candidate = None;
         let mut below = false;
         for chain in ordered(self.chains.getOverlaps(interval), false) {
-            let Some(hit) = intersect(&chain, interval)? else {
+            let Some(hit) = Self::targetIntersection(&chain, interval)? else {
                 continue;
             };
             if f64::from(hit.length) >= required {
@@ -274,7 +285,13 @@ impl LiftOver {
             }
         }
         match candidate {
-            Some((chain, hit)) => hit.target(&chain, interval).map(Some),
+            Some((chain, hit)) => Self::createToInterval(
+                interval.getName(),
+                interval.isNegativeStrand(),
+                &chain,
+                &hit,
+            )
+            .map(Some),
             None => {
                 if below {
                     self.failed.set(self.failed.get().wrapping_add(1))
@@ -290,10 +307,15 @@ impl LiftOver {
             let from = interval
                 .intersect(&chain.interval)
                 .map_err(ChainError::argument)?;
-            let report = match intersect(&chain, &from)? {
+            let report = match Self::targetIntersection(&chain, &from)? {
                 Some(hit) => PartialLiftover::new(
                     from,
-                    hit.target(&chain, interval)?,
+                    Self::createToInterval(
+                        interval.getName(),
+                        interval.isNegativeStrand(),
+                        &chain,
+                        &hit,
+                    )?,
                     chain.id,
                     hit.length as f32 / interval.length() as f32,
                 ),

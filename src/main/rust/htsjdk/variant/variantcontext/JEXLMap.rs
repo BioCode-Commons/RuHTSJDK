@@ -73,10 +73,14 @@ impl<'a> JEXLMap<'a> {
         policy: JexlMissingValueTreatment,
     ) -> Self {
         Self {
-            entries: expressions.iter().map(|exp| (exp, None)).collect(),
+            entries: Self::initializeMap(expressions),
             scope,
             policy,
         }
+    }
+
+    fn initializeMap(expressions: &'a [JexlVCMatchExp]) -> Vec<(&'a JexlVCMatchExp, Option<bool>)> {
+        expressions.iter().map(|exp| (exp, None)).collect()
     }
 
     /// Unknown names return None without creating a rule.
@@ -97,7 +101,7 @@ impl<'a> JEXLMap<'a> {
         if let Some(i) = self.position(exp) {
             return self.evaluate(i);
         }
-        let result = self.run(exp)?;
+        let result = self.evaluateExpression(exp)?;
         self.entries.push((exp, Some(result)));
         Ok(result)
     }
@@ -153,26 +157,36 @@ impl<'a> JEXLMap<'a> {
         if let Some(value) = self.entries[i].1 {
             return Ok(value);
         }
-        let value = self.run(self.entries[i].0)?;
+        let value = self.evaluateExpression(self.entries[i].0)?;
         self.entries[i].1 = Some(value);
         Ok(value)
     }
 
-    fn run(&self, expression: &JexlVCMatchExp) -> Result<bool, ExpressionError> {
-        match self.scope {
+    fn createContext<'b>(
+        site: Option<&'b VariantContext>,
+        genotype: Option<&'b Genotype>,
+    ) -> Option<super::JexlRecordContext<'b>> {
+        site.map(|site| match genotype {
+            Some(sample) => GenotypeJEXLContext::forRecord(site, sample),
+            None => VariantJEXLContext::forRecord(site),
+        })
+    }
+
+    fn evaluateExpression(&self, expression: &JexlVCMatchExp) -> Result<bool, ExpressionError> {
+        let snapshot;
+        let context = match self.scope {
             Scope::Projected(site, genotype) => {
-                VariantContextUtils::r#match(site, genotype, expression, self.policy)
+                return VariantContextUtils::r#match(site, genotype, expression, self.policy);
             }
-            Scope::Record(Some(site), genotype) => {
-                VariantContextUtils::matchRecord(site, genotype, expression, self.policy)
+            Scope::Record(site, genotype) => Self::createContext(site, genotype),
+            Scope::Shared(site, genotype) => {
+                snapshot = site.snapshot();
+                Self::createContext(Some(&snapshot), genotype)
             }
-            Scope::Shared(site, genotype) => VariantContextUtils::matchRecord(
-                &site.snapshot(),
-                genotype,
-                expression,
-                self.policy,
-            ),
-            Scope::Record(None, _) => self.policy.getMissingValueOrExplode(),
+        };
+        match context {
+            Some(c) => VariantContextUtils::matchRecord(c.site, c.sample, expression, self.policy),
+            None => self.policy.getMissingValueOrExplode(),
         }
     }
 

@@ -29,7 +29,7 @@
 //! virtual offsets and its own close action. The index is finalized only
 //! after the sink has completed its final data block.
 #![allow(non_snake_case)]
-use super::super::VariantContext;
+use super::super::{VariantContext, VariantContextError};
 use crate::htsjdk::{
     samtools::{
         util::{file_uri, BlockCompressedOutputStream, LocationAware, RuntimeIOException},
@@ -45,6 +45,7 @@ use std::{
 pub struct IndexingVariantContextWriter<W, I = DynamicIndexCreator> {
     name: String,
     location: Option<PathBuf>,
+    implicit_path: bool,
     dictionary: Option<SAMSequenceDictionary>,
     output: Option<W>,
     position: i64,
@@ -63,12 +64,7 @@ impl<W: Write> IndexingVariantContextWriter<W> {
         enableOnTheFlyIndexing: bool,
     ) -> io::Result<Self> {
         let index = if enableOnTheFlyIndexing {
-            let path = location.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "An index requires an output path",
-                )
-            })?;
+            let path = location.unwrap_or_else(|| Path::new(""));
             Some(DynamicIndexCreator::new(
                 path,
                 IndexBalanceApproach::FOR_SEEK_TIME,
@@ -76,9 +72,10 @@ impl<W: Write> IndexingVariantContextWriter<W> {
         } else {
             None
         };
-        Ok(Self::withIndexCreator(
-            name, location, output, refDict, index,
-        ))
+        Ok(
+            Self::withIndexCreator(name, location, output, refDict, index)
+                .withImplicitIndexPath(location.is_none()),
+        )
     }
 }
 impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
@@ -93,6 +90,7 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
         Self {
             name: name.into(),
             location: location.map(Path::to_owned),
+            implicit_path: false,
             dictionary: refDict,
             output: Some(output),
             position: 0,
@@ -112,6 +110,10 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
                 .unwrap_or(Self::DEFAULT_READER_NAME)
                 .to_owned()),
         }
+    }
+    pub(super) fn withImplicitIndexPath(mut self, missing: bool) -> Self {
+        self.implicit_path = missing;
+        self
     }
     pub fn withCloseAction(mut self, close: fn(&mut W) -> io::Result<()>) -> Self {
         self.finish = close;
@@ -158,14 +160,30 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
         Ok(())
     }
     pub fn close(&mut self) -> io::Result<()> {
-        self.finish_stream().map_err(|e| {
-            io::Error::other(RuntimeIOException::withMessageAndCause(
-                format!("Unable to close index for {}", self.name),
-                e,
-            ))
-        })
+        if let Err(e) = self.finish_output() {
+            return Err(self.close_error(e));
+        }
+        if let Some(index) = self.index.as_mut() {
+            // Java passes the dictionary after closing the stream, before
+            // finalizing the index or resolving its destination. A null
+            // dictionary in a Tribble creator is an unchecked exception.
+            if let Some(dict) = &self.dictionary {
+                index.setIndexSequenceDictionary(dict);
+            } else if index.requiresIndexSequenceDictionary() {
+                return Err(io::Error::other(VariantContextError::null(
+                    r#"Cannot invoke "htsjdk.samtools.SAMSequenceDictionary.getSequences()" because "dict" is null"#,
+                )));
+            }
+        }
+        self.finish_index()
     }
-    fn finish_stream(&mut self) -> io::Result<()> {
+    fn close_error(&self, e: io::Error) -> io::Error {
+        io::Error::other(RuntimeIOException::withMessageAndCause(
+            format!("Unable to close index for {}", self.name),
+            e,
+        ))
+    }
+    fn finish_output(&mut self) -> io::Result<()> {
         if let Some(output) = self.output.as_mut() {
             (self.finish)(output)?;
             if let Some(offset) = self.offset {
@@ -173,21 +191,38 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
             }
             self.output = None;
         }
-        if let Some(index) = self.index.as_mut() {
-            let path = self.location.as_deref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "An index requires an output path",
-                )
-            })?;
-            if let Some(dict) = &self.dictionary {
-                index.setIndexSequenceDictionary(dict);
-            }
-            index
-                .finalizeIndex(self.position)?
-                .writeBasedOnFeaturePath(path)?;
-            self.index = None;
+        Ok(())
+    }
+    fn finish_index(&mut self) -> io::Result<()> {
+        let Some(index) = self.index.as_mut() else {
+            return Ok(());
+        };
+        // An implicit creator needs the feature path to construct its index.
+        // An explicit creator can finish first, even for a stream destination.
+        if self.implicit_path {
+            return Err(io::Error::other(VariantContextError::null(
+                r#"Cannot invoke "java.nio.file.Path.toAbsolutePath()" because "featurePath" is null"#,
+            )));
         }
+        let built = index.finalizeIndex(self.position).map_err(|e| {
+            if let Some(arg) = e
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<crate::htsjdk::utils::ValidationError>())
+            {
+                io::Error::other(VariantContextError::argument(arg.to_string()))
+            } else {
+                self.close_error(e)
+            }
+        })?;
+        let path = self.location.as_deref().ok_or_else(|| {
+            io::Error::other(VariantContextError::null(
+                r#"Cannot invoke "java.nio.file.Path.getFileSystem()" because "path" is null"#,
+            ))
+        })?;
+        built
+            .writeBasedOnFeaturePath(path)
+            .map_err(|e| self.close_error(e))?;
+        self.index = None;
         Ok(())
     }
     fn output(&mut self) -> io::Result<&mut W> {

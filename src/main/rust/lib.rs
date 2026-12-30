@@ -871,8 +871,10 @@ pub mod htsjdk {
         };
         pub use file_truncated_exception::FileTruncatedException;
         pub use genomic_index_util::{CandidateBins, GenomicIndexUtil};
-        pub(crate) use high_accuracy_downsampling_iterator::traversal_order as java_string_hash_order;
         pub use high_accuracy_downsampling_iterator::HighAccuracyDownsamplingIterator;
+        pub(crate) use high_accuracy_downsampling_iterator::{
+            java_hash_order, traversal_order as java_string_hash_order, JavaTraversalKey,
+        };
         pub use htsget_bam_file_reader::{
             HtsgetBAMFileReader, HtsgetBAMQueryMultipleIntervalsIteratorFilter,
         };
@@ -2356,7 +2358,7 @@ pub mod htsjdk {
             #[path = "SimpleBEDFeature.rs"]
             mod simple_bed_feature;
 
-            pub use bed_codec::{BEDCodec, StartOffset};
+            pub use bed_codec::{BEDCodec, BEDDecodeError, StartOffset};
             pub use bed_feature::BEDFeature;
             pub use full_bed_feature::{Exon, Exon2, FullBEDFeature};
             pub use simple_bed_feature::SimpleBEDFeature;
@@ -2571,7 +2573,7 @@ pub mod htsjdk {
             mod url_helper_factory;
 
             pub use ftp_helper::FTPHelper;
-            pub use http_helper::HTTPHelper;
+            pub use http_helper::{HTTPConnection, HTTPHelper};
             pub use little_endian_input_stream::LittleEndianInputStream;
             pub use little_endian_output_stream::LittleEndianOutputStream;
             pub use math_utils::{MathUtils, RunningStat};
@@ -2729,7 +2731,9 @@ pub mod htsjdk {
             };
             pub use variant_context_comparator::VariantContextComparator;
             pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
-            pub use variant_jexl_context::VariantJEXLContext;
+            pub use variant_jexl_context::{
+                JexlRecordContext, JexlRecordValue, VariantJEXLContext,
+            };
 
             pub mod filter {
                 #[path = "CompoundFilter.rs"]
@@ -2879,7 +2883,7 @@ pub mod htsjdk {
             #[path = "VCFIDHeaderLine.rs"]
             mod vcfid_header_line;
 
-            pub use abstract_vcf_codec::{AbstractVCFCodec, VCFCodecError};
+            pub use abstract_vcf_codec::{AbstractVCFCodec, VCFCodecError, VCFFilterList};
             pub use vcf3_codec::VCF3Codec;
             pub use vcf_alt_header_line::VCFAltHeaderLine;
             pub use vcf_codec::VCFCodec;

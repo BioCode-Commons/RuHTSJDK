@@ -32,9 +32,20 @@ use super::{
     GenomicIndexUtil as Genomic, IndexFileBuffer, IndexStreamBuffer, LinearIndex,
     MemoryMappedFileBuffer, RandomAccessFileBuffer, SAMException, SAMSequenceDictionary,
 };
-use std::{collections::HashMap, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    path::Path,
+};
 
 type Result<T> = std::result::Result<T, Error>;
+
+struct DecodedQuery<B> {
+    bins: B,
+    count: i32,
+    stats: BAMIndexMetaData,
+    linear: LinearIndex,
+}
 
 pub struct AbstractBAMFileIndex<'a> {
     buffer: Box<dyn IndexFileBuffer + 'a>,
@@ -204,6 +215,70 @@ impl<'a> AbstractBAMFileIndex<'a> {
         start: i32,
         end: i32,
     ) -> Result<Option<BAMIndexContent>> {
+        let Some(result) = self.read_query(
+            reference,
+            start,
+            end,
+            |capacity| vec![None; capacity],
+            |bins, number, chunks| {
+                let mut bin = Bin::new(reference, number);
+                bin.setChunkList(Some(chunks));
+                bins[number as usize] = Some(Box::new(bin));
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let bins = BinningIndexContentBinList::from_sparse(result.bins, result.count);
+        Ok(Some(BAMIndexContent::new(
+            reference,
+            bins,
+            result.stats,
+            result.linear,
+        )))
+    }
+
+    // Disk queries immediately discard the bins after collecting their chunks.
+    // Retain only populated lists, with array order and last-write semantics
+    // for repeated bin numbers. Full and cached queries still expose all bins.
+    pub(super) fn query_for_span(
+        &mut self,
+        reference: i32,
+        start: i32,
+        end: i32,
+    ) -> Result<Option<(Vec<Chunk>, LinearIndex)>> {
+        let Some(result) = self.read_query(
+            reference,
+            start,
+            end,
+            |_| BTreeMap::new(),
+            |bins, number, chunks| {
+                if chunks.is_empty() {
+                    bins.remove(&number);
+                } else {
+                    bins.insert(number, chunks);
+                }
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut lists = result.bins.into_values();
+        let mut chunks = lists.next().unwrap_or_default();
+        for mut list in lists {
+            chunks.append(&mut list);
+        }
+        Ok(Some((chunks, result.linear)))
+    }
+
+    fn read_query<B>(
+        &mut self,
+        reference: i32,
+        start: i32,
+        end: i32,
+        init: impl FnOnce(usize) -> B,
+        mut insert: impl FnMut(&mut B, i32, Vec<Chunk>),
+    ) -> Result<Option<DecodedQuery<B>>> {
         if reference >= self.getNumberOfReferences()? {
             return Ok(None);
         }
@@ -219,7 +294,7 @@ impl<'a> AbstractBAMFileIndex<'a> {
             .checked_add(1)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| Error::NegativeArraySize(max.wrapping_add(1)))?;
-        let mut bins = vec![None; capacity];
+        let mut bins = init(capacity);
         for _ in 0..count {
             let number = self.readInteger()?;
             let n = self.readInteger()?;
@@ -236,14 +311,12 @@ impl<'a> AbstractBAMFileIndex<'a> {
             } else {
                 self.skipItems(n, 16)?;
             }
-            let mut bin = Bin::new(reference, number);
-            bin.setChunkList(Some(chunks));
-            let slot = bins.get_mut(number as usize).ok_or_else(|| {
-                Error::Index(format!(
+            if number as usize >= capacity {
+                return Err(Error::Index(format!(
                     "Index {number} out of bounds for length {capacity}"
-                ))
-            })?;
-            *slot = Some(Box::new(bin));
+                )));
+            }
+            insert(&mut bins, number, chunks);
         }
         let n = self.readInteger()?;
         let first = LinearIndex::convertToLinearIndexOffset(start);
@@ -265,10 +338,13 @@ impl<'a> AbstractBAMFileIndex<'a> {
             }
         }
         let linear = LinearIndex::new(reference, first, entries);
-        let bins =
-            BinningIndexContentBinList::from_sparse(bins, count.wrapping_sub(i32::from(meta_seen)));
         let stats = BAMIndexMetaData::fromChunks(Some(&meta))?;
-        Ok(Some(BAMIndexContent::new(reference, bins, stats, linear)))
+        Ok(Some(DecodedQuery {
+            bins,
+            count: count.wrapping_sub(i32::from(meta_seen)),
+            stats,
+            linear,
+        }))
     }
     fn getMaxBinNumberForReference(&self, reference: i32) -> i32 {
         self.dictionary

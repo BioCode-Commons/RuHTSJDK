@@ -91,6 +91,9 @@ impl IntervalIndexCreator {
 impl IndexCreator for IntervalIndexCreator {
     type Output = IntervalTreeIndex;
 
+    fn requiresIndexSequenceDictionary(&self) -> bool {
+        true
+    }
     fn setIndexSequenceDictionary(&mut self, dict: &SAMSequenceDictionary) {
         self.metadata.setIndexSequenceDictionary(dict);
     }
