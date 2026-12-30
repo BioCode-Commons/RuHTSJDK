@@ -1395,12 +1395,12 @@ would hash a record, to get the same error at the same place.
 **Java.**
 - `htsjdk/samtools/MemoryMappedFileBuffer.java`: `MemoryMappedFileBuffer.readBytes:27-29`, `MemoryMappedFileBuffer.readInteger:32-34`,
   `MemoryMappedFileBuffer.readLong:37-39`
-- `htsjdk/samtools/AbstractBAMFileIndex.java`: `AbstractBAMFileIndex.query:264-332`
+- `htsjdk/samtools/AbstractBAMFileIndex.java`: `AbstractBAMFileIndex.query:264-332`, `AbstractBAMFileIndex.skipToSequence:415-450`
 - `htsjdk/samtools/DiskBasedBAMFileIndex.java`: `DiskBasedBAMFileIndex.getSpanOverlapping:59-69`
 
 **Rust.**
 - `src/main/rust/htsjdk/samtools/MemoryMappedFileBuffer.rs`: `MemoryMappedFileBuffer`
-- `src/main/rust/htsjdk/samtools/AbstractBAMFileIndex.rs`: `AbstractBAMFileIndex::read_content`
+- `src/main/rust/htsjdk/samtools/AbstractBAMFileIndex.rs`: `AbstractBAMFileIndex::read_content`, `AbstractBAMFileIndex::skipBins`
 - `src/main/rust/htsjdk/samtools/DiskBasedBAMFileIndex.rs`: `DiskBasedBAMFileIndex::getSpanOverlapping`
 
 **Compared with.** (a) A read of the file for each value. (b) `AbstractBAMFileIndex::query`, which follows Java.
@@ -1424,14 +1424,20 @@ the file, with the errors of that read. (b) A bin outside the region has an empt
 `getAllChunks`. It is read, and its number is checked, in either case, so that an error comes at the same place. Two
 bins with one number are both inside the region or both outside, so the later one replaces the earlier one as in Java.
 
+While skipping an earlier reference, a damaged chunk count can move the cursor backwards. If a backwards skip
+lands at the same position twice, the intervening bins repeat. Each skip depends only on the bytes at that position.
+Skipping whole repetitions leaves the cursor unchanged. Reading the remaining bins gives the same linear count
+and subsequent error or span. A stream that ignores negative skips never enters this case.
+
 **Limits.** If the file is overwritten while it is open, up to 64 KiB can still have their old content. If it becomes
 shorter, a read behind the new end is an error of the system. Java maps the file: it sees new content at once, and
 the JVM reports an error of its own behind the new end.
 
-**Tests.** `a_window_is_the_file`, `bins_outside_the_region_can_be_left_out`
+**Tests.** `a_window_is_the_file`, `bins_outside_the_region_can_be_left_out`, `a_backward_skip_can_repeat_the_same_bins`
 
 **Evidence.** 654 runs on files with intact, cut and overwritten indexes against Java, among them indexes larger
-than three windows with damage at the borders of the windows.
+than three windows with damage at the borders of the windows. Another 100 comparisons covered backward skips
+with varying cycle lengths and bin counts.
 
 ### EQH-RECORD-TEXT Lines of SAM text made at once
 
@@ -2342,6 +2348,7 @@ records. Records of further headers are decoded.
 
 **Java.**
 - `htsjdk/variant/vcf/AbstractVCFCodec.java`: `AbstractVCFCodec.decodeLine:375-396`
+- `htsjdk/variant/vcf/VCFRecordCodec.java`: `VCFRecordCodec.encode:44-46`, `VCFRecordCodec.decode:49-57`
 - `htsjdk/variant/vcf/VCFEncoder.java`: `VCFEncoder.write:104-190`
 - `htsjdk/variant/variantcontext/writer/VCFWriter.java`: `VCFWriter.add:264-285`
 - `htsjdk/variant/variantcontext/writer/BCF2Writer.java`: `BCF2Writer.add:203-220`, `BCF2Writer.canSafelyWriteRawGenotypesBytes:326-335`
@@ -2350,7 +2357,7 @@ records. Records of further headers are decoded.
 - `src/main/rust/htsjdk/variant/vcf/VCFCodec.rs`: `VCFStreamCodec::block`, `VCFPlainSite`, `VCFSiteInfo::compatible`,
   `VCFProjectedInfo`, `VCFSelectedSamples`, `VCFCallsCodec::calls`, `ScalarInfoPlan`
 - `src/main/rust/htsjdk/variant/vcf/VCFRecordCodec.rs`: `VCFRecordCodec::encodeSiteRecord`,
-  `VCFRecordCodec::decodeSiteRecord`
+  `VCFRecordCodec::decodeSiteRecord`, `VCFRecordCodec::encodedOnlyPlainSites`
 - `src/main/rust/htsjdk/variant/vcf/VCFFileReader.rs`: `BCFCopyReader`
 - `src/main/rust/htsjdk/variant/bcf2/BCF2Codec.rs`: `transfer::Plan`
 - `src/main/rust/htsjdk/variant/variantcontext/writer/VCFWriter.rs`: `VCFWriter::copyBCF`,
@@ -2384,8 +2391,8 @@ of each record right after its `add`.
    and key in the record is declared so that the encoder accepts it and treats a flag alike.
    [branch: VCFSiteInfo::compatible, VCFPlainSite::compatible_samples, VCFCallBlock::matches_header, transfer::Plan::new]
 6. A run of `tryWriteOrderedRun` has been written by `VCFRecordCodec` with the header of the writer, from compact forms
-   only. So its lines are ASCII, and the encoder would write each of them again. The caller has checked what the writer
-   would check in addition. [assumed: every caller of `tryWriteOrderedRun` keeps this rule]
+   copied verbatim. So its lines are ASCII, and the encoder would write each of them again. The caller has checked
+   what the writer would check in addition. [assumed: every caller of `tryWriteOrderedRun` keeps this rule]
 7. The record of `tryWriteUnfilteredSnp` is that of a new `VariantContextBuilder` with the given values. The contig is
    printable ASCII, the position is above 0, and the alleles are two different bases of A, C, G and T. The INFO keys
    increase and are not END. Each value is an integer or consists of letters and digits, and the header declares its key as
@@ -2430,8 +2437,10 @@ decoded is written unchanged by the encoder as well. To write VCF, the plan prin
 The writers index the place first and write the text then, as `add` does. An error of the index contains the record, so it
 is materialized for the message. If a write fails, the first failure of the output counts, as in `add`.
 
-`VCFRecordCodec` writes the text into the sorted runs only if the header declares the keys, also without samples.
-Otherwise it encodes the record, which fails as in Java if missing keys are not allowed.
+`VCFRecordCodec` copies the text into the sorted runs only if the samples agree and the header declares the keys.
+Otherwise it encodes the record, which fails as in Java if missing keys are not allowed. Even a successful encode
+can leave lazy genotype columns under a sites-only header. Reading the run then fails, so
+`encodedOnlyPlainSites` rules out replay as soon as any site needs the ordinary encoder.
 
 **Limits.** If premise 10 is false, the output differs. In an error of the index, a record of `tryWriteUnfilteredSnp` has no source, as if it came from a new
 `VariantContextBuilder`.
@@ -2444,7 +2453,8 @@ is different for each object.
 **Tests.** `sites_that_stay_text_are_written_like_records`, `reference_blocks_are_written_like_records`,
 `a_projection_keeps_the_errors_of_the_ordinary_reader`, `filtered_calls_are_written_like_records`,
 `chosen_samples_of_a_line_are_those_of_a_record`, `a_snp_is_written_like_a_record`,
-`sorted_sites_are_written_like_sorted_records`, `copied_files_are_those_of_a_loop_over_the_records`,
+`sorted_sites_are_written_like_sorted_records`, `a_plain_site_with_calls_cannot_be_replayed_under_a_sites_only_header`,
+`copied_files_are_those_of_a_loop_over_the_records`,
 `records_of_bcf_that_stay_bytes_are_the_records_of_the_file`, `a_copy_that_fails_names_the_same_record`,
 `calls_checked_by_the_caller_are_written_like_records`, `passing_genotypes_are_left_to_the_record`, `an_index_gets_the_places_of_records_that_stay_text`
 

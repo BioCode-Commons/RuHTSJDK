@@ -11,6 +11,7 @@ struct Plain {
     bytes: Vec<u8>,
     position: usize,
     open: bool,
+    reads_left: usize,
 }
 impl Plain {
     fn new(bytes: &[u8]) -> Self {
@@ -18,6 +19,7 @@ impl Plain {
             bytes: bytes.to_vec(),
             position: 0,
             open: true,
+            reads_left: usize::MAX,
         }
     }
     fn check(&self) -> io::Result<()> {
@@ -30,6 +32,8 @@ impl Plain {
 impl IndexFileBuffer for Plain {
     fn readBytes(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         self.check()?;
+        assert!(self.reads_left > 0, "repeated bin reads");
+        self.reads_left -= 1;
         let Some(found) = self.bytes.get(self.position..self.position + bytes.len()) else {
             let text = "BufferUnderflowException";
             return Err(io::Error::new(ErrorKind::UnexpectedEof, text));
@@ -351,5 +355,22 @@ fn a_damaged_count_can_have_the_effect_of_the_right_one() {
         // No bin is read, or no chunk of the metadata.
         assert_eq!(read(bins, 31), Ok((-1, 0)));
         assert_eq!(read(meta, 31), Ok((-1, 0)));
+    }
+}
+
+#[test]
+fn a_backward_skip_can_repeat_the_same_bins() {
+    // The two bins take us back to the first. The next linear count depends on parity.
+    for (count, end) in [(1_000_000, 40), (1_000_001, 56)] {
+        let mut bytes = b"BAI\x01".to_vec();
+        bytes.extend([2, count, 3, 0, 4, -1].map(i32::to_le_bytes).concat());
+        let mut plain = Plain::new(&bytes);
+        plain.reads_left = 20;
+        let mut index = AbstractBAMFileIndex::fromBuffer(Box::new(plain), None, None).unwrap();
+        let error = index.query(1, 1, 1).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("newPosition > limit: ({end} > 28)")
+        );
     }
 }

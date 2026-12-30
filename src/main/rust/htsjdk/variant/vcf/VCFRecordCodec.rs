@@ -29,6 +29,7 @@ pub struct VCFRecordCodec {
     skip_lf: bool,
     text: String,
     projection: Option<VCFProjectedInfo>,
+    plain_sites_only: bool,
     /// The last INFO declarations that agreed with the header.
     checked_keys: Option<Arc<VCFSiteInfo>>,
 }
@@ -115,6 +116,7 @@ impl VCFRecordCodec {
             text: String::new(),
             projection,
             checked_keys: None,
+            plain_sites_only: true,
         })
     }
 
@@ -219,6 +221,14 @@ impl VCFRecordCodec {
         }
         writeln!(stream, "{}", site.text()).map_err(|e| io::Error::other(Error::from(e)))
     }
+    /// Whether every site written by this spill encoder was copied verbatim. Even a plain
+    /// input may need re-decoding when the output header has different samples.
+    // Equivalence: EQH-VCF-COPY
+    #[doc(hidden)]
+    pub fn encodedOnlyPlainSites(&self) -> bool {
+        self.plain_sites_only
+    }
+
     fn accepts(&mut self, site: &VCFPlainSite) -> bool {
         if !site.compatible_samples(&self.header) {
             return false;
@@ -267,6 +277,7 @@ impl SortingCollectionCodec<VariantContext> for VCFRecordCodec {
     fn encode(&mut self, value: &VariantContext, stream: &mut dyn Write) -> io::Result<()> {
         // As encodeRecord, with one buffer for all records. Nothing of a record that can't
         // be encoded reaches the stream.
+        self.plain_sites_only = false;
         self.text.clear();
         self.encoder
             .write(&mut self.text, value)

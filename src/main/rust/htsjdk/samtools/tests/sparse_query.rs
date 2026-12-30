@@ -1,6 +1,6 @@
 //! A query for many loci: EQH-SPARSE-BAM.
 use crate::htsjdk::samtools::{
-    util::{parallelism, BlockCompressedInputStream},
+    util::{parallelism, BlockCompressedInputStream, BlockCompressedStreamConstants},
     QueryInterval, SAMFileWriterFactory, SamInputResource, SamReader, SamReaderFactory,
     SamReaderFactoryOption,
 };
@@ -39,16 +39,19 @@ fn write(random: &mut Random, path: &Path) {
     writer.close().unwrap();
 }
 
-/// The first byte of each member, without the one that ends the file.
-fn members(bytes: &[u8]) -> Vec<usize> {
+/// Member boundaries, ending at the start of the empty BGZF terminator.
+fn boundaries(bytes: &[u8]) -> Vec<usize> {
+    let data = bytes
+        .strip_suffix(&BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK)
+        .unwrap();
     let mut starts = vec![0];
-    while let Some(size) = bytes
-        .get(starts[starts.len() - 1] + 16..)
-        .filter(|b| b.len() > 40)
-    {
-        let last = starts[starts.len() - 1];
-        starts.push(last + usize::from(u16::from_le_bytes([size[0], size[1]])) + 1);
+    let mut at = 0;
+    while at < data.len() {
+        let size = u16::from_le_bytes([data[at + 16], data[at + 17]]);
+        at += usize::from(size) + 1;
+        starts.push(at);
     }
+    assert_eq!(at, data.len());
     starts
 }
 
@@ -94,12 +97,12 @@ fn a_query_for_many_loci_is_the_ordinary_query() {
     for round in 0..rounds(2) {
         write(&mut random, &path);
         let good = fs::read(&path).unwrap();
-        let starts = members(&good);
-        assert!(starts.len() > 5);
+        let starts = boundaries(&good);
+        assert!(starts.len() > 6);
         for damage in 0..12 {
             let mut bytes = good.clone();
-            let member = 1 + random.below(starts.len() - 1);
-            let end = starts.get(member + 1).copied().unwrap_or(good.len() - 28);
+            let member = 1 + random.below(starts.len() - 2);
+            let end = starts[member + 1];
             match damage {
                 0..3 => (),
                 3..7 => {
@@ -139,7 +142,7 @@ fn a_member_with_a_wrong_size_can_be_refused() {
     let path = std::env::temp_dir().join(format!("sparse-size-{}.bam", std::process::id()));
     write(&mut Random::new(12), &path);
     let mut bytes = fs::read(&path).unwrap();
-    let starts = members(&bytes);
+    let starts = boundaries(&bytes);
     bytes[starts[3] - 4..starts[3]].copy_from_slice(&i32::to_le_bytes(100_000));
     fs::write(&path, &bytes).unwrap();
     for (member, small) in [(1, true), (2, true), (2, false), (3, true)] {

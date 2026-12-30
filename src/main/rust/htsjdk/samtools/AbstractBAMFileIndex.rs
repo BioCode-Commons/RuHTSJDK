@@ -354,12 +354,38 @@ impl<'a> AbstractBAMFileIndex<'a> {
         }
         self.skipBytes(count.wrapping_mul(width))
     }
+    // Equivalence: EQH-INDEX-WINDOW
     fn skipBins(&mut self) -> Result<()> {
-        let count = self.readInteger()?;
-        for _ in 0..count {
+        let mut left = self.readInteger()?;
+        let mut backward = 0_u32;
+        let mut checkpoint = None;
+        while left > 0 {
             self.skipBytes(4)?;
             let n = self.readInteger()?;
+            left -= 1;
+            if n.wrapping_mul(16) >= 0 {
+                self.skipItems(n, 16)?;
+                continue;
+            }
+            // A stream ignores negative skips and can report a narrowed position.
+            let from = self.position()?;
             self.skipItems(n, 16)?;
+            let here = self.position()?;
+            if here >= from {
+                continue;
+            }
+            // A damaged count can send us around the same bins billions of times.
+            // At the same position the same skips repeat. Keep the partial lap.
+            backward += 1;
+            if let Some((at, before)) = checkpoint {
+                if here == at {
+                    left %= before - left;
+                }
+            }
+            // Doubling the interval finds any cycle with one saved position.
+            if backward.is_power_of_two() {
+                checkpoint = Some((here, left));
+            }
         }
         Ok(())
     }

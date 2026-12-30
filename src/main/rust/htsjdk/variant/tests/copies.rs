@@ -855,22 +855,20 @@ fn sorted_sites_are_written_like_sorted_records() {
             let codec = SiteCodec(codec.clone());
             let mut rows = SortingCollection::newInstance(codec, compare, limit).unwrap();
             let mut reader = VCFFileReader::openSites(&path.0)?;
-            let mut plain = true;
             let mut total = 0;
             for record in reader.iterator()? {
                 let record = record?;
-                plain &= matches!(record, VCFSiteRecord::Plain(_));
                 total += 1;
                 rows.add(record).map_err(io::Error::other)?;
             }
             rows.doneAdding().map_err(io::Error::other)?;
             // The runs do not say what the encoder has let pass.
             let checked = missing == options.contains(&Options::ALLOW_MISSING_FIELDS_IN_HEADER);
-            if ordered && plain && checked && total > limit {
+            if ordered && checked && total > limit {
                 // Runs of `limit` records and the rest
                 let mut left = total;
                 let done = rows.try_replay_ordered_runs(
-                    |_| Some(()),
+                    |codec| codec.0.encodedOnlyPlainSites().then_some(()),
                     |(), _, run| {
                         let count = left.min(limit);
                         left -= count;
@@ -904,6 +902,25 @@ fn sorted_sites_are_written_like_sorted_records() {
     }
     assert!(counts[0] > 200 && counts[1] > 200, "{counts:?}");
     assert!(errors > 30 && replayed > 0, "{errors} {replayed}");
+}
+
+#[test]
+fn a_plain_site_with_calls_cannot_be_replayed_under_a_sites_only_header() {
+    let path = TempPath::new("calls-run.vcf");
+    let input = "##fileformat=VCFv4.2\n\
+                 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"x\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n\
+                 1\t1\t.\tA\tT\t.\t.\t.\tGT\t0/0\n";
+    fs::write(&path.0, input).unwrap();
+    let mut reader = VCFFileReader::openSites(&path.0).unwrap();
+    let site = reader.iterator().unwrap().next().unwrap().unwrap();
+    assert!(matches!(site, VCFSiteRecord::Plain(_)));
+    let mut codec = VCFRecordCodec::withMissingFields(VCFHeader::new(), true).unwrap();
+    let mut run = Vec::new();
+    codec.encodeSiteRecord(&site, &mut run).unwrap();
+    assert!(!codec.encodedOnlyPlainSites());
+    let error = codec.decodeSiteRecord(&mut &run[..]).err().unwrap();
+    assert!(error.to_string().contains("whitespace in the INFO field"));
 }
 
 /// The files of a writer with an index and a digest
@@ -1124,11 +1141,34 @@ fn records_of_bcf_that_stay_bytes_are_the_records_of_the_file() {
             });
             assert_same(&expected, &found, &what);
             // The bytes give the record, also when the reader is gone.
-            let mut sites = open(selected).unwrap();
-            let sites: Vec<_> = sites.iterator().unwrap().map(Result::unwrap).collect();
+            // Include the exception class as well as its message.
+            let failure = |error: io::Error| format!("{error:?}");
+            let mut reader = open(selected).unwrap();
+            let sites = reader.iterator().map(|rows| rows.collect::<Vec<_>>());
+            drop(reader);
             let mut records = VCFFileReader::withRequirement(path, false).unwrap();
-            for (site, record) in sites.into_iter().zip(records.iterator().unwrap()) {
-                let record = record.unwrap();
+            let (sites, mut records) = match (sites, records.iterator()) {
+                (Ok(sites), Ok(records)) => (sites, records),
+                (sites, records) => {
+                    assert_eq!(
+                        sites.err().map(failure),
+                        records.err().map(failure),
+                        "{what}"
+                    );
+                    continue;
+                }
+            };
+            for site in sites {
+                let record = records
+                    .next()
+                    .unwrap_or_else(|| panic!("extra site: {what}"));
+                let (site, record) = match (site, record) {
+                    (Ok(site), Ok(record)) => (site, record),
+                    (site, record) => {
+                        assert_eq!(site.err().map(failure), record.err().map(failure), "{what}");
+                        continue;
+                    }
+                };
                 let plain = matches!(site, VCFSiteRecord::Plain(_));
                 again[usize::from(plain)] += 1;
                 let site = match site {
@@ -1140,6 +1180,7 @@ fn records_of_bcf_that_stay_bytes_are_the_records_of_the_file() {
                 };
                 assert_eq!(seen(&site), seen(&record), "{what}");
             }
+            assert!(records.next().is_none(), "missing site: {what}");
         }
     }
     assert!(counts[0] > 200 && counts[1] > 100, "{counts:?}");

@@ -6,8 +6,9 @@ use super::frames::{header, Frame, Style, REFERENCES};
 use crate::htsjdk::samtools::{
     BAMIndexInput, BAMIndexer, CompactReadEnd, DuplicateScoringStrategy, FactorySamReader, Indexer,
     MetricQualityView, QueryInterval, ReadEndInput, ReadQualityInput, SAMFileHeader, SAMLineParser,
-    SAMRecord, SAMUtils, SamInputResource, SamReader, SamReaderError, SamReaderFactory,
-    SamReaderFactoryOption, ScoringStrategy, SortOrder, TextTagCodec, ValidationStringency,
+    SAMRecord, SAMRecordError, SAMUtils, SamInputResource, SamReader, SamReaderError,
+    SamReaderFactory, SamReaderFactoryOption, ScoringStrategy, SortOrder, TextTagCodec,
+    ValidationStringency,
 };
 use crate::system_err::capture::printed;
 use crate::testing::{rounds, Random};
@@ -872,7 +873,17 @@ fn records_of_a_private_pass_are_validated_like_any_other() {
             let Ok(records) = reader.iterator() else {
                 continue;
             };
-            let records = records.map_while(Result::ok);
+            // A sentinel with an empty CG fails once, leaving the sentinel cached.
+            // Index its span, but let both queries see the original bad tag.
+            let records = records.map_while(Result::ok).inspect(|record| {
+                if let Err(error) = record.getCigarOrNull() {
+                    assert!(
+                        matches!(&error, SAMRecordError::IllegalState(message)
+                        if message.contains("Found 0 operators.")),
+                        "{round}: {error}"
+                    );
+                }
+            });
             BAMIndexer::createIndex(records, &coordinate, &index).unwrap();
             if random.one_in(2) {
                 // Now damage a record that the index already has.
