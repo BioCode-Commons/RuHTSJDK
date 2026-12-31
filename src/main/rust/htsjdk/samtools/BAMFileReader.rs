@@ -1333,6 +1333,7 @@ pub(super) struct ReadEndTags {
     group: String,
     cached_program: Option<Box<str>>,
     pub(super) fragments: bool,
+    pub(super) checked_mark_pairs: bool,
     pub(super) capture_program: bool,
     pub(super) score_reference_span: bool,
     pub(super) pending_program: Option<Box<str>>,
@@ -1537,46 +1538,53 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
             // The first alignment of every reference uses the ordinary
             // decoder so index-writer errors retain the original read.
-            if previous < 0
-                || int(0) != previous
-                || fixed[14] & 4 != 0
-                || u16::from_le_bytes([fixed[12], fixed[13]]) != 1
-            {
+            if previous < 0 || int(0) != previous || fixed[14] & 4 != 0 {
                 return None;
             }
+            let count = usize::from(u16::from_le_bytes([fixed[12], fixed[13]]));
             let contig = header.getSequenceByIndex(previous)?;
             if int(20) != -1 && int(20) != previous {
                 header.getSequenceByIndex(int(20))?;
             }
-            // A single, positive M spanning the complete sequence cannot
-            // encode a CG sentinel. All other CIGARs take the full path.
             let offset = int(4);
             let length = int(16);
-            let end = offset.checked_add(length)?;
-            if offset < 0
-                || length <= 0
-                || end > contig.getSequenceLength()
-                || end > super::GenomicIndexUtil::BIN_GENOMIC_SPAN
-            {
+            if offset < 0 || length <= 0 {
                 return None;
             }
             let n = usize::from(fixed[8]);
             let name = variable.get(..n)?.strip_suffix(&[0])?;
-            let word = u32::from_le_bytes(*variable.get(n..)?.first_chunk::<4>()?);
-            if name.is_empty()
-                || !name.is_ascii()
-                || name.contains(&0)
-                || word & 15 != 0
-                || word >> 4 != length as u32
-            {
+            if name.is_empty() || !name.is_ascii() || name.contains(&0) {
                 return None;
             }
             let len = length as usize;
-            let tags = variable.get(n + 4 + len.div_ceil(2) + len..)?;
+            let limit = contig
+                .getSequenceLength()
+                .min(super::GenomicIndexUtil::BIN_GENOMIC_SPAN);
+            let after_cigar = n + count * 4;
+            // Keep the common single M check cheap. The coordinate scan
+            // validates query length and excludes CG sentinels and unusual
+            // operators. Only M and D count towards the reference span.
+            let end = if count == 1 {
+                let word = u32::from_le_bytes(*variable.get(n..)?.first_chunk::<4>()?);
+                let end = offset.checked_add(length)?;
+                if word & 15 != 0 || word >> 4 != length as u32 || end > limit {
+                    return None;
+                }
+                end
+            } else {
+                let (_, span) = Self::project_cigar_coordinate(
+                    variable.get(n..after_cigar)?,
+                    len,
+                    offset,
+                    limit,
+                    false,
+                )?;
+                offset.checked_add(span)?
+            };
+            let tags = variable.get(after_cigar + len.div_ceil(2) + len..)?;
             if checked {
-                // A single, positive in-bounds M covers exactly l_seq
-                // bases. Its packed qualities are absent or have that
-                // same length. A mapped MAPQ already fits in one byte.
+                // The checked query spans exactly l_seq bases. Qualities
+                // are absent or have the same length. MAPQ fits in one byte.
                 // Mirror validateFields for the remaining checks. On any
                 // uncertainty leave the cursor untouched so the decoder
                 // reports the original failure or warning at its ordinal.
@@ -1637,6 +1645,18 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             } else {
                 self.reader.factory.supports_checked_index_projection()
             };
+        // Only a private, single-pass reader opts into this queue. BGZF
+        // members are consumed in order, before any lookahead advances.
+        if eligible
+            && self.reader.inflate_workers > 0
+            && self.reader.seekable
+            && self.reader.input_file_name.is_some()
+            && self.next.is_some()
+        {
+            if let BamInput::Sync(input) = &mut self.reader.stream {
+                input.start_inflate(self.reader.inflate_workers);
+            }
+        }
         let mut pending: Option<super::BAMIndexInput> = None;
         std::iter::from_fn(move || {
             if self.next.is_none() && pending.is_none() {
@@ -1648,7 +1668,14 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 pending
                     .as_ref()
                     .and_then(super::BAMIndexInput::reference)
-                    .or_else(|| self.next.as_ref()?.getReferenceIndex().ok())
+                    .or_else(|| {
+                        // A zero start does not advance the indexer's reference.
+                        self.next
+                            .as_ref()
+                            .filter(|r| r.getAlignmentStart() > 0)?
+                            .getReferenceIndex()
+                            .ok()
+                    })
             } else {
                 None
             };
@@ -1768,6 +1795,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         &mut self,
         mut checked_tags: Option<&mut ReadEndTags>,
     ) -> Option<(super::CompactReadEnd, bool)> {
+        let strict = self.reader.stringency == ValidationStringency::STRICT;
         let header = self.reader.header.as_deref()?;
         let BamInput::Sync(input) = &mut self.reader.stream else {
             return None;
@@ -1778,7 +1806,9 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             let count = usize::from(u16::from_le_bytes([f[12], f[13]]));
             let int = |i: usize| i32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
             let reference = int(0);
-            if reference < 0 || (count != 1 && !(checked_tags.is_some() && (2..=16).contains(&count))) {
+            if reference < 0
+                || (count != 1 && !(checked_tags.is_some() && (2..=16).contains(&count)))
+            {
                 return None;
             }
             // Fragments must be primary, mapped and unpaired. Exclude any
@@ -1806,15 +1836,39 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if name.is_empty() || !name.is_ascii() || name.contains(&0) || len == 0 {
                 return None;
             }
+            // Only a complete single M on an in-bounds proper pair can
+            // satisfy eager validation here. A failed proof consumes nothing.
+            if strict {
+                let limit = sequence.getSequenceLength();
+                let contig = sequence.getSequenceName()?;
+                if count != 1
+                    || !matches!(flags & !0x400, 83 | 99 | 147 | 163)
+                    || contig.is_empty()
+                    || contig == "*"
+                    || int(28) < -SAMRecord::MAX_INSERT_SIZE
+                    || !(0..limit).contains(&int(24))
+                    || int(4) < 0
+                    || int(4).checked_add(int(16))? > limit
+                    || name == b"*"
+                    || !name.iter().all(|&c| c.is_ascii_graphic() && c != b'@')
+                {
+                    return None;
+                }
+            }
             let reverse = flags & 16 != 0;
             let after_cigar = n + 4 * count;
-            let score_span = checked_tags.as_ref().is_some_and(|t| t.score_reference_span);
+            let score_span = checked_tags
+                .as_ref()
+                .is_some_and(|t| t.score_reference_span);
             let (coordinate, span) = if count == 1 && !fragment && !score_span {
                 let word = u32::from_le_bytes(*v.get(n..)?.first_chunk::<4>()?);
                 if word & 15 != 0 || (word >> 4) as usize != len {
                     return None;
                 }
-                (int(4).wrapping_add(if reverse { len as i32 } else { 1 }), len as i32)
+                (
+                    int(4).wrapping_add(if reverse { len as i32 } else { 1 }),
+                    len as i32,
+                )
             } else {
                 Self::project_cigar_coordinate(
                     v.get(n..after_cigar)?,
@@ -1832,7 +1886,9 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             }
             if fragment
                 && (name == b"*"
-                    || !name.iter().all(|&c| (b'!'..=b'~').contains(&c) && c != b'@')
+                    || !name
+                        .iter()
+                        .all(|&c| (b'!'..=b'~').contains(&c) && c != b'@')
                     || qual.iter().copied().max()? > 93)
             {
                 return None;
@@ -1840,7 +1896,18 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             // The one-shot fragment reader can apply the complete table
             // check to primary pairs too. Large tables often have arrays
             // the ordinary short scalar projection cannot represent.
-            let (group, program) = if fragment
+            let (group, program) = if strict {
+                if tags.len() > 256 || qual.iter().copied().max()? > 93 {
+                    return None;
+                }
+                let (Some(group), None) = super::BinaryTagCodec::scalar_ids(tags)? else {
+                    return None;
+                };
+                if group.is_empty() {
+                    return None;
+                }
+                (group, None)
+            } else if fragment
                 || (tags.len() > 256 && checked_tags.as_ref().is_some_and(|t| t.fragments))
             {
                 let capture = checked_tags.as_ref().is_some_and(|t| t.capture_program);
@@ -1898,8 +1965,17 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         if self.filter.is_some() || self.pointers.is_some() || !self.reader.packed_serial_scan {
             return self.nextRecord();
         }
+        let strict = self.reader.stringency == ValidationStringency::STRICT
+            && checked_tags.as_ref().is_some_and(|t| {
+                t.checked_mark_pairs && t.capture_program && !t.score_reference_span
+            })
+            && self.reader.seekable
+            && self.reader.input_file_name.is_some()
+            && self.reader.decode_workers == 0
+            && self.reader.inflate_workers == 0
+            && self.reader.factory.supports_checked_index_projection();
         if !self.reader.eager
-            || self.reader.stringency != ValidationStringency::SILENT
+            || (self.reader.stringency != ValidationStringency::SILENT && !strict)
             || self.reader.source.is_some()
             || self.decode_queue.is_some()
             || !self.reader.factory.supports_read_end_projection()
@@ -1910,7 +1986,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         }
         // Advance before exposing the predecessor. An invalid next record
         // must fail at exactly the same point as ordinary eager iteration.
-        let extended = checked_tags.is_some();
+        let extended = !strict && checked_tags.is_some();
         let mut previous = if let Some(projected) = self.project_read_end(checked_tags) {
             self.ordinal = self.ordinal.wrapping_add(1);
             *pending = Some(projected);
@@ -1946,9 +2022,8 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if fixed[14] & 4 != 0 || fixed[12..14] != [1, 0] {
                 return None;
             }
-            let int = |i: usize| {
-                i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]])
-            };
+            let int =
+                |i: usize| i32::from_le_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
             let reference = int(0);
             if reference < 0 || int(20) != reference {
                 return None;
@@ -2047,10 +2122,21 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             // Proper, primary, mapped pair with opposite strands, exactly
             // one end flag and no supplementary or QC flags. Quality
             // metrics also count duplicates, but retain the original flag.
+            let inserts = matches!(
+                scan,
+                QualityScan::PicardInserts | QualityScan::ScalarInserts
+            );
+            let scalar_pair = matches!(
+                scan,
+                QualityScan::ScalarAlignment | QualityScan::ScalarInserts
+            );
             let required = if metrics { flags & !0x400 } else { flags };
             let n_ops = usize::from(u16::from_le_bytes([f[12], f[13]]));
             if !matches!(required, 83 | 99 | 147 | 163)
-                || (n_ops != 1 && (scan != QualityScan::Metrics || !(2..=3).contains(&n_ops)))
+                || (n_ops != 1
+                    && (!(inserts
+                        || matches!(scan, QualityScan::Metrics | QualityScan::XtMetrics))
+                        || !(2..=3).contains(&n_ops)))
             {
                 return None;
             }
@@ -2079,16 +2165,23 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if name.is_empty() || !name.is_ascii() || name.contains(&0) {
                 return None;
             }
-            // Preserve the single-M requirement for alignment metrics
-            // and the original name-and-quality projection.
+            // Only insert-size consumers can substitute a checked span for
+            // the sequence length. Alignment summaries still need every block.
+            let mut insert_span = None;
             let cigar = v.get(n..n + n_ops * 4)?;
             if n_ops == 1 {
                 let word = u32::from_le_bytes(*cigar.first_chunk::<4>()?);
                 if word & 15 != 0 || word >> 4 != length as u32 {
                     return None;
                 }
-            } else if int(4).checked_add(quality_only_span(cigar, length)?)? > limit {
-                return None;
+            } else {
+                let span = quality_only_span(cigar, length)?;
+                if int(4).checked_add(span)? > limit {
+                    return None;
+                }
+                if inserts {
+                    insert_span = Some(span);
+                }
             }
             let len = length as usize;
             let (qual, tags) = v
@@ -2100,21 +2193,48 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if metrics {
                 // Reject OQ, CG, duplicate keys and malformed or complex tags.
                 // Coverage of the entire tag list matters even after RG.
-                let mate_quality = super::BinaryTagCodec::scalar_mate_quality(tags)?;
+                // BWA supplies one MQ. The plain scalar path proves both MC
+                // and MQ are absent, preserving the distinct chimera rule.
+                let bwa_mq = if inserts || scalar_pair || scan == QualityScan::PicardAlignment {
+                    super::BinaryTagCodec::bwa_quality_tags(tags)
+                } else {
+                    None
+                };
+                let no_mc = bwa_mq.is_some()
+                    || (scalar_pair && super::BinaryTagCodec::plain_pair_tags(tags));
+                let mate_quality = if no_mc {
+                    bwa_mq
+                } else if scan == QualityScan::XtMetrics {
+                    super::BinaryTagCodec::scan_mate_quality::<true>(tags)?
+                } else {
+                    super::BinaryTagCodec::scalar_mate_quality(tags)?
+                };
                 let used = data.len() - rest.len();
-                let projected = if scan == QualityScan::Alignment {
-                    // A zero mapping quality still needs the adapter matcher.
-                    if f[9] == 0 {
+                let projected = if inserts
+                    || scalar_pair
+                    || matches!(scan, QualityScan::Alignment | QualityScan::PicardAlignment)
+                {
+                    // A zero MAPQ or a mixed CIGAR is still ineligible for
+                    // alignment summaries, including combined metric runs.
+                    if (f[9] == 0 || insert_span.is_some()) && !(inserts && no_mc) {
                         return None;
                     }
-                    let mate_length = SAMRecord::checked_mate_length(tags)?;
+                    let mate_length = if no_mc {
+                        0
+                    } else {
+                        SAMRecord::checked_mate_length(tags)?
+                    };
                     // checked_frame verified [size, fixed, variable, rest].
                     // Strip the size and tags, retaining the fixed header.
-                    super::ReadQualityInput::aligned(
+                    let row = super::ReadQualityInput::aligned(
                         &data[4..used - tags.len()],
                         mate_length,
                         mate_quality,
-                    )
+                    );
+                    match insert_span {
+                        Some(span) => row.with_insert_span(span),
+                        None => row,
+                    }
                 } else {
                     let payload = &v[..v.len() - tags.len()];
                     super::ReadQualityInput::metric(payload, name.len(), len, flags)
@@ -2179,6 +2299,34 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             && self.pointers.is_none()
             && self.filter.is_none()
             && !self.final_tags
+    }
+    // The first record has already passed synchronous lookahead. Only
+    // decompress independent BGZF members ahead of the normal decoder.
+    pub(super) fn start_marking_inflate(&mut self) -> bool {
+        if self.closed
+            || self.empty
+            || self.ordinal != 1
+            || self.next.is_none()
+            || self.pointers.is_some()
+            || self.filter.is_some()
+            || self.decode_queue.is_some()
+            || self.final_tags
+            || self.reader.stringency != ValidationStringency::STRICT
+            || self.reader.eager
+            || !self.reader.seekable
+            || self.reader.input_file_name.is_none()
+            || self.reader.source.is_some()
+            || self.reader.packed_serial_scan
+            || self.reader.decode_workers != 0
+            || self.reader.inflate_workers != 0
+            || !self.reader.factory.supports_read_end_projection()
+        {
+            return false;
+        }
+        let BamInput::Sync(stream) = &mut self.reader.stream else {
+            return false;
+        };
+        stream.start_inflate(1)
     }
     pub(super) fn reserve_output_tags(&mut self, bytes: usize) {
         self.codec.output_reserve = bytes.min(64);
@@ -2301,7 +2449,9 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 && self.reader.source.is_none()
                 && self.decode_queue.is_none()
                 && self.reader.factory.supports_read_end_projection();
-            if let Some(errors) = SAMRecord::validateFields(record, strict, packed, self.final_tags)? {
+            if let Some(errors) =
+                SAMRecord::validateFields(record, strict, packed, self.final_tags)?
+            {
                 for mut e in errors {
                     e.setRecordNumber(self.ordinal);
                     if strict {

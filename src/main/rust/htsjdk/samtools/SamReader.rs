@@ -231,6 +231,9 @@ trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
     fn packed_text(&mut self, _write: &mut PackedText<'_>) -> Option<TextResult> {
         None
     }
+    fn start_marking_inflate(&mut self) -> bool {
+        false
+    }
     fn reserve_output_tags(&mut self, _bytes: usize) {}
     fn advance_quality(
         &mut self,
@@ -329,6 +332,9 @@ impl ReadBackend for Materialize<'_, '_> {
             None
         }
     }
+    fn start_marking_inflate(&mut self) -> bool {
+        self.0.start_marking_inflate()
+    }
     fn reserve_output_tags(&mut self, bytes: usize) {
         self.0.reserve_output_tags(bytes);
     }
@@ -408,16 +414,23 @@ pub struct SamReadIterator<'r> {
 pub(super) enum QualityScan {
     Name,
     Metrics,
+    XtMetrics,
     Alignment,
+    PicardAlignment,
+    PicardInserts,
+    ScalarAlignment,
+    ScalarInserts,
 }
 
-/// Checked coordinates for one positive-length M, an opposite-strand
-/// mapped mate on the same reference, and a valid single-match MC.
+/// Coordinates for opposite-strand pairs on the same reference.
+/// Insert-only projection may additionally supply a checked reference
+/// span for a clipped or gapped read via ReadQualityInput::insert_span.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct MetricAlignment {
     pub start: i32,
     pub mate_start: i32,
+    /// Positive MC reference span, or zero only with missing-MC projection.
     pub mate_length: i32,
     pub insert_size: i32,
     pub mapping_quality: i32,
@@ -438,6 +451,7 @@ enum QualityFields {
     },
     Aligned {
         frame: Vec<u8>,
+        insert_span: Option<i32>,
         mate_length: i32,
         mate_quality: Option<i32>,
     },
@@ -480,9 +494,24 @@ impl ReadQualityInput {
     pub(super) fn aligned(frame: &[u8], mate_length: i32, mate_quality: Option<i32>) -> Self {
         Self(QualityFields::Aligned {
             frame: frame.to_vec(),
+            insert_span: None,
             mate_length,
             mate_quality,
         })
+    }
+    pub(super) fn with_insert_span(mut self, span: i32) -> Self {
+        if let QualityFields::Aligned { insert_span, .. } = &mut self.0 {
+            *insert_span = Some(span);
+        }
+        self
+    }
+    /// A checked reference span when the CIGAR is not a single match.
+    #[doc(hidden)]
+    pub fn insert_span(&self) -> Option<i32> {
+        match &self.0 {
+            QualityFields::Aligned { insert_span, .. } => *insert_span,
+            _ => None,
+        }
     }
     #[doc(hidden)]
     pub fn metric_alignment(&self) -> Option<MetricAlignment> {
@@ -490,6 +519,7 @@ impl ReadQualityInput {
             frame,
             mate_length,
             mate_quality,
+            ..
         } = &self.0
         else {
             return None;
@@ -577,6 +607,50 @@ pub struct ReadQualityIterator<'r> {
     pending: Option<ReadQualityInput>,
     metrics: QualityScan,
 }
+impl ReadQualityIterator<'_> {
+    /// Opt in to alignment metrics for checked BWA rows with no MC.
+    /// For these rows only, a zero mate length means to use signed TLEN.
+    #[doc(hidden)]
+    pub fn with_missing_mc_projection(mut self) -> Self {
+        if self.metrics == QualityScan::Alignment {
+            self.metrics = QualityScan::PicardAlignment;
+        }
+        self
+    }
+
+    /// For all-reads insert sizes only. A clipped or gapped reverse read
+    /// must use insert_span() instead of the sequence length for its end.
+    /// No adapter or base-level alignment metrics can consume this mode.
+    #[doc(hidden)]
+    pub fn with_insert_size_projection(mut self) -> Self {
+        if self.metrics == QualityScan::PicardAlignment {
+            self.metrics = QualityScan::PicardInserts;
+        }
+        self
+    }
+
+    /// Allow checked scalar tables with no MC, MQ or RG. Consumers
+    /// handle signed TLEN and a missing mate quality independently.
+    #[doc(hidden)]
+    pub fn with_scalar_pair_projection(mut self) -> Self {
+        self.metrics = match self.metrics {
+            QualityScan::PicardAlignment => QualityScan::ScalarAlignment,
+            QualityScan::PicardInserts => QualityScan::ScalarInserts,
+            other => other,
+        };
+        self
+    }
+
+    /// Opt in to packed quality-only rows with a common BWA XT tag.
+    /// The default iterator still exposes the full record on these rows.
+    #[doc(hidden)]
+    pub fn with_bwa_xt_projection(mut self) -> Self {
+        if self.metrics == QualityScan::Metrics {
+            self.metrics = QualityScan::XtMetrics;
+        }
+        self
+    }
+}
 impl Iterator for ReadQualityIterator<'_> {
     type Item = Result<ReadQualityInput>;
     fn next(&mut self) -> Option<Self::Item> {
@@ -625,6 +699,16 @@ pub struct ProgramReadEndIterator<'r> {
     rows: FragmentReadEndIterator<'r>,
 }
 impl ProgramReadEndIterator<'_> {
+    /// Private first pass of duplicate marking. Strict records outside the
+    /// fully checked subset retain eager validation and error ordering.
+    #[doc(hidden)]
+    pub fn with_checked_mark_pairs(mut self) -> Self {
+        if let Some(tags) = self.rows.0.checked_tags.as_mut() {
+            tags.checked_mark_pairs = true;
+        }
+        self
+    }
+
     #[inline]
     pub fn hasNext(&mut self) -> bool {
         self.rows.hasNext()
@@ -660,7 +744,10 @@ impl<'r> FragmentReadEndIterator<'r> {
     /// Return a third field containing the PG value for compact rows.
     /// This does not relax validation or enable projection on other readers.
     pub fn with_program_ids(mut self) -> ProgramReadEndIterator<'r> {
-        self.0.checked_tags.get_or_insert_with(Default::default).capture_program = true;
+        self.0
+            .checked_tags
+            .get_or_insert_with(Default::default)
+            .capture_program = true;
         ProgramReadEndIterator { rows: self }
     }
     #[inline]
@@ -679,7 +766,9 @@ impl Iterator for FragmentReadEndIterator<'_> {
         // The pending marker travels with the compact lookahead, including
         // when the underlying reader preserves that row after an error.
         let fragment = self.0.pending.as_ref().is_some_and(|p| p.1);
-        self.0.next().map(|result| result.map(|row| (row, fragment)))
+        self.0
+            .next()
+            .map(|result| result.map(|row| (row, fragment)))
     }
 }
 impl<'r> ReadEndIterator<'r> {
@@ -687,7 +776,9 @@ impl<'r> ReadEndIterator<'r> {
     /// the coordinate-ordered sum-of-qualities pass. Projection still has
     /// to be enabled by the caller and supported by this reader.
     pub fn with_fragments(mut self) -> FragmentReadEndIterator<'r> {
-        self.checked_tags.get_or_insert_with(Default::default).fragments = true;
+        self.checked_tags
+            .get_or_insert_with(Default::default)
+            .fragments = true;
         FragmentReadEndIterator(self)
     }
 
@@ -786,6 +877,11 @@ impl<'r> SamReadIterator<'r> {
             pending: None,
             metrics: QualityScan::Alignment,
         }
+    }
+    /// Overlap BGZF inflation with ordered validation on a private marking pass.
+    #[doc(hidden)]
+    pub fn start_marking_inflate(&mut self) -> bool {
+        self.checker.is_none() && self.inner.start_marking_inflate()
     }
     /// Allocation hint for private streaming BAM transformations. Other
     /// formats and frames already decoded by lookahead need no changes.

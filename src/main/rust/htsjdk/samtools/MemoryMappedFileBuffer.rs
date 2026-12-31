@@ -16,6 +16,14 @@ pub struct MemoryMappedFileBuffer {
     file: Option<File>,
     limit: i32,
     cursor: i32,
+    // A reader created by AbstractBAMFileIndex holds a second strong
+    // reference only while it scans metadata. Direct reads stay live.
+    #[cfg(unix)]
+    pub(super) metadata_scan: std::sync::Arc<()>,
+    #[cfg(unix)]
+    window: Vec<u8>,
+    #[cfg(unix)]
+    window_start: i32,
 }
 
 impl MemoryMappedFileBuffer {
@@ -32,6 +40,12 @@ impl MemoryMappedFileBuffer {
             file: Some(file),
             limit: length as i32,
             cursor: 0,
+            #[cfg(unix)]
+            metadata_scan: std::sync::Arc::new(()),
+            #[cfg(unix)]
+            window: Vec::new(),
+            #[cfg(unix)]
+            window_start: 0,
         })
     }
 
@@ -56,7 +70,33 @@ impl IndexFileBuffer for MemoryMappedFileBuffer {
         }
         let offset = self.cursor as u64;
         #[cfg(unix)]
-        file.read_exact_at(bytes, offset)?;
+        if matches!(bytes.len(), 4 | 8)
+            && self.cursor >= 8
+            && std::sync::Arc::strong_count(&self.metadata_scan) > 1
+        {
+            let pos = (self.cursor - self.window_start) as usize;
+            if let Some(slice) = self.window.get(pos..).and_then(|r| r.get(..bytes.len())) {
+                bytes.copy_from_slice(slice);
+            } else {
+                // Read ahead only as far as the initial file limit. Report
+                // errors only for bytes requested by the original parser.
+                let size = ((self.limit - self.cursor) as usize).min(32 * 1024);
+                let mut window = std::mem::take(&mut self.window);
+                window.resize(size, 0);
+                let file = self.file()?;
+                let count = file.read_at(&mut window, offset).unwrap_or(0);
+                if count < bytes.len() {
+                    file.read_exact_at(bytes, offset)?;
+                } else {
+                    window.truncate(count);
+                    bytes.copy_from_slice(&window[..bytes.len()]);
+                    self.window = window;
+                    self.window_start = self.cursor;
+                }
+            }
+        } else {
+            file.read_exact_at(bytes, offset)?;
+        }
         #[cfg(not(unix))]
         {
             let mut view = file;
@@ -70,7 +110,16 @@ impl IndexFileBuffer for MemoryMappedFileBuffer {
     }
 
     fn skipBytes(&mut self, count: i32) -> io::Result<()> {
-        self.seek(i64::from(self.cursor.wrapping_add(count)))
+        // Skipping a bin is part of a sequential scan, unlike seeking
+        // to a new reference or starting a fresh metadata request.
+        #[cfg(unix)]
+        let start = self.window_start;
+        self.seek(i64::from(self.cursor.wrapping_add(count)))?;
+        #[cfg(unix)]
+        {
+            self.window_start = start;
+        }
+        Ok(())
     }
 
     fn seek(&mut self, position: i64) -> io::Result<()> {
@@ -91,6 +140,10 @@ impl IndexFileBuffer for MemoryMappedFileBuffer {
             ));
         }
         self.cursor = position;
+        #[cfg(unix)]
+        {
+            self.window_start = self.limit;
+        }
         Ok(())
     }
 

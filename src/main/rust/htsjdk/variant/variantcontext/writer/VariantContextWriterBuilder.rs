@@ -118,6 +118,7 @@ pub struct VariantContextWriterBuilder {
     creator: Option<Box<dyn Install>>,
     buffer: i32,
     discard_unflushed: bool,
+    parallel_bgzf: bool,
     md5: bool,
     options: BTreeSet<Opt>,
 }
@@ -168,6 +169,7 @@ impl VariantContextWriterBuilder {
             creator: None,
             buffer: Defaults::BUFFER_SIZE,
             discard_unflushed: false,
+            parallel_bgzf: false,
             md5: Defaults::CREATE_MD5,
             options,
         }
@@ -192,6 +194,13 @@ impl VariantContextWriterBuilder {
         self.dictionary = dictionary.into();
         self
     }
+    /// Opt in for a new, private, unindexed local BGZF output only.
+    /// Complete members are written in order. Close before reading the file.
+    #[doc(hidden)]
+    pub fn prepare_unindexed_bgzf(&mut self) {
+        self.parallel_bgzf = true;
+    }
+
     pub fn setOutputFile(&mut self, path: impl AsRef<Path>) -> io::Result<&mut Self> {
         self.setOutputPath(path)
     }
@@ -411,6 +420,7 @@ impl VariantContextWriterBuilder {
             allow_missing: self.isOptionSet(Opt::ALLOW_MISSING_FIELDS_IN_HEADER),
             full: self.isOptionSet(Opt::WRITE_FULL_FORMAT_FIELD),
             asynchronous: self.isOptionSet(Opt::USE_ASYNC_IO),
+            parallel_bgzf: self.parallel_bgzf && !self.md5,
         };
         if self.isOptionSet(Opt::INDEX_ON_THE_FLY) {
             if let Some(creator) = self.creator.as_ref() {
@@ -498,6 +508,7 @@ struct Config {
     allow_missing: bool,
     full: bool,
     asynchronous: bool,
+    parallel_bgzf: bool,
 }
 impl Config {
     fn install<I: IndexCreator + Send + 'static>(self, index: Option<I>) -> io::Result<Writer> {
@@ -515,7 +526,17 @@ impl Config {
             Destination::Raw(self.output)
         };
         if self.ty == Type::BLOCK_COMPRESSED_VCF {
-            let sink = Bgzf::new(output, location)?;
+            let mut sink = Bgzf::new(output, location)?;
+            if self.parallel_bgzf
+                && index.is_none()
+                && !self.asynchronous
+                && location.is_some_and(Path::is_file)
+            {
+                let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+                if cpus >= 4 {
+                    sink.stream.begin_sorted_members((cpus - 2).min(4));
+                }
+            }
             let base = Base::withIndexCreator(name, location, sink, self.dictionary, index)
                 .withLocationAwareOutput()
                 .withCloseAction(Bgzf::close);
@@ -590,6 +611,7 @@ impl Bgzf {
         Ok(Self { stream, output })
     }
     fn close(&mut self) -> io::Result<()> {
+        self.stream.end_sorted_members()?;
         self.stream.close()?;
         self.output
             .0
@@ -608,7 +630,16 @@ impl Write for Bgzf {
         Write::write(&mut self.stream, b)
     }
     fn flush(&mut self) -> io::Result<()> {
+        self.stream.end_sorted_members()?;
         self.stream.flush()
+    }
+}
+
+impl Drop for Bgzf {
+    fn drop(&mut self) {
+        // A parser failure abandons the partial member but the full members
+        // preceding it must still reach the original buffered destination.
+        let _ = self.stream.end_sorted_members();
     }
 }
 

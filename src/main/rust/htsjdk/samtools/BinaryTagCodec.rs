@@ -282,12 +282,34 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self::canonical_group::<true>(input, &[], out, false)
     }
 
+    #[allow(unused_mut)] // Retain the original declaration for source correspondence.
     fn canonical_group<const GROUP: bool>(
         mut input: &[u8],
         edits: &[(i16, &str)],
         out: &mut Vec<u8>,
         trim: bool,
     ) -> Option<Option<std::ops::Range<usize>>> {
+        Self::canonical_group_impl::<GROUP, false>(input, edits, out, trim)
+    }
+
+    // Only the private Picard final pass opts in to printable XT:A.
+    // Keep the ordinary tag editor and its success/fallback contract intact.
+    pub(super) fn stage_xt_tags(
+        input: &[u8],
+        program: Option<&str>,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        let edit = program.map(|value| (i16::from_le_bytes(*b"PG"), value));
+        Self::canonical_group_impl::<true, true>(input, edit.as_slice(), out, false)
+    }
+
+    fn canonical_group_impl<const GROUP: bool, const XT: bool>(
+        mut input: &[u8],
+        edits: &[(i16, &str)],
+        out: &mut Vec<u8>,
+        trim: bool,
+    ) -> Option<Option<std::ops::Range<usize>>> {
+        let mut has_xt = false;
         // Sorted edits use empty slices as markers. Every original tag
         // includes at least the two key bytes, its type and one value byte.
         let mut tags = [(0i16, &[][..]); 18];
@@ -311,12 +333,19 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             {
                 return None;
             }
-            if trim && ([a, b] == *b"BI" || [a, b] == *b"BD" ||
-                ([a, b] == *b"RG" && kind != b'Z')) {
+            if trim && ([a, b] == *b"BI" || [a, b] == *b"BD" || ([a, b] == *b"RG" && kind != b'Z'))
+            {
                 return None;
             }
             let n = match kind {
                 b'c' | b'C' => 4,
+                b'A' if XT
+                    && [a, b] == *b"XT"
+                    && matches!(payload.first(), Some(b'U' | b'R' | b'M' | b'N')) =>
+                {
+                    has_xt = true;
+                    4
+                }
                 b'Z' => {
                     let len = if GROUP {
                         memchr::memchr(0, payload)?
@@ -343,6 +372,9 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             tags[at] = (key, tag);
             count += 1;
             input = rest;
+        }
+        if XT && !has_xt {
+            return None;
         }
         let mut group = None;
         let mut values = edits.iter();
@@ -678,7 +710,9 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             return None;
         }
         let width = usize::try_from(read_len).ok()?.checked_add(4)?;
-        let bytes = input.get(usize::from(start)..)?.get(..width.checked_mul(4)?)?;
+        let bytes = input
+            .get(usize::from(start)..)?
+            .get(..width.checked_mul(4)?)?;
         let mut found = 0u16;
         let mut values = [&[][..]; N];
         for group in bytes.chunks_exact(width) {
@@ -701,7 +735,10 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // Validate the entire table, including the suffix after all requested tags.
     // Duplicate tags can detach a tail in the checked decoder. An ambiguous
     // table must always fall back, even when the duplicate is unrelated.
-    pub(super) fn ascii_tags<const N: usize, const CHECKED: bool>(input: &[u8], keys: [i16; N]) -> Option<[&[u8]; N]> {
+    pub(super) fn ascii_tags<const N: usize, const CHECKED: bool>(
+        input: &[u8],
+        keys: [i16; N],
+    ) -> Option<[&[u8]; N]> {
         if !(1..=8).contains(&N) {
             return None;
         }
@@ -850,11 +887,78 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         group.map(|_| ())
     }
 
+    // Check the complete common BWA layout in order, including the optional
+    // XA string. No duplicate or additional key can pass the final BQ check.
+    // Other tag orders and integer widths use the general scalar visitor.
+    #[inline]
+    pub(super) fn bwa_quality_tags(input: &[u8]) -> Option<i32> {
+        let (prefix, mut rest) = input.split_first_chunk::<8>()?;
+        if &prefix[..3] != b"X0c" || &prefix[4..7] != b"X1c" {
+            return None;
+        }
+        if let Some(xa) = rest.strip_prefix(b"XAZ") {
+            rest = &xa[memchr::memchr(0, xa)? + 1..];
+        }
+        let md = rest.strip_prefix(b"MDZ")?;
+        let group = md[memchr::memchr(0, md)? + 1..].strip_prefix(b"RGZ")?;
+        let (end, ascii) = Self::nul_and_ascii(group)?;
+        let (scalars, tail) = group[end + 1..].split_first_chunk::<23>()?;
+        if !ascii
+            || &scalars[..3] != b"AMc"
+            || &scalars[4..7] != b"NMc"
+            || &scalars[8..11] != b"SMc"
+            || &scalars[12..15] != b"MQc"
+            || &scalars[16..19] != b"XTA"
+            || !matches!(scalars[19], b'U' | b'R' | b'M' | b'N')
+            || &scalars[20..] != b"BQZ"
+            || memchr::memchr(0, tail)? + 1 != tail.len()
+        {
+            return None;
+        }
+        Some(i32::from(scalars[15] as i8))
+    }
+
+    // Check both the type widths and the entire table, including any
+    // suffix after PG. Unknown forms keep their usual decoding behavior.
+    pub(super) fn plain_pair_tags(input: &[u8]) -> bool {
+        Self::scan_ascii_tags::<false>(input, 0, |key, _, start| {
+            if matches!(
+                &key.to_le_bytes(),
+                b"MC" | b"MQ" | b"RG" | b"SA" | b"XN" | b"OQ"
+            ) {
+                return None;
+            }
+            matches!(
+                *input.get(start + 2)?,
+                b'Z' | b'A' | b'c' | b'C' | b's' | b'S' | b'i' | b'I'
+            )
+            .then_some(())
+        })
+        .is_some()
+    }
+
     // An absent MQ is valid. The outer option selects the checked fallback.
     pub(super) fn scalar_mate_quality(input: &[u8]) -> Option<Option<i32>> {
+        Self::scan_mate_quality::<false>(input)
+    }
+
+    pub(super) fn scan_mate_quality<const ALLOW_XT: bool>(input: &[u8]) -> Option<Option<i32>> {
+        if ALLOW_XT {
+            if let Some(q) = Self::bwa_quality_tags(input) {
+                return Some(Some(q));
+            }
+        }
         let mut quality = None;
         Self::scan_scalars(input, |tag, kind, value| {
-            if !matches!(kind, b'Z' | b'c' | b'C') {
+            // A BWA XT character is immaterial to quality-only scans.
+            // Preserve the MC-first probe used by pending_mate_metrics.
+            if !matches!(kind, b'Z' | b'c' | b'C')
+                && !(ALLOW_XT
+                    && tag == *b"XT"
+                    && kind == b'A'
+                    && matches!(value, [b'U' | b'R' | b'M' | b'N'])
+                    && !input.starts_with(b"MCZ"))
+            {
                 return None;
             }
             match &tag {
@@ -884,8 +988,10 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         // Most short records have only scalars. A long table may contain
         // arrays. Prove its full layout before skipping either getter.
         if input.len() > 256 {
-            return Self::scan_ascii_tags::<CHECKED>(input, 0, |key, _, _| (!keys.contains(&key)).then_some(()))
-                .is_some();
+            return Self::scan_ascii_tags::<CHECKED>(input, 0, |key, _, _| {
+                (!keys.contains(&key)).then_some(())
+            })
+            .is_some();
         }
         Self::scan_scalars(input, |tag, kind, value| {
             if !valid(tag) || keys.contains(&i16::from_le_bytes(tag)) {
@@ -896,7 +1002,11 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                 // Wrapping subtraction maps exactly printable ASCII to 0..=94.
                 // Use a reduction so long values can be checked a vector at a time.
                 b'Z' => {
-                    let max = value.iter().map(|&c| c.wrapping_sub(b' ')).max().unwrap_or(0);
+                    let max = value
+                        .iter()
+                        .map(|&c| c.wrapping_sub(b' '))
+                        .max()
+                        .unwrap_or(0);
                     (max <= b'~' - b' ').then_some(())
                 }
                 _ => Some(()),
@@ -906,11 +1016,15 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     }
 
     /// Borrow MC, MQ and NH only when all tags can be scanned without side effects.
-    pub(super) fn alignment_fields(input: &[u8]) -> Option<(Option<i32>, Option<&str>, Option<i32>)> {
+    pub(super) fn alignment_fields(
+        input: &[u8],
+    ) -> Option<(Option<i32>, Option<&str>, Option<i32>)> {
         let (mut quality, mut cigar, mut hits) = (None, None, None);
         Self::scan_scalars(input, |key, kind, bytes| {
             if key == *b"MC" {
-                if kind != b'Z' || !bytes.is_ascii() { return None; }
+                if kind != b'Z' || !bytes.is_ascii() {
+                    return None;
+                }
                 cigar = Some(std::str::from_utf8(bytes).ok()?);
             } else if key == *b"MQ" || key == *b"NH" {
                 let value = match kind {
@@ -922,11 +1036,15 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
                     b'I' => i32::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()?,
                     _ => return None,
                 };
-                if key == *b"MQ" {quality = Some(value);} else {hits = Some(value);}
+                if key == *b"MQ" {
+                    quality = Some(value);
+                } else {
+                    hits = Some(value);
+                }
             }
             Some(())
         })?;
-        Some((quality,cigar,hits))
+        Some((quality, cigar, hits))
     }
 
     #[inline]
@@ -959,7 +1077,10 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             if zeros != 0 {
                 let index = (zeros.trailing_zeros() / 8) as usize;
                 let prefix = word & ((1u64 << (8 * index)) - 1);
-                return Some((input.len() - tail.len() + index, (seen | prefix) & HIGH == 0));
+                return Some((
+                    input.len() - tail.len() + index,
+                    (seen | prefix) & HIGH == 0,
+                ));
             }
             seen |= word;
             tail = rest;

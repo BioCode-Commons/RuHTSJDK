@@ -662,7 +662,10 @@ impl<T, C: SortingCollectionCodec<T>> Merge<T, C> {
                 });
             }
         }
-        let mut merge = Self { heap, check_singletons };
+        let mut merge = Self {
+            heap,
+            check_singletons,
+        };
         for start in (0..merge.heap.len() / 2).rev() {
             merge.sift(start, compare);
         }
@@ -757,6 +760,7 @@ pub struct SortingCollection<T, C, F> {
     sort_key: Option<SortKey<T>>,
     custom_sort: Option<fn(&mut [T], &F)>,
     run_order: Option<RunOrder<T>>,
+    checked_order: Option<RunOrder<T>>,
     run_reader: Option<RunReader<T>>,
     last_sample: Option<(usize, usize)>,
 }
@@ -845,6 +849,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             sort_key: None,
             custom_sort: None,
             run_order: None,
+            checked_order: None,
             run_reader: None,
             last_sample: None,
         })
@@ -1015,6 +1020,24 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         self.run_order = Some(order);
     }
 
+    /// Supply a stable permutation matching the comparator for eligible runs.
+    /// Clearing the callback restores the existing run sorter during replay.
+    /// Declined and invalid permutations use that sorter.
+    #[doc(hidden)]
+    pub fn set_checked_run_order(&mut self, order: Option<RunOrder<T>>) {
+        self.checked_order = order;
+    }
+
+    fn is_permutation(order: &[usize], len: usize) -> bool {
+        if order.len() != len {
+            return false;
+        }
+        let mut seen = vec![false; len];
+        order
+            .iter()
+            .all(|&i| i < len && !std::mem::replace(&mut seen[i], true))
+    }
+
     pub(crate) fn spill_codec_mut(&mut self) -> &mut C {
         &mut self.codec
     }
@@ -1046,13 +1069,24 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         let compare = &self.compare;
         if self.java17_parallelism != 0 {
             if let Some(key) = self.sort_key.filter(|_| records.len() >= 256) {
-                return java17_run_sort::sort_cached(records, self.java17_parallelism, compare, key)
-                    .map(|()| None);
-            }
-            return java17_run_sort::sort(records, self.java17_parallelism, compare)
+                return java17_run_sort::sort_cached(
+                    records,
+                    self.java17_parallelism,
+                    compare,
+                    key,
+                )
                 .map(|()| None);
+            }
+            return java17_run_sort::sort(records, self.java17_parallelism, compare).map(|()| None);
         }
         if let Some(order) = self.run_order.and_then(|project| project(records)) {
+            return Ok(Some(order));
+        }
+        if let Some(order) = self
+            .checked_order
+            .and_then(|project| project(records))
+            .filter(|order| Self::is_permutation(order, records.len()))
+        {
             return Ok(Some(order));
         }
         if let Some(run_sort) = self.custom_sort {
@@ -1077,22 +1111,16 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             ))
             .into());
         }
-        let projected =
-            if self.java17_parallelism != 0 || self.run_order.is_some() || self.custom_sort.is_some() {
-                None
-            } else {
-                let rows = self.records.make_contiguous();
-                C::spillOrder(rows).filter(|order| {
-                    // A malformed permutation must never duplicate or omit data.
-                    if order.len() != rows.len() {
-                        return false;
-                    }
-                    let mut seen = vec![false; rows.len()];
-                    order
-                        .iter()
-                        .all(|&i| i < rows.len() && !std::mem::replace(&mut seen[i], true))
-                })
-            };
+        let projected = if self.java17_parallelism != 0
+            || self.run_order.is_some()
+            || self.checked_order.is_some()
+            || self.custom_sort.is_some()
+        {
+            None
+        } else {
+            let rows = self.records.make_contiguous();
+            C::spillOrder(rows).filter(|order| Self::is_permutation(order, rows.len()))
+        };
         let order = match projected {
             Some(indices) => Some(indices),
             None => self.sorted_sources()?,

@@ -623,7 +623,13 @@ impl VCFCodec {
 pub(super) struct VCFSiteCodec<const COPY: bool = false, const PROJECT: bool = false>(
     VCFCodec,
     Option<VCFProjectedInfo>,
+    bool,
 );
+impl VCFSiteCodec<true, false> {
+    pub(super) fn for_picard_copy() -> Self {
+        Self(VCFCodec::default(), None, true)
+    }
+}
 impl<const COPY: bool, const PROJECT: bool> FeatureCodec for VCFSiteCodec<COPY, PROJECT> {
     type Record = VCFSiteRecord;
     type Header = Arc<VCFHeader>;
@@ -653,6 +659,11 @@ impl<const COPY: bool, const PROJECT: bool> AsciiFeatureCodec for VCFSiteCodec<C
     ) -> io::Result<Option<Self::Header>> {
         let header = AsciiFeatureCodec::readActualHeader(&mut self.0, lines)?;
         self.1 = header.clone().and_then(VCFProjectedInfo::new);
+        if self.2 {
+            if let Some(plan) = self.1.as_mut() {
+                plan.enable_picard_copy();
+            }
+        }
         Ok(header)
     }
     fn decodeLine(&mut self, line: &str) -> io::Result<Option<Self::Record>> {
@@ -695,14 +706,22 @@ impl<const COPY: bool, const PROJECT: bool> AsciiFeatureCodec for VCFSiteCodec<C
     }
 }
 
-/// One bounded key permutation for a fixed, sorted sample header. No values
+/// Bounded key permutations for a fixed, sorted sample header. No values
 /// or slices into an earlier input line are retained between records.
 #[doc(hidden)]
 pub struct VCFProjectedInfo {
+    picard_copy: bool,
+    // Per input header. Never cache sample values, INFO values or locations.
+    checked_format: String,
+    format_width: usize,
+    checked_keys: Vec<(String, bool)>,
     source: Arc<VCFHeader>,
     gt_bytes: Option<usize>,
     plan: ScalarInfoPlan<false>,
     canonical: Option<Arc<VCFSiteInfo>>,
+    // Bounds in the current line only. No values are retained across rows.
+    fields: Vec<(usize, usize, usize)>,
+    orders: Vec<(Arc<VCFSiteInfo>, Vec<usize>)>,
     declarations: std::collections::BTreeMap<String, bool>,
 }
 
@@ -721,12 +740,25 @@ impl VCFProjectedInfo {
             None
         };
         Some(Self {
+            picard_copy: false,
+            checked_format: String::new(),
+            format_width: 0,
+            checked_keys: Vec::new(),
             gt_bytes,
             source,
             plan: ScalarInfoPlan::default(),
             declarations: std::collections::BTreeMap::new(),
+            fields: Vec::new(),
+            orders: Vec::new(),
             canonical: None,
         })
+    }
+
+    /// Only a text writer that does not inspect genotypes may opt in.
+    /// Existing callers keep their original projected/parsed boundary.
+    #[doc(hidden)]
+    pub fn enable_picard_copy(&mut self) {
+        self.picard_copy = true;
     }
 
     fn check_source(&self, codec: &VCFCodec) -> Option<()> {
@@ -812,13 +844,23 @@ impl VCFProjectedInfo {
         if !format.starts_with("GT:") || format.len() > 1024 {
             return None;
         }
-        let mut fields = 0;
-        for key in format.split(':') {
-            if key.is_empty() || !self.source.hasFormatLine(key) {
-                return None;
+        let fields = if self.picard_copy && format == self.checked_format {
+            self.format_width
+        } else {
+            let mut width = 0;
+            for key in format.split(':') {
+                if key.is_empty() || !self.source.hasFormatLine(key) {
+                    return None;
+                }
+                width += 1;
             }
-            fields += 1;
-        }
+            if self.picard_copy {
+                self.checked_format.clear();
+                self.checked_format.push_str(format);
+                self.format_width = width;
+            }
+            width
+        };
         for _ in self.source.getGenotypeSamples() {
             let sample = columns.next()?;
             if sample.is_empty()
@@ -831,13 +873,32 @@ impl VCFProjectedInfo {
         if columns.next().is_some() {
             return None;
         }
-        let (contig_len, start, end, ordered) = self.canonical_locus(site)?;
-        if !ordered || !codec.observeEncodedBlock(line) {
+        let (contig_len, start, end, ordered) = if self.picard_copy {
+            self.canonical_locus_at(site, true, None)?
+        } else {
+            self.canonical_locus(site)?
+        };
+        let (text, keys) = if ordered {
+            if !codec.observeEncodedBlock(line) {
+                return None;
+            }
+            (
+                std::mem::take(line),
+                Arc::clone(self.canonical_declarations()),
+            )
+        } else if self.picard_copy {
+            let (mut sorted, keys) = self.reorder_info(site)?;
+            if !keys.canonical() || !codec.observeEncodedBlock(line) {
+                return None;
+            }
+            sorted.push_str(tail);
+            (sorted, keys)
+        } else {
             return None;
-        }
+        };
         Some(VCFSiteRecord::Plain(VCFPlainSite {
-            text: std::mem::take(line),
-            info_keys: Some(Arc::clone(self.canonical_declarations())),
+            text,
+            info_keys: Some(keys),
             calls: Some(Arc::clone(&self.source)),
             contig_len,
             start,
@@ -854,21 +915,41 @@ impl VCFProjectedInfo {
         codec: &mut VCFCodec,
         line: &mut String,
     ) -> Option<VCFSiteRecord> {
-        let len = self.parts(codec, line)?.0.len();
+        let (len, info_start) = if !self.picard_copy {
+            (self.parts(codec, line)?.0.len(), None)
+        } else if self.source.hasGenotypingData() {
+            self.check_source(codec)?;
+            let mut tabs = memchr::memchr_iter(b'\t', line.as_bytes());
+            let info_start = tabs.nth(6)? + 1;
+            (tabs.next()?, Some(info_start))
+        } else {
+            self.check_source(codec)?;
+            (line.len(), None)
+        };
         let record = if let Some(plain) = VCFPlainSite::take_prefix(line, len) {
             plain
-        } else if let Some(sorted) = self.collect_fields(&line[..len], len) {
+        } else if let Some(sorted) = match info_start {
+            Some(_) => self.collect_fields_at(&line[..len], len, info_start),
+            None => self.collect_fields(&line[..len], len),
+        } {
             sorted
         } else {
-            let locus = self.canonical_locus(&line[..len])?;
+            let locus = if self.picard_copy {
+                self.canonical_locus_at(&line[..len], true, info_start)?
+            } else {
+                self.canonical_locus(&line[..len])?
+            };
             // Avoid keeping an entire cohort string behind a tiny site.
             let text = if !locus.3 || line.capacity() > len.saturating_mul(4) {
-                line[..len].to_owned()
+                std::borrow::Cow::Borrowed(&line[..len])
             } else {
                 line.truncate(len);
-                std::mem::take(line)
+                std::borrow::Cow::Owned(std::mem::take(line))
             };
-            self.canonical_record(text, locus)?
+            match text {
+                std::borrow::Cow::Owned(text) => self.canonical_record(text, locus)?,
+                borrowed => self.canonical_record_text(borrowed, locus)?,
+            }
         };
         codec.advanceValidatedReference();
         Some(VCFSiteRecord::Plain(record))
@@ -927,6 +1008,15 @@ impl VCFProjectedInfo {
     // formatting, unique ASCII keys and declared bare flags.
     // Do not consume the line on any mismatch.
     fn canonical_locus(&mut self, site: &str) -> Option<(usize, i32, i32, bool)> {
+        self.canonical_locus_at(site, false, None)
+    }
+
+    fn canonical_locus_at(
+        &mut self,
+        site: &str,
+        allow_lists: bool,
+        info_start: Option<usize>,
+    ) -> Option<(usize, i32, i32, bool)> {
         if !self.source.hasGenotypingData()
             || self.source.getVCFHeaderVersion().is_some_and(|v| {
                 !(super::VCFHeaderVersion::VCF4_0..=super::VCFHeaderVersion::VCF4_2).contains(&v)
@@ -934,8 +1024,8 @@ impl VCFProjectedInfo {
         {
             return None;
         }
-        let mut parts = site.rsplitn(4, '\t');
-        let info = parts.next()?;
+        let (prefix, info) = Self::info_parts(site, info_start)?;
+        let mut parts = prefix.rsplitn(3, '\t');
         let filter = parts.next()?;
         let qual = parts.next()?;
         let core = parts.next()?;
@@ -975,34 +1065,74 @@ impl VCFProjectedInfo {
         }
         let mut ordered = true;
         let mut last = "";
-        for (i, token) in info.split(';').enumerate() {
+        self.fields.clear();
+        let mut offset = site.len() - info.len();
+        for token in info.split(';') {
             let (key, flag) = match token.split_once('=') {
-                Some((key, v))
-                    if !v.is_empty()
-                        && v.bytes().all(|b| {
-                            b.is_ascii_graphic() && !matches!(b, b',' | b'%' | b'=' | b'\\')
-                        }) =>
-                {
-                    (key, false)
-                }
+                Some((key, v)) if Self::canonical_value(v, allow_lists) => (key, false),
                 None => (token, true),
                 _ => return None,
             };
-            if i >= 128
-                || key.is_empty()
-                || key == last
-                || key == "END"
-                || !key
+            let i = self.fields.len();
+            if i >= 128 || key.is_empty() || key == last || key == "END" {
+                return None;
+            }
+            // A positional hit proves only the spelling and declaration.
+            // The value, duplicates, bounds and order are checked on every row.
+            let known = self.picard_copy
+                && self
+                    .checked_keys
+                    .get(i)
+                    .is_some_and(|(name, bare)| name.as_str() == key && *bare == flag);
+            if !known {
+                if !key
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                || self.declared_flag(key)? != flag
-            {
-                return None;
+                    || self.declared_flag(key)? != flag
+                {
+                    return None;
+                }
+                if self.picard_copy && key.len() <= 128 {
+                    if i == self.checked_keys.len() {
+                        self.checked_keys.push((key.to_owned(), flag));
+                    } else if let Some((name, bare)) = self.checked_keys.get_mut(i) {
+                        name.clear();
+                        name.push_str(key);
+                        *bare = flag;
+                    }
+                }
             }
             ordered &= last < key;
             last = key;
+            self.fields
+                .push((offset, offset + key.len(), offset + token.len()));
+            offset += token.len() + 1;
         }
         Some((contig_len, start, end, ordered))
+    }
+
+    // VCF 4.0-4.2 splits plain text on commas and joins nonempty
+    // elements verbatim. Reject escapes and irregular lists for full decoding.
+    #[inline]
+    fn canonical_value(value: &str, lists: bool) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.is_empty() || bytes.first() == Some(&b',') || bytes.last() == Some(&b',') {
+            return false;
+        }
+        let valid = |b: u8| b.is_ascii_graphic() & (b != b'%') & (b != b'=') & (b != b'\\');
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        if !chunks
+            .iter()
+            .all(|chunk| chunk.iter().fold(true, |ok, &b| ok & valid(b)))
+            || !tail.iter().all(|&b| valid(b))
+        {
+            return false;
+        }
+        if lists {
+            !value.contains(",,")
+        } else {
+            !value.contains(',')
+        }
     }
 
     fn canonical_declarations(&mut self) -> &Arc<VCFSiteInfo> {
@@ -1025,39 +1155,12 @@ impl VCFProjectedInfo {
         mut text: String,
         (contig_len, start, end, ordered): (usize, i32, i32, bool),
     ) -> Option<VCFPlainSite> {
-        let declarations = self.canonical_declarations();
         let keys = if ordered {
-            Arc::clone(declarations)
+            Arc::clone(self.canonical_declarations())
         } else {
-            let (head, info) = text.rsplit_once('\t')?;
-            let mut fields: Vec<_> = info
-                .split(';')
-                .map(|token| {
-                    let key = token.split_once('=').map_or(token, |(key, _)| key);
-                    (key, token)
-                })
-                .collect();
-            if fields.iter().map(|(key, _)| key.len()).sum::<usize>() > 8192 {
-                return None;
-            }
-            let sequence = fields.iter().map(|(key, _)| (*key).to_owned()).collect();
-            // Unique validated ASCII keys sort identically as bytes and UTF-16.
-            fields.sort_unstable_by_key(|&(key, _)| key);
-            if fields.windows(2).any(|w| w[0].0 == w[1].0) {
-                return None;
-            }
-            let mut sorted = String::with_capacity(text.len());
-            sorted.push_str(head);
-            for (i, (_, token)) in fields.into_iter().enumerate() {
-                sorted.push(if i == 0 { '\t' } else { ';' });
-                sorted.push_str(token);
-            }
+            let (sorted, keys) = self.reorder_info(&text)?;
             text = sorted;
-            Arc::new(VCFSiteInfo {
-                binary: None,
-                sequence,
-                canonical: declarations.canonical.clone(),
-            })
+            keys
         };
         Some(VCFPlainSite {
             text,
@@ -1069,8 +1172,100 @@ impl VCFProjectedInfo {
         })
     }
 
+    fn canonical_record_text(
+        &mut self,
+        text: std::borrow::Cow<'_, str>,
+        (contig_len, start, end, ordered): (usize, i32, i32, bool),
+    ) -> Option<VCFPlainSite> {
+        let (text, keys) = if ordered {
+            (text.into_owned(), Arc::clone(self.canonical_declarations()))
+        } else {
+            self.reorder_info(&text)?
+        };
+        Some(VCFPlainSite {
+            text,
+            info_keys: Some(keys),
+            calls: None,
+            contig_len,
+            start,
+            end,
+        })
+    }
+
+    fn reorder_info(&mut self, text: &str) -> Option<(String, Arc<VCFSiteInfo>)> {
+        let mut selected = self.orders.iter().position(|(keys, _)| {
+            keys.sequence.len() == self.fields.len()
+                && keys
+                    .sequence
+                    .iter()
+                    .zip(&self.fields)
+                    .all(|(key, &(lo, hi, _))| key == &text[lo..hi])
+        });
+        if selected.is_none() {
+            if self
+                .fields
+                .iter()
+                .map(|&(lo, hi, _)| hi - lo)
+                .sum::<usize>()
+                > 8192
+            {
+                return None;
+            }
+            let sequence: Vec<_> = self
+                .fields
+                .iter()
+                .map(|&(lo, hi, _)| text[lo..hi].to_owned())
+                .collect();
+            let mut order: Vec<_> = (0..sequence.len()).collect();
+            order.sort_unstable_by(|&a, &b| sequence[a].cmp(&sequence[b]));
+            if order.windows(2).any(|w| sequence[w[0]] == sequence[w[1]]) {
+                return None;
+            }
+            let keys = Arc::new(VCFSiteInfo {
+                binary: None,
+                sequence,
+                canonical: self.canonical_declarations().canonical.clone(),
+            });
+            if self.orders.len() == 8 {
+                self.orders.pop();
+            }
+            selected = Some(self.orders.len());
+            self.orders.push((keys, order));
+        }
+        // Adjacent sites often differ only in optional annotations.
+        // Reuse just their checked key order, never values or field lengths.
+        self.orders[..=selected?].rotate_right(1);
+        let (keys, order) = &self.orders[0];
+        let mut sorted = String::with_capacity(text.len());
+        sorted.push_str(&text[..self.fields.first()?.0]);
+        for (i, &index) in order.iter().enumerate() {
+            if i != 0 {
+                sorted.push(';');
+            }
+            let (lo, _, hi) = self.fields[index];
+            sorted.push_str(&text[lo..hi]);
+        }
+        Some((sorted, Arc::clone(keys)))
+    }
+
+    fn info_parts(site: &str, info_start: Option<usize>) -> Option<(&str, &str)> {
+        match info_start {
+            Some(i) => Some((&site[..i - 1], &site[i..])),
+            None => site.rsplit_once('\t'),
+        }
+    }
+
     fn collect_fields(&mut self, site: &str, capacity: usize) -> Option<VCFPlainSite> {
-        let (prefix, info) = site.rsplit_once('\t')?;
+        self.collect_fields_at(site, capacity, None)
+    }
+
+    fn collect_fields_at(
+        &mut self,
+        site: &str,
+        capacity: usize,
+        info_start: Option<usize>,
+    ) -> Option<VCFPlainSite> {
+        let (prefix, info) = Self::info_parts(site, info_start)?;
         if !(prefix.ends_with("\t.\t.") || prefix.ends_with("\t.\tPASS"))
             || info.len() > 65536
             || !info.contains('=')

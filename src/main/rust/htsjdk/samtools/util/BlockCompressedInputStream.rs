@@ -663,8 +663,8 @@ impl<'a> BlockCompressedInputStream<'a> {
         }
     }
 
-    /// Private opt-in for a disposable sequential local BAM iterator.
-    pub(in crate::htsjdk::samtools) fn start_inflate(&mut self, count: usize) -> bool {
+    /// Private opt-in for a disposable sequential local BGZF iterator.
+    pub(crate) fn start_inflate(&mut self, count: usize) -> bool {
         let state = self.state.get_mut();
         if count == 0 || !state.allow_inflate || !matches!(state.source, Source::File(_)) {
             return false;

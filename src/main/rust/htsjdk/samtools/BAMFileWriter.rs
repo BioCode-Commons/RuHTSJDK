@@ -247,7 +247,11 @@ impl<'a> BAMFileWriter<'a> {
                 origin: None,
                 bytes: Vec::new(),
                 rows: Vec::new(),
-                limit: output.stream.preview_limit().min(workers * 2).saturating_mul(65536),
+                limit: output
+                    .stream
+                    .preview_limit()
+                    .min(workers * 2)
+                    .saturating_mul(65536),
             }));
         }
     }
@@ -317,7 +321,12 @@ impl<'a> BAMFileWriter<'a> {
                         break;
                     }
                     let sink = self.writer.getWriter();
-                    match sink.codec.stage_sorted_record(row, &mut bytes) {
+                    // Reuse only the span checked while writing this frame.
+                    // Drain the request even on failure or the long-CIGAR path.
+                    sink.codec.capture_span = Some(None);
+                    let staged = sink.codec.stage_sorted_record(row, &mut bytes);
+                    let span = sink.codec.capture_span.take().flatten();
+                    match staged {
                         Ok(true) => {}
                         Ok(false) => {
                             slow = true;
@@ -328,7 +337,7 @@ impl<'a> BAMFileWriter<'a> {
                             break;
                         }
                     }
-                    ends.push(bytes.len());
+                    ends.push((bytes.len(), span));
                     while bytes.len() - sent >= BLOCK && sent < window {
                         if !sink.stream.queue_index_block(&bytes[sent..sent + BLOCK]) {
                             break;
@@ -341,10 +350,11 @@ impl<'a> BAMFileWriter<'a> {
                 }
                 let sink = self.writer.getWriter();
                 let mut consumed = 0;
-                for &end in &ends {
+                for (end, span) in &mut ends {
+                    let end = *end;
                     let row = &mut rows[first];
                     let pos = sink.advance_index(row, &bytes, &mut consumed, end)?;
-                    if let Err(e) = sink.index_at(row, start, pos, true, None) {
+                    if let Err(e) = sink.index_at(row, start, pos, true, span.take()) {
                         sink.stream.return_index_tail(bytes, consumed, end);
                         return Err(e);
                     }
@@ -353,7 +363,7 @@ impl<'a> BAMFileWriter<'a> {
                 }
                 let end = bytes.len();
                 if failure.as_ref().is_some_and(|x| x.1)
-                    && end > ends.last().copied().unwrap_or((start & 65535) as usize)
+                    && end > ends.last().map_or((start & 65535) as usize, |e| e.0)
                 {
                     sink.advance_index(&rows[first], &bytes, &mut consumed, end)?;
                 }
@@ -430,10 +440,16 @@ impl<'a> BAMFileWriter<'a> {
     pub(super) fn write_converted_bam(&mut self, mut row: BAMRecord) -> Result<()> {
         let out = self.writer.getWriter();
         let start = out.index.as_ref().map(|_| out.stream.getFilePointer());
-        if let Err(error) = out.codec.encode_bam_borrowed(&mut row, &mut out.stream.record_writer()) {
+        if let Err(error) = out
+            .codec
+            .encode_bam_borrowed(&mut row, &mut out.stream.record_writer())
+        {
             if out.index.take().is_some() {
                 return Err(index_error(
-                    format!("Exception when processing alignment for BAM index {}", row.getSAMString()?),
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        row.getSAMString()?
+                    ),
                     error,
                 ));
             }
@@ -445,7 +461,10 @@ impl<'a> BAMFileWriter<'a> {
             if let Err(error) = index.process_with_chunk(fields, Some(chunk), None) {
                 out.index = None;
                 return Err(index_error(
-                    format!("Exception when processing alignment for BAM index {}", row.getSAMString()?),
+                    format!(
+                        "Exception when processing alignment for BAM index {}",
+                        row.getSAMString()?
+                    ),
                     error,
                 ));
             }
@@ -577,7 +596,8 @@ impl BAMOutput<'_> {
                 start = pos;
             }
             let end = window.bytes.len();
-            self.stream.return_index_tail(std::mem::take(&mut window.bytes), consumed, end);
+            self.stream
+                .return_index_tail(std::mem::take(&mut window.bytes), consumed, end);
             window.rows.clear();
             self.window = Some(window);
             return Ok(());
@@ -611,9 +631,9 @@ impl BAMOutput<'_> {
         } else {
             0
         };
-        let encoded = self
-            .codec
-            .encode_borrowed(record, &mut self.stream.record_writer(), consumed);
+        let encoded =
+            self.codec
+                .encode_borrowed(record, &mut self.stream.record_writer(), consumed);
         let span = match encoded {
             Ok(span) => span,
             Err(error) => {

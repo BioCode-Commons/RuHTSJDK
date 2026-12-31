@@ -28,6 +28,15 @@ use std::io;
 
 pub trait LineReader {
     fn readLine(&mut self) -> io::Result<Option<String>>;
+    #[doc(hidden)]
+    fn read_line_into(&mut self, line: &mut String) -> io::Result<bool> {
+        if let Some(next) = self.readLine()? {
+            *line = next;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     fn close(&mut self);
 }
 

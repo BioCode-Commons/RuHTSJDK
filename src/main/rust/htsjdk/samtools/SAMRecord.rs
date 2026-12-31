@@ -599,6 +599,16 @@ impl SAMRecordAttributes {
         self.materialize()?;
         let Some(value) = value else {
             let list = self.storage.ready_mut();
+            // Removing an absent tag must still invalidate the caller's
+            // encoded block. Only skip rebuilding an unshared, unexposed list.
+            if let Some(head) = list.as_ref() {
+                if head.copy.is_none()
+                    && Arc::strong_count(&head.nodes) == 1
+                    && !head.nodes.iter().any(|node| node.tag() == tag)
+                {
+                    return Ok(());
+                }
+            }
             *list = list
                 .take()
                 .and_then(|head| head.into_head().remove(tag))
@@ -1170,7 +1180,10 @@ impl RetainedBAM {
 
     fn mark_stale(&mut self) -> &mut RecoveredFields {
         self.fields();
-        let cache = self.recovered.get_mut().expect("initialized recovery fields");
+        let cache = self
+            .recovered
+            .get_mut()
+            .expect("initialized recovery fields");
         cache.stale = true;
         cache
     }
@@ -1180,11 +1193,15 @@ impl RetainedBAM {
     }
 
     fn name_length_valid(&self) -> bool {
-        self.recovered.get().is_none_or(|cache| !cache.invalid_name_length)
+        self.recovered
+            .get()
+            .is_none_or(|cache| !cache.invalid_name_length)
     }
 
     fn is_eager(&self) -> bool {
-        self.recovered.get().is_some_and(|cache| cache.eager.get().is_some())
+        self.recovered
+            .get()
+            .is_some_and(|cache| cache.eager.get().is_some())
     }
 }
 
@@ -1219,17 +1236,51 @@ impl<'p> BAMProgramEditor<'p> {
         // Invalidate the previous hit before the first scratch modification.
         self.length = None;
         self.output.clear();
-        self.group = SAMRecord::stage_program_tags(
-            tags,
-            length,
-            self.program,
-            &mut self.output,
-            true,
-        )?;
+        self.group =
+            SAMRecord::stage_program_tags(tags, length, self.program, &mut self.output, true)?;
         self.input.clear();
         self.input.extend_from_slice(tags);
         self.length = Some(length);
         Some(())
+    }
+
+    /// Insert a program tag on a private MarkDuplicates output record.
+    /// A STRICT reader must already have validated the group and all scalar
+    /// fields. Never materialize or edit the record on an unsuccessful probe.
+    #[doc(hidden)]
+    pub fn stage_mark_output<'a>(&'a mut self, record: &mut SAMRecord) -> Option<Option<&'a str>> {
+        if record.getValidationStringency() != ValidationStringency::STRICT {
+            return self.stage(record);
+        }
+        let pg = self.program;
+        if pg.len() > 60
+            || !pg.is_ascii()
+            || pg.as_bytes().contains(&0)
+            || record.bam_cigar_count != Some(1)
+            || record.cigar.get().is_none()
+            || record.getReadUnmappedFlag()
+            || record.getAlignmentStart() <= 0
+        {
+            return None;
+        }
+        let had_group = record.checked_group_present()?;
+        let (raw, offset) = record.validated_output_prefix_impl(false, true)?;
+        let tags = raw.bytes.get(offset..)?;
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 36 - pg.len() {
+            return None;
+        }
+        self.length = None;
+        self.output.clear();
+        let group = super::BinaryTagCodec::stage_wide_program(
+            tags,
+            usize::try_from(raw.read_length).ok()?,
+            pg,
+            &mut self.output,
+        )?;
+        if group.is_some() != had_group {
+            return None;
+        }
+        record.commit_bam_program(offset, &self.output, group)
     }
 
     pub fn stage<'a>(&'a mut self, record: &mut SAMRecord) -> Option<Option<&'a str>> {
@@ -1496,7 +1547,9 @@ impl SAMRecord {
         let raw = self.retained_bam.as_ref()?;
         if self.name.is_some()
             || raw.recovered.get().is_some_and(|cache| {
-                cache.invalid_name_length || cache.eager.get().is_some() || cache.name.get().is_some()
+                cache.invalid_name_length
+                    || cache.eager.get().is_some()
+                    || cache.name.get().is_some()
             })
         {
             return None;
@@ -1855,7 +1908,10 @@ impl SAMRecord {
     pub fn pending_bam_tags_absent(&self, keys: &[i16]) -> bool {
         !keys.is_empty()
             && self.pending_tag_table().is_some_and(|(bytes, proof, _)| {
-                if matches!(proof, Some(TagProof::PrintableTable | TagProof::SequenceRun(_))) {
+                if matches!(
+                    proof,
+                    Some(TagProof::PrintableTable | TagProof::SequenceRun(_))
+                ) {
                     super::BinaryTagCodec::scalar_tags_absent::<true>(bytes, keys)
                 } else {
                     super::BinaryTagCodec::scalar_tags_absent::<false>(bytes, keys)
@@ -1983,7 +2039,10 @@ impl SAMRecord {
         let Some((raw, offset)) = self.validated_output_prefix(true) else {
             return false;
         };
-        if ranges.iter().any(|&(a, b)| a < 0 || a >= b || b > raw.read_length) {
+        if ranges
+            .iter()
+            .any(|&(a, b)| a < 0 || a >= b || b > raw.read_length)
+        {
             return false;
         }
         let Some(tags) = raw.bytes.get(offset..) else {
@@ -2030,8 +2089,12 @@ impl SAMRecord {
         scratch: &mut Vec<u8>,
     ) -> Result<(), Cigar> {
         let count = cigar.numCigarElements();
-        if !(1..=64).contains(&count) || cigar.getReadLength() != length as i32
-            || length == 0 || cigar.getCigarElements().iter()
+        if !(1..=64).contains(&count)
+            || cigar.getReadLength() != length as i32
+            || length == 0
+            || cigar
+                .getCigarElements()
+                .iter()
                 .any(|e| !(1..=0x0fff_ffff).contains(&e.getLength()))
         {
             return Err(cigar);
@@ -2040,7 +2103,9 @@ impl SAMRecord {
             return Err(cigar);
         };
         let original = raw.read_length as usize;
-        if start > original || length > original - start || length >= original
+        if start > original
+            || length > original - start
+            || length >= original
             || raw.bytes.len() > i32::MAX as usize - 256
             || self.getHeader().is_some_and(|h| {
                 let groups = h.getReadGroups();
@@ -2088,7 +2153,11 @@ impl SAMRecord {
         if super::BinaryTagCodec::canonical_trim_tags(tags, scratch).is_none() {
             return Err(cigar);
         }
-        let mut deferred = self.attributes.storage.take_pending().expect("validated BAM attributes");
+        let mut deferred = self
+            .attributes
+            .storage
+            .take_pending()
+            .expect("validated BAM attributes");
         let retained = self.retained_bam.as_mut().expect("validated BAM");
         drop(deferred.original);
         let data = Arc::make_mut(&mut retained.original);
@@ -2107,7 +2176,6 @@ impl SAMRecord {
         self.blocks.take();
         Ok(())
     }
-
 
     fn replace_output_bytes(&mut self, bytes: &[u8], offset: usize) -> bool {
         self.edit_output_bytes(bytes, offset, |_| {})
@@ -2141,12 +2209,20 @@ impl SAMRecord {
     }
 
     fn validated_output_prefix(&self, multiple: bool) -> Option<(&BAMVariableData, usize)> {
+        self.validated_output_prefix_impl(multiple, false)
+    }
+
+    fn validated_output_prefix_impl(
+        &self,
+        multiple: bool,
+        checked_mark: bool,
+    ) -> Option<(&BAMVariableData, usize)> {
         let raw = self.reusableBAM()?;
         let tags = self.attributes.storage.pending()?;
         if tags.decoded().is_some()
             || tags.callback().is_some()
             || !std::ptr::eq(tags.original.as_ref(), raw)
-            || self.stringency != ValidationStringency::SILENT
+            || (self.stringency != ValidationStringency::SILENT && !checked_mark)
             || raw.read_length <= 0
             || raw.bytes.len() > i32::MAX as usize
         {
@@ -2399,6 +2475,28 @@ impl SAMRecord {
     }
 
     /// Stage the final BAM tags when removing an absent DT without setting PG.
+    /// Normalize a private SILENT BAM record carrying a standard BWA XT:A
+    /// value. Preserve existing PG if no new program is requested. DT,
+    /// duplicate keys and noncanonical input types use the normal path.
+    #[doc(hidden)]
+    pub fn try_stage_bam_with_xt<'a>(
+        &mut self,
+        program: Option<&str>,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<Option<&'a str>> {
+        let (raw, offset) = match program {
+            Some(pg) => self.checked_program_prefix(pg)?,
+            None => self.validated_output_prefix(true)?,
+        };
+        let tags = raw.bytes.get(offset..)?;
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 32 {
+            return None;
+        }
+        scratch.clear();
+        let group = super::BinaryTagCodec::stage_xt_tags(tags, program, scratch)?;
+        self.commit_bam_program(offset, scratch, group)
+    }
+
     /// Preserve any existing PG. Reject present DT and fall back to the usual
     /// getter and setter order. The inner option borrows RG from scratch.
     pub fn try_stage_bam_without_dt<'a>(
@@ -2468,11 +2566,19 @@ impl SAMRecord {
     pub fn pending_bam_ascii_tags<const N: usize>(&self, keys: [i16; N]) -> Option<[&[u8]; N]> {
         let (bytes, proof, read_len) = self.pending_tag_table()?;
         if let Some(TagProof::SequenceRun(start)) = proof {
-            if let Some(found) = super::BinaryTagCodec::sequence_tags(bytes, keys, u16::from_le_bytes(start), read_len) {
+            if let Some(found) = super::BinaryTagCodec::sequence_tags(
+                bytes,
+                keys,
+                u16::from_le_bytes(start),
+                read_len,
+            ) {
                 return Some(found);
             }
         }
-        if matches!(proof, Some(TagProof::PrintableTable | TagProof::SequenceRun(_))) {
+        if matches!(
+            proof,
+            Some(TagProof::PrintableTable | TagProof::SequenceRun(_))
+        ) {
             super::BinaryTagCodec::ascii_tags::<N, true>(bytes, keys)
         } else {
             super::BinaryTagCodec::ascii_tags::<N, false>(bytes, keys)
@@ -2572,7 +2678,11 @@ impl SAMRecord {
             return None;
         }
         let start = usize::try_from(tags.offset).ok()?;
-        Some((tags.original.bytes.get(start..)?, tags.tag_proof, tags.original.read_length))
+        Some((
+            tags.original.bytes.get(start..)?,
+            tags.tag_proof,
+            tags.original.read_length,
+        ))
     }
 
     /// A positive single-match MC on an untouched, checked scalar tag list.
@@ -2747,31 +2857,50 @@ impl SAMRecord {
             end: self.start.checked_add(len - 1)?,
         })
     }
-    // A tag-only edit invalidates the whole variable block. The sequence
-    // and qualities may still be pristine. Never use original bytes after
-    // either array was exposed: a shallow clone could have mutated it.
-    pub(super) fn pending_sequence_bytes(&self) -> Option<(&[u8], &[u8])> {
+    // The validated writer can still use packed bases when only the
+    // qualities have been materialized. A shallow clone may have changed
+    // either array after exposure, so check each independently.
+    pub(super) fn pending_packed_bases(&self) -> Option<&[u8]> {
         let raw = self.pendingBAM()?;
         let recovered = self.retained_bam.as_ref()?.recovered.get();
         if self.bases.is_some()
-            || self.qualities.is_some()
-            || recovered.is_some_and(|cache| {
-                cache.bases.get().is_some() || cache.qualities.get().is_some()
-            })
+            || recovered.is_some_and(|cache| cache.bases.get().is_some())
             || self.bam_read_length != Some(raw.read_length)
         {
             return None;
         }
         let length = usize::try_from(raw.read_length).ok()?;
         let bytes = raw.bytes.get(usize::try_from(raw.bases_offset).ok()?..)?;
-        let (packed, rest) = bytes.split_at_checked(length.div_ceil(2))?;
-        let qualities = rest.get(..length)?;
-        // Re-encoding clears the unused nibble and canonicalizes missing
-        // qualities. Leave both exceptional cases to the regular encoder.
-        if (length % 2 == 1 && packed.last()? & 0x0f != 0) || qualities.first() == Some(&0xff) {
+        let packed = bytes.get(..length.div_ceil(2))?;
+        // The encoder clears the unused nibble on odd-length sequences.
+        if length % 2 == 1 && packed.last()? & 0x0f != 0 {
             return None;
         }
-        Some((packed, qualities))
+        Some(packed)
+    }
+
+    pub(super) fn pending_sequence_bytes(&self) -> Option<(&[u8], &[u8])> {
+        if self.qualities.is_some()
+            || self
+                .retained_bam
+                .as_ref()?
+                .recovered
+                .get()
+                .is_some_and(|c| c.qualities.get().is_some())
+        {
+            return None;
+        }
+        let packed = self.pending_packed_bases()?;
+        let raw = self.pendingBAM()?;
+        let start = usize::try_from(raw.bases_offset)
+            .ok()?
+            .checked_add(packed.len())?;
+        let qualities = raw
+            .bytes
+            .get(start..)?
+            .get(..usize::try_from(raw.read_length).ok()?)?;
+        // Missing qualities are canonicalized by the regular encoder.
+        (qualities.first() != Some(&0xff)).then_some((packed, qualities))
     }
 
     fn reusableBAM(&self) -> Option<&BAMVariableData> {
@@ -2781,7 +2910,9 @@ impl SAMRecord {
         self.retained_bam
             .as_ref()
             .filter(|data| {
-                data.recovered.get().is_none_or(|cache| !cache.stale && cache.eager.get().is_none())
+                data.recovered
+                    .get()
+                    .is_none_or(|cache| !cache.stale && cache.eager.get().is_none())
             })
             .map(|data| data.original.as_ref())
     }
@@ -2900,7 +3031,8 @@ impl SAMRecord {
     pub(super) fn projected_hit_index(&self) -> Option<Option<i32>> {
         if self
             .attributes
-            .storage.pending()
+            .storage
+            .pending()
             .is_some_and(|tags| tags.callback().is_none())
         {
             let head = self.attributes.decoded().ok()?;
@@ -3014,7 +3146,8 @@ impl SAMRecord {
     pub fn isUnsignedArrayAttribute(&self, key: impl SAMAttributeKey) -> Result<bool, Error> {
         if self
             .attributes
-            .storage.pending()
+            .storage
+            .pending()
             .is_some_and(|tags| !matches!(tags.decoded(), Some(Ok(_))))
         {
             return SAMRecordAttributes::new().isUnsignedArrayAttribute(key);
@@ -3039,7 +3172,8 @@ impl SAMRecord {
     pub fn tryClearAttributes(&mut self) -> RecordResult<()> {
         if self
             .attributes
-            .storage.pending()
+            .storage
+            .pending()
             .is_some_and(|tags| tags.decoded().is_none())
         {
             self.getCigarOrNull()?;
@@ -3587,7 +3721,13 @@ impl SAMRecord {
             let mut table = [""; 256];
             let mut i = 0;
             while i < 256 {
-                let skip = if i < 10 { 2 } else if i < 100 { 1 } else { 0 };
+                let skip = if i < 10 {
+                    2
+                } else if i < 100 {
+                    1
+                } else {
+                    0
+                };
                 table[i] = match std::str::from_utf8(DIGITS[i].split_at(skip).1) {
                     Ok(s) => s,
                     Err(_) => panic!("non-ASCII digit"),
@@ -3864,8 +4004,14 @@ impl SAMRecord {
         } else {
             self.getMateReferenceName()
         };
-        let borrowed = if CONSUMED && self.retained_bam.as_ref().is_some_and(|raw| !raw.is_stale()) {
-            self.pending_ascii_name().and_then(|s| std::str::from_utf8(s).ok())
+        let borrowed = if CONSUMED
+            && self
+                .retained_bam
+                .as_ref()
+                .is_some_and(|raw| !raw.is_stale())
+        {
+            self.pending_ascii_name()
+                .and_then(|s| std::str::from_utf8(s).ok())
         } else {
             None
         };
@@ -3906,11 +4052,13 @@ impl SAMRecord {
         };
         // Allow room for numeric columns, tabs and typical scalar tags.
         // Do not decode or measure the tags before validating qualities.
-        let has_tags = !CONSUMED && (self.attributes.storage.ready().is_some()
-            || self
-                .attributes
-                .storage.pending()
-                .is_some_and(|t| t.original.attributes_size > 0));
+        let has_tags = !CONSUMED
+            && (self.attributes.storage.ready().is_some()
+                || self
+                    .attributes
+                    .storage
+                    .pending()
+                    .is_some_and(|t| t.original.attributes_size > 0));
         let extra = if has_tags { 160 } else { 48 };
         result.reserve(
             name.len()
@@ -3988,7 +4136,11 @@ impl SAMRecord {
             return Ok(result);
         }
         let codec = TextTagCodec::new();
-        for node in self.tryGetBinaryAttributes()?.into_iter().flat_map(Node::iter) {
+        for node in self
+            .tryGetBinaryAttributes()?
+            .into_iter()
+            .flat_map(Node::iter)
+        {
             // For two ASCII bytes the signed index is always within the Java
             // tag table. The plain i32 and String variants cannot be wrapped
             // unsigned arrays. Other types still use the checked codec.

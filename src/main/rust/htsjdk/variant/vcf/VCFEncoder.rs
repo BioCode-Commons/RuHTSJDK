@@ -227,12 +227,19 @@ impl VCFEncoder {
         self.write_fields(output, context, false)
     }
 
-    pub(crate) fn write_record(&self, output: &mut String, context: &VariantContext) -> Result<(), Error> {
+    pub(crate) fn write_record(
+        &self,
+        output: &mut String,
+        context: &VariantContext,
+    ) -> Result<(), Error> {
         self.write_fields(output, context, true)
     }
 
     fn write_fields<W: fmt::Write + ?Sized>(
-        &self, output: &mut W, context: &VariantContext, buffered: bool,
+        &self,
+        output: &mut W,
+        context: &VariantContext,
+        buffered: bool,
     ) -> Result<(), Error> {
         let header = self.header()?;
         write!(
@@ -290,7 +297,13 @@ impl VCFEncoder {
             }
             output.write_char('\t')?;
             output.write_str(&keys.join(C::GENOTYPE_FIELD_SEPARATOR))?;
-            self.append_genotype_data(context, &Self::buildAlleleStrings(context), &keys, output, buffered)?;
+            self.append_genotype_data(
+                context,
+                &Self::buildAlleleStrings(context),
+                &keys,
+                output,
+                buffered,
+            )?;
         }
         Ok(())
     }
@@ -304,42 +317,74 @@ impl VCFEncoder {
         vc: &VariantContext,
         header: &VCFHeader,
     ) -> Result<bool, Error> {
-        let [sample] = header.getGenotypeSamples() else { return Ok(false); };
+        let [sample] = header.getGenotypeSamples() else {
+            return Ok(false);
+        };
         if !vc.isBiallelic() || vc.getNSamples() != 1 {
             return Ok(false);
         }
-        let [g] = vc.getGenotypes().getGenotypes().map_err(VariantContextError::from)? else { return Ok(false); };
+        let [g] = vc
+            .getGenotypes()
+            .getGenotypes()
+            .map_err(VariantContextError::from)?
+        else {
+            return Ok(false);
+        };
         let ([a, b], Some([ad0, ad1]), Some([pl0, pl1, pl2])) =
-            (g.getAlleles(), g.getAD(), g.getPL()) else { return Ok(false); };
-        if !g.hasDP() || !g.hasGQ() || g.isFiltered() || !g.isAvailable()
+            (g.getAlleles(), g.getAD(), g.getPL())
+        else {
+            return Ok(false);
+        };
+        if !g.hasDP()
+            || !g.hasGQ()
+            || g.isFiltered()
+            || !g.isAvailable()
             || g.getSampleName() != Some(sample.as_str())
             || !g.withExtendedAttributes(|attrs| attrs.is_empty())
         {
             return Ok(false);
         }
         // Exactly the keys produced by calcVCFGenotypeKeys in this case.
-        for key in [C::GENOTYPE_KEY, C::GENOTYPE_ALLELE_DEPTHS, C::DEPTH_KEY,
-                    C::GENOTYPE_QUALITY_KEY, C::GENOTYPE_PL_KEY] {
+        for key in [
+            C::GENOTYPE_KEY,
+            C::GENOTYPE_ALLELE_DEPTHS,
+            C::DEPTH_KEY,
+            C::GENOTYPE_QUALITY_KEY,
+            C::GENOTYPE_PL_KEY,
+        ] {
             if !header.hasFormatLine(key) {
                 return Ok(false);
             }
         }
         let allele = |a: &Allele| {
-            if a == vc.getReference() { Some('0') }
-            else if a == &vc.getAlternateAlleles()[0] { Some('1') }
-            else if a == &Allele::NO_CALL { Some('.') }
-            else { None }
+            if a == vc.getReference() {
+                Some('0')
+            } else if a == &vc.getAlternateAlleles()[0] {
+                Some('1')
+            } else if a == &Allele::NO_CALL {
+                Some('.')
+            } else {
+                None
+            }
         };
-        let (Some(a), Some(b)) = (allele(a), allele(b)) else { return Ok(false); };
+        let (Some(a), Some(b)) = (allele(a), allele(b)) else {
+            return Ok(false);
+        };
         // Preserve the ordinary writer's ploidy cache and named lookup.
         vc.getMaxPloidy(2)?;
-        if !vc.getGenotype(sample.as_str())?.is_some_and(|it| Arc::ptr_eq(it, g)) {
+        if !vc
+            .getGenotype(sample.as_str())?
+            .is_some_and(|it| Arc::ptr_eq(it, g))
+        {
             return Ok(false);
         }
         let phase = if g.isPhased() { C::PHASED } else { C::UNPHASED };
         let dp = g.getDP();
         let gq = g.getGQ().min(C::MAX_GENOTYPE_QUAL);
-        write!(output, "\tGT:AD:DP:GQ:PL\t{a}{phase}{b}:{ad0},{ad1}:{dp}:{gq}:{pl0},{pl1},{pl2}")?;
+        write!(
+            output,
+            "\tGT:AD:DP:GQ:PL\t{a}{phase}{b}:{ad0},{ad1}:{dp}:{gq}:{pl0},{pl1},{pl2}"
+        )?;
         Ok(true)
     }
 
@@ -377,10 +422,12 @@ impl VCFEncoder {
                 r#"Cannot invoke "Object.toString()" because the return value of "java.util.Iterator.next()" is null"#
             } else if index == 0 {
                 r#"Cannot read field "value" because "anotherString" is null"#
-            } else if index > 2 && !vc.filter_order[..index].windows(2).all(|pair| {
-                let descending = vc.filter_order[0].javaCompareTo(&vc.filter_order[1]) > 0;
-                (pair[0].javaCompareTo(&pair[1]) > 0) == descending
-            }) {
+            } else if index > 2
+                && !vc.filter_order[..index].windows(2).all(|pair| {
+                    let descending = vc.filter_order[0].javaCompareTo(&vc.filter_order[1]) > 0;
+                    (pair[0].javaCompareTo(&pair[1]) > 0) == descending
+                })
+            {
                 // The initial ordered run ended before this entry, so the
                 // short-array insertion sort is the first to encounter null.
                 r#"Cannot invoke "java.lang.Comparable.compareTo(Object)" because "pivot" is null"#
@@ -478,10 +525,15 @@ impl VCFEncoder {
             if line.is_none() {
                 self.check_missing(vc, key, "INFO")?;
             }
-            if let Some(text) = Self::formatVCFField(value)? {
-                let flag = line.is_some_and(|h| h.isFixedCount() && h.getCount().ok() == Some(0));
-                entries.push((key.as_str(), flag, Cow::Owned(text)));
-            }
+            let text = match value {
+                Value::String(text) => Cow::Borrowed(text.as_str()),
+                _ => match Self::formatVCFField(value)? {
+                    Some(text) => Cow::Owned(text),
+                    None => continue,
+                },
+            };
+            let flag = line.is_some_and(|h| h.isFixedCount() && h.getCount().ok() == Some(0));
+            entries.push((key.as_str(), flag, text));
         }
         entries.sort_by(|a, b| a.0.javaCompareTo(b.0).cmp(&0));
         Self::emit_info(output, entries)
@@ -518,6 +570,25 @@ impl VCFEncoder {
                 let Some((first, rest)) = values.split_first() else {
                     return Self::formatVCFField(&Value::Null);
                 };
+                // Plain INFO strings are emitted verbatim. Reserve the final
+                // size once instead of allocating a String per list element.
+                if let Value::String(head) = first {
+                    let size = rest.iter().try_fold(head.len(), |len, item| match item {
+                        Value::String(text) => len.checked_add(1)?.checked_add(text.len()),
+                        _ => None,
+                    });
+                    if let Some(size) = size {
+                        let mut output = String::with_capacity(size);
+                        output.push_str(head);
+                        for item in rest {
+                            if let Value::String(text) = item {
+                                output.push(',');
+                                output.push_str(text);
+                            }
+                        }
+                        return Ok(Some(output));
+                    }
+                }
                 let mut output = Self::formatVCFField(first)?.ok_or_else(|| {
                     Error::null("Cannot invoke \"String.length()\" because \"str\" is null")
                 })?;
@@ -648,7 +719,9 @@ impl VCFEncoder {
                         continue;
                     }
                     separated = true;
-                    if self.outputTrailingFormatFields || !Self::isMissingValue(&fields[value_start..]) {
+                    if self.outputTrailingFormatFields
+                        || !Self::isMissingValue(&fields[value_start..])
+                    {
                         keep = fields.len();
                     }
                 }
@@ -688,32 +761,54 @@ impl VCFEncoder {
         match key {
             C::GENOTYPE_FILTER_KEY => out.push_str(g.getFilters().unwrap_or(C::PASSES_FILTERS_v4)),
             C::DEPTH_KEY | C::GENOTYPE_QUALITY_KEY => {
-                let number = if key == C::DEPTH_KEY { g.getDP() } else { g.getGQ().min(C::MAX_GENOTYPE_QUAL) };
-                if number == -1 { out.push_str(C::MISSING_VALUE_v4); }
-                else { write!(out, "{number}")?; }
+                let number = if key == C::DEPTH_KEY {
+                    g.getDP()
+                } else {
+                    g.getGQ().min(C::MAX_GENOTYPE_QUAL)
+                };
+                if number == -1 {
+                    out.push_str(C::MISSING_VALUE_v4);
+                } else {
+                    write!(out, "{number}")?;
+                }
             }
             C::GENOTYPE_ALLELE_DEPTHS | C::GENOTYPE_PL_KEY => {
-                let values = if key == C::GENOTYPE_ALLELE_DEPTHS { g.getAD() } else { g.getPL() };
+                let values = if key == C::GENOTYPE_ALLELE_DEPTHS {
+                    g.getAD()
+                } else {
+                    g.getPL()
+                };
                 match values {
                     None => out.push_str(C::MISSING_VALUE_v4),
-                    Some([]) => return Err(Error::new("java.lang.ArrayIndexOutOfBoundsException", "Index 0 out of bounds for length 0")),
+                    Some([]) => {
+                        return Err(Error::new(
+                            "java.lang.ArrayIndexOutOfBoundsException",
+                            "Index 0 out of bounds for length 0",
+                        ))
+                    }
                     Some([first, rest @ ..]) => {
                         write!(out, "{first}")?;
-                        for value in rest { write!(out, ",{value}")?; }
+                        for value in rest {
+                            write!(out, ",{value}")?;
+                        }
                     }
                 }
             }
-            _ => return g.withExtendedAttribute(key, |value| {
-                match value {
-                    None | Some(Value::Null | Value::Missing) => out.push_str(C::MISSING_VALUE_v4),
-                    Some(Value::String(s)) => out.push_str(s),
-                    Some(value) => match Self::formatVCFField(value)? {
-                        None => return Ok(false),
-                        Some(text) => out.push_str(&text),
-                    },
-                }
-                Ok(true)
-            }),
+            _ => {
+                return g.withExtendedAttribute(key, |value| {
+                    match value {
+                        None | Some(Value::Null | Value::Missing) => {
+                            out.push_str(C::MISSING_VALUE_v4)
+                        }
+                        Some(Value::String(s)) => out.push_str(s),
+                        Some(value) => match Self::formatVCFField(value)? {
+                            None => return Ok(false),
+                            Some(text) => out.push_str(&text),
+                        },
+                    }
+                    Ok(true)
+                })
+            }
         }
         Ok(true)
     }

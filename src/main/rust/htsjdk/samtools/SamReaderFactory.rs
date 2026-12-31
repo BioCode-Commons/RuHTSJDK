@@ -244,9 +244,17 @@ impl<'a> FactorySamReader<'a> {
         while pending.is_some() || input.hasNext().map_err(&read_error)? {
             if let Some((reference_index, start, length)) = pending.take() {
                 pending = input.advance_after_read_length().map_err(&read_error)?;
-                visit(ReadLengthInput::GroupedMatch { reference_index, start, length })?;
-            } else if let Some(row) = input.advance_read_length(&mut pending).map_err(&read_error)? {
-                let record = row.intoReaderRecord()
+                visit(ReadLengthInput::GroupedMatch {
+                    reference_index,
+                    start,
+                    length,
+                })?;
+            } else if let Some(row) = input
+                .advance_read_length(&mut pending)
+                .map_err(&read_error)?
+            {
+                let record = row
+                    .intoReaderRecord()
                     .map_err(BAMFileReaderError::from)
                     .map_err(&read_error)?;
                 visit(ReadLengthInput::Full(record))?;
@@ -373,6 +381,13 @@ impl<'a> FactorySamReader<'a> {
     /// and discard the reader, including when output or validation fails.
     #[doc(hidden)]
     pub fn prepare_bam_text_scan(&mut self, workers: usize) {
+        self.prepare_ordered_bam_scan(workers);
+    }
+
+    /// A private local pass that retains validation and one-record lookahead
+    /// on the caller thread. Only independent BGZF members are read ahead.
+    #[doc(hidden)]
+    pub fn prepare_ordered_bam_scan(&mut self, workers: usize) {
         self.prepare_packed_bam_scan(workers);
         if let Reader::Bam(input) = &mut self.input {
             input.text_inflate = workers > 0;

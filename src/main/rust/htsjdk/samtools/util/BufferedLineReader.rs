@@ -120,23 +120,26 @@ impl<R: Read> BufferedLineReader<R> {
     }
 
     pub fn readLine(&mut self) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        Ok(self.read_line_into(&mut line)?.then_some(line))
+    }
+
+    /// Reuse the previous line's allocation during sequential scans.
+    pub(crate) fn read_line_into(&mut self, dst: &mut String) -> io::Result<bool> {
         if !self.prepare()? {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut line = Vec::new();
+        // Do not retain exceptionally large cohort records.
+        let mut line = if dst.capacity() <= 128 * 1024 {
+            std::mem::take(dst).into_bytes()
+        } else {
+            *dst = String::new();
+            Vec::new()
+        };
+        line.clear();
         loop {
             let bytes = &self.buffer[self.start..self.end];
             if let Some(n) = memchr::memchr2(b'\r', b'\n', bytes) {
-                if line.is_empty() {
-                    let text = match std::str::from_utf8(&bytes[..n]) {
-                        Ok(text) => text.to_owned(),
-                        Err(_) => decode_utf8(bytes[..n].to_vec()),
-                    };
-                    self.skip_lf = bytes[n] == b'\r';
-                    self.start += n + 1;
-                    self.line_number = self.line_number.wrapping_add(1);
-                    return Ok(Some(text));
-                }
                 line.extend_from_slice(&bytes[..n]);
                 self.skip_lf = bytes[n] == b'\r';
                 self.start += n + 1;
@@ -149,7 +152,8 @@ impl<R: Read> BufferedLineReader<R> {
             }
         }
         self.line_number = self.line_number.wrapping_add(1);
-        Ok(Some(decode_utf8(line)))
+        *dst = decode_utf8(line);
+        Ok(true)
     }
 
     pub fn peek(&mut self) -> io::Result<i32> {

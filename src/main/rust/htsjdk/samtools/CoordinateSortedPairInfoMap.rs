@@ -139,6 +139,9 @@ impl<K: Eq + Hash + TupleElement, V> BucketMap<K, V> {
             return;
         }
         self.items.insert(key, (self.ordinal, value));
+        self.note_insertion();
+    }
+    fn note_insertion(&mut self) {
         self.ordinal = self.ordinal.wrapping_add(1);
         if self.items.len() > self.capacity / 4 * 3 && self.capacity < (1 << 30) {
             self.capacity *= 2;
@@ -240,8 +243,18 @@ pub struct CoordinateSortedPairInfoMap<K, V, C, O = ()> {
     active: Option<i32>,
     last_append: Option<i32>,
     iteration_start_failed: bool,
+    marking_names: bool,
     resident: BucketMap<K, V>,
     counts: BucketMap<i32, i32>,
+}
+
+impl<V, C> CoordinateSortedPairInfoMap<String, V, C, ()> {
+    /// For the private duplicate-marking map. String equality implies the
+    /// exact same duplicate-key diagnostic, and there is no custom order.
+    #[doc(hidden)]
+    pub fn enable_marking_name_entries(&mut self) {
+        self.marking_names = true;
+    }
 }
 
 fn directory() -> io::Result<PathBuf> {
@@ -303,6 +316,7 @@ impl<
             active: None,
             last_append: None,
             iteration_start_failed: false,
+            marking_names: false,
             resident: BucketMap::new(),
             counts: BucketMap::new(),
         })
@@ -396,6 +410,25 @@ impl<
             return Err(null_pointer(r#"Cannot invoke "java.util.Map.containsKey(Object)" because "this.mapInRam" is null"#).into());
         }
         if self.active == Some(index) {
+            if self.marking_names {
+                // One probe instead of contains_key, get_mut and insert.
+                // The generic API retains its original callback order.
+                use std::collections::hash_map::Entry;
+                match self.resident.items.entry(key) {
+                    Entry::Occupied(slot) => {
+                        let key = slot.key();
+                        return Err(PairInfoMapError::IllegalArgument(format!(
+                            "Putting value into PairInfoMap that already existed. {index}: {key}"
+                        )));
+                    }
+                    Entry::Vacant(slot) => {
+                        self.order.update(slot.key(), true)?;
+                        slot.insert((self.resident.ordinal, record));
+                    }
+                }
+                self.resident.note_insertion();
+                return Ok(());
+            }
             if self.resident.items.contains_key(&key) {
                 return Err(PairInfoMapError::IllegalArgument(format!(
                     "Putting value into PairInfoMap that already existed. {index}: {key}"

@@ -81,6 +81,13 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
     }
 
     fn open(path: &str) -> io::Result<PositionalBufferedStream<impl io::Read>> {
+        Self::open_source(path, false)
+    }
+
+    fn open_source(
+        path: &str,
+        sequential: bool,
+    ) -> io::Result<PositionalBufferedStream<impl io::Read>> {
         // The positional text reader refills via Java's bulk read. It can
         // receive a short prefix before an empty BGZF member, then refill
         // again. Indexed queries use the separate TabixReader.
@@ -90,9 +97,19 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
                 self.0.readBuffer(dst).map(|n| n.max(0) as usize)
             }
         }
-        Ok(PositionalBufferedStream::new(Bulk(
-            BlockCompressedInputStream::fromFile(local_path(path)?)?,
-        )))
+        let file = local_path(path)?;
+        let mut stream = BlockCompressedInputStream::fromFile(&file)?;
+        // Only the dedicated full scan owns this handle. Keep header reads
+        // and random queries synchronous, and preserve bulk-read boundaries.
+        if sequential
+            && std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() >= 8 * 1024 * 1024)
+        {
+            let n = std::thread::available_parallelism().map_or(1, usize::from);
+            if n >= 3 {
+                stream.start_inflate(if n > 4 { 2 } else { 1 });
+            }
+        }
+        Ok(PositionalBufferedStream::new(Bulk(stream)))
     }
 
     fn readHeader(path: &str, codec: &mut C) -> io::Result<FeatureCodecHeader<C::Header>> {
@@ -158,7 +175,7 @@ impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
     }
 
     fn iterator(&mut self) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
-        let lines = SynchronousLineReader::new(Self::open(&self.path)?);
+        let lines = SynchronousLineReader::new(Self::open_source(&self.path, true)?);
         Ok(Box::new(TabixFeatureIterator::new(
             &self.path,
             &mut self.codec,
@@ -180,6 +197,7 @@ pub struct TabixFeatureIterator<'a, C: AsciiFeatureCodec> {
     path: &'a str,
     codec: &'a mut C,
     lines: Box<dyn LineReader + 'a>,
+    line: String,
     begin: i32,
     end: i32,
     current: Option<C::Record>,
@@ -197,6 +215,7 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
             path,
             codec,
             lines: Box::new(lines),
+            line: String::new(),
             begin,
             end,
             current: None,
@@ -206,8 +225,9 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
     }
 
     fn readNextRecord(&mut self) -> io::Result<()> {
-        while let Some(mut line) = self.lines.readLine()? {
-            let Some(feature) = self.codec.decodeLineBuffer(&mut line).map_err(|e| {
+        let line = &mut self.line;
+        while self.lines.read_line_into(line)? {
+            let Some(feature) = self.codec.decodeLineBuffer(line).map_err(|e| {
                 AbstractFeatureReader::decodeError(self.path, e, || {
                     format!("Error parsing line: {line}")
                 })

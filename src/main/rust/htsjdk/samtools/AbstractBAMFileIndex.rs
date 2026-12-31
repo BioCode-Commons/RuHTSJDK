@@ -54,6 +54,8 @@ pub struct AbstractBAMFileIndex<'a> {
     // Cache only discovered addresses. An untrusted sequence count must not
     // cause an allocation proportional to a potentially corrupt length.
     offsets: HashMap<i32, i64>,
+    #[cfg(unix)]
+    metadata_scan: std::sync::Weak<()>,
 }
 
 impl<'a> AbstractBAMFileIndex<'a> {
@@ -66,16 +68,29 @@ impl<'a> AbstractBAMFileIndex<'a> {
         useMemoryMapping: bool,
     ) -> Result<Self> {
         let path = path.as_ref();
+        #[cfg(unix)]
+        let mut metadata_scan = std::sync::Weak::new();
         let buffer: Box<dyn IndexFileBuffer> = if useMemoryMapping {
-            Box::new(MemoryMappedFileBuffer::new(path)?)
+            let buffer = MemoryMappedFileBuffer::new(path)?;
+            #[cfg(unix)]
+            {
+                metadata_scan = std::sync::Arc::downgrade(&buffer.metadata_scan);
+            }
+            Box::new(buffer)
         } else {
             Box::new(RandomAccessFileBuffer::new(path)?)
         };
-        Self::fromBuffer(
+        let index = Self::fromBuffer(
             buffer,
             path.file_name().and_then(|s| s.to_str()),
             dictionary,
-        )
+        )?;
+        #[cfg(unix)]
+        let index = Self {
+            metadata_scan,
+            ..index
+        };
+        Ok(index)
     }
     pub fn fromSeekable(
         stream: impl SeekableStream + 'a,
@@ -98,6 +113,8 @@ impl<'a> AbstractBAMFileIndex<'a> {
             dictionary: dictionary.cloned(),
             references: 0,
             offsets: HashMap::new(),
+            #[cfg(unix)]
+            metadata_scan: std::sync::Weak::new(),
         };
         index.verifyIndexMagicNumber(source)?;
         index.initParameters()?;
@@ -186,6 +203,8 @@ impl<'a> AbstractBAMFileIndex<'a> {
         Ok(last)
     }
     pub fn getMetaData(&mut self, reference: i32) -> Result<Option<BAMIndexMetaData>> {
+        #[cfg(unix)]
+        let _scan = self.metadata_scan.upgrade();
         if reference >= self.getNumberOfReferences()? {
             return Ok(None);
         }
@@ -205,6 +224,8 @@ impl<'a> AbstractBAMFileIndex<'a> {
     }
     /// Older BAI files can end immediately after the last linear index.
     pub fn getNoCoordinateCount(&mut self) -> Result<Option<i64>> {
+        #[cfg(unix)]
+        let _scan = self.metadata_scan.upgrade();
         let count = self.getNumberOfReferences()?;
         self.skipToSequence(count)?;
         Ok(self.readLong().ok())

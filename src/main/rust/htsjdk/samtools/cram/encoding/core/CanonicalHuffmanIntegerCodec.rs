@@ -31,6 +31,10 @@ pub struct CanonicalHuffmanIntegerCodec<'a> {
     helper: Generator<i32>,
 }
 impl<'a> CanonicalHuffmanIntegerCodec<'a> {
+    pub(crate) fn read_from(&self, input: &mut dyn BitInputStream) -> io::Result<i32> {
+        self.helper.read(input)
+    }
+
     pub fn new(
         input: Option<&'a mut dyn BitInputStream>,
         output: Option<&'a mut dyn BitOutputStream>,

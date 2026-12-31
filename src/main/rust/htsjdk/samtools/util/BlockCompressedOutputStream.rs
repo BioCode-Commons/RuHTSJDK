@@ -740,7 +740,7 @@ impl<'a> BlockCompressedOutputStream<'a> {
         )
     }
 
-    pub(in crate::htsjdk::samtools) fn begin_sorted_members(&mut self, n: usize) {
+    pub(crate) fn begin_sorted_members(&mut self, n: usize) {
         if n >= 2 && self.indexer.is_none() && self.block_len == 0 && self.deferred_error.is_none()
         {
             self.members = self.ordered_members(n);
@@ -748,7 +748,7 @@ impl<'a> BlockCompressedOutputStream<'a> {
     }
     // Flush just the submitted members. A partial final block must stay
     // buffered until close, including on an abandoned sorted output.
-    pub(in crate::htsjdk::samtools) fn end_sorted_members(&mut self) -> io::Result<()> {
+    pub(crate) fn end_sorted_members(&mut self) -> io::Result<()> {
         if let Some(mut q) = self.members.take() {
             while q.pending > 0 {
                 let last = q.pending == 1 && self.raw.is_empty();

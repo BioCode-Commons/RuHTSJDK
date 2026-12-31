@@ -50,7 +50,10 @@ pub(super) struct CheckedSpan {
 
 impl CheckedSpan {
     pub(super) fn new(start: i32, end: i32) -> std::result::Result<Self, SAMRecordError> {
-        Ok(Self { end, bin: SAMRecord::alignmentBin(start, end)? })
+        Ok(Self {
+            end,
+            bin: SAMRecord::alignmentBin(start, end)?,
+        })
     }
 }
 
@@ -60,6 +63,9 @@ pub struct BAMRecordCodec<'stream> {
     binary: BinaryCodec<'stream>,
     warned: bool,
     pub(super) output_reserve: usize,
+    // Only indexed batches request the span for the current staged frame.
+    // None disables capture. A requested frame may have no indexable span.
+    pub(super) capture_span: Option<Option<CheckedSpan>>,
 }
 
 /// The factory and header are shared. A clone starts without an input or output.
@@ -83,6 +89,7 @@ impl<'stream> BAMRecordCodec<'stream> {
             binary: BinaryCodec::new(),
             warned: false,
             output_reserve: 0,
+            capture_span: None,
         }
     }
     pub fn setOutputStream(&mut self, output: impl Write + 'stream) {
@@ -327,8 +334,14 @@ impl<'stream> BAMRecordCodec<'stream> {
                     i64::from(BAMFileConstants::FIXED_BLOCK_SIZE) + frame.data.len() as i64,
                 )?;
                 let span = Self::writeFixed(
-                    &mut binary, &mut self.warned, alignment, size,
-                    frame.name_len, 1, frame.read_len, Some(frame.end),
+                    &mut binary,
+                    &mut self.warned,
+                    alignment,
+                    size,
+                    frame.name_len,
+                    1,
+                    frame.read_len,
+                    Some(frame.end),
                 )?;
                 binary.writeBytes(frame.data)?;
                 return Ok(span);
@@ -347,12 +360,12 @@ impl<'stream> BAMRecordCodec<'stream> {
         if cigar.numCigarElements() > BAMRecord::MAX_CIGAR_OPERATORS {
             return Ok(false);
         }
-        Self::writeDecoded(
-            &mut BinaryCodec::borrowed_writer(output),
-            &mut self.warned,
-            alignment,
-            cigar,
-        )?;
+        let mut binary = BinaryCodec::borrowed_writer(output);
+        if let Some(span) = &mut self.capture_span {
+            *span = Self::writeDecodedWithSpan(&mut binary, &mut self.warned, alignment, cigar)?;
+        } else {
+            Self::writeDecoded(&mut binary, &mut self.warned, alignment, cigar)?;
+        }
         Ok(true)
     }
     pub(super) fn encode_bam_borrowed(
@@ -698,9 +711,16 @@ impl<'stream> BAMRecordCodec<'stream> {
             binary.writeBytes(data)?;
             return Ok(span);
         }
-        let name = alignment
-            .tryGetReadName()?
-            .ok_or_else(|| SAMRecordError::NullPointer("Read name is null".into()))?;
+        let name = match binary
+            .is_record_writer()
+            .then(|| alignment.pending_bam_ascii_name())
+            .flatten()
+        {
+            Some(name) => name,
+            None => alignment
+                .tryGetReadName()?
+                .ok_or_else(|| SAMRecordError::NullPointer("Read name is null".into()))?,
+        };
         let pending = if binary.is_record_writer() {
             alignment.pending_sequence_bytes()
         } else {
@@ -720,7 +740,14 @@ impl<'stream> BAMRecordCodec<'stream> {
         for word in BinaryCigarCodec::words(cigar) {
             binary.writeInt(word)?;
         }
-        if let Some((packed, _)) = pending {
+        let packed = pending.map(|(packed, _)| packed).or_else(|| {
+            if binary.is_record_writer() && !qualities.is_empty() {
+                alignment.pending_packed_bases()
+            } else {
+                None
+            }
+        });
+        if let Some(packed) = packed {
             binary.writeBytes(packed)?;
             binary.writeBytes(qualities)?;
         } else {

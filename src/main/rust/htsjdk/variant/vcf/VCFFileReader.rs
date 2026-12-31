@@ -358,10 +358,38 @@ impl VCFFileReader {
         path: &Path,
         require_index: bool,
     ) -> io::Result<VCFSiteReader> {
+        Self::site_reader_with_codec(
+            path,
+            require_index,
+            super::vcf_codec::VCFSiteCodec::<COPY, PROJECT>::default(),
+        )
+    }
+
+    /// Copy-only opt-in for Picard tools that keep the original sample columns.
+    #[doc(hidden)]
+    pub fn openPicardCopySitesWithRequirement(
+        path: &Path,
+        require_index: bool,
+    ) -> io::Result<VCFSiteReader> {
+        if Self::isBCF(path) {
+            return Self::openCopySitesWithRequirement(path, require_index);
+        }
+        Self::site_reader_with_codec(
+            path,
+            require_index,
+            super::vcf_codec::VCFSiteCodec::for_picard_copy(),
+        )
+    }
+
+    fn site_reader_with_codec<const COPY: bool, const PROJECT: bool>(
+        path: &Path,
+        require_index: bool,
+        codec: super::vcf_codec::VCFSiteCodec<COPY, PROJECT>,
+    ) -> io::Result<VCFSiteReader> {
         let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
             &file_uri(path)?,
             None,
-            super::vcf_codec::VCFSiteCodec::<COPY, PROJECT>::default(),
+            codec,
             require_index,
         )?;
         if reader.getHeader().is_none() {

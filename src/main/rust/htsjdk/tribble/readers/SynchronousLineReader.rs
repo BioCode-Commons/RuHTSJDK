@@ -60,6 +60,10 @@ impl<R: Read> LineReader for SynchronousLineReader<R> {
         Self::readLine(self)
     }
 
+    fn read_line_into(&mut self, line: &mut String) -> io::Result<bool> {
+        self.reader.read_line_into(line)
+    }
+
     fn close(&mut self) {
         Self::close(self);
     }

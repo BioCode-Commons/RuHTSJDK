@@ -168,8 +168,19 @@ macro_rules! encodings {
                 output.retain(|s| s == stream);
                 if input.shared() || output.shared() {
                     // Validate once and emit constructor diagnostics here.
-                    self.leaf(None, None, None, None)?;
-                    let shared = SharedLeaf { encoding: self.clone(), input, output };
+                    let huffman = match self {
+                        Self::CanonicalHuffmanByte(e) if input.core.is_some() && output.core.is_none() => {
+                            Some(Box::new(SharedHuffman::Byte(e.buildCodec(None, None)?)))
+                        }
+                        Self::CanonicalHuffmanInteger(e) if input.core.is_some() && output.core.is_none() => {
+                            Some(Box::new(SharedHuffman::Integer(e.buildCodec(None, None)?)))
+                        }
+                        _ => {
+                            self.leaf(None, None, None, None)?;
+                            None
+                        }
+                    };
+                    let shared = SharedLeaf { encoding: self.clone(), input, output, huffman };
                     return Ok(FactoryCodec(Bound::Shared(Box::new(shared))));
                 }
                 let (ri, re) = input.into_selected();
@@ -345,7 +356,15 @@ macro_rules! streams {
 streams!(FactoryReadStreams, BitInputStream, CRAMByteReader);
 streams!(FactoryWriteStreams, BitOutputStream, CRAMByteWriter);
 
+// Keep canonical tables for the lifetime of an input data series. The
+// cursor belongs to the shared bit stream, never to the cached table.
+enum SharedHuffman {
+    Byte(CanonicalHuffmanByteCodec<'static>),
+    Integer(CanonicalHuffmanIntegerCodec<'static>),
+}
+
 struct SharedLeaf<'a> {
+    huffman: Option<Box<SharedHuffman>>,
     encoding: FactoryEncoding,
     input: FactoryReadStreams<'a>,
     output: FactoryWriteStreams<'a>,
@@ -467,7 +486,22 @@ impl FactoryCodec<'_> {
                 }
             }
 
-            Bound::Shared(leaf) => leaf.apply(|c| c.read_value(length)),
+            Bound::Shared(leaf) => {
+                if let (None, Some(codec), Some(source)) =
+                    (length, leaf.huffman.as_deref(), leaf.input.core.as_ref())
+                {
+                    let mut input = source
+                        .try_borrow_mut()
+                        .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))?;
+                    return match codec {
+                        SharedHuffman::Byte(c) => c.read_from(&mut **input).map(FactoryValue::Byte),
+                        SharedHuffman::Integer(c) => {
+                            c.read_from(&mut **input).map(FactoryValue::Integer)
+                        }
+                    };
+                }
+                leaf.apply(|c| c.read_value(length))
+            }
         }
     }
     pub fn write(&mut self, value: FactoryValue) -> io::Result<()> {
