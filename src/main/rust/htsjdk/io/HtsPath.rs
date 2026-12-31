@@ -234,6 +234,8 @@ fn parse_authority(value: &str) -> Option<Authority> {
         None | Some("") => -1,
         Some(p) => match p.parse::<i32>() {
             Ok(n) if p.bytes().all(|b| b.is_ascii_digit()) => n,
+            // A bracketed IPv6 address cannot fall back to a registry authority.
+            _ if host.starts_with('[') => return None,
             _ => return registry(),
         },
     };

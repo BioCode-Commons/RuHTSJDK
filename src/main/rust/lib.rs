@@ -521,7 +521,7 @@ pub mod htsjdk {
         pub use async_writer_pool::{AsyncWriterPool, PooledWriter, WriterQueue};
         pub use hts_path::{GcsFileAttributes, HtsPath, HtsPathError};
         pub use io_path::IOPath;
-        pub use writer::{Writer, WriterError};
+        pub use writer::{Writer, WriterBatch, WriterError};
     }
 
     pub mod samtools {
@@ -2137,7 +2137,7 @@ pub mod htsjdk {
             };
             pub use interval_util::{IntervalCombiner, IntervalUtil};
             pub(crate) use io_util::GzipInput;
-            pub use io_util::{IOUtil, IOUtilError, IOUtilLines, IOUtilOutput};
+            pub use io_util::{DeleteTargets, IOUtil, IOUtilError, IOUtilLines, IOUtilOutput};
             pub use iso8601_date::Iso8601Date;
             pub use iterable_adapter::IterableAdapter;
             pub use iterable_once_iterator::IterableOnceIterator;

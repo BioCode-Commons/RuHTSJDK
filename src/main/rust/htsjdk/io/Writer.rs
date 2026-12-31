@@ -87,9 +87,21 @@ impl From<io::Error> for WriterError {
     }
 }
 
+/// Object-safe forwarding for writers that customize the generic bulk method.
+#[doc(hidden)]
+pub trait WriterBatch<A> {
+    fn writeBatchErased(&mut self, items: &mut dyn Iterator<Item = A>) -> Result<(), WriterError>;
+}
+
+impl<A, W: Writer<A>> WriterBatch<A> for W {
+    fn writeBatchErased(&mut self, items: &mut dyn Iterator<Item = A>) -> Result<(), WriterError> {
+        self.writeAll(items)
+    }
+}
+
 /// Write one item or an iterable in encounter order. Implementors may be
 /// synchronous. The Send requirement applies when attaching to a pool.
-pub trait Writer<A> {
+pub trait Writer<A>: WriterBatch<A> {
     fn write(&mut self, item: A) -> Result<(), WriterError>;
     fn writeAll(&mut self, items: impl IntoIterator<Item = A>) -> Result<(), WriterError>
     where
@@ -105,6 +117,9 @@ pub trait Writer<A> {
 impl<A, W: Writer<A> + ?Sized> Writer<A> for Box<W> {
     fn write(&mut self, item: A) -> Result<(), WriterError> {
         (**self).write(item)
+    }
+    fn writeAll(&mut self, items: impl IntoIterator<Item = A>) -> Result<(), WriterError> {
+        WriterBatch::writeBatchErased(&mut **self, &mut items.into_iter())
     }
     fn close(&mut self) -> Result<(), WriterError> {
         (**self).close()

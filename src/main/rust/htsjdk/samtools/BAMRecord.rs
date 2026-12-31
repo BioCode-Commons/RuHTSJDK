@@ -548,8 +548,10 @@ impl BAMRecord {
         Ok(self.record.getAttributes()?)
     }
     pub fn getAttribute(&mut self, key: impl SAMAttributeKey) -> Result<Option<&SAMTagValue>> {
+        // Java resolves the key before dispatching to the lazy BAM getter.
+        let tag = key.binaryTag()?;
         self.decodeAttributes()?;
-        Ok(self.record.getAttribute(key)?)
+        Ok(self.record.getAttribute(tag)?)
     }
     pub fn hasAttribute(&mut self, key: impl SAMAttributeKey) -> Result<bool> {
         Ok(self.getAttribute(key)?.is_some())
@@ -567,8 +569,9 @@ impl BAMRecord {
         value: Option<SAMTagValue>,
         unsigned: bool,
     ) -> Result<()> {
+        let tag = key.binaryTag()?;
         self.decodeAttributes()?;
-        self.record.setAttributeWithSign(key, value, unsigned)?;
+        self.record.setAttributeWithSign(tag, value, unsigned)?;
         self.stale = true;
         Ok(())
     }
@@ -577,10 +580,22 @@ impl BAMRecord {
         key: impl SAMAttributeKey,
         value: impl Into<SAMTagValue>,
     ) -> Result<()> {
-        self.decodeAttributes()?;
-        self.record.setUnsignedArrayAttribute(key, value)?;
-        self.stale = true;
-        Ok(())
+        // SAMRecord checks the array shape before resolving the key.
+        let value = value.into();
+        if !matches!(
+            &value,
+            SAMTagValue::ByteArray(_)
+                | SAMTagValue::ShortArray(_)
+                | SAMTagValue::IntArray(_)
+                | SAMTagValue::FloatArray(_)
+        ) {
+            return Err(SAMAttributeError::IllegalArgument(format!(
+                "Non-array passed to setUnsignedArrayAttribute for tag {}",
+                key.tagName()?
+            ))
+            .into());
+        }
+        self.setAttributeWithSign(key, Some(value), true)
     }
     pub fn clearAttributes(&mut self) -> Result<()> {
         if !self.attributes_decoded {

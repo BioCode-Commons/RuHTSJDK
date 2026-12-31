@@ -52,6 +52,38 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Whole paths for the single-path and collection overloads of IOUtil.
+/// A borrowed Path implements IntoIterator over its components. It must
+/// always be treated as a single target, even for a relative path.
+pub trait DeleteTargets<Kind: ?Sized> {
+    fn for_each_target(self, visit: impl FnMut(&Path));
+}
+
+impl<P: AsRef<Path>> DeleteTargets<Path> for P {
+    fn for_each_target(self, mut visit: impl FnMut(&Path)) {
+        visit(self.as_ref());
+    }
+}
+
+impl<P: AsRef<Path>, V: AsRef<[P]> + IntoIterator> DeleteTargets<[P]> for V {
+    fn for_each_target(self, mut visit: impl FnMut(&Path)) {
+        for path in self.as_ref() {
+            visit(path.as_ref());
+        }
+    }
+}
+
+impl<I: Iterator> DeleteTargets<()> for I
+where
+    I::Item: AsRef<Path>,
+{
+    fn for_each_target(self, mut visit: impl FnMut(&Path)) {
+        for path in self {
+            visit(path.as_ref());
+        }
+    }
+}
+
 static LEVEL: AtomicI32 = AtomicI32::new(Defaults::COMPRESSION_LEVEL);
 const BUFFER: usize = Defaults::NON_ZERO_BUFFER_SIZE as usize;
 type Result<T> = std::result::Result<T, IOUtilError>;
@@ -675,13 +707,13 @@ impl IOUtil {
         Self::copyStream(&mut source, &mut target)?;
         target.flush().map_err(failed)
     }
-    pub fn deleteFiles(paths: impl IntoIterator<Item = impl AsRef<Path>>) {
+    /// Accept a single file, a slice-like collection, or an iterator.
+    pub fn deleteFiles<K: ?Sized>(paths: impl DeleteTargets<K>) {
         Self::deletePaths(paths)
     }
-    pub fn deletePaths(paths: impl IntoIterator<Item = impl AsRef<Path>>) {
-        for path in paths {
-            Self::deletePath(path);
-        }
+    /// Pass other collections via iter() or into_iter().
+    pub fn deletePaths<K: ?Sized>(paths: impl DeleteTargets<K>) {
+        paths.for_each_target(|path| Self::deletePath(path));
     }
     pub fn deletePath(path: impl AsRef<Path>) {
         let path = path.as_ref();
