@@ -1253,22 +1253,8 @@ impl<'p> BAMProgramEditor<'p> {
             return self.stage(record);
         }
         let pg = self.program;
-        if pg.len() > 60
-            || !pg.is_ascii()
-            || pg.as_bytes().contains(&0)
-            || record.bam_cigar_count != Some(1)
-            || record.cigar.get().is_none()
-            || record.getReadUnmappedFlag()
-            || record.getAlignmentStart() <= 0
-        {
-            return None;
-        }
-        let had_group = record.checked_group_present()?;
-        let (raw, offset) = record.validated_output_prefix_impl(false, true)?;
+        let (raw, offset, had_group) = record.checked_mark_prefix(pg)?;
         let tags = raw.bytes.get(offset..)?;
-        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 36 - pg.len() {
-            return None;
-        }
         self.length = None;
         self.output.clear();
         let group = super::BinaryTagCodec::stage_wide_program(
@@ -2447,6 +2433,70 @@ impl SAMRecord {
         }
     }
 
+    // Share the STRICT validation proof for insertion and replacement.
+    fn checked_mark_prefix(&self, pg: &str) -> Option<(&BAMVariableData, usize, bool)> {
+        if pg.len() > 60
+            || !pg.is_ascii()
+            || pg.as_bytes().contains(&0)
+            || self.bam_cigar_count != Some(1)
+            || self.cigar.get().is_none()
+            || self.getReadUnmappedFlag()
+            || self.getAlignmentStart() <= 0
+        {
+            return None;
+        }
+        let had_group = self.checked_group_present()?;
+        let (raw, offset) = self.validated_output_prefix_impl(false, true)?;
+        let tags = raw.bytes.get(offset..)?;
+        if tags.len() > 4096 || raw.bytes.len() > i32::MAX as usize - 36 - pg.len() {
+            return None;
+        }
+        Some((raw, offset, had_group))
+    }
+
+    /// Replace an exact leading PG on a private record in the final BAM pass.
+    /// Normalize the remaining scalar tags after checking the full table.
+    /// On a miss the original attribute getters still own all diagnostics.
+    #[doc(hidden)]
+    pub fn try_replace_mark_program<'a>(
+        &mut self,
+        previous: &str,
+        replacement: &str,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<Option<&'a str>> {
+        if !previous.is_ascii() || previous.as_bytes().contains(&0) {
+            return None;
+        }
+        let (raw, offset, had_group) = match self.getValidationStringency() {
+            ValidationStringency::STRICT => {
+                let (raw, offset, present) = self.checked_mark_prefix(replacement)?;
+                (raw, offset, Some(present))
+            }
+            ValidationStringency::SILENT => {
+                let (raw, offset) = self.checked_program_prefix(replacement)?;
+                (raw, offset, None)
+            }
+            _ => return None,
+        };
+        let tail = raw
+            .bytes
+            .get(offset..)?
+            .strip_prefix(b"PGZ")?
+            .strip_prefix(previous.as_bytes())?
+            .strip_prefix(&[0])?;
+        scratch.clear();
+        let group = super::BinaryTagCodec::stage_program_fields::<false>(
+            tail,
+            usize::try_from(raw.read_length).ok()?,
+            replacement,
+            scratch,
+        )?;
+        if had_group.is_some_and(|present| present != group.is_some()) {
+            return None;
+        }
+        self.commit_bam_program(offset, scratch, group)
+    }
+
     /// Replace one existing PG on a clean, private SILENT BAM record, only
     /// when its exact value is known and DT is absent. An empty PG is a
     /// value, not an absent tag. On success the inner option borrows RG
@@ -2731,8 +2781,14 @@ impl SAMRecord {
         None
     }
 
+    /// The raw RG value cast to String, before any header lookup.
+    /// A wrong type fails with ClassCastException, unlike getStringAttribute.
+    #[doc(hidden)]
+    pub fn read_group_id_cast(&self) -> RecordResult<Option<&str>> {
+        self.castString(SAMTag::RG)
+    }
     pub fn getReadGroup(&self) -> RecordResult<Option<&SAMReadGroupRecord>> {
-        let rg = self.castString(SAMTag::RG)?;
+        let rg = self.read_group_id_cast()?;
         Ok(rg.and_then(|id| self.getHeader()?.getReadGroup(id)))
     }
     pub fn getFlags(&self) -> i32 {

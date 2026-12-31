@@ -415,6 +415,7 @@ pub(super) enum QualityScan {
     Name,
     Metrics,
     XtMetrics,
+    ScalarMetrics,
     Alignment,
     PicardAlignment,
     PicardInserts,
@@ -650,6 +651,16 @@ impl ReadQualityIterator<'_> {
         }
         self
     }
+
+    /// Opt in to quality-only rows with fully checked scalar tags, including
+    /// wider integer values. Never change the view for alignment consumers.
+    #[doc(hidden)]
+    pub fn with_scalar_quality_projection(mut self) -> Self {
+        if self.metrics == QualityScan::XtMetrics {
+            self.metrics = QualityScan::ScalarMetrics;
+        }
+        self
+    }
 }
 impl Iterator for ReadQualityIterator<'_> {
     type Item = Result<ReadQualityInput>;
@@ -705,6 +716,26 @@ impl ProgramReadEndIterator<'_> {
     pub fn with_checked_mark_pairs(mut self) -> Self {
         if let Some(tags) = self.rows.0.checked_tags.as_mut() {
             tags.checked_mark_pairs = true;
+        }
+        self
+    }
+
+    /// Include an existing ASCII PG in the checked read-end view. An
+    /// absent value remains distinct from a present, empty string.
+    #[doc(hidden)]
+    pub fn with_checked_mark_programs(mut self) -> Self {
+        if let Some(tags) = self.rows.0.checked_tags.as_mut() {
+            tags.checked_mark_programs = true;
+        }
+        self
+    }
+
+    /// Overlap one BGZF worker with eager validation on a private first
+    /// pass over a local BAM. The reader must be discarded after this pass.
+    #[doc(hidden)]
+    pub fn with_mark_inflate(mut self) -> Self {
+        if let Some(tags) = self.rows.0.checked_tags.as_mut() {
+            tags.mark_inflate = true;
         }
         self
     }

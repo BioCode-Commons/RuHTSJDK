@@ -472,7 +472,10 @@ impl IntervalList {
     }
 
     pub fn concatenate(&self, other: &Self) -> Result<Self, String> {
-        Self::concatenateAll([self, other])
+        // The two-argument overload explicitly clones the first header.
+        let mut result = self.empty_copy()?;
+        result.addOther(self)?.addOther(other)?;
+        Ok(result)
     }
 
     pub fn addOther(&mut self, other: &Self) -> Result<&mut Self, String> {
@@ -487,16 +490,20 @@ impl IntervalList {
         let first = iter
             .next()
             .ok_or("Cannot combine empty collection of IntervalLists")?;
-        let mut result = first.empty_copy()?;
-        result.addOther(first)?;
-        for list in iter {
-            result.addOther(list)?;
+        // The collection overload compares the original first dictionary,
+        // including on the first add. A snapshot would lose record identity
+        // and parse M5 values even when a sequence is compared to itself.
+        let mut result = Self::new(first.header.interval_snapshot());
+        for list in std::iter::once(first).chain(iter) {
+            first.compatible(list)?;
+            result.header.setSortOrder(SortOrder::unsorted);
+            result.addall(list.iterator().cloned())?;
         }
         Ok(result)
     }
 
     pub fn union(&self, other: &Self) -> Result<Self, String> {
-        self.concatenate(other)?.uniqued()
+        Self::unionAll([self, other])
     }
 
     pub fn unionAll<'a>(lists: impl IntoIterator<Item = &'a Self>) -> Result<Self, String> {

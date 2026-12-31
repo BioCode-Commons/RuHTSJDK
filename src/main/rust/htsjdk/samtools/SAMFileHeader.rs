@@ -90,7 +90,7 @@ impl SortOrder {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 struct IdLookup {
     positions: HashMap<String, usize>,
     missing: Option<usize>,
@@ -416,6 +416,21 @@ impl SAMFileHeader {
     }
     pub fn getSAMString(&self) -> String {
         SAMTextHeaderCodec::render(self, false)
+    }
+
+    /// Collection-based interval reduction reuses the first header in Java.
+    /// Preserve its metadata without the text round trip of SAMFileHeader.clone().
+    pub(super) fn interval_snapshot(&self) -> Self {
+        Self {
+            attributes: self.attributes.clone(),
+            dictionary: self.dictionary.clone(),
+            groups: self.groups.clone(),
+            programs: self.programs.clone(),
+            group_ids: self.group_ids.clone(),
+            program_ids: self.program_ids.clone(),
+            comments: self.comments.clone(),
+            errors: self.errors.clone(),
+        }
     }
 
     /// Cloning in HTSJDK serializes and decodes with silent validation.

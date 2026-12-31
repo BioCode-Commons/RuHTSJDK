@@ -444,6 +444,16 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         program: &str,
         out: &mut Vec<u8>,
     ) -> Option<Option<std::ops::Range<usize>>> {
+        Self::stage_program_fields::<true>(input, read_len, program, out)
+    }
+
+    // Restrict program replacements to scalars to preserve array sharing.
+    pub(super) fn stage_program_fields<const ARRAYS: bool>(
+        input: &[u8],
+        read_len: usize,
+        program: &str,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<std::ops::Range<usize>>> {
         const PG: i16 = i16::from_le_bytes(*b"PG");
         const RG: i16 = i16::from_le_bytes(*b"RG");
         if input.len() > 4096 {
@@ -483,7 +493,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
             }
             match head[2] {
                 b'Z' | b'A' | b'c' => out.extend_from_slice(tag),
-                b'B' if matches!(payload.first(), Some(b'c' | b'C')) => {
+                b'B' if ARRAYS && matches!(payload.first(), Some(b'c' | b'C')) => {
                     out.extend_from_slice(tag);
                 }
                 // Non-finite floats use the regular codec and its NaN rules.

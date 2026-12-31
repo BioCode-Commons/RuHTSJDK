@@ -1334,6 +1334,8 @@ pub(super) struct ReadEndTags {
     cached_program: Option<Box<str>>,
     pub(super) fragments: bool,
     pub(super) checked_mark_pairs: bool,
+    pub(super) checked_mark_programs: bool,
+    pub(super) mark_inflate: bool,
     pub(super) capture_program: bool,
     pub(super) score_reference_span: bool,
     pub(super) pending_program: Option<Box<str>>,
@@ -1900,13 +1902,20 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 if tags.len() > 256 || qual.iter().copied().max()? > 93 {
                     return None;
                 }
-                let (Some(group), None) = super::BinaryTagCodec::scalar_ids(tags)? else {
+                // A complete scalar scan proves the PG type and boundaries.
+                // Only the private program-aware pass can preserve that ID.
+                let (Some(group), program) = super::BinaryTagCodec::scalar_ids(tags)? else {
                     return None;
                 };
-                if group.is_empty() {
+                if group.is_empty()
+                    || (program.is_some()
+                        && !checked_tags.as_ref().is_some_and(|t| {
+                            t.checked_mark_pairs && t.capture_program && t.checked_mark_programs
+                        }))
+                {
                     return None;
                 }
-                (group, None)
+                (group, program)
             } else if fragment
                 || (tags.len() > 256 && checked_tags.as_ref().is_some_and(|t| t.fragments))
             {
@@ -1983,6 +1992,18 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             || !matches!(self.reader.stream, BamInput::Sync(_))
         {
             return self.advance_input();
+        }
+        // The initial eager lookahead is already complete. The optional
+        // worker only inflates BGZF members. It cannot decode a record or
+        // deliver a later error before the consuming thread reaches it.
+        if strict
+            && self.ordinal == 1
+            && self.next.is_some()
+            && checked_tags.as_ref().is_some_and(|t| t.mark_inflate)
+        {
+            if let BamInput::Sync(stream) = &mut self.reader.stream {
+                stream.start_inflate(1);
+            }
         }
         // Advance before exposing the predecessor. An invalid next record
         // must fail at exactly the same point as ordinary eager iteration.
@@ -2135,7 +2156,12 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if !matches!(required, 83 | 99 | 147 | 163)
                 || (n_ops != 1
                     && (!(inserts
-                        || matches!(scan, QualityScan::Metrics | QualityScan::XtMetrics))
+                        || matches!(
+                            scan,
+                            QualityScan::Metrics
+                                | QualityScan::XtMetrics
+                                | QualityScan::ScalarMetrics
+                        ))
                         || !(2..=3).contains(&n_ops)))
             {
                 return None;
@@ -2200,11 +2226,15 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 } else {
                     None
                 };
-                let no_mc = bwa_mq.is_some()
-                    || (scalar_pair && super::BinaryTagCodec::plain_pair_tags(tags));
+                // A quality-only collector needs no mate fields. The same
+                // complete tag check proves the absence of OQ and CG even
+                // when unrelated integer fields use more than one byte.
+                let plain = scalar_pair || scan == QualityScan::ScalarMetrics;
+                let no_mc =
+                    bwa_mq.is_some() || (plain && super::BinaryTagCodec::plain_pair_tags(tags));
                 let mate_quality = if no_mc {
                     bwa_mq
-                } else if scan == QualityScan::XtMetrics {
+                } else if matches!(scan, QualityScan::XtMetrics | QualityScan::ScalarMetrics) {
                     super::BinaryTagCodec::scan_mate_quality::<true>(tags)?
                 } else {
                     super::BinaryTagCodec::scalar_mate_quality(tags)?
