@@ -289,6 +289,8 @@ struct ParserState {
     // A direct lookup can avoid hashing a long repeated INFO token. Length
     // only chooses a candidate. Confirm the entire string on every hit.
     table_front: Vec<[Option<(Arc<str>, Arc<OnceLock<String>>)>; 2]>,
+    // Last unrecognized multi-sample INFO token in each length bucket.
+    table_candidates: Vec<String>,
     // Only private, fixed-column readers use this single-token cache.
     // Keep the parsed value itself, including the sign bit of zero.
     last_site_quality: Option<(String, f64)>,
@@ -427,6 +429,7 @@ impl AbstractVCFCodec {
         let mut state = self.position();
         state.table_maps.clear();
         state.table_front.clear();
+        state.table_candidates.clear();
         state.sample_names.clear();
         state.lookup = None;
         state.header = Some(header.clone());
@@ -825,7 +828,9 @@ impl AbstractVCFCodec {
                 .filter(|(token, _)| token == parts[5])
                 .map(|(_, result)| *result);
             let cells = if self.share_table_info {
-                state.table_slot(parts[7], header.getNGenotypeSamples() <= 1)
+                let short = header.getNGenotypeSamples() <= 1;
+                let cohort_default = !short && !self.site_columns && self.table_info.is_none();
+                state.table_slot(parts[7], short, cohort_default)
             } else {
                 None
             };
@@ -1405,7 +1410,9 @@ impl ParserState {
     // Reuse it to locate or reserve the INFO slot exactly once per line.
     // A reservation cannot supply rendered cells until the ordinary parser
     // and the writer have both succeeded on byte-identical INFO text.
-    fn table_slot(&mut self, token: &str, short_table: bool) -> Option<Arc<OnceLock<String>>> {
+    fn table_slot(
+        &mut self, token: &str, short_table: bool, cohort_default: bool,
+    ) -> Option<Arc<OnceLock<String>>> {
         if token.len() > 1024 || token == C::EMPTY_INFO_FIELD { return None; }
         let index = token.len() & 127;
         if let Some(bucket) = self.table_front.get(index) {
@@ -1415,6 +1422,20 @@ impl ParserState {
         }
         if let Some(slot) = self.table_maps.get(token) { return Some(Arc::clone(slot)); }
         if self.table_maps.len() >= 4096 || token.contains(C::END_KEY) { return None; }
+        // Keep the first 128 reservations unchanged. On cohort tables with
+        // diverse INFO, admit further keys only after another occurrence.
+        // A miss still uses the regular parser and the normal row writer.
+        if cohort_default && self.table_maps.len() >= 128 {
+            if self.table_candidates.is_empty() {
+                self.table_candidates.resize_with(128, String::new);
+            }
+            let recent = &mut self.table_candidates[index];
+            if recent.as_str() != token {
+                recent.clear();
+                recent.push_str(token);
+                return None;
+            }
+        }
         let slot = Arc::new(OnceLock::new());
         let key = Arc::<str>::from(token);
         if short_table {
