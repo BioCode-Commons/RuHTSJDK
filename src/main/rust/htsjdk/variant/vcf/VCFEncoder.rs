@@ -224,7 +224,7 @@ impl VCFEncoder {
         output: &mut W,
         context: &VariantContext,
     ) -> Result<(), Error> {
-        self.write_fields(output, context, false)
+        self.write_fields(output, context, false, Self::write_info)
     }
 
     pub(crate) fn write_record(
@@ -232,7 +232,7 @@ impl VCFEncoder {
         output: &mut String,
         context: &VariantContext,
     ) -> Result<(), Error> {
-        self.write_fields(output, context, true)
+        self.write_fields(output, context, true, Self::write_buffered_info)
     }
 
     // A live byte buffer may change after this read. Borrow the exact
@@ -250,6 +250,7 @@ impl VCFEncoder {
         output: &mut W,
         context: &VariantContext,
         buffered: bool,
+        info: impl FnOnce(&Self, &VariantContext, &VCFHeader, &mut W) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let header = self.header()?;
         write!(
@@ -280,7 +281,7 @@ impl VCFEncoder {
         output.write_char('\t')?;
         output.write_str(&self.filter_string(context, header)?)?;
         output.write_char('\t')?;
-        self.write_info(context, header, output)?;
+        info(self, context, header, output)?;
 
         let genotypes = context.getGenotypes();
         if genotypes.isLazyWithData() {
@@ -453,11 +454,11 @@ impl VCFEncoder {
     // Dense records normally contain most of the same INFO keys. Visit
     // these in Java TreeMap order and borrow the original strings. Do not
     // touch the sink until all keys and values have been accounted for.
-    fn planned_info<'a>(
+    fn sorted_info<'a>(
         &'a self,
-        attrs: &'a VariantAttributes,
+        attrs: &VariantAttributes,
         header: &VCFHeader,
-    ) -> Option<Vec<InfoEntry<'a>>> {
+    ) -> Option<&'a [(String, bool)]> {
         let plan = self.info_plan.get_or_init(|| {
             let mut fields: Vec<_> = header
                 .getInfoHeaderLines()
@@ -477,6 +478,90 @@ impl VCFEncoder {
         if attrs.len() > plan.len() || plan.len() > attrs.len().saturating_mul(2) {
             return None;
         }
+        Some(plan.as_ref())
+    }
+
+    // VCFWriter owns a private String until the record is complete. Append
+    // scalars directly and restore the previous prefix on an unknown key or
+    // a failed conversion. Public Appendables keep their original write order.
+    fn write_buffered_info(
+        &self,
+        vc: &VariantContext,
+        header: &VCFHeader,
+        output: &mut String,
+    ) -> Result<(), Error> {
+        let attrs = vc.getAttributes();
+        if attrs.len() > 1 {
+            if let Some(plan) = self.sorted_info(attrs, header) {
+                let start = output.len();
+                if Self::try_append_info(attrs, plan, output).is_some() {
+                    return Ok(());
+                }
+                output.truncate(start);
+            }
+        }
+        self.write_info(vc, header, output)
+    }
+
+    fn try_append_info(
+        attrs: &VariantAttributes,
+        plan: &[(String, bool)],
+        output: &mut String,
+    ) -> Option<()> {
+        use std::fmt::Write;
+        let start = output.len();
+        let mut seen = 0;
+        for (key, flag) in plan {
+            let Some(value) = attrs.get(key) else { continue };
+            seen += 1;
+            // A false first item in a list is a conversion error. It must
+            // take the normal list path instead of suppressing the field.
+            let value = match value {
+                Value::List(items) => match items.as_slice() {
+                    [one] if !matches!(one, Value::Boolean(false)) => one,
+                    _ => value,
+                },
+                Value::Boolean(false) => continue,
+                _ => value,
+            };
+            if output.len() > start {
+                output.push(';');
+            }
+            output.push_str(key);
+            let end_key = output.len();
+            output.push('=');
+            match value {
+                Value::Null | Value::Missing => output.push_str(C::MISSING_VALUE_v4),
+                Value::String(text) => output.push_str(text),
+                Value::Integer(i) => write!(output, "{i}").ok()?,
+                Value::Long(i) => write!(output, "{i}").ok()?,
+                Value::Double(d) if d.is_finite() => Self::appendVCFDouble(output, *d),
+                Value::Boolean(true) => {}
+                Value::Integers(v) if v.len() == 1 => write!(output, "{}", v[0]).ok()?,
+                Value::Doubles(v) if v.len() == 1 && v[0].is_finite() => {
+                    Self::appendVCFDouble(output, v[0]);
+                }
+                _ => output.push_str(&Self::formatVCFField(value).ok()??),
+            }
+            if *flag || output.len() == end_key + 1 {
+                output.truncate(end_key);
+            }
+        }
+        if seen != attrs.len() {
+            return None;
+        }
+        if output.len() == start {
+            output.push_str(C::EMPTY_INFO_FIELD);
+        }
+        Some(())
+    }
+
+    fn planned_info<'a>(
+        &'a self,
+        attrs: &'a VariantAttributes,
+        header: &VCFHeader,
+    ) -> Option<Vec<InfoEntry<'a>>> {
+        let plan = self.sorted_info(attrs, header)?;
         let mut entries = Vec::with_capacity(attrs.len());
         let mut seen = 0;
         for (key, flag) in plan.iter() {

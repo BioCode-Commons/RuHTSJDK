@@ -303,6 +303,8 @@ struct ParserState {
     // its original length, including across calls to setVCFHeader.
     fields: Vec<String>,
     genotype_slots: Option<usize>,
+    // Scratch space only. Neither AD nor PL refers back into this vector.
+    integer_scratch: Vec<i32>,
     // Keep unphased alleles and selected extended FORMAT annotations.
     // Header interpretation, value decoding and primary field validation
     // follow the ordinary path even when the caller discards their results.
@@ -1485,16 +1487,26 @@ impl ParserState {
         let n = *self
             .genotype_slots
             .get_or_insert_with(|| (header.getColumnCount() - 8) as usize);
-        let mut columns = vec![""; n];
-        let count = ParsingUtils::splitInto(raw, &mut columns, '\t').map_err(Error::bounds)?;
+        let mut inline_columns = [""; 16];
+        let mut extra_columns;
+        let columns = if n <= inline_columns.len() {
+            &mut inline_columns[..n]
+        } else {
+            extra_columns = vec![""; n];
+            &mut extra_columns[..]
+        };
+        let count = ParsingUtils::splitInto(raw, columns, '\t').map_err(Error::bounds)?;
         if count != n {
             return Err(Error::malformed(self.line,format!("there are {} genotypes while the header requires that {} genotypes be present for all records at {chr}:{pos}",count as i32-1,n as i32-1)));
         }
-        let keys = ParsingUtils::split(
+        let mut key_slots = [""; 16];
+        let mut extra_keys = Vec::new();
+        let keys = split_format(
             columns
                 .first()
                 .ok_or_else(|| Error::bounds("Index 0 out of bounds for length 0"))?,
-            ':',
+            &mut key_slots,
+            &mut extra_keys,
         );
         let mut calls = Vec::with_capacity(n - 1);
         // Sample names belong to the current header. Calls are valid only for
@@ -1513,10 +1525,9 @@ impl ParserState {
         let mut cache: HashMap<String, Arc<[Allele]>> = HashMap::new();
         let mut template = GenotypeBuilder::new();
         template.maxAttributes(keys.len() as i32 - 1);
-        let mut values = Vec::with_capacity(keys.len());
-        // AD and PL are copied to immutable storage. Reuse the temporary
-        // vector for every sample in this row, including multiallelic calls.
-        let mut integers = Vec::new();
+        let mut value_slots = [""; 16];
+        let mut extra_values = Vec::new();
+        let mut integers = std::mem::take(&mut self.integer_scratch);
         // The upstream PL override is scoped to the entire record.
         let mut pl_set = false;
         for (offset, raw_sample) in columns.iter().enumerate().skip(1) {
@@ -1524,8 +1535,9 @@ impl ParserState {
                 class: "java.util.NoSuchElementException".into(),
                 message: None,
             })?;
-            values.clear();
-            values.extend(raw_sample.split(':').map(|s| decode_text(s, self.version)));
+            // Split before percent decoding so an escaped colon remains
+            // part of the value. Check the full count before field validation.
+            let values = split_format(raw_sample, &mut value_slots, &mut extra_values);
             if keys.len() < values.len() {
                 if self.fields.is_empty() {
                     return Err(Error::new(
@@ -1557,9 +1569,11 @@ impl ParserState {
                     gt = Some(i);
                     continue;
                 }
-                let Some(value) = values.get(i).map(Cow::as_ref) else {
+                let Some(text) = values.get(i) else {
                     continue;
                 };
+                let decoded = decode_text(text, self.version);
+                let value = decoded.as_ref();
                 if key == C::GENOTYPE_FILTER_KEY {
                     if let Some(filters) = parse_filters(
                         value,
@@ -1650,7 +1664,8 @@ impl ParserState {
                     return Err(Error::malformed(self.line,format!("Saw GT field at position {i}, but it must be at the first position for genotypes when present")));
                 }
                 Some(_) => {
-                    let gt = values[0].as_ref();
+                    let decoded = decode_text(values[0], self.version);
+                    let gt = decoded.as_ref();
                     let first = first_gt.as_ref().filter(|(key, _)| key == gt);
                     let call = if let Some((_, call)) = first {
                         Arc::clone(call)
@@ -1681,9 +1696,39 @@ impl ParserState {
             }
             calls.push(Arc::new(gb.into_genotype()));
         }
+        // Never retain a large temporary allocation after an outlier.
+        if integers.capacity() <= 1024 {
+            integers.clear();
+            self.integer_scratch = integers;
+        }
         Ok((header, calls))
     }
 }
+
+// Same semantics as ParsingUtils::split, including leading and trailing
+// empty strings. Larger FORMAT lists spill into the caller's reusable Vec.
+fn split_format<'a, 's>(
+    input: &'a str,
+    slots: &'s mut [&'a str; 16],
+    extras: &'s mut Vec<&'a str>,
+) -> &'s [&'a str] {
+    let mut fields = input.split(':');
+    for i in 0..slots.len() {
+        let Some(field) = fields.next() else {
+            return &slots[..i];
+        };
+        slots[i] = field;
+    }
+    let Some(field) = fields.next() else {
+        return slots;
+    };
+    extras.clear();
+    extras.extend_from_slice(slots);
+    extras.push(field);
+    extras.extend(fields);
+    extras
+}
+
 // Integer.parseInt accepts decimal digits from the BMP. Use the
 // standard parser for ordinary ASCII and the shared Java-compatible
 // parser on fallback. Keep each caller's distinct error behavior.

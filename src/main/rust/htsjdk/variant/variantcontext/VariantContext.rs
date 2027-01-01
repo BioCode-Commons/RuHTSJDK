@@ -1473,7 +1473,7 @@ impl VariantContext {
         if precision == 2 && value >= (1u64 << 53) as f64 && f64::from(value as f32) == value {
             return format!("{}.00", Self::legacy_integer(value));
         }
-        Self::format_decimal_digits(&value.to_string(), precision)
+        Self::round_decimal_digits(value.to_string(), precision)
     }
 
     // HTSJDK on JDK 17 formats widening conversions of very large binary32
@@ -1527,31 +1527,39 @@ impl VariantContext {
     // Work on the original decimal digits. Converting a normalized
     // coefficient back to f64 can round it across a decimal tie.
     pub(crate) fn format_decimal_digits(text: &str, precision: usize) -> String {
-        let (sign, text) = match text.strip_prefix('-') {
-            Some(unsigned) => ("-", unsigned),
-            None => ("", text),
-        };
-        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-        let mut digits = whole.as_bytes().to_vec();
-        let mut fraction = fraction.bytes().chain(std::iter::repeat(b'0'));
-        digits.extend(fraction.by_ref().take(precision));
-        if fraction.next().is_some_and(|b| b >= b'5') {
+        Self::round_decimal_digits(text.to_owned(), precision)
+    }
+
+    // The decimal conversion already owns a byte buffer. Round its ASCII
+    // digits in place and preserve the sign, including negative zero.
+    fn round_decimal_digits(text: String, precision: usize) -> String {
+        let mut digits = text.into_bytes();
+        let sign = usize::from(digits.first() == Some(&b'-'));
+        let point = digits.iter().position(|&x| x == b'.').unwrap_or_else(|| {
+            digits.push(b'.');
+            digits.len() - 1
+        });
+        let end = point + precision + 1;
+        let round_up = digits.get(end).is_some_and(|&x| x >= b'5');
+        digits.resize(end, b'0');
+        if round_up {
             let mut carry = true;
-            for digit in digits.iter_mut().rev() {
-                if *digit == b'9' {
-                    *digit = b'0';
-                } else {
-                    *digit += 1;
-                    carry = false;
-                    break;
+            for digit in digits[sign..].iter_mut().rev() {
+                match *digit {
+                    b'.' => continue,
+                    b'9' => *digit = b'0',
+                    _ => {
+                        *digit += 1;
+                        carry = false;
+                        break;
+                    }
                 }
             }
             if carry {
-                digits.insert(0, b'1');
+                digits.insert(sign, b'1');
             }
         }
-        digits.insert(digits.len() - precision, b'.');
-        format!("{sign}{}", String::from_utf8(digits).expect("ASCII digits"))
+        String::from_utf8(digits).expect("ASCII digits")
     }
 }
 

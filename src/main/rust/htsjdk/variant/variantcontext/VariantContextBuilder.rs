@@ -286,7 +286,12 @@ impl VariantContextBuilder {
     // bucket ties in UTF-16 order for that API. Codecs retain source order.
     fn unordered_keys(map: &VariantAttributes) -> Vec<String> {
         let mut keys: Vec<_> = map.keys().cloned().collect();
-        keys.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        if keys.iter().all(|key| key.is_ascii()) {
+            // ASCII byte order agrees with Java UTF-16 code unit order.
+            keys.sort();
+        } else {
+            keys.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
+        }
         keys
     }
     fn set_attributes(&mut self, map: VariantAttributes, keys: Vec<String>) -> &mut Self {
@@ -324,7 +329,24 @@ impl VariantContextBuilder {
             (hash ^ (hash >> 16)) as usize & (capacity - 1)
         };
         if keys.len() < 16 {
-            keys.sort_by_key(bucket);
+            // Cache each bucket once, even for tiny INFO maps. Strict
+            // comparison keeps source order for colliding Java hash codes.
+            if keys.len() < 2 {
+                return;
+            }
+            let mut slots = [0usize; 16];
+            for i in 0..keys.len() {
+                let value = bucket(&keys[i]);
+                let mut dest = i;
+                while dest > 0 && slots[dest - 1] > value {
+                    dest -= 1;
+                    slots[dest + 1] = slots[dest];
+                }
+                slots[dest] = value;
+                if dest < i {
+                    keys[dest..=i].rotate_right(1);
+                }
+            }
         } else if capacity <= 256 && keys.len() <= 256 {
             // Stable counting sort for dense INFO. A destination is the
             // bucket start plus the number of earlier keys in that bucket.
