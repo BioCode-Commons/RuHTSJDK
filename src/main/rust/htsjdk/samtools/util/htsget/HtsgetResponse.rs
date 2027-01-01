@@ -36,7 +36,6 @@ pub enum HtsgetResponseError {
     Json(String),
     UriSyntax(String),
     NullPointer(Option<String>),
-    Unsupported(&'static str),
     Io(RuntimeIOException),
 }
 impl HtsgetResponseError {
@@ -48,7 +47,6 @@ impl HtsgetResponseError {
             Self::Json(_) => "org.json.JSONException",
             Self::UriSyntax(_) => "java.net.URISyntaxException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
-            Self::Unsupported(_) => "java.lang.UnsupportedOperationException",
             // Block.getData wraps failures while opening a URL. Reads on an
             // already opened stream propagate the checked I/O error instead.
             Self::Io(e) if e.getCause().is_some_and(|cause| cause.is::<io::Error>()) => {
@@ -63,7 +61,6 @@ impl HtsgetResponseError {
             Self::IllegalState(cause) => Some(cause.toString()),
             Self::IllegalArgument(s) | Self::Json(s) | Self::UriSyntax(s) => Some(s.clone()),
             Self::NullPointer(message) => message.clone(),
-            Self::Unsupported(message) => Some((*message).to_owned()),
             Self::Io(e) => e.getMessage().map(str::to_owned),
         }
     }

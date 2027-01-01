@@ -194,12 +194,14 @@ impl<W: Write, I: IndexCreator> BCF2Writer<W, I> {
     ) -> Result<(), Error> {
         let mut offsets = Vec::new();
         for key in strings {
-            let offset = key.and_then(|name| self.dictionary.get(name)).ok_or_else(|| {
-                let key = key.unwrap_or("null");
-                state(format!(
-                    "Format error: could not find string {key} in header as required by BCF"
-                ))
-            })?;
+            let offset = key
+                .and_then(|name| self.dictionary.get(name))
+                .ok_or_else(|| {
+                    let key = key.unwrap_or("null");
+                    state(format!(
+                        "Format error: could not find string {key} in header as required by BCF"
+                    ))
+                })?;
             offsets.push(*offset);
         }
         let ty = Utils::determineIntegerTypeList(&offsets)?;

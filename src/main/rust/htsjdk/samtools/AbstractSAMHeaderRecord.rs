@@ -89,9 +89,6 @@ impl Attributes {
     pub(super) fn entries(&self) -> &[(String, String)] {
         &self.0
     }
-    pub(super) fn entries_mut(&mut self) -> impl Iterator<Item = (&str, &mut String)> {
-        self.0.iter_mut().map(|(k, v)| (k.as_str(), v))
-    }
     pub(super) fn get(&self, key: &str) -> Option<&str> {
         lookup(&self.0, key)
     }
@@ -134,9 +131,6 @@ macro_rules! header_record {
     ($record:ident $(, $id:ident)?) => {
         impl $record {
             pub fn getAttributes(&self) -> &[(String,String)] { self.attributes.entries() }
-            pub fn getAttributesMut(&mut self) -> impl Iterator<Item=(&str,&mut String)> {
-                self.attributes.entries_mut()
-            }
             pub fn getAttribute(&self, key:&str) -> Option<&str> { self.attributes.get(key) }
             pub fn setAttribute(&mut self,key:&str,value:Option<&str>) { self.attributes.set(key,value); }
             pub fn setTagAttribute(&mut self,tag:super::SAMTag,value:Option<&str>) {

@@ -102,7 +102,7 @@ impl FastaSequenceFile<'static> {
     }
 
     /// Retain the path's configured provider so reset can reopen the source.
-    pub fn fromSharedIOPath(
+    pub(crate) fn fromSharedIOPath(
         path: Arc<dyn IOPath + Send + Sync>,
         dictionary: Option<&dyn IOPath>,
         truncateNamesAtWhitespace: bool,

@@ -7,10 +7,7 @@ use super::super::{
 };
 use super::CramContainerIterator;
 use crate::htsjdk::samtools::SAMFileHeader;
-use std::{
-    io::{self, ErrorKind},
-    sync::Arc,
-};
+use std::io::{self, ErrorKind};
 
 pub struct CramContainerHeaderIterator<S>(CramContainerIterator<S>);
 
@@ -45,14 +42,8 @@ impl<S: CramInput> CramContainerHeaderIterator<S> {
     pub fn getCramHeader(&self) -> Option<&CramHeader> {
         self.0.getCramHeader()
     }
-    pub fn getCramHeaderMut(&mut self) -> Option<&mut CramHeader> {
-        self.0.getCramHeaderMut()
-    }
     pub fn getSamFileHeader(&self) -> &SAMFileHeader {
         self.0.getSamFileHeader()
-    }
-    pub fn sharedSamFileHeader(&self) -> Arc<SAMFileHeader> {
-        self.0.sharedSamFileHeader()
     }
     pub fn getCount(&self) -> i64 {
         self.0.getCount()

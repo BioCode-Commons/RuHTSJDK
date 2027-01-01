@@ -209,9 +209,6 @@ impl SAMFileHeader {
     pub fn getAttributes(&self) -> &[(String, String)] {
         self.attributes.entries()
     }
-    pub fn getAttributesMut(&mut self) -> impl Iterator<Item = (&str, &mut String)> {
-        self.attributes.entries_mut()
-    }
     pub fn setAttribute(&mut self, key: &str, value: Option<&str>) -> Result<(), &'static str> {
         if key == Self::SORT_ORDER_TAG {
             let value = value.ok_or("Name is null")?;
@@ -268,12 +265,6 @@ impl SAMFileHeader {
     pub fn getReadGroup<'a>(&self, id: impl Into<Option<&'a str>>) -> Option<&SAMReadGroupRecord> {
         self.groups.get(self.group_ids.get(id.into())?)
     }
-    pub fn getReadGroupMut<'a>(
-        &mut self,
-        id: impl Into<Option<&'a str>>,
-    ) -> Option<&mut SAMReadGroupRecord> {
-        self.groups.get_mut(self.group_ids.get(id.into())?)
-    }
     pub fn setReadGroups(&mut self, groups: impl IntoIterator<Item = SAMReadGroupRecord>) {
         self.groups = groups.into_iter().collect();
         self.group_ids = IdLookup::default();
@@ -302,12 +293,6 @@ impl SAMFileHeader {
         id: impl Into<Option<&'a str>>,
     ) -> Option<&SAMProgramRecord> {
         self.programs.get(self.program_ids.get(id.into())?)
-    }
-    pub fn getProgramRecordMut<'a>(
-        &mut self,
-        id: impl Into<Option<&'a str>>,
-    ) -> Option<&mut SAMProgramRecord> {
-        self.programs.get_mut(self.program_ids.get(id.into())?)
     }
     pub fn setProgramRecords(&mut self, programs: impl IntoIterator<Item = SAMProgramRecord>) {
         self.programs = programs.into_iter().collect();

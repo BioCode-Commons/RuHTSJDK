@@ -33,8 +33,8 @@
 #![allow(non_snake_case)]
 
 use super::{
-    DecodedTag, SAMBinaryTagAndUnsignedArrayValue, SAMBinaryTagAndValue as Node, SAMTag,
-    SAMTagArray, SAMTagValue as Value, TextTagCodec,
+    SAMBinaryTagAndUnsignedArrayValue, SAMBinaryTagAndValue as Node, SAMTag, SAMTagArray,
+    SAMTagValue as Value, TextTagCodec,
 };
 use std::fmt;
 
@@ -519,15 +519,6 @@ impl SAMRecordAttributes {
         }
         Ok(())
     }
-    pub fn tryIntoBinaryAttributes(mut self) -> Result<Option<Node>, Error> {
-        self.materialize()?;
-        Ok(self.storage.ready_mut().take().map(TagList::into_head))
-    }
-    /// Legacy option-only form. Use tryIntoBinaryAttributes when the source
-    /// may contain malformed binary data.
-    pub fn intoBinaryAttributes(self) -> Option<Node> {
-        self.tryIntoBinaryAttributes().ok().flatten()
-    }
     pub fn clearAttributes(&mut self) {
         self.setAttributes(None);
     }
@@ -631,27 +622,6 @@ impl SAMRecordAttributes {
             }
         }
         Ok(())
-    }
-    pub fn setDecodedTag(&mut self, entry: DecodedTag) -> Result<(), Error> {
-        let (key, flagged) = entry.intoParts();
-        self.setAttributeWithSign(key, Some(flagged.value), flagged.isUnsignedArray)
-    }
-    /// Render fields in binary tag order, preserving unsigned array types.
-    pub fn textTags(&self) -> Result<Vec<String>, Error> {
-        let codec = TextTagCodec::new();
-        self.tryGetBinaryAttributes()?
-            .into_iter()
-            .flat_map(Node::iter)
-            .map(|node| {
-                let name = SAMTag::makeStringTag(node.tag()).map_err(Error::Index)?;
-                if node.isUnsignedArray() {
-                    codec.encodeUnsignedArray(name, node.value())
-                } else {
-                    codec.encode(name, node.value())
-                }
-                .map_err(Error::IllegalArgument)
-            })
-            .collect()
     }
     integer_getter!(getIntegerAttribute, i32, "Integer");
     integer_getter!(getShortAttribute, i16, "Short");
@@ -3133,10 +3103,6 @@ impl SAMRecord {
         self.prepareTags()?;
         self.attributes.getAttributes()
     }
-    pub fn textTags(&self) -> Result<Vec<String>, Error> {
-        self.prepareTags()?;
-        self.attributes.textTags()
-    }
     record_tag_getters! {
         hasAttribute => bool, getAttribute => Option<&Value>,
         getIntegerAttribute => Option<i32>, getShortAttribute => Option<i16>,
@@ -3167,10 +3133,6 @@ impl SAMRecord {
         self.attributes.isUnsignedArrayAttribute(key)
     }
 
-    pub fn setDecodedTag(&mut self, entry: DecodedTag) -> Result<(), Error> {
-        let (key, flagged) = entry.intoParts();
-        self.setAttributeWithSign(key, Some(flagged.value), flagged.isUnsignedArray)
-    }
     /// Use tryClearAttributes to distinguish a decoding failure from a
     /// successful clear. A failed clear leaves the tags available for retry.
     pub fn clearAttributes(&mut self) {
@@ -4974,9 +4936,18 @@ mod program_editor_tests {
     fn adjacent_reuse_and_failed_edits_preserve_exact_tag_bytes() {
         let wide = [b"ZZZ".as_slice(), &[b'x'; 291], b"\0RGZread\0"].concat();
         let inputs: &[&[u8]] = &[
-            b"", b"RGZsample\0", b"RGZ\0", b"MCZ1M\0RGZread\0NMC\x02",
-            b"MCZ1M\0RGZread\0NMC\x03", b"RGZsample\0DTZLB\0", b"PGZold\0",
-            b"XAZbad", b"RGZbad\xff\0", b"CGZbad\0", b"RGZa\0RGZb\0", &wide,
+            b"",
+            b"RGZsample\0",
+            b"RGZ\0",
+            b"MCZ1M\0RGZread\0NMC\x02",
+            b"MCZ1M\0RGZread\0NMC\x03",
+            b"RGZsample\0DTZLB\0",
+            b"PGZold\0",
+            b"XAZbad",
+            b"RGZbad\xff\0",
+            b"CGZbad\0",
+            b"RGZa\0RGZb\0",
+            &wide,
         ];
         for pg in ["", "MarkDuplicates", "other"] {
             let mut editor = BAMProgramEditor::new(pg);

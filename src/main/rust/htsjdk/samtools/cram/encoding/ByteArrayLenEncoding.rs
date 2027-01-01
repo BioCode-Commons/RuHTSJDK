@@ -41,12 +41,6 @@ impl ByteArrayLenEncoding {
             bytes: Box::new(bytes.into()),
         }
     }
-    pub fn lengthEncoding(&self) -> &FactoryEncoding {
-        &self.lengths
-    }
-    pub fn byteEncoding(&self) -> &FactoryEncoding {
-        &self.bytes
-    }
     pub(super) fn uses(&self, stream: EncodingStream) -> bool {
         self.lengths.uses(stream) || self.bytes.uses(stream)
     }

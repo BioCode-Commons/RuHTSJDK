@@ -42,9 +42,6 @@ impl Insertion {
     pub fn getSequence(&self) -> Option<&[u8]> {
         self.sequence.as_deref()
     }
-    pub fn getSequenceMut(&mut self) -> Option<&mut [u8]> {
-        self.sequence.as_deref_mut()
-    }
 
     pub fn equals<'a>(&self, other: impl Into<Option<&'a Self>>) -> bool {
         other.into() == Some(self)

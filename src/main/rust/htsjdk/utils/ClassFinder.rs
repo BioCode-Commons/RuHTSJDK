@@ -147,9 +147,6 @@ impl ClassFinder {
     pub fn getClasses(&self) -> &BTreeSet<ClassInfo> {
         &self.classes
     }
-    pub fn getClassesMut(&mut self) -> &mut BTreeSet<ClassInfo> {
-        &mut self.classes
-    }
     pub fn getConcreteClasses(&self) -> BTreeSet<ClassInfo> {
         self.classes
             .iter()

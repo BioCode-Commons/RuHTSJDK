@@ -86,10 +86,6 @@ impl LinearIndex {
     pub fn getIndexEntries(&self) -> &[i64] {
         &self.entries
     }
-    /// Mutable form of Java's direct array access.
-    pub fn getIndexEntriesMut(&mut self) -> &mut [i64] {
-        &mut self.entries
-    }
     pub const fn getIndexStart(&self) -> i32 {
         self.index_start
     }

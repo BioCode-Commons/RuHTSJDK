@@ -682,14 +682,6 @@ impl<'a> CRAMIntervalIterator<'a> {
         }
         Ok(self.next.is_some())
     }
-    pub(super) fn peek_record(&mut self) -> Result<Option<&SAMRecord>> {
-        if matches!(self.filter, Filter::Raw) {
-            if let Some(stream) = self.stream.as_mut() {
-                return stream.peek_record();
-            }
-        }
-        Ok(self.next.as_ref())
-    }
     pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>> {
         if matches!(self.filter, Filter::Raw) {
             return match self.stream.as_mut() {
@@ -708,20 +700,6 @@ impl<'a> CRAMIntervalIterator<'a> {
             self.advance()?;
         }
         Ok(current)
-    }
-    /// Explicit Java-style exhaustion diagnostics for callers that expect
-    /// a record and cannot use the optional Iterator return value.
-    pub fn nextRequired(&mut self) -> Result<SAMRecord> {
-        self.nextRecord()?.ok_or_else(|| {
-            match self.filter {
-                Filter::Raw if self.stream.is_none() => {
-                    SAMException::runtimeException("No records.")
-                }
-                Filter::Raw => SAMException::noSuchElement(None),
-                _ => SAMException::noSuchElement(Some("Next called on empty CRAMIntervalIterator")),
-            }
-            .into()
-        })
     }
     pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
         Err(IteratorError::RuntimeException(match self.filter {

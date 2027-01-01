@@ -72,7 +72,4 @@ impl FQZParams {
     pub fn getSelectorTable(&self) -> &[i32] {
         &self.selector
     }
-    pub fn getSelectorTableMut(&mut self) -> &mut [i32] {
-        &mut self.selector
-    }
 }

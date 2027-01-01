@@ -48,9 +48,6 @@ impl<F: FnMut(Option<&mut SAMRecord>, i64, bool)> SamRecordWithOrdinal<F> {
     pub fn getRecord(&self) -> Option<&SAMRecord> {
         self.record.as_ref()
     }
-    pub fn getRecordMut(&mut self) -> Option<&mut SAMRecord> {
-        self.record.as_mut()
-    }
     pub fn setRecord(&mut self, record: impl Into<Option<SAMRecord>>) {
         self.record = record.into();
     }

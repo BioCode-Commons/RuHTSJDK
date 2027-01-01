@@ -221,20 +221,11 @@ type PackedText<'a> = dyn FnMut(&mut BAMFileIterator<'_, '_>) -> TextResult + 'a
 // it on the same iterator so opening errors, lookahead failures and closure
 // happen at their usual stages. Other readers retain ordinary next semantics.
 trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
-    fn try_close(&mut self) -> Result<()> {
-        self.close();
-        Ok(())
-    }
     // CRAM decoders may use an auto-detected reader for another format.
     // Keep other readers on their current path and never consume a record
     // to simulate peeking when no native lookahead is available.
     fn try_has_next_cram(&mut self) -> Result<bool> {
         Ok(self.hasNext())
-    }
-    fn try_peek_cram(&mut self) -> Result<Option<&SAMRecord>> {
-        Err(SamReaderError::Unsupported(Some(
-            "CRAM lookahead requires a CRAM reader",
-        )))
     }
     fn packed_text(&mut self, _write: &mut PackedText<'_>) -> Option<TextResult> {
         None
@@ -263,26 +254,16 @@ trait ReadBackend: CloseableIterator<Item = Result<SAMRecord>> {
     }
 }
 
-impl ReadBackend for super::htsget_bam_file_reader::Tracked {
-    fn try_close(&mut self) -> Result<()> {
-        self.tryClose()
-    }
-}
+impl ReadBackend for super::htsget_bam_file_reader::Tracked {}
 
 impl ReadBackend for &mut super::CRAMIterator<'_> {
     fn try_has_next_cram(&mut self) -> Result<bool> {
         super::CRAMIterator::hasNext(self)
     }
-    fn try_peek_cram(&mut self) -> Result<Option<&SAMRecord>> {
-        self.peek_record()
-    }
 }
 impl ReadBackend for super::CRAMIntervalIterator<'_> {
     fn try_has_next_cram(&mut self) -> Result<bool> {
         self.hasNext()
-    }
-    fn try_peek_cram(&mut self) -> Result<Option<&SAMRecord>> {
-        self.peek_record()
     }
 }
 
@@ -951,12 +932,6 @@ impl<'r> SamReadIterator<'r> {
             checker: None,
         }
     }
-    /// Release this cursor and expose any htsget block retrieval failure
-    /// encountered while closing the remaining response streams. Other
-    /// backends retain their existing close behavior.
-    pub fn tryClose(&mut self) -> Result<()> {
-        self.inner.try_close()
-    }
     pub(super) fn from_cram(it: &'r mut super::CRAMIterator<'_>) -> Self {
         Self {
             inner: Box::new(it),
@@ -971,9 +946,6 @@ impl<'r> SamReadIterator<'r> {
     }
     pub(crate) fn try_has_next_cram(&mut self) -> Result<bool> {
         self.inner.try_has_next_cram()
-    }
-    pub(crate) fn try_peek_cram(&mut self) -> Result<Option<&SAMRecord>> {
-        self.inner.try_peek_cram()
     }
     pub(super) fn from_bam(it: BAMFileIterator<'r, '_>) -> Self {
         Self {

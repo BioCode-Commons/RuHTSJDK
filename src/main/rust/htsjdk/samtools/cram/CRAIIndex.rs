@@ -38,9 +38,6 @@ impl CRAIIndex {
     pub fn getCRAIEntries(&self) -> &[CRAIEntry] {
         &self.entries
     }
-    pub fn getCRAIEntriesMut(&mut self) -> &mut Vec<CRAIEntry> {
-        &mut self.entries
-    }
 
     /// Write plain six-column CRAI text without changing the list.
     pub fn writeIndex(&self, output: &mut (impl Write + ?Sized)) -> io::Result<()> {

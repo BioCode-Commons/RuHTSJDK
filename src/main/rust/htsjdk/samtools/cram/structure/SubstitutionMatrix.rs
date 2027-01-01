@@ -174,11 +174,6 @@ impl SubstitutionMatrix {
     pub fn getEncodedMatrix(&self) -> &[u8] {
         &self.encoded
     }
-    /// As in HTSJDK, changing the serialized bytes leaves the expanded
-    /// lookups unchanged. Construct a new matrix to unpack them again.
-    pub fn getEncodedMatrixMut(&mut self) -> &mut [u8] {
-        &mut self.encoded
-    }
     pub fn toString(&self) -> String {
         self.to_string()
     }

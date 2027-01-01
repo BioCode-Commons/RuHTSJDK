@@ -33,8 +33,7 @@
 use super::{
     buffered_line_reader::decode_utf8, zip::InflaterFactory,
     BlockCompressedFilePointerUtil as Pointer, BlockCompressedInputStream as Bgzf,
-    BlockCompressedStreamConstants as Constants, BlockGunzipper, FileTermination, GZIIndex,
-    LocationAware,
+    BlockCompressedStreamConstants as Constants, BlockGunzipper, FileTermination, LocationAware,
 };
 use crate::htsjdk::samtools::{
     cram::io::CramInput,
@@ -43,7 +42,7 @@ use crate::htsjdk::samtools::{
 };
 use std::{
     cell::RefCell,
-    io::{self, BufReader, ErrorKind, Read, Seek},
+    io::{self, BufReader, ErrorKind, Read},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -357,9 +356,6 @@ impl AsyncBlockCompressedInputStream {
             DEPTH,
         )
     }
-    pub fn fromCramInput(input: impl CramInput + Send + 'static) -> Self {
-        Self::lazy(Box::new(move || Bgzf::fromCramInput(input)), None, DEPTH)
-    }
     /// Apply an explicit settings snapshot. Zero disables input buffering
     /// while retaining the default number of read-ahead slots.
     pub fn withSettings(
@@ -435,12 +431,6 @@ impl AsyncBlockCompressedInputStream {
     }
     pub fn seek(&mut self, position: i64) -> io::Result<()> {
         self.state.get_mut().seek(position)
-    }
-    pub fn seekWithIndex(&mut self, index: &GZIIndex, offset: i64) -> io::Result<()> {
-        let point = index
-            .getVirtualOffsetForSeek(offset)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-        self.seek(point)
     }
     pub fn close(&mut self) -> io::Result<()> {
         self.state.get_mut().close()
@@ -520,11 +510,6 @@ impl AsyncBlockCompressedInputStream {
     }
     pub fn checkTermination(path: impl AsRef<Path>) -> io::Result<FileTermination> {
         Bgzf::checkTermination(path)
-    }
-    pub fn checkTerminationChannel(
-        channel: &mut (impl Read + Seek + ?Sized),
-    ) -> io::Result<FileTermination> {
-        Bgzf::checkTerminationChannel(channel)
     }
     pub fn assertNonDefectiveFile(path: impl AsRef<Path>) -> io::Result<()> {
         Bgzf::assertNonDefectiveFile(path)

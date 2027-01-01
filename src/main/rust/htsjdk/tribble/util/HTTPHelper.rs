@@ -30,66 +30,10 @@ use std::{
 };
 
 static PROXY: RwLock<Option<HttpProxy>> = RwLock::new(None);
-/// Operations used by HTTPHelper when a caller supplies a URL connection
-/// handler. Opening the connection object does not send an HTTP request.
-pub trait HTTPConnection: Send {
-    fn setDefaultUseCaches(&mut self, enabled: bool);
-    fn setRequestMethod(&mut self, method: HttpMethod) -> Result<(), HttpError>;
-    fn setRequestProperty(&mut self, name: &str, value: &str);
-    fn getResponseCode(&mut self) -> Result<u16, HttpError>;
-    fn getResponseMessage(&mut self) -> Result<String, HttpError>;
-    fn getHeaderField(&mut self, name: &str) -> Option<String>;
-    fn getInputStream(&mut self) -> Result<URLInputStream, HttpError>;
-    fn disconnect(&mut self);
-}
-
-type Factory =
-    dyn Fn(&str, Option<&HttpProxy>) -> Result<Box<dyn HTTPConnection>, HttpError> + Send + Sync;
-enum Backend {
-    Transport(Arc<dyn HttpTransport>),
-    Custom(Box<Factory>),
-}
-enum Connection<'a> {
-    Transport(&'a dyn HttpTransport, Option<HttpProxy>),
-    Custom(Box<dyn HTTPConnection>),
-}
-
-// HEAD disconnects on all exit paths. A GET hands the connection to
-// the caller's stream and disconnects only after its body closes.
-struct Head(Box<dyn HTTPConnection>);
-impl Drop for Head {
-    fn drop(&mut self) {
-        self.0.disconnect();
-    }
-}
-
-struct WrapperInputStream {
-    connection: Box<dyn HTTPConnection>,
-    input: URLInputStream,
-}
-impl WrapperInputStream {
-    fn wrap(mut connection: Box<dyn HTTPConnection>) -> Result<URLInputStream, HttpError> {
-        let input = connection.getInputStream()?;
-        Ok(URLInputStream::withClose(
-            Self { connection, input },
-            Self::close,
-        ))
-    }
-    fn close(&mut self) -> io::Result<()> {
-        self.input.close()?;
-        self.connection.disconnect();
-        Ok(())
-    }
-}
-impl io::Read for WrapperInputStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
 
 pub struct HTTPHelper {
     url: String,
-    backend: Backend,
+    transport: Arc<dyn HttpTransport>,
 }
 impl HTTPHelper {
     pub fn new(url: impl Into<String>) -> Self {
@@ -101,77 +45,33 @@ impl HTTPHelper {
         Self::setProxy(None);
         Self {
             url: url.into(),
-            backend: Backend::Transport(transport),
+            transport,
         }
-    }
-    /// Model a URLStreamHandler, including the constructor's separate,
-    /// unconnected object and the independently closeable response body.
-    pub fn withConnectionFactory<F>(url: impl Into<String>, factory: F) -> Self
-    where
-        F: Fn(&str, Option<&HttpProxy>) -> Result<Box<dyn HTTPConnection>, HttpError>
-            + Send
-            + Sync
-            + 'static,
-    {
-        Self::setProxy(None);
-        let helper = Self {
-            url: url.into(),
-            backend: Backend::Custom(Box::new(factory)),
-        };
-        // Java logs an IOException here and retries on the next operation.
-        if let Ok(Connection::Custom(mut connection)) = helper.openConnection() {
-            connection.setDefaultUseCaches(false);
-        }
-        helper
     }
     pub fn setProxy(proxy: Option<HttpProxy>) {
         *PROXY.write().unwrap_or_else(|e| e.into_inner()) = proxy;
     }
-    fn openConnection(&self) -> Result<Connection<'_>, HttpError> {
-        let proxy = PROXY.read().unwrap_or_else(|e| e.into_inner()).clone();
-        match &self.backend {
-            Backend::Transport(t) => Ok(Connection::Transport(t.as_ref(), proxy)),
-            Backend::Custom(factory) => factory(&self.url, proxy.as_ref()).map(Connection::Custom),
-        }
-    }
     fn head<T>(
         &self,
-        inspect: impl FnOnce(HeadResponse<'_>) -> Result<T, HttpError>,
+        inspect: impl FnOnce(&HttpResponse) -> Result<T, HttpError>,
     ) -> Result<T, HttpError> {
-        match self.openConnection()? {
-            Connection::Transport(t, proxy) => {
-                let mut request = HttpRequest::new(HttpMethod::Head, &self.url);
-                request.proxy = proxy.as_ref();
-                let response = t.execute(request)?;
-                inspect(HeadResponse::Transport(&response))
-            }
-            Connection::Custom(connection) => {
-                let mut head = Head(connection);
-                head.0.setRequestMethod(HttpMethod::Head)?;
-                inspect(HeadResponse::Custom(head.0.as_mut()))
-            }
-        }
+        let proxy = PROXY.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut request = HttpRequest::new(HttpMethod::Head, &self.url);
+        request.proxy = proxy.as_ref();
+        let response = self.transport.execute(request)?;
+        inspect(&response)
     }
     pub fn getContentLengthTo(&self, mut output: impl Write) -> Result<i64, HttpError> {
-        self.head(|mut response| {
-            if response.status()? != 200 {
+        self.head(|response| {
+            if response.status != 200 {
                 writeln!(
                     output,
                     "Error ({} ) fetching content length: {}",
-                    response.reason()?,
-                    self.url
+                    response.reason, self.url
                 )?;
                 return Ok(-1);
             }
-            let custom;
-            let value = match response {
-                HeadResponse::Transport(r) => r.getHeaderField("Content-Length"),
-                HeadResponse::Custom(c) => {
-                    custom = c.getHeaderField("Content-Length");
-                    custom.as_deref()
-                }
-            };
-            match value {
+            match response.getHeaderField("Content-Length") {
                 None => Ok(-1),
                 Some(value) => FormatUtil::new()
                     .parseLong(value)
@@ -180,33 +80,21 @@ impl HTTPHelper {
         })
     }
     fn stream(&self, range: Option<(i64, i64)>) -> Result<URLInputStream, HttpError> {
-        match self.openConnection()? {
-            Connection::Transport(t, proxy) => {
-                let mut request = HttpRequest::new(HttpMethod::Get, &self.url);
-                request.proxy = proxy.as_ref();
-                request.range = range;
-                if range.is_none() {
-                    return t
-                        .executeForInputStream(request)
-                        .map(URLInputStream::fromBoxed);
-                }
-                let response = t.execute(request)?;
-                if response.status != 206 {
-                    return Err(range_error(response.status));
-                }
-                Ok(URLInputStream::fromBoxed(response.body))
-            }
-            Connection::Custom(mut connection) => {
-                if let Some((start, end)) = range {
-                    connection.setRequestProperty("Range", &format!("bytes={start}-{end}"));
-                    if connection.getResponseCode()? != 206 {
-                        // The original calls the accessor again for the diagnostic.
-                        return Err(range_error(connection.getResponseCode()?));
-                    }
-                }
-                WrapperInputStream::wrap(connection)
-            }
+        let proxy = PROXY.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut request = HttpRequest::new(HttpMethod::Get, &self.url);
+        request.proxy = proxy.as_ref();
+        request.range = range;
+        if range.is_none() {
+            return self
+                .transport
+                .executeForInputStream(request)
+                .map(URLInputStream::fromBoxed);
         }
+        let response = self.transport.execute(request)?;
+        if response.status != 206 {
+            return Err(range_error(response.status));
+        }
+        Ok(URLInputStream::fromBoxed(response.body))
     }
 }
 
@@ -215,25 +103,6 @@ fn range_error(status: u16) -> HttpError {
         status,
         format!("Error: range requested, expected response code 206 but found {status}"),
     )
-}
-
-enum HeadResponse<'a> {
-    Transport(&'a HttpResponse),
-    Custom(&'a mut dyn HTTPConnection),
-}
-impl HeadResponse<'_> {
-    fn status(&mut self) -> Result<u16, HttpError> {
-        match self {
-            Self::Transport(r) => Ok(r.status),
-            Self::Custom(c) => c.getResponseCode(),
-        }
-    }
-    fn reason(&mut self) -> Result<String, HttpError> {
-        match self {
-            Self::Transport(r) => Ok(r.reason.clone()),
-            Self::Custom(c) => c.getResponseMessage(),
-        }
-    }
 }
 
 impl URLHelper for HTTPHelper {
@@ -251,7 +120,7 @@ impl URLHelper for HTTPHelper {
     }
     fn exists(&self) -> Result<bool, HttpError> {
         Ok(self
-            .head(|mut response| response.status())
+            .head(|response| Ok(response.status))
             .is_ok_and(|s| s == 200))
     }
 }

@@ -33,9 +33,8 @@
 
 use super::{
     util::{BinaryCodec, BlockCompressedOutputStream},
-    BAMFileWriter, BAMIndexer, BAMRecord, BAMRecordCodec, BAMRecordError, Chunk, SAMException,
-    SAMFileHeader, SAMFileSource, SAMRecord, SAMRecordError, SAMWriterError, SBIIndexWriter,
-    SharedBAMFileSpan,
+    BAMFileWriter, BAMIndexer, BAMRecordCodec, BAMRecordError, Chunk, SAMException, SAMFileHeader,
+    SAMFileSource, SAMRecord, SAMRecordError, SAMWriterError, SBIIndexWriter, SharedBAMFileSpan,
 };
 use std::{
     cell::Cell,
@@ -123,10 +122,7 @@ impl<W: Write> Write for CountingOutput<W> {
     }
 }
 
-enum Alignment {
-    Sam(Arc<Mutex<SAMRecord>>),
-    Bam(Arc<Mutex<BAMRecord>>),
-}
+type Alignment = Arc<Mutex<SAMRecord>>;
 fn borrow<T>(handle: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     match handle.try_lock() {
         Ok(guard) => Ok(guard),
@@ -192,17 +188,10 @@ impl<'a> BAMStreamWriter<'a> {
     /// The caller can retain a clone of the handle to observe delayed BAI
     /// indexing, including updates to a coalesced chunk's end.
     pub fn writeAlignment(&mut self, alignment: Arc<Mutex<SAMRecord>>) -> Result<()> {
-        self.write(Alignment::Sam(alignment))
+        self.write(alignment)
     }
     pub fn writeOwnedAlignment(&mut self, alignment: SAMRecord) -> Result<()> {
         self.writeAlignment(Arc::new(Mutex::new(alignment)))
-    }
-    /// Preserve the original BAM variable block when the record is unchanged.
-    pub fn writeBAMAlignment(&mut self, alignment: Arc<Mutex<BAMRecord>>) -> Result<()> {
-        self.write(Alignment::Bam(alignment))
-    }
-    pub fn writeOwnedBAMAlignment(&mut self, alignment: BAMRecord) -> Result<()> {
-        self.writeBAMAlignment(Arc::new(Mutex::new(alignment)))
     }
     fn write(&mut self, alignment: Alignment) -> Result<()> {
         self.index_previous(None)?;
@@ -216,14 +205,8 @@ impl<'a> BAMStreamWriter<'a> {
                 }
             })?;
         }
-        match &alignment {
-            Alignment::Sam(handle) => self
-                .codec
-                .encodeTo(&mut *borrow(handle)?, &mut self.compressed)?,
-            Alignment::Bam(handle) => self
-                .codec
-                .encodeBAMTo(&mut *borrow(handle)?, &mut self.compressed)?,
-        }
+        self.codec
+            .encodeTo(&mut *borrow(&alignment)?, &mut self.compressed)?;
         if self.bai.is_some() {
             let stop = self.compressed.getFilePointer();
             self.previous = Some((alignment, Chunk::new(start, stop)));
@@ -240,23 +223,9 @@ impl<'a> BAMStreamWriter<'a> {
         };
         let span = SharedBAMFileSpan::fromChunk(chunk);
         let source = Arc::new(SAMFileSource::withSpan(None, Some(Arc::new(span))));
-        match record {
-            Alignment::Sam(handle) => {
-                let mut r = borrow(handle)?;
-                r.setFileSource(source);
-                index.processAlignment(&r)?;
-            }
-            Alignment::Bam(handle) => {
-                let mut r = borrow(handle)?;
-                r.setFileSource(source);
-                if !r.getReadUnmappedFlag()
-                    && r.getAlignmentStart() != SAMRecord::NO_ALIGNMENT_START
-                {
-                    r.getCigar()?;
-                }
-                index.processAlignment(r.encodingFields())?;
-            }
-        }
+        let mut r = borrow(record)?;
+        r.setFileSource(source);
+        index.processAlignment(&r)?;
         Ok(())
     }
     /// The data length counts an optional terminator, but the terminal

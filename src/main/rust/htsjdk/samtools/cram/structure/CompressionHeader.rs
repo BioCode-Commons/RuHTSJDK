@@ -221,9 +221,6 @@ impl CompressionHeader {
     pub fn getEncodingMap(&self) -> &CompressionHeaderEncodingMap {
         &self.encoding_map
     }
-    pub fn getEncodingMapMut(&mut self) -> &mut CompressionHeaderEncodingMap {
-        &mut self.encoding_map
-    }
     pub fn isAPDelta(&self) -> bool {
         self.ap_delta
     }
@@ -236,25 +233,14 @@ impl CompressionHeader {
     pub fn getTagEncodingMap(&self) -> &BTreeMap<i32, EncodingDescriptor> {
         &self.tags
     }
-    pub fn getTagEncodingMapMut(&mut self) -> &mut BTreeMap<i32, EncodingDescriptor> {
-        &mut self.tags
-    }
     pub fn getSubstitutionMatrix(&self) -> Option<&SubstitutionMatrix> {
         self.matrix.as_ref()
-    }
-    pub fn getSubstitutionMatrixMut(&mut self) -> Option<&mut SubstitutionMatrix> {
-        self.matrix.as_mut()
     }
     pub fn setSubstitutionMatrix(&mut self, matrix: impl Into<Option<SubstitutionMatrix>>) {
         self.matrix = matrix.into();
     }
     pub fn getTagIDDictionary(&self) -> Option<&[Vec<Vec<u8>>]> {
         self.dictionary.as_deref()
-    }
-    /// In-place edits leave the key cache unchanged. Call setTagIdDictionary
-    /// to replace the dictionary and rebuild the cache together.
-    pub fn getTagIDDictionaryMut(&mut self) -> Option<&mut [Vec<Vec<u8>>]> {
-        self.dictionary.as_deref_mut()
     }
     pub fn setTagIdDictionary(
         &mut self,

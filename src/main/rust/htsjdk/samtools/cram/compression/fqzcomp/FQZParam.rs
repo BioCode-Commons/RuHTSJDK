@@ -137,25 +137,13 @@ impl FQZParam {
     pub fn getQualityMap(&self) -> &[i32] {
         &self.map
     }
-    pub fn getQualityMapMut(&mut self) -> &mut [i32] {
-        &mut self.map
-    }
     pub fn getQualityContextTable(&self) -> &[i32] {
         &self.quality
-    }
-    pub fn getQualityContextTableMut(&mut self) -> &mut [i32] {
-        &mut self.quality
     }
     pub fn getPositionContextTable(&self) -> Option<&[i32]> {
         self.position.as_deref()
     }
-    pub fn getPositionContextTableMut(&mut self) -> Option<&mut [i32]> {
-        self.position.as_deref_mut()
-    }
     pub fn getDeltaContextTable(&self) -> Option<&[i32]> {
         self.delta.as_deref()
-    }
-    pub fn getDeltaContextTableMut(&mut self) -> Option<&mut [i32]> {
-        self.delta.as_deref_mut()
     }
 }

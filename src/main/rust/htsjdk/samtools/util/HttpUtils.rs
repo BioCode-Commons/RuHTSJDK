@@ -20,7 +20,6 @@ pub struct HttpError {
     class: &'static str,
     message: Option<String>,
     status: Option<u16>,
-    total_wait: Option<Duration>,
     cause: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 impl HttpError {
@@ -36,7 +35,6 @@ impl HttpError {
             class,
             message: None,
             status: None,
-            total_wait: None,
             cause: None,
         }
     }
@@ -79,18 +77,12 @@ impl HttpError {
         )
     }
 
-    /// Actual cumulative sleep time for an exhausted filesystem retry,
-    /// before formatting the diagnostic in whole milliseconds.
-    pub fn getTotalWaitTime(&self) -> Option<Duration> {
-        self.total_wait
-    }
     pub(crate) fn out_of_retries(
         cause: impl std::error::Error + Send + Sync + 'static,
         waited: Duration,
     ) -> Self {
         Self {
             cause: Some(Box::new(cause)),
-            total_wait: Some(waited),
             ..Self::new(
                 "org.broadinstitute.http.nio.OutOfRetriesException",
                 format!(
@@ -153,7 +145,6 @@ impl From<io::Error> for HttpError {
             class,
             message: Some(e.to_string()),
             status: None,
-            total_wait: None,
             cause: Some(Box::new(e)),
         }
     }
@@ -381,16 +372,6 @@ impl HttpTransport for LegacyUrlTransport {
 impl NativeHttpTransport {
     pub(crate) fn forUrlConnection() -> impl HttpTransport {
         LegacyUrlTransport
-    }
-    /// Use a single DER-encoded root certificate for this provider request
-    /// and its redirects. The default trust store is left unchanged. The TLS
-    /// client still verifies the chain, host name and certificate validity.
-    pub fn executeForPathWithTrustRoot(
-        &self,
-        request: HttpRequest<'_>,
-        certificate: &[u8],
-    ) -> Result<HttpResponse> {
-        Self::send(request, true, Some(certificate)).map(|(response, _)| response)
     }
 
     // The existing URL client serializes url::Url after normalization.
@@ -769,9 +750,6 @@ impl HttpUtils {
     pub fn getETag(url: &str) -> Option<String> {
         Self::getHeaderField(url, "ETag")
     }
-    pub fn getETagWithTransport(url: &str, transport: &dyn HttpTransport) -> Option<String> {
-        Self::getHeaderFieldWithTransport(url, "ETag", transport)
-    }
     pub fn getHeaderField(url: &str, name: &str) -> Option<String> {
         Self::getHeaderFieldWithTransport(url, name, &NativeHttpTransport)
     }
@@ -797,9 +775,6 @@ impl HttpUtils {
     }
     pub fn resourceAvailable(url: &str) -> bool {
         Self::getETag(url).is_some()
-    }
-    pub fn resourceAvailableWithTransport(url: &str, transport: &dyn HttpTransport) -> bool {
-        Self::getETagWithTransport(url, transport).is_some()
     }
     pub fn printHeaderFields(url: &str) {
         if let Err(error) =

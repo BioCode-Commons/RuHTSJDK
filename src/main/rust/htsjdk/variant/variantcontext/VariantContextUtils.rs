@@ -118,9 +118,14 @@ impl JexlVCMatchExp {
     }
 
     fn compile(
-        name: &str, source: &str, numeric: Option<NumericInfo>,
+        name: &str,
+        source: &str,
+        numeric: Option<NumericInfo>,
     ) -> Result<Self, ExpressionError> {
-        let mut parser = Parser { rest: source, numeric };
+        let mut parser = Parser {
+            rest: source,
+            numeric,
+        };
         let predicate = parser
             .disjunction(0)
             .filter(|_| parser.rest.is_empty())
@@ -231,7 +236,9 @@ impl VariantContextUtils {
         let names: Vec<_> = names.iter().map(|s| Some(s.as_ref())).collect();
         let expressions: Vec<_> = expressions.iter().map(|s| Some(s.as_ref())).collect();
         Self::initialize_with_profile(
-            Some(&names), Some(&expressions), Some(NumericInfo { accept, parse }),
+            Some(&names),
+            Some(&expressions),
+            Some(NumericInfo { accept, parse }),
         )
     }
 
@@ -276,8 +283,9 @@ impl VariantContextUtils {
         java_string_hash_order(&keys)
             .into_iter()
             .map(|i| match (numeric, keys[i], values[i]) {
-                (Some(profile), Some(key), Some(value)) =>
-                    JexlVCMatchExp::compile(key, value, Some(profile)),
+                (Some(profile), Some(key), Some(value)) => {
+                    JexlVCMatchExp::compile(key, value, Some(profile))
+                }
                 _ => Self::compile_entry(keys[i], values[i]),
             })
             .collect()
@@ -398,9 +406,12 @@ impl VariantContextUtils {
         expression: &JexlVCMatchExp,
         policy: JexlMissingValueTreatment,
     ) -> Result<bool, ExpressionError> {
-        Self::evaluate(expression, policy, genotype.is_none().then_some(site), |field| {
-            VariantJEXLContext::record_value(site, genotype, field)
-        })
+        Self::evaluate(
+            expression,
+            policy,
+            genotype.is_none().then_some(site),
+            |field| VariantJEXLContext::record_value(site, genotype, field),
+        )
     }
 
     fn evaluate(
@@ -571,8 +582,14 @@ impl Parser<'_> {
         if !self.take(".") {
             return None;
         }
-        self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let end = self.rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        self.rest = self
+            .rest
+            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let end = self
+            .rest
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
         let (method, tail) = self.rest.split_at(end);
         self.rest = tail;
         if !self.take("(") {
@@ -611,7 +628,13 @@ impl Parser<'_> {
     }
 
     fn quoted_key(&mut self) -> Option<String> {
-        let quote = if self.take("'") { '\'' } else if self.take("\"") { '"' } else { return None };
+        let quote = if self.take("'") {
+            '\''
+        } else if self.take("\"") {
+            '"'
+        } else {
+            return None;
+        };
         let mut chars = self.rest.chars();
         let mut out = String::new();
         while let Some(ch) = chars.next() {
@@ -664,7 +687,11 @@ impl Parser<'_> {
             } else {
                 negate
             };
-            return Some(if negate { Predicate::Not(Box::new(pred)) } else { pred });
+            return Some(if negate {
+                Predicate::Not(Box::new(pred))
+            } else {
+                pred
+            });
         }
         if negate {
             return None;
@@ -682,8 +709,14 @@ impl Parser<'_> {
             .1;
             (Some(field), None)
         } else {
-            self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-            let length = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            self.rest = self
+                .rest
+                .trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let length = self
+                .rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
             let (name, rest) = self.rest.split_at(length);
             let field = match name {
                 "POS" => Some(Field::Pos),
@@ -695,9 +728,13 @@ impl Parser<'_> {
             };
             let info = if field.is_none() {
                 let profile = self.numeric?;
-                if name.is_empty() || !(profile.accept)(name) { return None; }
+                if name.is_empty() || !(profile.accept)(name) {
+                    return None;
+                }
                 Some((name.to_owned(), profile))
-            } else { None };
+            } else {
+                None
+            };
             self.rest = rest;
             (field, info)
         };
@@ -723,12 +760,20 @@ impl Parser<'_> {
         let bound = if decimal {
             let profile = self.numeric?;
             let fraction = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
-            if fraction == 0 { return None; }
+            if fraction == 0 {
+                return None;
+            }
             let (token, tail) = self.rest.split_at(count + 1 + fraction);
             self.rest = tail;
             let absolute = (profile.parse)(token, true).ok()?;
-            if !absolute.is_finite() { return None; }
-            if negative { -absolute } else { absolute }
+            if !absolute.is_finite() {
+                return None;
+            }
+            if negative {
+                -absolute
+            } else {
+                absolute
+            }
         } else {
             let absolute: i64 = digits.parse().ok()?;
             self.rest = rest;

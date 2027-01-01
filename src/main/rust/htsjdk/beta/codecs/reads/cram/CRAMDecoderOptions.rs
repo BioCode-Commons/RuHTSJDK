@@ -44,9 +44,6 @@ impl PluginReferenceSource {
             description: description.into(),
         }
     }
-    pub fn sameSource(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.source, &other.source)
-    }
 }
 impl fmt::Display for PluginReferenceSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

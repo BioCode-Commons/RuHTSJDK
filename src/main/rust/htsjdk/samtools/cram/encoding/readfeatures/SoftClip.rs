@@ -42,9 +42,6 @@ impl SoftClip {
     pub fn getSequence(&self) -> Option<&[u8]> {
         self.sequence.as_deref()
     }
-    pub fn getSequenceMut(&mut self) -> Option<&mut [u8]> {
-        self.sequence.as_deref_mut()
-    }
     pub fn setSequence(&mut self, sequence: impl Into<Option<Vec<u8>>>) {
         self.sequence = sequence.into();
     }

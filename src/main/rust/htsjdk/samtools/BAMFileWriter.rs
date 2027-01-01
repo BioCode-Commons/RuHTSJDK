@@ -437,20 +437,6 @@ impl<'a> BAMFileWriter<'a> {
             .map_err(|cause| index_error("Not creating BAM index", cause))
     }
 
-    /// Rebind the reference indices before output. A sorted collection retains
-    /// owned SAM records and may normalize tag encodings in a temporary run.
-    pub fn addBAMAlignment(&mut self, mut alignment: BAMRecord) -> Result<()> {
-        if self.writer.getSortOrder() != Some(SortOrder::unsorted) {
-            return self.writer.addBAMAlignment(alignment);
-        }
-        let header = self.writer.getSharedHeader();
-        if let Some(h) = header.as_deref() {
-            SAMRecord::resolveIndexFromName(alignment.getReferenceName(), Some(h), true)?;
-            SAMRecord::resolveIndexFromName(alignment.getMateReferenceName(), Some(h), true)?;
-        }
-        alignment.setHeader(header)?;
-        self.writeBAMAlignment(&mut alignment)
-    }
     // BamConverter owns the record and never exposes its output file source.
     // Pass the exact virtual offsets directly to the indexer. A failure still
     // materializes the complete record for the standard Java diagnostic.
@@ -489,26 +475,6 @@ impl<'a> BAMFileWriter<'a> {
         Ok(())
     }
 
-    pub fn writeBAMAlignment(&mut self, alignment: &mut BAMRecord) -> Result<()> {
-        let out = self.writer.getWriter();
-        let start = out.stream.getFilePointer();
-        if let Err(error) = out.codec.encodeBAMTo(alignment, &mut out.stream) {
-            if out.index.take().is_some() {
-                return Err(index_error(
-                    format!(
-                        "Exception when processing alignment for BAM index {}",
-                        alignment.getSAMString()?
-                    ),
-                    error,
-                ));
-            }
-            return Err(error.into());
-        }
-        if out.index.is_some() {
-            out.indexAlignment(alignment.decodedForEncoding()?, start, false)?;
-        }
-        Ok(())
-    }
     /// Write only a BGZF-compressed BAM header, retaining the supplied version.
     pub fn writeHeader(output: impl Write, header: &SAMFileHeader) -> Result<()> {
         let mut stream = Bgzf::new(output, None)?;

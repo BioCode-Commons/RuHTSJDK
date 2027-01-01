@@ -28,7 +28,9 @@
 #![allow(non_snake_case)]
 use super::super::{VariantAttribute, VariantContext};
 use super::VCFRecordBatch;
-use crate::htsjdk::variant::vcf::{BCFCopyReader, VCFCallBlock, VCFHeader, VCFPlainSite, VCFStreamRecord};
+use crate::htsjdk::variant::vcf::{
+    BCFCopyReader, VCFCallBlock, VCFHeader, VCFPlainSite, VCFStreamRecord,
+};
 use std::io;
 
 pub trait VariantContextWriter {

@@ -118,9 +118,6 @@ impl<S: SeekableStream> CramSpanContainerIterator<S> {
     pub fn getCramHeader(&self) -> Option<&CramHeader> {
         self.header.as_ref()
     }
-    pub fn getCramHeaderMut(&mut self) -> Option<&mut CramHeader> {
-        self.header.as_mut()
-    }
     pub fn getSamFileHeader(&self) -> &SAMFileHeader {
         &self.sam
     }

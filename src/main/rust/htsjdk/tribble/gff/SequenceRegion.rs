@@ -25,9 +25,6 @@ impl SequenceRegion {
     pub fn setCircular(&mut self, circular: bool) {
         self.circular = circular;
     }
-    pub fn markCircular(&mut self) {
-        self.setCircular(true);
-    }
     pub fn isCircular(&self) -> bool {
         self.circular
     }

@@ -1,8 +1,6 @@
 //! Record byte series used to compute CRAM content digests.
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
-use crate::htsjdk::samtools::{
-    cram::structure::CRAMCompressionRecord, SAMRecord, SAMRecordBufferMut,
-};
+use crate::htsjdk::samtools::{cram::structure::CRAMCompressionRecord, SAMRecord};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -54,22 +52,10 @@ impl SERIES {
             Self::SCORES => record.getBaseQualities(),
         }
     }
-    pub fn getBytesMut(self, record: &mut SAMRecord) -> Option<SAMRecordBufferMut<'_>> {
-        match self {
-            Self::BASES => record.getReadBasesMut(),
-            Self::SCORES => record.getBaseQualitiesMut(),
-        }
-    }
     pub fn getCRAMBytes(self, record: &CRAMCompressionRecord) -> &[u8] {
         match self {
             Self::BASES => record.getReadBases(),
             Self::SCORES => record.getQualityScores(),
-        }
-    }
-    pub fn getCRAMBytesMut(self, record: &mut CRAMCompressionRecord) -> SAMRecordBufferMut<'_> {
-        match self {
-            Self::BASES => record.getReadBasesMut(),
-            Self::SCORES => record.getQualityScoresMut(),
         }
     }
 }

@@ -50,7 +50,7 @@ use crate::htsjdk::samtools::{
 };
 use std::{
     borrow::Cow,
-    cell::{Ref, RefCell, RefMut},
+    cell::{Ref, RefCell},
     collections::BTreeMap,
     fmt,
     io::{self, ErrorKind, Write},
@@ -179,12 +179,6 @@ impl CompressionHeaderEncodingMap {
         series: DataSeries,
     ) -> Option<Ref<'_, EncodingDescriptor>> {
         Ref::filter_map(self.entries.borrow(), |m| m.get(&series)).ok()
-    }
-    pub fn getEncodingDescriptorForDataSeriesMut(
-        &mut self,
-        series: DataSeries,
-    ) -> Option<RefMut<'_, EncodingDescriptor>> {
-        RefMut::filter_map(self.entries.borrow_mut(), |m| m.get_mut(&series)).ok()
     }
     pub fn getExternalIDs(&self) -> Vec<i32> {
         self.compressors.borrow().keys().copied().collect()
@@ -413,4 +407,3 @@ pub(super) fn write_map(out: &mut (impl Write + ?Sized), data: &[u8]) -> io::Res
     ITF8::writeUnsignedITF8(data.len() as i32, out)?;
     out.write_all(data)
 }
-

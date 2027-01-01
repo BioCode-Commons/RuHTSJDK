@@ -35,7 +35,7 @@ use crate::htsjdk::samtools::{
     SAMFileHeader, SAMRecord, SAMTextHeaderCodec, ValidationStringency,
 };
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Ref, RefCell},
     fmt,
     io::{self, ErrorKind, Write},
     rc::Rc,
@@ -269,17 +269,8 @@ impl Container {
     pub fn getContainerHeader(&self) -> &ContainerHeader {
         &self.header
     }
-    pub fn getContainerHeaderMut(&mut self) -> &mut ContainerHeader {
-        &mut self.header
-    }
     pub fn getCompressionHeader(&self) -> Option<Ref<'_, CompressionHeader>> {
         self.compression.as_ref().map(|h| h.borrow())
-    }
-    pub fn getCompressionHeaderMut(&self) -> Option<RefMut<'_, CompressionHeader>> {
-        self.compression.as_ref().map(|h| h.borrow_mut())
-    }
-    pub fn sharedCompressionHeader(&self) -> Option<Header> {
-        self.compression.clone()
     }
     pub fn getAlignmentContext(&self) -> AlignmentContext {
         *self.header.getAlignmentContext()
@@ -289,9 +280,6 @@ impl Container {
     }
     pub fn getSlices(&self) -> &[Slice] {
         &self.slices
-    }
-    pub fn getSlicesMut(&mut self) -> &mut Vec<Slice> {
-        &mut self.slices
     }
     pub fn isEOF(&self) -> bool {
         self.header.isEOF() && self.slices.is_empty()

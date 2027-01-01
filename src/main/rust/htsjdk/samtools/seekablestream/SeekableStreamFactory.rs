@@ -204,7 +204,7 @@ impl SeekableStreamFactory {
                 .any(|s| scheme.eq_ignore_ascii_case(s));
             // File-only transformations cannot consume a remote channel.
             // Reject them before opening the network resource.
-            if network && wrapper.as_ref().is_some_and(|w| !w.wraps_stream()) {
+            if network && wrapper.is_some() {
                 return Err(SeekableFactoryError::unsupported(format!(
                     "No native seekable transport installed for {scheme}"
                 )));
@@ -224,15 +224,11 @@ impl SeekableStreamFactory {
             }
             if let Some(provider) = path.openProviderStream() {
                 let stream = provider?;
-                let stream = match wrapper {
-                    Some(w) if w.wraps_stream() => w.applyToStream(stream)?,
-                    Some(_) => {
-                        return Err(SeekableFactoryError::unsupported(
-                            "A file wrapper requires a local file",
-                        ))
-                    }
-                    None => stream,
-                };
+                if wrapper.is_some() {
+                    return Err(SeekableFactoryError::unsupported(
+                        "A file wrapper requires a local file",
+                    ));
+                }
                 return Ok(Box::new(SeekablePathStream::fromProviderStream(
                     local.to_string_lossy(),
                     stream,
@@ -244,12 +240,6 @@ impl SeekableStreamFactory {
                 )));
             }
             let stream = match wrapper {
-                Some(w) if w.wraps_stream() => {
-                    let initial = SeekablePathStream::new(local)?;
-                    let source = initial.getSource().unwrap_or_default().to_owned();
-                    let wrapped = w.applyToStream(Box::new(initial))?;
-                    SeekablePathStream::fromProviderStream(source, wrapped)
-                }
                 Some(w) => SeekablePathStream::withWrapper(local, move |f| w.apply(f))?,
                 None => SeekablePathStream::new(local)?,
             };

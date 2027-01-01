@@ -875,9 +875,7 @@ pub mod htsjdk {
         pub(crate) use high_accuracy_downsampling_iterator::{
             java_hash_order, traversal_order as java_string_hash_order, JavaTraversalKey,
         };
-        pub use htsget_bam_file_reader::{
-            HtsgetBAMFileReader, HtsgetBAMQueryMultipleIntervalsIteratorFilter,
-        };
+        pub use htsget_bam_file_reader::HtsgetBAMFileReader;
         pub use index_file_buffer::IndexFileBuffer;
         pub use index_file_buffer_factory::IndexFileBufferFactory;
         pub use index_merger::IndexMerger;
@@ -913,19 +911,21 @@ pub mod htsjdk {
         pub use sam_pair_util::{PairOrientation, SamPairError, SamPairUtil, SetMateInfoIterator};
         pub use sam_program_record::SAMProgramRecord;
         pub use sam_read_group_record::{PlatformValue, SAMReadGroupRecord};
-        #[doc(hidden)]
-        pub use sam_reader::{MetricAlignment, MetricQualityView};
         pub use sam_reader::{
-            CompactReadEnd, PrimitiveSamReader, PrimitiveSamReaderToSamReaderAdapter, ReadEndInput,
-            FragmentReadEndIterator, ProgramReadEndIterator, ReadEndIterator, ReadQualityInput,
-            ReadQualityIterator, ReaderImplementation,
+            CompactReadEnd, FragmentReadEndIterator, PrimitiveSamReader,
+            PrimitiveSamReaderToSamReaderAdapter, ProgramReadEndIterator, ReadEndInput,
+            ReadEndIterator, ReadQualityInput, ReadQualityIterator, ReaderImplementation,
             SamReadIterator, SamReader, SamReaderError, SamReaderIndexing, SamReaderType,
         };
+        #[doc(hidden)]
+        pub use sam_reader::{MetricAlignment, MetricQualityView};
+        #[doc(hidden)]
+        pub use sam_reader_factory::ReadLengthInput;
         pub use sam_reader_factory::{
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
         };
         #[doc(hidden)]
-        pub use sam_reader_factory::{ReadLengthInput, ReadLengthProjection};
+        pub use sam_reader_factory::ReadLengthProjection;
         #[doc(hidden)]
         pub use sam_record::BAMProgramEditor;
         pub(crate) use sam_record::RecordBytes;
@@ -1043,7 +1043,7 @@ pub mod htsjdk {
                 pub(crate) use cram_reference_region::CRAMReferenceCache;
                 pub use cram_reference_region::CRAMReferenceRegion;
                 pub use cram_span_container_iterator::CramSpanContainerIterator;
-                pub use slice_factory::{SliceFactory, SliceRecordList};
+                pub use slice_factory::SliceFactory;
                 pub use utils::Utils;
             }
 
@@ -2082,7 +2082,7 @@ pub mod htsjdk {
             pub use async_buffered_iterator::AsyncBufferedIterator;
             pub use binary_codec::BinaryCodec;
             pub use block_compressed_file_pointer_util::BlockCompressedFilePointerUtil;
-            pub(super) use block_compressed_input_stream::BgzfText;
+
             pub use block_compressed_input_stream::{
                 BlockCompressedInputStream, DecompressedBlock, FileTermination,
             };
@@ -2127,9 +2127,7 @@ pub mod htsjdk {
             pub use interval_list::{IntervalList, IntervalMergerIterator};
             pub use interval_list_reference_sequence_mask::IntervalListReferenceSequenceMask;
             pub use interval_list_writer::IntervalListWriter;
-            pub use interval_tree::{
-                IntervalTree, IntervalTreeIterator, IntervalTreeNode, IntervalTreeValuesIterator,
-            };
+            pub use interval_tree::{IntervalTree, IntervalTreeIterator, IntervalTreeNode};
             pub use interval_tree_map::{
                 IntervalTreeMap, IntervalTreeMapEntry, IntervalTreeMapIterator,
             };
@@ -2148,7 +2146,7 @@ pub mod htsjdk {
             pub use locus::Locus;
             pub use locus_comparator::LocusComparator;
             pub use locus_impl::LocusImpl;
-            pub use log::{Log, LogLevel, LogPart, LogStream};
+            pub use log::{Log, LogLevel, LogStream};
             pub use md5_calculating_input_stream::Md5CalculatingInputStream;
             pub use md5_calculating_output_stream::Md5CalculatingOutputStream;
             pub use merging_iterator::{MergingIterator, MergingIteratorError};
@@ -2356,7 +2354,8 @@ pub mod htsjdk {
             #[path = "SimpleBEDFeature.rs"]
             mod simple_bed_feature;
 
-            pub use bed_codec::{BEDCodec, BEDDecodeError, StartOffset};
+            pub(crate) use bed_codec::BEDDecodeError;
+            pub use bed_codec::{BEDCodec, StartOffset};
             pub use bed_feature::BEDFeature;
             pub use full_bed_feature::{Exon, Exon2, FullBEDFeature};
             pub use simple_bed_feature::SimpleBEDFeature;
@@ -2571,7 +2570,7 @@ pub mod htsjdk {
             mod url_helper_factory;
 
             pub use ftp_helper::FTPHelper;
-            pub use http_helper::{HTTPConnection, HTTPHelper};
+            pub use http_helper::HTTPHelper;
             pub use little_endian_input_stream::LittleEndianInputStream;
             pub use little_endian_output_stream::LittleEndianOutputStream;
             pub use math_utils::{MathUtils, RunningStat};
@@ -2723,10 +2722,7 @@ pub mod htsjdk {
                 VariantAttributeView, VariantBoxedArray, VariantContext, VariantContextError,
                 VariantContextWithBoxedArrays, VariantType, VariantValidation,
             };
-            pub use variant_context_builder::{
-                SharedVariantContext, VariantBuilderAttributes, VariantBuilderFilters,
-                VariantContextBuilder,
-            };
+            pub use variant_context_builder::VariantContextBuilder;
             pub use variant_context_comparator::VariantContextComparator;
             pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
             pub use variant_jexl_context::{
@@ -2881,7 +2877,8 @@ pub mod htsjdk {
             #[path = "VCFIDHeaderLine.rs"]
             mod vcfid_header_line;
 
-            pub use abstract_vcf_codec::{AbstractVCFCodec, VCFCodecError, VCFFilterList};
+            pub use abstract_vcf_codec::{AbstractVCFCodec, VCFCodecError};
+
             pub use vcf3_codec::VCF3Codec;
             pub use vcf_alt_header_line::VCFAltHeaderLine;
             pub use vcf_codec::VCFCodec;

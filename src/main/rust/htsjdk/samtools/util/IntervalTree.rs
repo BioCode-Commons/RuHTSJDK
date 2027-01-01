@@ -756,28 +756,3 @@ impl<V> Iterator for IntervalTreeIterator<'_, V> {
         self.nextOrError().ok()
     }
 }
-
-/// Java ValuesIterator, preserving the backing cursor's removal behavior.
-pub struct IntervalTreeValuesIterator<'a, V>(IntervalTreeIterator<'a, V>);
-
-impl<'a, V: Clone> IntervalTreeValuesIterator<'a, V> {
-    pub fn new(source: IntervalTreeIterator<'a, V>) -> Self {
-        Self(source)
-    }
-    pub fn hasNext(&self) -> bool {
-        self.0.hasNext()
-    }
-    pub fn nextOrError(&mut self) -> Result<Option<V>, &'static str> {
-        self.0.nextOrError().map(|node| node.getValue())
-    }
-    pub fn remove(&mut self) -> Result<(), &'static str> {
-        self.0.remove()
-    }
-}
-
-impl<V: Clone> Iterator for IntervalTreeValuesIterator<'_, V> {
-    type Item = Option<V>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.nextOrError().ok()
-    }
-}

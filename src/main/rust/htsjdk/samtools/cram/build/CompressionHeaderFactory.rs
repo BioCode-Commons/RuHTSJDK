@@ -191,10 +191,6 @@ impl<M> CompressionHeaderFactory<M> {
         &self.strategy
     }
 
-    pub fn getEncodingStrategyMut(&mut self) -> &mut Strategy<M> {
-        &mut self.strategy
-    }
-
     pub fn createCompressionHeader(
         &mut self,
         records: &mut [Record],

@@ -318,7 +318,10 @@ impl IntervalList {
     pub fn fromPath(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let input = super::IOUtil::openFileForReading(path).map_err(|e| {
-            io::Error::new(e.getCause().map_or(io::ErrorKind::Other, io::Error::kind), e)
+            io::Error::new(
+                e.getCause().map_or(io::ErrorKind::Other, io::Error::kind),
+                e,
+            )
         })?;
         Self::fromReader(input)
     }
@@ -344,12 +347,15 @@ impl IntervalList {
     pub fn fromReader(input: impl Read) -> io::Result<Self> {
         let mut reader = BufferedLineReader::new(input);
         let mut read = || {
-            reader
-                .readLine()
-                .map_err(|e| io::Error::new(
+            reader.readLine().map_err(|e| {
+                io::Error::new(
                     e.kind(),
-                    super::super::SAMException::withMessageAndCause("Error parsing interval list.", e),
-                ))
+                    super::super::SAMException::withMessageAndCause(
+                        "Error parsing interval list.",
+                        e,
+                    ),
+                )
+            })
         };
         let mut text = String::with_capacity(4096);
         let mut line = read()?;
@@ -694,7 +700,8 @@ impl<I: Iterator<Item = Interval>> Iterator for IntervalMergerIterator<I> {
             if current.overlaps(Some(&next))
                 || (self.combine_abutting && current.withinDistanceOf(Some(&next), 1))
             {
-                if self.enforce_same_strand && current.isNegativeStrand() != next.isNegativeStrand() {
+                if self.enforce_same_strand && current.isNegativeStrand() != next.isNegativeStrand()
+                {
                     // The JVM uses MutableFeature's process-specific identity
                     // here. Include the current span in the native diagnostic.
                     return Some(Err(format!(

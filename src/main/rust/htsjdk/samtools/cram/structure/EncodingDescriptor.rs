@@ -42,12 +42,6 @@ impl<T: AsRef<[u8]>> EncodingDescriptor<T> {
     pub fn getEncodingParameters(&self) -> &[u8] {
         self.parameters.as_ref()
     }
-    pub fn getEncodingParametersMut(&mut self) -> &mut [u8]
-    where
-        T: AsMut<[u8]>,
-    {
-        self.parameters.as_mut()
-    }
     pub fn equals<'a>(&self, other: impl Into<Option<&'a Self>>) -> bool
     where
         T: 'a,

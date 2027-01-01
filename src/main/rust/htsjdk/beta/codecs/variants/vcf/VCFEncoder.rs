@@ -47,10 +47,6 @@ impl<const MAJOR: i32, const MINOR: i32> VCFEncoder<MAJOR, MINOR> {
     pub fn getVariantsEncoderOptions(&self) -> &VariantsEncoderOptions {
         &self.options
     }
-    /// Mutable view of the same options returned by getVariantsEncoderOptions.
-    pub fn getVariantsEncoderOptionsMut(&mut self) -> &mut VariantsEncoderOptions {
-        &mut self.options
-    }
     fn getVCFWriter(&self) -> Result<Box<dyn VariantContextWriter>, Error> {
         let mut builder = self.variantsEncoderOptionsToVariantContextWriterBuilder();
         self.setWriterBuilderOutputs(&mut builder)?;

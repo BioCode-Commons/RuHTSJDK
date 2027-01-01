@@ -54,8 +54,7 @@ use super::{
 use std::{
     cell::OnceCell,
     fmt,
-    fs::File,
-    io::{self, BufReader, Cursor, Read, Seek},
+    io::{self, BufReader, Cursor, Read},
     path::Path,
     sync::{Arc, LazyLock, RwLock},
 };
@@ -454,9 +453,6 @@ impl<'a> FactorySamReader<'a> {
     pub(crate) fn retainedFileHeader(&self) -> Option<Arc<SAMFileHeader>> {
         self.inner().getSharedFileHeader()
     }
-    pub fn readerIdentity(&self) -> &Arc<String> {
-        &self.identity
-    }
 }
 impl<'a> SamReaderIndexing<'a> for FactorySamReader<'a> {
     fn getIndex(&mut self) -> ReadResult<&mut (dyn BAMIndex + 'a)> {
@@ -593,11 +589,6 @@ impl SamReaderFactory {
         self.inflater = factory;
         self
     }
-    /// Use this transport for both htsget tickets and their data blocks.
-    pub fn htsgetTransport(&mut self, transport: Arc<dyn HttpTransport>) -> &mut Self {
-        self.htsget_transport = transport;
-        self
-    }
     /// Apply to subsequently opened BAM readers. Stream inputs must use
     /// SamInputResource::ofOwnedInputStream or ofOwnedSeekableStream when
     /// asynchronous input is enabled.
@@ -700,29 +691,6 @@ impl SamReaderFactory {
             resource.indexPath(index);
         }
         self.openResourceWithPolicy(resource, policy)
-    }
-    pub fn openWithWrappers<'a, C, I>(
-        &self,
-        path: impl AsRef<Path>,
-        data_wrapper: Option<impl Fn(File) -> io::Result<C> + 'a>,
-        index_wrapper: Option<impl Fn(File) -> io::Result<I> + 'a>,
-    ) -> Result<FactorySamReader<'a>>
-    where
-        C: Read + Seek + Send + 'static,
-        I: Read + Seek + Send + 'static,
-    {
-        let path = path.as_ref();
-        let mut resource = match data_wrapper {
-            Some(wrapper) => SamInputResource::ofPathWithWrapper(path, wrapper),
-            None => SamInputResource::ofPath(path),
-        };
-        if let Some(index) = SamFiles::findIndex(path) {
-            match index_wrapper {
-                Some(wrapper) => resource.indexPathWithWrapper(index, wrapper),
-                None => resource.indexPath(index),
-            };
-        }
-        self.openResource(resource)
     }
     pub fn openResource<'a>(&self, resource: SamInputResource<'a>) -> Result<FactorySamReader<'a>> {
         self.openResourceWithPolicy(resource, Some(self.policy))

@@ -46,9 +46,6 @@ impl IOPathResource {
         let key = HtsPath::new(path.getURI())?;
         Ok(Self { base, path, key })
     }
-    pub fn sharedPath(&self) -> Arc<dyn IOPath + Send + Sync> {
-        self.path.clone()
-    }
 }
 impl BundleResource for IOPathResource {
     fn base(&self) -> &BundleResourceBase {

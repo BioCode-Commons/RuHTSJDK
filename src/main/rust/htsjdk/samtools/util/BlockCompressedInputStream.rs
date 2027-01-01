@@ -677,14 +677,6 @@ impl<'a> BlockCompressedInputStream<'a> {
         }
     }
 
-    /// Use an existing input directly, retaining its read and close semantics.
-    pub fn fromCramInput(stream: impl CramInput + 'a) -> Self {
-        Self::from_source(
-            Source::Stream(Box::new(stream)),
-            BlockGunzipper::getDefaultInflaterFactory(),
-        )
-    }
-
     /// Java Path constructor.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::fromSeekable(SeekablePathStream::new(path)?))
@@ -1245,25 +1237,9 @@ pub(in crate::htsjdk::samtools) struct BgzfText<R> {
     bytes: Vec<u8>,
     ready: usize,
 }
-impl<'a> BgzfText<BufReader<BlockCompressedInputStream<'a>>> {
-    pub(in crate::htsjdk::samtools) fn fastq(stream: BlockCompressedInputStream<'a>) -> Self {
-        Self {
-            // The outer BufReader owns the actual FASTQ line buffer.
-            stream: BufReader::with_capacity(0, stream),
-            ready_fn: |r| r.get_mut().state.get_mut().text_ready(),
-            read_fn: |r, bytes| r.get_mut().readBuffer(bytes),
-            char_limit: 8192,
-            bytes: Vec::new(),
-            ready: 0,
-        }
-    }
-}
+impl<'a> BgzfText<BufReader<BlockCompressedInputStream<'a>>> {}
 
 impl<R> BgzfText<R> {
-    pub(in crate::htsjdk::samtools) fn into_inner(self) -> R {
-        self.stream
-    }
-
     // Return raw bytes, UTF-16 units and whether another character
     // would overflow the JDK reader's character buffer.
     fn prefix(data: &[u8], room: usize) -> (usize, usize, bool) {

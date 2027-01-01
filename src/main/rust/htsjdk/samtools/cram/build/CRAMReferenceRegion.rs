@@ -104,9 +104,6 @@ impl<'a> CRAMReferenceRegion<'a> {
     pub fn getCurrentReferenceBases(&self) -> Option<&[u8]> {
         self.bases.as_deref()
     }
-    pub fn getCurrentReferenceBasesMut(&mut self) -> Option<&mut [u8]> {
-        self.bases.as_deref_mut()
-    }
     pub fn getReferenceIndex(&self) -> i32 {
         self.index
     }

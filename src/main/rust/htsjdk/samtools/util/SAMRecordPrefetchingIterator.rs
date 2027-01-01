@@ -205,23 +205,6 @@ impl SAMRecordPrefetchingIterator {
             |_| {},
         )
     }
-    pub fn fromFallibleCloseable<E: Into<Error>>(
-        source: impl CloseableIterator<Item = Result<SAMRecord, E>> + Send + 'static,
-        basePrefetchLimit: i32,
-    ) -> Outcome<Self> {
-        Self::spawn(
-            source,
-            basePrefetchLimit,
-            |i| {
-                if i.hasNext() {
-                    i.next().transpose().map_err(Into::into)
-                } else {
-                    Ok(None)
-                }
-            },
-            |i| i.close(),
-        )
-    }
     fn spawn<I: Send + 'static>(
         mut source: I,
         limit: i32,

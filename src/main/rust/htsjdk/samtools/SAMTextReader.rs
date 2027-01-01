@@ -256,18 +256,20 @@ impl SAMTextRecordIterator<'_, '_> {
     // against the same getters used for a regular SAM string.
     fn matches_text_prefix(r: &SAMRecord, fields: [&str; 11]) -> Result<bool> {
         fn number(field: &str, expected: i32) -> bool {
-            if field.starts_with('+') || field.starts_with("-0")
+            if field.starts_with('+')
+                || field.starts_with("-0")
                 || (field.starts_with('0') && field.len() > 1)
             {
                 return false;
             }
             field.parse::<i32>() == Ok(expected)
         }
-        let mate = if r.getReferenceName() != "*" && r.getReferenceName() == r.getMateReferenceName() {
-            "="
-        } else {
-            r.getMateReferenceName()
-        };
+        let mate =
+            if r.getReferenceName() != "*" && r.getReferenceName() == r.getMateReferenceName() {
+                "="
+            } else {
+                r.getMateReferenceName()
+            };
         if fields[0] != r.tryGetReadName()?.unwrap_or("null")
             || !number(fields[1], r.getFlags())
             || fields[2] != r.getReferenceName()
@@ -292,9 +294,11 @@ impl SAMTextRecordIterator<'_, '_> {
         }
         Ok(match r.getBaseQualities() {
             Some([]) => quality == b"*",
-            Some(q) if q.len() == quality.len() => q.iter().zip(quality).fold(true, |same, (v, c)| {
-                same & (*v <= 93) & (v.wrapping_add(33) == *c)
-            }),
+            Some(q) if q.len() == quality.len() => {
+                q.iter().zip(quality).fold(true, |same, (v, c)| {
+                    same & (*v <= 93) & (v.wrapping_add(33) == *c)
+                })
+            }
             _ => false,
         })
     }

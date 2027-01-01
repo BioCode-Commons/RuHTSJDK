@@ -49,7 +49,10 @@ impl IntervalListWriter {
         header: impl Into<Option<&'a SAMFileHeader>>,
     ) -> io::Result<Self> {
         let file = super::IOUtil::openFileForWriting(path).map_err(|e| {
-            io::Error::new(e.getCause().map_or(io::ErrorKind::Other, io::Error::kind), e)
+            io::Error::new(
+                e.getCause().map_or(io::ErrorKind::Other, io::Error::kind),
+                e,
+            )
         })?;
         let mut out = BufWriter::with_capacity(128 * 1024, file);
         if let Some(header) = header.into() {

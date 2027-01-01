@@ -136,16 +136,6 @@ impl<K: Hash + Eq, V> ListMap<K, V> {
         self.put(key, values)
     }
 
-    pub fn putNullable(&mut self, key: K, values: Option<Vec<V>>) -> Option<Vec<V>> {
-        if let Some(values) = values {
-            return self.put(key, values);
-        }
-        self.record(&key);
-        let previous = self.values.remove(&key);
-        self.nulls.insert(key);
-        previous
-    }
-
     /// A null mapping is replaced, unlike an existing empty list.
     pub fn putIfAbsent(&mut self, key: K, values: Vec<V>) -> Option<&Vec<V>> {
         self.record(&key);
@@ -241,10 +231,6 @@ impl<K: Hash + Eq + TupleElement, V> ListMap<K, V> {
 
     pub fn keySet(&self) -> Vec<&K> {
         self.entrySet().into_iter().map(|(k, _)| k).collect()
-    }
-
-    pub fn valuesInJavaOrder(&self) -> Vec<Option<&Vec<V>>> {
-        self.entrySet().into_iter().map(|(_, v)| v).collect()
     }
 }
 

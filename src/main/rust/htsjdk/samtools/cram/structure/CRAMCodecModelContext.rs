@@ -52,14 +52,8 @@ impl CRAMCodecModelContext {
     pub fn getQualityScoreLengths(&self) -> Option<&[i32]> {
         self.quality_lengths.as_deref()
     }
-    pub fn getQualityScoreLengthsMut(&mut self) -> Option<&mut [i32]> {
-        self.quality_lengths.as_deref_mut()
-    }
     pub fn getBamFlags(&self) -> Option<&[i32]> {
         self.bam_flags.as_deref()
-    }
-    pub fn getBamFlagsMut(&mut self) -> Option<&mut [i32]> {
-        self.bam_flags.as_deref_mut()
     }
     pub fn getNumRecords(&self) -> i32 {
         self.quality_lengths.as_ref().map_or(0, |v| v.len() as i32)

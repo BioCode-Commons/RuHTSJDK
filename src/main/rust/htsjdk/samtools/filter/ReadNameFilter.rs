@@ -71,10 +71,6 @@ impl ReadNameFilter {
         result
     }
 
-    pub fn namesMut(&mut self) -> &mut HashSet<String> {
-        &mut self.names
-    }
-
     /// The File overload checks the on-disk size before decompression.
     pub fn fromFile(path: impl AsRef<Path>, includeReads: bool) -> Result<Self, SAMException> {
         let path = path.as_ref();

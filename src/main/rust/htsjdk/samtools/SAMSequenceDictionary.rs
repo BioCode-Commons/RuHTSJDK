@@ -294,15 +294,6 @@ impl SAMSequenceDictionary {
     pub fn getSequenceByIndex(&self, index: i32) -> Option<&SAMSequenceRecord> {
         self.sequences.get(index as usize)
     }
-    /// Direct edits to a record's AN field do not re-index the dictionary.
-    /// Use addAlternativeSequenceName to change both in a single operation.
-    pub fn getSequenceMut<'a>(
-        &mut self,
-        name: impl Into<Option<&'a str>>,
-    ) -> Option<&mut SAMSequenceRecord> {
-        let i = self.position(name.into())?;
-        self.getSequenceByIndexMut(i as i32)
-    }
     pub fn getSequenceByIndexMut(&mut self, index: i32) -> Option<&mut SAMSequenceRecord> {
         let view = self.active_view();
         let record = self.sequences.get_mut(index as usize)?;

@@ -38,11 +38,11 @@ use crate::htsjdk::samtools::{
         common::{CRAMVersion, CramVersions, MutableInt},
     },
     util::TupleElement,
-    Cigar, CigarOperator as Op, RecordBytes, SAMFileHeader, SAMFlag as Flag, SAMRecord,
-    SAMRecordBufferMut, SAMTag, SAMTagValue as Value,
+    Cigar, CigarOperator as Op, RecordBytes, SAMFileHeader, SAMFlag as Flag, SAMRecord, SAMTag,
+    SAMTagValue as Value,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::Write,
     sync::{Arc, Mutex},
 };
@@ -645,14 +645,8 @@ impl CRAMCompressionRecord {
     pub fn getReadBases(&self) -> &[u8] {
         RecordBytes::current(&self.bases)
     }
-    pub fn getReadBasesMut(&mut self) -> SAMRecordBufferMut<'_> {
-        RecordBytes::edit(&mut self.bases)
-    }
     pub fn getQualityScores(&self) -> &[u8] {
         RecordBytes::current(&self.qualities)
-    }
-    pub fn getQualityScoresMut(&mut self) -> SAMRecordBufferMut<'_> {
-        RecordBytes::edit(&mut self.qualities)
     }
     pub fn getMappingQuality(&self) -> i32 {
         self.mapping_quality
@@ -906,33 +900,6 @@ impl CRAMCompressionRecord {
             self.same_fields(o) && self.next == o.next && self.previous == o.previous
         })
     }
-    pub fn equalsInSlices(
-        left: &[Self],
-        a: usize,
-        right: &[Self],
-        b: usize,
-    ) -> Result<bool, String> {
-        let mut seen = HashSet::new();
-        let mut pending = vec![(a, b)];
-        while let Some((a, b)) = pending.pop() {
-            if !seen.insert((a, b)) {
-                continue;
-            }
-            let first = segment(left, a)?;
-            let second = segment(right, b)?;
-            if !first.same_fields(second) {
-                return Ok(false);
-            }
-            for (l, r) in [(first.next, second.next), (first.previous, second.previous)] {
-                match (l, r) {
-                    (Some(x), Some(y)) => pending.push((x, y)),
-                    (None, None) => (),
-                    _ => return Ok(false),
-                }
-            }
-        }
-        Ok(true)
-    }
     fn hash_with_links(&self, next: i32, previous: i32) -> i32 {
         let tags = self.getTags().map_or(0, |tags| {
             tags.iter().fold(1i32, |h, t| combine(h, t.hashCode()))
@@ -967,33 +934,6 @@ impl CRAMCompressionRecord {
     /// includes the Java hashes of both neighbors.
     pub fn hashCode(&self) -> i32 {
         self.hash_with_links(0, 0)
-    }
-    /// Avoid unbounded recursion on a cyclic segment graph.
-    pub fn hashCodeInSlice(records: &[Self], index: usize) -> Result<i32, String> {
-        let mut active = HashSet::new();
-        let mut hashes = HashMap::new();
-        let mut stack = vec![(index, false)];
-        while let Some((i, done)) = stack.pop() {
-            if hashes.contains_key(&i) {
-                continue;
-            }
-            let rec = segment(records, i)?;
-            if done {
-                let next = rec.next.map_or(0, |j| hashes[&j]);
-                let previous = rec.previous.map_or(0, |j| hashes[&j]);
-                hashes.insert(i, rec.hash_with_links(next, previous));
-                active.remove(&i);
-            } else {
-                if !active.insert(i) {
-                    return Err("Cycle in CRAM segment links".into());
-                }
-                stack.push((i, true));
-                for j in [rec.previous, rec.next].into_iter().flatten() {
-                    stack.push((j, false));
-                }
-            }
-        }
-        Ok(hashes[&index])
     }
 }
 fn flag(flags: &mut i32, mask: i32, set: bool) {

@@ -109,10 +109,6 @@ impl MetricBase {
             })
     }
 
-    pub fn withFormatter(mut self, formatter: FormatUtil) -> Self {
-        self.formatter = formatter;
-        self
-    }
     pub fn getClassName(&self) -> &str {
         &self.class_name
     }

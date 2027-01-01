@@ -532,7 +532,9 @@ impl VariantContext {
         let applied = filters.map(|names| {
             let mut unique = HashSet::with_capacity(names.len());
             for name in names {
-                if unique.insert(name.clone()) { self.filter_order.push(name); }
+                if unique.insert(name.clone()) {
+                    self.filter_order.push(name);
+                }
             }
             unique
         });
@@ -889,7 +891,8 @@ impl VariantContext {
         // Only key names are needed. Snapshotting every map also cloned
         // all extended strings and arrays merely to discard their values.
         let mut keys = HashSet::new();
-        let (mut saw_gt, mut gq, mut dp, mut ad, mut pl, mut ft) = (false, false, false, false, false, false);
+        let (mut saw_gt, mut gq, mut dp, mut ad, mut pl, mut ft) =
+            (false, false, false, false, false, false);
         for g in self.getGenotypes().iterator()? {
             g.withExtendedAttributes(|fields| {
                 for key in fields.keys() {
@@ -1227,7 +1230,8 @@ impl VariantContext {
             let call = if g.attributes.is_none() {
                 GenotypeBuilder::fromGenotypeWithAttributes(g, VariantAttributes::new())
             } else {
-                let decoded = self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
+                let decoded =
+                    self.decode_attributes(&g.getExtendedAttributes(), header, true, None)?;
                 let mut call = GenotypeBuilder::fromGenotype(g);
                 call.attributes(&decoded)?;
                 call
@@ -1634,9 +1638,6 @@ impl VariantBoxedArray {
             ArrayComponent::Object => "[Ljava.lang.Object;",
         }
     }
-    pub fn sameArray(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.values, &other.values)
-    }
     pub fn length(&self) -> usize {
         self.values.read().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -1765,9 +1766,6 @@ impl VariantContextWithBoxedArrays {
             .iter()
             .filter_map(move |key| self.getAttribute(key).map(|v| (key.as_str(), v)))
     }
-    pub fn getBoxedAttribute(&self, key: &str) -> Option<&VariantBoxedArray> {
-        self.arrays.get(key)
-    }
     /// Like the ordinary Rust getter this returns a snapshot. Retain the
     /// array handle for write-through access equivalent to Arrays.asList.
     pub fn getAttributeAsList(&self, key: &str) -> Vec<Value> {
@@ -1785,7 +1783,6 @@ impl VariantContextWithBoxedArrays {
         Ok(Self { record, arrays })
     }
 }
-
 
 #[cfg(test)]
 mod large_qual_tests {

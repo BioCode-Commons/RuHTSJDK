@@ -211,15 +211,6 @@ impl<'a> TabixReader<'a> {
         Self::fromStreamsTarget(file_path, stream, index, target)
     }
 
-    pub fn fromSeekableWithWrapper(
-        file_path: &str,
-        index_path: Option<&str>,
-        stream: impl SeekableStream + 'a,
-        _index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Self> {
-        Self::fromSeekable(file_path, index_path, stream)
-    }
-
     /// The data stream remains open through the reader's lifetime. The
     /// independent index stream is consumed and closed during construction.
     pub fn fromStreams(

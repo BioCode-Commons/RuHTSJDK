@@ -207,10 +207,6 @@ impl Block {
         self.require_raw()?;
         Ok(&self.compressed)
     }
-    pub fn getRawContentMut(&mut self) -> io::Result<&mut [u8]> {
-        self.require_raw()?;
-        Ok(&mut self.compressed)
-    }
     pub fn getUncompressedContent(&self, cache: &mut CompressorCache) -> io::Result<Cow<'_, [u8]>> {
         let codec = cache
             .getCompressorForMethod(self.method, <dyn ExternalCompressor>::NO_COMPRESSION_ARG)?;
@@ -229,9 +225,6 @@ impl Block {
     }
     pub fn getCompressedContent(&self) -> &[u8] {
         &self.compressed
-    }
-    pub fn getCompressedContentMut(&mut self) -> &mut [u8] {
-        &mut self.compressed
     }
     pub fn getCompressedContentSize(&self) -> i32 {
         self.compressed.len() as i32

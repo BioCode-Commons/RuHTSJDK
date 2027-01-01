@@ -463,16 +463,6 @@ impl SAMFileWriterFactory {
         self.0
             .stream(header.into(), presorted, Format::SAM_TYPE, output, None)
     }
-    pub fn makeBAMWriterBorrowed<'a>(
-        &self,
-        header: impl Into<Arc<SAMFileHeader>>,
-        presorted: bool,
-        output: impl Write + 'a,
-    ) -> Result<FactorySAMFileWriter<'a>> {
-        self.0.check_borrowed()?;
-        self.0
-            .stream(header.into(), presorted, Format::BAM_TYPE, output, None)
-    }
     pub fn makeSAMOrBAMWriter(
         &self,
         header: impl Into<Arc<SAMFileHeader>>,

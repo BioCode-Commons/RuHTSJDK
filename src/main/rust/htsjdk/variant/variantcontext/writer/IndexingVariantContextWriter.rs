@@ -119,10 +119,6 @@ impl<W: Write, I: IndexCreator> IndexingVariantContextWriter<W, I> {
         self.finish = close;
         self
     }
-    pub fn withErrorCheck(mut self, check: fn(&W) -> bool) -> Self {
-        self.error = Some(check);
-        self
-    }
     pub fn checkError(&self) -> bool {
         self.output
             .as_ref()
@@ -237,12 +233,7 @@ impl<W: Write + LocationAware, I: IndexCreator> IndexingVariantContextWriter<W, 
         self
     }
 }
-impl<I: IndexCreator> IndexingVariantContextWriter<BlockCompressedOutputStream<'_>, I> {
-    pub fn withBgzfOutput(self) -> Self {
-        self.withLocationAwareOutput()
-            .withCloseAction(BlockCompressedOutputStream::close)
-    }
-}
+impl<I: IndexCreator> IndexingVariantContextWriter<BlockCompressedOutputStream<'_>, I> {}
 impl<W: Write, I: IndexCreator> LocationAware for IndexingVariantContextWriter<W, I> {
     fn getPosition(&self) -> i64 {
         Self::getPosition(self)

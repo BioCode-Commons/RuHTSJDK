@@ -390,13 +390,6 @@ impl<'a> CRAMIterator<'a> {
         }
         self.fill()
     }
-    pub(super) fn peek_record(&mut self) -> Result<Option<&SAMRecord>> {
-        if self.hasNext()? {
-            Ok(self.records.as_slice().get(self.cursor))
-        } else {
-            Ok(None)
-        }
-    }
     /// Borrow the current record directly from the container cache.
     /// A subsequent advance may return to the same record.
     pub fn nextRecordMut(&mut self) -> Result<Option<&mut SAMRecord>> {

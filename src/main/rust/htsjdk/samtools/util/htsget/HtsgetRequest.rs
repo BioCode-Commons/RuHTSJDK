@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 use super::super::{
     FileExtensions as Ext, HttpMethod, HttpRequest, HttpTransport, Interval, Locatable, Log,
-    NativeHttpTransport, RuntimeIOException,
+    RuntimeIOException,
 };
 use super::{
     htsget_response::check_uri, HtsgetClass, HtsgetErrorResponse, HtsgetFormat, HtsgetRequestField,
@@ -433,9 +433,6 @@ impl HtsgetRequest {
         transport: &dyn HttpTransport,
     ) -> Result<HtsgetResponse> {
         self.getConnection()?.sendWithTransport(transport)
-    }
-    pub fn getResponseNative(&self) -> Result<HtsgetResponse> {
-        self.getResponseWithTransport(&NativeHttpTransport)
     }
 }
 fn bucket(key: &str, capacity: usize) -> usize {

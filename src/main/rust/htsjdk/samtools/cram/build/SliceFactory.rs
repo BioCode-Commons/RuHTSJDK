@@ -49,14 +49,6 @@ use std::{
 
 type Header = Rc<RefCell<CompressionHeader>>;
 
-/// A single staged slice exposes its own resizable list. For multiple
-/// slices HTSJDK builds a fresh list whose elements still refer to the
-/// staged records. Reordering or removing these references is local.
-pub enum SliceRecordList<'a> {
-    Single(&'a mut Vec<Record>),
-    Multiple(Vec<&'a mut Record>),
-}
-
 pub struct SliceFactory<'a, M = ()> {
     strategy: Strategy<M>,
     staged: SliceStaging<'a>,
@@ -77,12 +69,6 @@ impl<'a, M> SliceFactory<'a, M> {
         &self.strategy
     }
 
-    /// The size limits and sort order were captured when the factory was
-    /// created. Record conversion uses the current tag settings.
-    pub fn getEncodingStrategyMut(&mut self) -> &mut Strategy<M> {
-        &mut self.strategy
-    }
-
     pub fn createNewSliceEntry(&mut self, current: i32, records: &[SAMRecord]) -> io::Result<i64> {
         self.staged
             .add_entry(current, &self.strategy, records.iter().map(Ok))
@@ -93,16 +79,6 @@ impl<'a, M> SliceFactory<'a, M> {
     /// Use getCRAMRecordsForAllSlicesList for structural list edits.
     pub fn getCRAMRecordsForAllSlices(&mut self) -> io::Result<&mut [Record]> {
         self.staged.all_records()
-    }
-
-    pub fn getCRAMRecordsForAllSlicesList(&mut self) -> io::Result<SliceRecordList<'_>> {
-        if self.staged.count() == 1 {
-            Ok(SliceRecordList::Single(&mut self.staged.records))
-        } else {
-            Ok(SliceRecordList::Multiple(
-                self.staged.all_records()?.iter_mut().collect(),
-            ))
-        }
     }
 
     pub fn getNumberOfSliceEntries(&self) -> i32 {

@@ -518,17 +518,6 @@ impl<'a> SamInputResource<'a> {
             ))
         }
     }
-    pub fn ofUriWithWrapper<C: Read + Seek + Send + 'static>(
-        value: &str,
-        wrapper: impl Fn(File) -> io::Result<C> + 'a,
-    ) -> io::Result<Self> {
-        match file_path(value)? {
-            Some(path) => Ok(Self::new(
-                InputResource::local(InputResourceType::PATH, path).wrap(wrapper),
-            )),
-            None => Self::ofUri(value),
-        }
-    }
     pub fn ofInputStream(input: impl Read + 'a) -> Self {
         Self::new(InputResource::inputStream(input, "Read"))
     }
@@ -546,14 +535,8 @@ impl<'a> SamInputResource<'a> {
     pub fn data(&self) -> &InputResource<'a> {
         &self.data
     }
-    pub fn dataMut(&mut self) -> &mut InputResource<'a> {
-        &mut self.data
-    }
     pub fn indexMaybe(&self) -> Option<&InputResource<'a>> {
         self.index.as_ref()
-    }
-    pub fn indexMaybeMut(&mut self) -> Option<&mut InputResource<'a>> {
-        self.index.as_mut()
     }
     /// Replacing an index preserves the data stream's current position.
     pub fn index(&mut self, index: InputResource<'a>) -> &mut Self {
@@ -565,13 +548,6 @@ impl<'a> SamInputResource<'a> {
     }
     pub fn indexPath(&mut self, path: impl Into<PathBuf>) -> &mut Self {
         self.index(InputResource::path(path))
-    }
-    pub fn indexPathWithWrapper<C: Read + Seek + Send + 'static>(
-        &mut self,
-        path: impl Into<PathBuf>,
-        wrapper: impl Fn(File) -> io::Result<C> + 'a,
-    ) -> &mut Self {
-        self.index(InputResource::wrappedPath(path, wrapper))
     }
     pub fn indexUrl(&mut self, value: impl Into<String>) -> &mut Self {
         self.index(InputResource::url(value))

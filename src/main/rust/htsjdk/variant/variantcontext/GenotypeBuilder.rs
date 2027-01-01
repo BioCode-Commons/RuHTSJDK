@@ -137,7 +137,9 @@ impl GenotypeBuilder {
                 g.attributes = None;
             }
         }
-        g.filters = g.filters.filter(|s| !s.is_empty() && s.as_ref() != VCFConstants::PASSES_FILTERS_v4);
+        g.filters = g
+            .filters
+            .filter(|s| !s.is_empty() && s.as_ref() != VCFConstants::PASSES_FILTERS_v4);
         g.kind = OnceLock::new();
         Self {
             template: g,

@@ -5,13 +5,12 @@
 
 use super::{
     ExpressionError, Genotype, GenotypeJEXLContext, JexlMissingValueTreatment, JexlVCMatchExp,
-    SharedVariantContext, VariantContext, VariantContextUtils, VariantJEXLContext,
+    VariantContext, VariantContextUtils, VariantJEXLContext,
 };
 
 enum Scope<'a> {
     Projected(&'a VariantJEXLContext, Option<&'a GenotypeJEXLContext>),
     Record(Option<&'a VariantContext>, Option<&'a Genotype>),
-    Shared(&'a SharedVariantContext, Option<&'a Genotype>),
 }
 
 /// A cache borrows the original expression objects so two separately compiled
@@ -47,24 +46,6 @@ impl<'a> JEXLMap<'a> {
         policy: JexlMissingValueTreatment,
     ) -> Self {
         Self::create(expressions, Scope::Record(site.into(), genotype), policy)
-    }
-
-    /// Retain a live view of the INFO and FILTER collections shared by a builder.
-    /// Each pending expression sees the record at the time of its first lookup.
-    /// A completed decision stays cached across edits until explicitly cleared
-    /// with [Self::put]. An evaluation error leaves the expression pending.
-    /// A missing site uses the same empty context as [Self::forRecord].
-    pub fn forSharedRecord(
-        expressions: &'a [JexlVCMatchExp],
-        site: impl Into<Option<&'a SharedVariantContext>>,
-        genotype: Option<&'a Genotype>,
-        policy: JexlMissingValueTreatment,
-    ) -> Self {
-        let scope = match site.into() {
-            Some(record) => Scope::Shared(record, genotype),
-            None => Scope::Record(None, genotype),
-        };
-        Self::create(expressions, scope, policy)
     }
 
     fn create(
@@ -173,16 +154,11 @@ impl<'a> JEXLMap<'a> {
     }
 
     fn evaluateExpression(&self, expression: &JexlVCMatchExp) -> Result<bool, ExpressionError> {
-        let snapshot;
         let context = match self.scope {
             Scope::Projected(site, genotype) => {
                 return VariantContextUtils::r#match(site, genotype, expression, self.policy);
             }
             Scope::Record(site, genotype) => Self::createContext(site, genotype),
-            Scope::Shared(site, genotype) => {
-                snapshot = site.snapshot();
-                Self::createContext(Some(&snapshot), genotype)
-            }
         };
         match context {
             Some(c) => VariantContextUtils::matchRecord(c.site, c.sample, expression, self.policy),

@@ -145,12 +145,6 @@ impl MetricColumn {
         self.initial = FormatValue::Null;
         self
     }
-
-    /// A field missing from the file keeps its constructor's value.
-    pub fn withDefault(mut self, value: impl Into<FormatValue>) -> Self {
-        self.initial = value.into();
-        self
-    }
 }
 
 #[derive(Debug, Clone)]

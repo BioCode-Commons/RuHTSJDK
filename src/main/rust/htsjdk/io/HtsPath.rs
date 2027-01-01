@@ -13,7 +13,7 @@
 use super::IOPath;
 use crate::htsjdk::samtools::{
     seekablestream::{SeekableHTTPStream, SeekableStream},
-    util::{decode_utf8, HttpMethod, HttpRequest, HttpTransport, HttpUtils, NativeHttpTransport},
+    util::{decode_utf8, HttpMethod, HttpRequest, HttpTransport, HttpUtils},
 };
 use std::{
     fmt,
@@ -657,22 +657,6 @@ impl HtsPath {
                 }
                 _ => Err(HtsPathError::argument("HTTP path requires an authority")),
             }));
-        }
-        Ok(path)
-    }
-    /// Opt into HTTP(S) input with the native read-only filesystem client.
-    /// Construction never connects. Non-HTTP paths keep the ordinary behavior.
-    pub fn withNativeHttpProvider(raw: &str) -> Result<Self> {
-        Self::withHttpTransport(raw, Arc::new(NativeHttpTransport))
-    }
-
-    /// Use a caller-selected HTTP(S) filesystem transport for this identifier.
-    /// Path copies retain the transport. Metadata-only identifiers are unchanged.
-    pub fn withHttpTransport(raw: &str, transport: Arc<dyn HttpTransport>) -> Result<Self> {
-        let mut path = Self::withHttpPathProvider(raw)?;
-        if path.http_path.is_some() {
-            path.toPath()?;
-            path.transport = Some(ProviderTransport(transport));
         }
         Ok(path)
     }

@@ -308,9 +308,6 @@ impl<'stream> BAMRecordCodec<'stream> {
     pub fn encode(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         Self::writeSAM(&mut self.binary, &mut self.warned, alignment).map(drop)
     }
-    pub fn encodeBAM(&mut self, alignment: &mut BAMRecord) -> Result<()> {
-        Self::writeBAM(&mut self.binary, &mut self.warned, alignment)
-    }
     pub fn encodeTo(&mut self, alignment: &mut SAMRecord, stream: impl Write) -> Result<()> {
         Self::writeSAM(
             &mut BinaryCodec::fromOutputStream(stream),
@@ -876,13 +873,8 @@ mod opaque_spill_tests {
         let mut h = SAMFileHeader::new();
         h.addSequence(SAMSequenceRecord::new("chr1", 10).unwrap())
             .unwrap();
-        BAMRecordCodec::decode_spill(
-            &mut &bytes[..],
-            &Arc::new(h),
-            true,
-            opaque_tags,
-        )
-        .map(|v| v.unwrap())
+        BAMRecordCodec::decode_spill(&mut &bytes[..], &Arc::new(h), true, opaque_tags)
+            .map(|v| v.unwrap())
     }
 
     #[test]
@@ -927,5 +919,4 @@ mod opaque_spill_tests {
             assert_eq!(early.to_string(), later.to_string());
         }
     }
-
 }

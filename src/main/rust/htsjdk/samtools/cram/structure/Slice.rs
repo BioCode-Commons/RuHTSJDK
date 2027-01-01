@@ -39,7 +39,7 @@ use crate::htsjdk::samtools::{
     BinaryTagCodec, SAMBinaryTagAndValue, SAMRecord, ValidationStringency,
 };
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Ref, RefCell},
     collections::{BTreeMap, HashMap},
     fmt,
     io::{self, ErrorKind, Write},
@@ -237,9 +237,6 @@ impl Slice {
     pub fn getSliceHeaderBlock(&self) -> Option<&Block> {
         self.slice_header.as_ref()
     }
-    pub fn getSliceHeaderBlockMut(&mut self) -> Option<&mut Block> {
-        self.slice_header.as_mut()
-    }
     pub fn getAlignmentContext(&self) -> AlignmentContext {
         self.alignment
     }
@@ -337,14 +334,8 @@ impl Slice {
     pub fn getContentIDs(&self) -> Option<&[i32]> {
         self.content_ids.as_deref()
     }
-    pub fn getContentIDsMut(&mut self) -> Option<&mut Vec<i32>> {
-        self.content_ids.as_mut()
-    }
     pub fn getReferenceMD5(&self) -> &[u8; 16] {
         &self.md5
-    }
-    pub fn getReferenceMD5Mut(&mut self) -> &mut [u8; 16] {
-        &mut self.md5
     }
     pub fn getByteOffsetOfSliceHeaderBlock(&self) -> i32 {
         self.slice_offset
@@ -367,17 +358,8 @@ impl Slice {
     pub fn getSliceTags(&self) -> Option<&SAMBinaryTagAndValue> {
         self.tags.as_ref()
     }
-    pub fn getSliceTagsMut(&mut self) -> Option<&mut SAMBinaryTagAndValue> {
-        self.tags.as_mut()
-    }
     pub fn getCompressionHeader(&self) -> Ref<'_, CompressionHeader> {
         self.header.borrow()
-    }
-    pub fn getCompressionHeaderMut(&self) -> RefMut<'_, CompressionHeader> {
-        self.header.borrow_mut()
-    }
-    pub fn sharedCompressionHeader(&self) -> Header {
-        Rc::clone(&self.header)
     }
 
     pub fn setEmbeddedReferenceContentID(&mut self, id: i32) -> io::Result<()> {

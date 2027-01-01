@@ -9,56 +9,19 @@ use std::{
 trait Channel: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Channel for T {}
 type FileWrapper<'a> = dyn FnOnce(File) -> io::Result<Box<dyn Channel>> + 'a;
-type Stream = Box<dyn SeekableStream + Send>;
-type StreamWrapper<'a> = dyn FnOnce(Stream) -> io::Result<Stream> + 'a;
-enum Wrapper<'a> {
-    File(Box<FileWrapper<'a>>),
-    Stream(Box<StreamWrapper<'a>>),
-}
 
 /// A single-use transformation of a newly opened seekable channel.
-/// Ordinary local files and legacy URL transports bypass both callback types.
-pub struct SeekableWrapper<'a>(Wrapper<'a>);
+pub struct SeekableWrapper<'a>(Box<FileWrapper<'a>>);
 impl<'a> SeekableWrapper<'a> {
     /// Transform a native file handle on a filesystem backed by local files.
     pub fn new<C: Read + Seek + Send + 'static>(
         wrap: impl FnOnce(File) -> io::Result<C> + 'a,
     ) -> Self {
-        Self(Wrapper::File(Box::new(move |file| {
-            Ok(Box::new(wrap(file)?))
-        })))
-    }
-
-    /// Wrap an opened provider channel without converting its URI to a file.
-    /// The callback can return the original stream or a seekable adapter.
-    pub fn forStream<S: SeekableStream + Send + 'static>(
-        wrap: impl FnOnce(Box<dyn SeekableStream + Send>) -> io::Result<S> + 'a,
-    ) -> Self {
-        Self(Wrapper::Stream(Box::new(move |stream| {
-            Ok(Box::new(wrap(stream)?))
-        })))
+        Self(Box::new(move |file| Ok(Box::new(wrap(file)?))))
     }
 
     pub fn apply(self, file: File) -> io::Result<impl Read + Seek + Send + 'static> {
-        match self.0 {
-            Wrapper::File(wrap) => wrap(file),
-            Wrapper::Stream(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "A provider wrapper requires a seekable stream",
-            )),
-        }
-    }
-    pub fn applyToStream(self, stream: Stream) -> io::Result<Stream> {
-        match self.0 {
-            Wrapper::Stream(wrap) => wrap(stream),
-            Wrapper::File(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "A file wrapper requires a local file",
-            )),
-        }
-    }
-    pub(super) fn wraps_stream(&self) -> bool {
-        matches!(self.0, Wrapper::Stream(_))
+        (self.0)(file)
     }
 }
 type Result<T> = std::result::Result<T, SeekableFactoryError>;

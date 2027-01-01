@@ -119,13 +119,8 @@ fn offset(offsets: &[i64], index: usize) -> io::Result<i64> {
     })
 }
 
-enum Destination<'a> {
-    Owned(Option<Box<dyn Write + 'a>>),
-    NonClosing(&'a mut dyn Write),
-}
-
 pub struct BAMIndexMerger<'a> {
-    output: Destination<'a>,
+    output: Option<Box<dyn Write + 'a>>,
     lengths: Vec<i64>,
     references: i32,
     dictionary: Option<SAMSequenceDictionary>,
@@ -136,19 +131,10 @@ pub struct BAMIndexMerger<'a> {
 impl<'a> BAMIndexMerger<'a> {
     /// A normal output stream is closed when the index writer closes.
     pub fn new(output: impl Write + 'a, headerLength: i64) -> io::Result<Self> {
-        Ok(Self::start(
-            Destination::Owned(Some(Box::new(output))),
-            headerLength,
-        ))
+        Ok(Self::start(Some(Box::new(output)), headerLength))
     }
 
-    /// For a Java stream whose close is a no-op, such as ByteArrayOutputStream.
-    /// Each finish flushes the sink. A later finish appends another index.
-    pub fn withNonClosingOutput(output: &'a mut dyn Write, headerLength: i64) -> Self {
-        Self::start(Destination::NonClosing(output), headerLength)
-    }
-
-    fn start(output: Destination<'a>, headerLength: i64) -> Self {
+    fn start(output: Option<Box<dyn Write + 'a>>, headerLength: i64) -> Self {
         Self {
             output,
             lengths: vec![headerLength],
@@ -207,18 +193,15 @@ impl<'a> BAMIndexMerger<'a> {
         if self.indexes.is_empty() {
             return Err(invalid("Cannot merge zero BAI files"));
         }
-        let output: Box<dyn Write + '_> = match &mut self.output {
-            Destination::Owned(slot) => slot.take().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    super::SAMException::withMessageAndCause(
-                        "Exception opening output stream",
-                        io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"),
-                    ),
-                )
-            })?,
-            Destination::NonClosing(sink) => Box::new(&mut **sink),
-        };
+        let output: Box<dyn Write + '_> = self.output.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                super::SAMException::withMessageAndCause(
+                    "Exception opening output stream",
+                    io::Error::new(io::ErrorKind::BrokenPipe, "Stream closed"),
+                ),
+            )
+        })?;
         let mut position = 0i64;
         let offsets = self
             .lengths

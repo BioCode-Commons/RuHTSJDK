@@ -75,11 +75,6 @@ impl CRAMIteratorMonitor<'_> {
     pub fn tryHasNext(&mut self) -> Result<bool, Error> {
         self.cursor.try_has_next_cram().map_err(Self::cursorError)
     }
-    /// Borrow the current CRAM row without advancing the cursor. Validation
-    /// still runs on next. Auto-detected non-CRAM readers have no such view.
-    pub fn tryPeek(&mut self) -> Result<Option<&SAMRecord>, Error> {
-        self.cursor.try_peek_cram().map_err(Self::cursorError)
-    }
 
     /// CloseableIterator has an infallible close method. This overload
     /// exposes the Java exception when the same monitor is closed twice.

@@ -54,10 +54,6 @@ impl FullBEDFeature {
         self.exons = exons.into();
     }
 
-    pub fn getExonsMut(&mut self) -> Option<&mut Vec<Option<Exon>>> {
-        self.exons.as_mut()
-    }
-
     /// The object overload resets the entire list before appending a null exon.
     pub fn addExon(&mut self, exon: impl Into<Option<Exon>>) -> Result<(), &'static str> {
         let exon = exon.into();

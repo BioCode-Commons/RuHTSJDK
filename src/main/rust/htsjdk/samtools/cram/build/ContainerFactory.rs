@@ -112,9 +112,6 @@ impl<'a, M> ContainerFactory<'a, M> {
     pub fn getEncodingStrategy(&self) -> &Strategy<M> {
         self.compression.getEncodingStrategy()
     }
-    pub fn getEncodingStrategyMut(&mut self) -> &mut Strategy<M> {
-        self.compression.getEncodingStrategyMut()
-    }
 
     /// Keep a shared record handle until slice conversion, as in HTSJDK. This
     /// permits inspection of the assigned header and subsequent record edits.
@@ -152,15 +149,6 @@ impl<'a, M> ContainerFactory<'a, M> {
         self.pending.push(record);
         self.bases = self.bases.wrapping_add(i64::from(length));
         Ok(output)
-    }
-
-    /// Move a record into the factory when the caller needs no further access.
-    pub fn getNextContainerOwned(
-        &mut self,
-        record: SAMRecord,
-        offset: i64,
-    ) -> io::Result<Option<Container>> {
-        self.getNextContainer(Rc::new(RefCell::new(record)), offset)
     }
 
     pub fn getFinalContainer(&mut self, offset: i64) -> io::Result<Option<Container>> {

@@ -1,7 +1,7 @@
 //! htsget POST requests. Unlike GET, neither toURI nor opening the POST
 //! connection validates the request. Call validateRequest explicitly.
 #![allow(non_snake_case)]
-use super::super::{HttpTransport, Interval, Locatable, NativeHttpTransport};
+use super::super::{HttpTransport, Interval, Locatable};
 use super::{
     htsget_request::Result, htsget_response::json_text, HtsgetClass, HtsgetFormat,
     HtsgetHttpRequest, HtsgetRequest, HtsgetRequestError, HtsgetRequestField, HtsgetResponse,
@@ -184,8 +184,5 @@ impl HtsgetPOSTRequest {
         transport: &dyn HttpTransport,
     ) -> Result<HtsgetResponse> {
         self.getConnection().sendWithTransport(transport)
-    }
-    pub fn getResponseNative(&self) -> Result<HtsgetResponse> {
-        self.getResponseWithTransport(&NativeHttpTransport)
     }
 }

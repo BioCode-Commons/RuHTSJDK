@@ -157,7 +157,10 @@ impl BlockGunzipper {
     pub(in crate::htsjdk::samtools) fn intel_error_message(
         error: &io::Error,
     ) -> Option<&'static str> {
-        error.get_ref()?.downcast_ref::<intel_inflater::InflateError>().map(|e| e.0)
+        error
+            .get_ref()?
+            .downcast_ref::<intel_inflater::InflateError>()
+            .map(|e| e.0)
     }
 
     pub(super) fn checks_crc(&self) -> bool {

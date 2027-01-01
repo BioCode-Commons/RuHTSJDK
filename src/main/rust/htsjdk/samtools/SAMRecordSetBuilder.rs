@@ -160,9 +160,6 @@ impl BuilderRecord {
     pub fn borrowMut(&self) -> Result<RefMut<'_, SAMRecord>> {
         self.0.try_borrow_mut().map_err(|_| Failure::borrowed())
     }
-    pub fn sameRecord(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
 }
 
 pub struct SAMRecordSetIterator<'a> {

@@ -45,19 +45,12 @@ use std::{
 /// Unchecked decoding errors that must survive IndexFactory's handling of
 /// I/O failures. The enclosing io::Error retains its InvalidData kind.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum BEDDecodeError {
+pub(crate) enum BEDDecodeError {
     NumberFormat(String),
     NegativeArraySize(i32),
 }
 
 impl BEDDecodeError {
-    pub fn getClassName(&self) -> &'static str {
-        match self {
-            Self::NumberFormat(_) => "java.lang.NumberFormatException",
-            Self::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
-        }
-    }
-
     fn into_io(self) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, self)
     }
