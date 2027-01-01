@@ -29,7 +29,7 @@
 
 use super::{
     readers::{
-        LineReader, PositionalBufferedStream, SynchronousLineReader, TabixIteratorLineReader,
+        LineReader, PositionalBufferedStream, SynchronousLineReader, TabixIterator,
         TabixReader,
     },
     util::local_path,
@@ -37,7 +37,7 @@ use super::{
     FeatureCodecHeader, FeatureReader,
 };
 use crate::htsjdk::samtools::util::{
-    BlockCompressedInputStream, CloseableIterator, IteratorError, Locatable, TupleElement,
+    BlockCompressedInputStream, CloseableIterator, IteratorError, Locatable, RuntimeIOException, TupleElement,
 };
 use std::{fs::File, io};
 
@@ -164,7 +164,7 @@ impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
             return Ok(Box::new(EmptyIterator::<C::Record>::new()));
         }
         let begin = start.wrapping_sub(1);
-        let lines = TabixIteratorLineReader::new(self.tabix.query(tid, begin, end));
+        let lines = Input::Indexed(self.tabix.query(tid, begin, end));
         Ok(Box::new(TabixFeatureIterator::new(
             &self.path,
             &mut self.codec,
@@ -175,7 +175,8 @@ impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
     }
 
     fn iterator(&mut self) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
-        let lines = SynchronousLineReader::new(Self::open_source(&self.path, true)?);
+        let source = Self::open_source(&self.path, true)?;
+        let lines = Input::Sequential(Box::new(SynchronousLineReader::new(source)));
         Ok(Box::new(TabixFeatureIterator::new(
             &self.path,
             &mut self.codec,
@@ -191,12 +192,17 @@ impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
     }
 }
 
+enum Input<'a> {
+    Indexed(TabixIterator<'a, 'static>),
+    Sequential(Box<dyn LineReader + 'a>),
+}
+
 /// The Java inner FeatureIterator eagerly reads the first matching record.
 /// The lower bound is exclusive and the upper bound is inclusive.
 pub struct TabixFeatureIterator<'a, C: AsciiFeatureCodec> {
     path: &'a str,
     codec: &'a mut C,
-    lines: Box<dyn LineReader + 'a>,
+    lines: Input<'a>,
     line: String,
     begin: i32,
     end: i32,
@@ -207,14 +213,14 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
     fn new(
         path: &'a str,
         codec: &'a mut C,
-        lines: impl LineReader + 'a,
+        lines: Input<'a>,
         begin: i32,
         end: i32,
     ) -> io::Result<Self> {
         let mut cursor = Self {
             path,
             codec,
-            lines: Box::new(lines),
+            lines,
             line: String::new(),
             begin,
             end,
@@ -226,8 +232,27 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
 
     fn readNextRecord(&mut self) -> io::Result<()> {
         let line = &mut self.line;
-        while self.lines.read_line_into(line)? {
-            let Some(feature) = self.codec.decodeLineBuffer(line).map_err(|e| {
+        loop {
+            let prefix = match &mut self.lines {
+                Input::Indexed(query) => {
+                    let next = query.next_indexed_line()
+                        .map_err(|e| io::Error::new(e.kind(), RuntimeIOException::withCause(e)))?;
+                    let Some((text, prefix)) = next else { break };
+                    *line = text;
+                    prefix
+                }
+                Input::Sequential(reader) => {
+                    if !reader.read_line_into(line)? {
+                        break;
+                    }
+                    None
+                }
+            };
+            let decoded = match prefix {
+                Some(prefix) => self.codec.decodeIndexedBlock(line, prefix),
+                None => self.codec.decodeLineBuffer(line),
+            };
+            let Some(feature) = decoded.map_err(|e| {
                 AbstractFeatureReader::decodeError(self.path, e, || {
                     format!("Error parsing line: {line}")
                 })
@@ -263,7 +288,10 @@ impl<C: AsciiFeatureCodec> CloseableIterator for TabixFeatureIterator<'_, C> {
         self.current.is_some()
     }
     fn close(&mut self) {
-        self.lines.close();
+        // Indexed queries borrow the stream owned by TabixReader.
+        if let Input::Sequential(reader) = &mut self.lines {
+            reader.close();
+        }
     }
     fn remove(&mut self) -> Result<(), IteratorError> {
         Err(IteratorError::UnsupportedOperationException(Some(

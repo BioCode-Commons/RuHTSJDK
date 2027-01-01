@@ -133,9 +133,9 @@ impl<W: Write> AsciiWriter<W> {
 
     /// All parts have been converted to ASCII and the caller has finished
     /// validating the record. Preserve every drain and short-write boundary.
-    pub(in crate::htsjdk::samtools) fn write_ascii_row(
+    pub(in crate::htsjdk::samtools) fn write_ascii_row<const N: usize>(
         &mut self,
-        parts: [&[u8]; 4],
+        parts: [&[u8]; N],
     ) -> io::Result<()> {
         if self.output.is_some()
             && parts.iter().map(|p| p.len()).sum::<usize>() < BUFFER_SIZE - self.buffer.len()

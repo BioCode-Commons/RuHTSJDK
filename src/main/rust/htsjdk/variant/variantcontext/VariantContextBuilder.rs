@@ -45,7 +45,9 @@ pub struct VariantContextBuilder {
     pub(super) contig: Option<Arc<str>>,
     pub(super) start: i64,
     pub(super) stop: i64,
-    pub(super) alleles: Option<Vec<Allele>>,
+    // Immutable snapshots can share their slice. Explicit replacements
+    // detach it and getters still return their own mutable vector.
+    pub(super) alleles: Option<Arc<[Allele]>>,
     pub(super) id: Option<String>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     no_genotypes: bool,
@@ -114,17 +116,32 @@ impl VariantContextBuilder {
         b
     }
     pub fn fromVariant(parent: &VariantContext) -> Self {
+        Self::from_parts(parent, parent.getAttributes().clone(), parent.info_order.clone())
+    }
+
+    /// Equivalent to fromVariant(parent) followed by attributes(values).
+    /// Keep bulk replacement ordering without cloning the discarded map.
+    pub fn fromVariantWithAttributes(
+        parent: &VariantContext,
+        values: &VariantAttributes,
+    ) -> Self {
+        Self::from_parts(parent, values.clone(), Self::unordered_keys(values))
+    }
+
+    fn from_parts(parent: &VariantContext, values: VariantAttributes, keys: Vec<String>) -> Self {
         let mut b = Self::new();
         b.source = parent.getSource().map(str::to_owned);
         b.contig = Some(Arc::clone(&parent.contig));
         b.start = i64::from(parent.getStart());
         b.stop = i64::from(parent.getEnd());
-        b.id = Some(parent.getID().to_owned());
+        if parent.getID() != VCFConstants::EMPTY_ID_FIELD {
+            b.id = Some(parent.getID().to_owned());
+        }
         b.log_error = parent.getLog10PError();
         b.fully_decoded = parent.isFullyDecoded();
         b.genotypes = parent.genotypes.clone();
-        b.alleles = Some(parent.getAlleles().to_vec());
-        b.set_attributes(parent.getAttributes().clone(), parent.info_order.clone());
+        b.alleles = Some(Arc::clone(&parent.alleles));
+        b.set_attributes(values, keys);
         if parent.filtersWereApplied() {
             b.set_filters(
                 parent
@@ -140,9 +157,7 @@ impl VariantContextBuilder {
     pub fn fromOwnedVariant(mut parent: VariantContext) -> Self {
         let keys = std::mem::take(&mut parent.info_order);
         let values = parent.mutable_common_info().take_attributes();
-        let mut builder = Self::fromVariant(&parent);
-        builder.set_attributes(values, keys);
-        builder
+        Self::from_parts(&parent, values, keys)
     }
     pub fn fromOptionalVariant(parent: Option<&VariantContext>) -> Result<Self, Error> {
         parent.map(Self::fromVariant).ok_or_else(|| {
@@ -227,10 +242,18 @@ impl VariantContextBuilder {
         self.allelesOptional(Some(alleles.into()))
     }
     pub fn allelesOptional(&mut self, alleles: Option<Vec<Allele>>) -> &mut Self {
-        self.alleles = alleles;
+        self.alleles = alleles.map(Arc::from);
         self.checks[Check::ALLELES as usize] = true;
         self
     }
+    // The decoder and its deferred reader have the same immutable input.
+    // Keep validation identical to allelesOptional(Some(...)).
+    pub(crate) fn shared_alleles(&mut self, alleles: Arc<[Allele]>) -> &mut Self {
+        self.alleles = Some(alleles);
+        self.checks[Check::ALLELES as usize] = true;
+        self
+    }
+
     pub fn alleleStrings(
         &mut self,
         strings: impl IntoIterator<Item = impl AsRef<str>>,
@@ -243,7 +266,7 @@ impl VariantContextBuilder {
         Ok(self.alleles(alleles))
     }
     pub fn getAlleles(&self) -> Result<Vec<Allele>, Error> {
-        self.alleles.clone().ok_or_else(|| {
+        self.alleles.as_deref().map(<[Allele]>::to_vec).ok_or_else(|| {
             Error::null("Cannot invoke \"java.util.Collection.toArray()\" because \"c\" is null")
         })
     }
@@ -251,7 +274,11 @@ impl VariantContextBuilder {
         &mut self,
         attributes: impl Into<Option<&'a VariantAttributes>>,
     ) -> &mut Self {
-        let map = attributes.into().cloned().unwrap_or_default();
+        self.attributesOwned(attributes.into().cloned().unwrap_or_default())
+    }
+
+    /// Move a completed map through the same key ordering as attributes().
+    pub fn attributesOwned(&mut self, map: VariantAttributes) -> &mut Self {
         let keys = Self::unordered_keys(&map);
         self.set_attributes(map, keys)
     }
@@ -685,21 +712,40 @@ impl VariantContextBuilder {
             }
             keys[start..].sort_unstable_by(|a, b| a.javaCompareTo(b).cmp(&0));
         }
-        VariantContext::build(&self, Some(attributes), keys)
+        self.build_owned(Some(attributes), keys)
     }
 
-    /// Consume a single-use builder without copying INFO values or key strings.
-    /// A mutable genotype collection shared with another builder stays mutable
-    /// there. Already immutable collections, including lazy ones, stay shared.
-    pub fn makeOwned(mut self) -> Result<VariantContext, Error> {
+    // Validation and key ordering are identical to a snapshot. The caller
+    // has surrendered the builder, so its strings and shared slice can move.
+    fn build_owned(
+        mut self,
+        attributes: Option<VariantAttributes>,
+        keys: Vec<String>,
+    ) -> Result<VariantContext, Error> {
+        let id = self.id.take();
+        let source = self.source.take();
+        let alleles = self.alleles.take();
+        VariantContext::build_parts(&self, attributes, keys, id, source, alleles)
+    }
+
+    // A mutable collection shared with another builder must stay mutable
+    // there. Already immutable collections, including lazy ones, stay shared.
+    fn prepare_owned_genotypes(&mut self) -> Result<(), Error> {
         if let Some(g) = self.genotypes.as_mut() {
             if g.isMutable() && Arc::get_mut(g).is_none() {
                 *g = Arc::new(GenotypesContext::copy(g)?);
             }
         }
+        Ok(())
+    }
+
+    /// Consume a single-use builder without copying INFO values or key strings.
+    pub fn makeOwned(mut self) -> Result<VariantContext, Error> {
+        self.prepare_owned_genotypes()?;
         let attributes = self.attributes.take();
         let keys = std::mem::take(&mut self.info_keys);
-        VariantContext::build(&self, attributes, self.ordered_info_keys(keys))
+        let keys = self.ordered_info_keys(keys);
+        self.build_owned(attributes, keys)
     }
 }
 

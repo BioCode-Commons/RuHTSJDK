@@ -256,6 +256,7 @@ impl ParsingUtils {
 
     /// The array overload skips exactly one leading delimiter, and returns
     /// no tokens for a lone delimiter. Unused output slots stay untouched.
+    #[inline]
     pub fn splitIntoWithCondense<'a>(
         input: &'a str,
         tokens: &mut [&'a str],

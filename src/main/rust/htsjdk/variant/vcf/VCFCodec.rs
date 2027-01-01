@@ -27,6 +27,22 @@
 #![allow(non_snake_case)]
 pub struct VCFCodec(super::AbstractVCFCodec);
 impl VCFCodec {
+    pub(super) fn site_columns() -> Self {
+        let mut codec = Self::new();
+        codec.0.retain_site_columns();
+        codec
+    }
+    pub(super) fn default_table() -> Self {
+        let mut codec = Self::new();
+        codec.0.share_table_info();
+        codec
+    }
+    pub(super) fn table_columns(columns: &[String]) -> Self {
+        if columns.is_empty() { return Self::site_columns(); }
+        let mut codec = Self::new();
+        codec.0.retain_table_info(columns);
+        codec
+    }
     pub const VCF4_MAGIC_HEADER: &'static str = "##fileformat=VCFv4";
 
     /// Owned snapshot for existing Rust callers.
@@ -157,10 +173,25 @@ impl FeatureCodec for VCFStreamCodec {
 }
 
 impl VCFStreamCodec {
+    pub(super) fn site_columns() -> Self {
+        Self { codec: VCFCodec::site_columns(), block_sample: None }
+    }
     pub(super) fn projected(keep_info: fn(&str) -> bool, keys: &'static [&'static str]) -> Self {
         let mut stream = Self::default();
         stream.codec.0.project(keep_info, keys);
         stream
+    }
+    // On an indexed read Tabix has checked the ASCII prefix up to the
+    // sample fields. Both record and position readers must verify the
+    // single-sample header and suffix and update the same parser state.
+    fn indexed_block(&mut self, line: &str, contig_len: usize, suffix: usize) -> Option<&Arc<str>> {
+        let sample = self.block_sample.as_ref()?;
+        if contig_len == 0 || line.starts_with('#') {
+            return None;
+        }
+        let (fmt, value) = line.get(suffix..)?.split_once('\t')?;
+        (!fmt.is_empty() && !value.is_empty() && !value.contains('\t')
+            && self.codec.observeEncodedBlock(line)).then_some(sample)
     }
     fn block(&mut self, line: &str) -> Option<(usize, i32, i32, Arc<str>)> {
         fn coordinate(text: &str) -> Option<i32> {
@@ -244,6 +275,25 @@ impl AsciiFeatureCodec for VCFStreamCodec {
         }
         self.parsed(line)
     }
+    fn decodeIndexedBlock(
+        &mut self,
+        line: &mut String,
+        (contig_len, suffix, start, end): (usize, usize, i32, i32),
+    ) -> io::Result<Option<Self::Record>> {
+        if let Some(sample) = self.indexed_block(line, contig_len, suffix) {
+            return Ok(Some(VCFStreamRecord::ReferenceBlock {
+                line: VCFReferenceBlock {
+                    text: std::mem::take(line),
+                    contig_len,
+                    start,
+                    end,
+                    sample: Arc::clone(sample),
+                },
+            }));
+        }
+        self.decodeLineBuffer(line)
+    }
+
     fn decodeLineBuffer(&mut self, line: &mut String) -> io::Result<Option<Self::Record>> {
         if let Some((contig_len, start, end, sample)) = self.block(line) {
             return Ok(Some(VCFStreamRecord::ReferenceBlock {
@@ -1769,5 +1819,107 @@ impl<const FILTER: bool> ScalarInfoPlan<FILTER> {
             text.push_str(fields[i]);
         }
         Some(Arc::clone(&self.keys))
+    }
+}
+
+// A counting reader never exports encoded alleles, attributes or calls.
+// Its private record type carries only the checked interval.
+pub(super) struct Position {
+    contig: Arc<str>,
+    start: i32,
+    end: i32,
+}
+impl Locatable for Position {
+    fn getContig(&self) -> Option<&str> { Some(&self.contig) }
+    fn getStart(&self) -> i32 { self.start }
+    fn getEnd(&self) -> i32 { self.end }
+}
+impl Feature for Position {}
+pub(super) struct PositionCodec {
+    source: VCFStreamCodec,
+    contig: Arc<str>,
+}
+impl PositionCodec {
+    pub(super) fn new() -> Self {
+        Self { source: VCFStreamCodec::site_columns(), contig: Arc::from("") }
+    }
+    fn position(&mut self, contig: &str, start: i32, end: i32) -> Position {
+        if &*self.contig != contig {
+            self.contig = Arc::from(contig);
+        }
+        Position { contig: Arc::clone(&self.contig), start, end }
+    }
+    fn checked(&mut self, line: &str) -> Option<Position> {
+        let header = self.source.codec.getHeader()?;
+        if !header.samplesWereAlreadySorted() { return None; }
+        // Only sorted, fixed-header VCF readers may discard lazy calls.
+        // Reject uncertain values to the ordinary decoder without advancing it.
+        let mut separators = memchr::memchr_iter(b'\t', line.as_bytes());
+        let a = separators.nth(4)?;
+        let b = separators.next()?;
+        let c = separators.next()?;
+        let d = match (header.hasGenotypingData(), separators.next()) {
+            (true, Some(i)) => i,
+            (false, None) => line.len(),
+            _ => return None,
+        };
+        let qual = &line[a+1..b];
+        if qual != "." {
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|x| x.is_ascii_digit());
+            if qual.len() > 24 { return None; }
+            match qual.split_once('.') {
+                Some((i, f)) if digits(i) && digits(f) => {}
+                None if digits(qual) => {}
+                _ => return None,
+            }
+        }
+        if !matches!(&line[b+1..c], "PASS" | ".") { return None; }
+        let info = &line[c+1..d];
+        if info.is_empty() || memchr::memchr2(b' ', b'\t', info.as_bytes()).is_some()
+            || info.contains("END") { return None; }
+        let (len, start, end) = VCFPlainSite::checked_locus(&line[..a], false)?;
+        self.source.codec.advanceValidatedReference();
+        Some(self.position(&line[..len], start, end))
+    }
+}
+impl FeatureCodec for PositionCodec {
+    type Record = Position;
+    type Header = Arc<VCFHeader>;
+    type Source<R: io::Read> = <VCFCodec as FeatureCodec>::Source<R>;
+    type IndexableSource<R: io::Read> = <VCFCodec as FeatureCodec>::IndexableSource<R>;
+    fn getFeatureType(&self) -> &'static str { self.source.getFeatureType() }
+    fn canDecode(&self, path: &str) -> bool { self.source.canDecode(path) }
+    fn getTabixFormat(&self) -> Result<TabixFormat, TribbleException> {
+        FeatureCodec::getTabixFormat(&self.source)
+    }
+}
+impl AsciiFeatureCodec for PositionCodec {
+    fn decodeIterator(&mut self, source: &mut dyn LineIterator)
+        -> io::Result<Option<Self::Record>> {
+        self.decodeLine(&source.nextLine()?)
+    }
+    fn readActualHeader(&mut self, lines: &mut dyn LineIterator)
+        -> io::Result<Option<Self::Header>> {
+        AsciiFeatureCodec::readActualHeader(&mut self.source, lines)
+    }
+    fn decodeLine(&mut self, line: &str) -> io::Result<Option<Position>> {
+        if let Some(position) = self.checked(line) { return Ok(Some(position)); }
+        let row = self.source.decodeLine(line)?;
+        Ok(row.map(|r| self.position(r.getContig().unwrap_or(""), r.getStart(), r.getEnd())))
+    }
+    fn decodeIndexedBlock(
+        &mut self,
+        line: &mut String,
+        (contig_len, suffix, start, end): (usize, usize, i32, i32),
+    ) -> io::Result<Option<Position>> {
+        // The ordinary block decoder would copy this line and its sample
+        // name only for the position reader to discard them immediately.
+        if self.source.indexed_block(line, contig_len, suffix).is_some() {
+            return Ok(Some(self.position(&line[..contig_len], start, end)));
+        }
+        self.decodeLine(line)
+    }
+    fn decodeLineBuffer(&mut self, line: &mut String) -> io::Result<Option<Position>> {
+        self.decodeLine(line)
     }
 }

@@ -63,19 +63,17 @@ impl BamFileIoUtils {
         createMd5: bool,
         createIndex: bool,
     ) -> io::Result<()> {
-        Self::reheaderBamFileReporting(header, input, output, createMd5, createIndex, diagnostic)
+        Self::reheaderBamFileWithHeaderCheck(header, input, output, createMd5, createIndex, || Ok(()))
     }
-    /// Like reheaderBamFileWithOptions, with a handler for index creation
-    /// failures or cancellation (BrokenPipe) instead of the default stderr.
-    /// If both outputs fail, the handler receives the worker failure and
-    /// the caller receives the primary error.
-    fn reheaderBamFileReporting(
+    /// Run a fallible writer initialization after opening the output and
+    /// before writing the BAM header. Input and sort checks take precedence.
+    pub fn reheaderBamFileWithHeaderCheck(
         header: &SAMFileHeader,
         input: impl AsRef<Path>,
         output: impl AsRef<Path>,
         createMd5: bool,
         createIndex: bool,
-        report: impl FnOnce(&Path, io::Error),
+        before_header: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let input = input.as_ref();
         let output = output.as_ref();
@@ -98,7 +96,8 @@ impl BamFileIoUtils {
             )));
         }
         let index = createIndex.then(|| append(output, FileExtensions::BAI_INDEX));
-        Self::with_output(output, createMd5, index.as_deref(), report, |out| {
+        Self::with_output(output, createMd5, index.as_deref(), diagnostic, |out| {
+            before_header()?;
             BAMFileWriter::writeHeader(&mut *out, header).map_err(io::Error::other)?;
             Self::blockCopyBamFile(input, out, true, false)
         })
@@ -205,7 +204,7 @@ impl BamFileIoUtils {
     ) -> io::Result<()> {
         Self::gatherWithBlockCopyingReporting(bams, output, createIndex, createMd5, diagnostic)
     }
-    /// As for reheaderBamFileReporting. The handler runs once on the
+    /// The handler runs once on the
     /// caller's thread, after joining the indexer.
     fn gatherWithBlockCopyingReporting(
         bams: impl IntoIterator<Item = impl AsRef<Path>>,

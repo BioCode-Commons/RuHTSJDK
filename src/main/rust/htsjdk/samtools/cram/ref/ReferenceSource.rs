@@ -24,7 +24,7 @@
 use super::{CRAMLazyReferenceSource, CRAMReferenceSource, GaveUpException};
 use crate::htsjdk::samtools::{
     cram::io::InputStreamUtils,
-    reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory},
+    reference::{FastaSequenceIndex, ReferenceSequenceFile, ReferenceSequenceFileFactory},
     util::{
         HttpError, HttpMethod, HttpRequest, HttpTransport, Log, NativeHttpTransport, SequenceUtil,
         StringUtil,
@@ -89,6 +89,8 @@ pub struct ReferenceSource<'a> {
     // The native trait returns an owned Vec. Hold one whole-sequence result
     // so the weak lookup remains useful after that copy has been returned.
     last: Option<SharedBases>,
+    // Only the local read-only file reader may opt into bounded region IO.
+    region_index: Option<(FastaSequenceIndex, u64)>,
 }
 impl<'a> ReferenceSource<'a> {
     pub fn fromPath(path: impl AsRef<Path>) -> Result<Self, SAMException> {
@@ -96,6 +98,48 @@ impl<'a> ReferenceSource<'a> {
             ReferenceSequenceFileFactory::getReferenceSequenceFile(path)?,
         )))
     }
+    pub(crate) fn local_regions(path: &Path) -> Result<Self, SAMException> {
+        let mut source = Self::fromPath(path)?;
+        if matches!(path.extension().and_then(|s| s.to_str()), Some("fa" | "fasta" | "fna"))
+            && source.file.as_ref().is_some_and(|f| f.isIndexed())
+        {
+            let index = ReferenceSequenceFileFactory::getFastaIndexFileName(path);
+            if let (Ok(data), Ok(entries)) = (path.metadata(), FastaSequenceIndex::open(index)) {
+                if data.is_file() { source.region_index = Some((entries, data.len())); }
+            }
+        }
+        Ok(source)
+    }
+
+    fn local_region(
+        &mut self, seq: &SAMSequenceRecord, start: i32, length: i32,
+    ) -> Option<Vec<u8>> {
+        let (index, file_size) = self.region_index.as_ref()?;
+        if length <= 0 || self.fetch.is_some() || !self.cache.is_empty() {
+            return None;
+        }
+        let name = seq.getSequenceName()?;
+        let entry = index.getIndexEntry(name).ok()?;
+        let size = seq.getSequenceLength();
+        if start < 0 || start >= size || entry.getSize() != i64::from(size) { return None; }
+        let bases = i64::from(entry.getBasesPerLine());
+        let width = i64::from(entry.getBytesPerLine());
+        if bases <= 0 || width != bases + 1 || entry.getLocation() < 0 { return None; }
+        // Only use the direct path for a physically complete LF-wrapped
+        // sequence. Uncertain layouts retain the original whole-file reader.
+        let last = i64::from(size - 1);
+        let offset = entry.getLocation().checked_add((last / bases).checked_mul(width)?)?
+            .checked_add(last % bases)?;
+        if offset as u64 >= *file_size { return None; }
+        let end = start.checked_add(length)?.min(size);
+        let segment = self.file.as_deref_mut()?
+            .getSubsequenceAt(name, i64::from(start) + 1, i64::from(end)).ok()??;
+        let mut bytes = segment.getBases().to_vec();
+        if bytes.len() != (end - start) as usize { return None; }
+        StringUtil::toUpperCaseInPlace(&mut bytes);
+        Some(bytes)
+    }
+
     pub fn fromFile(path: impl AsRef<Path>) -> Result<Self, SAMException> {
         Self::fromPath(path)
     }
@@ -114,6 +158,7 @@ impl<'a> ReferenceSource<'a> {
             cache: HashMap::new(),
             backing: None,
             last: None,
+            region_index: None,
         }
     }
     pub fn fromReferenceSequenceFile(file: impl ReferenceSequenceFile + 'a) -> Self {
@@ -340,6 +385,11 @@ impl CRAMReferenceSource for ReferenceSource<'_> {
     ) -> Result<Option<Vec<u8>>, String> {
         if start < 0 {
             return Err("start must be >= 0".into());
+        }
+        // A full sequence request or fallback establishes ordinary shared
+        // cache semantics. Do not bypass or retain stale entries thereafter.
+        if let Some(region) = self.local_region(seq, start, length) {
+            return Ok(Some(region));
         }
         let index = seq.getSequenceIndex();
         let data = if let Some((_, data)) = self.backing.as_ref().filter(|(id, _)| *id == index) {

@@ -138,6 +138,20 @@ fn closed() -> io::Error {
 }
 
 impl<W: Write> SAMTextOutput<W> {
+    /// Keep a single drain boundary for consecutive SAM fields. Text and
+    /// non-ASCII data use the writer's standard character conversion.
+    pub fn writeStrings<const N: usize>(&mut self, fields: [&str; N]) -> io::Result<()> {
+        if let Writer::Ascii(writer) = &mut self.writer {
+            if fields.iter().all(|s| s.is_ascii()) {
+                return writer.write_ascii_row(fields.map(str::as_bytes));
+            }
+        }
+        for field in fields {
+            self.writeString(field)?;
+        }
+        Ok(())
+    }
+
     pub fn writeString(&mut self, text: &str) -> io::Result<()> {
         match &mut self.writer {
             Writer::Ascii(writer) => writer.writeString(text),

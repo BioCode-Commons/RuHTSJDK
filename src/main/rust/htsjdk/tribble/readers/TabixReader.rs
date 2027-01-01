@@ -47,9 +47,66 @@ use std::{
     io::{self, Read},
 };
 
+// Most bins contain one chunk. Keep that pair inline rather than
+// allocating a separate vector for it. Duplicate bin IDs still replace
+// and drop the previous entry immediately.
+enum BinChunks {
+    One(TPair64),
+    List(Vec<TPair64>),
+}
+
+impl BinChunks {
+    fn pairs(&self) -> &[TPair64] {
+        match self {
+            Self::One(pair) => std::slice::from_ref(pair),
+            Self::List(pairs) => pairs,
+        }
+    }
+}
+
+// Ordered bin IDs can be appended directly as they arrive. Keep exact
+// lookup semantics for unsorted input and duplicates by switching to the
+// ordinary map on the first non-increasing ID, before inserting that bin.
+enum Bins {
+    Ordered(Vec<(i32, BinChunks)>),
+    Unordered(HashMap<i32, BinChunks>),
+}
+
+impl Default for Bins {
+    fn default() -> Self { Self::Ordered(Vec::new()) }
+}
+
+impl Bins {
+    fn insert(&mut self, id: i32, chunks: BinChunks) {
+        match self {
+            Self::Ordered(rows) if rows.last().is_none_or(|last| last.0 < id) => {
+                rows.push((id, chunks));
+            }
+            Self::Ordered(rows) => {
+                let mut map: HashMap<_, _> = std::mem::take(rows).into_iter().collect();
+                map.insert(id, chunks);
+                *self = Self::Unordered(map);
+            }
+            Self::Unordered(map) => {
+                map.insert(id, chunks);
+            }
+        }
+    }
+
+    fn get(&self, id: &i32) -> Option<&BinChunks> {
+        match self {
+            Self::Ordered(rows) => {
+                let i = rows.binary_search_by_key(id, |row| row.0).ok()?;
+                Some(&rows[i].1)
+            }
+            Self::Unordered(map) => map.get(id),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReferenceIndex {
-    bins: HashMap<i32, Vec<TPair64>>,
+    bins: Bins,
     linear: Vec<i64>,
 }
 
@@ -284,17 +341,25 @@ impl Index {
         // The structural decoder requires complete fields and grows its
         // collections as entries arrive. This prevents a truncated file
         // from fabricating arbitrarily many entries from EOF padding.
-        fn int(input: &mut impl Read) -> io::Result<i32> {
-            let mut field = [0; 4];
-            input.read_exact(&mut field)?;
-            Ok(i32::from_le_bytes(field))
+        // Read a complete scalar from the current BGZF member when it
+        // is already decoded. A miss leaves the cursor unchanged, so the
+        // original read_exact path owns boundaries, truncation and errors.
+        #[inline]
+        fn field<const N: usize>(input: &mut BlockCompressedInputStream<'_>) -> io::Result<[u8; N]> {
+            if let Some(value) = input.takeBuffered(|data| Some((N, *data.first_chunk::<N>()?))) {
+                return Ok(value);
+            }
+            let mut value = [0; N];
+            input.read_exact(&mut value)?;
+            Ok(value)
         }
-        fn long(input: &mut impl Read) -> io::Result<i64> {
-            let mut field = [0; 8];
-            input.read_exact(&mut field)?;
-            Ok(i64::from_le_bytes(field))
+        fn int(input: &mut BlockCompressedInputStream<'_>) -> io::Result<i32> {
+            Ok(i32::from_le_bytes(field(input)?))
         }
-        fn count(input: &mut impl Read) -> io::Result<i32> {
+        fn long(input: &mut BlockCompressedInputStream<'_>) -> io::Result<i64> {
+            Ok(i64::from_le_bytes(field(input)?))
+        }
+        fn count(input: &mut BlockCompressedInputStream<'_>) -> io::Result<i32> {
             let n = int(input)?;
             if n < 0 {
                 Err(invalid(n.to_string()))
@@ -325,16 +390,53 @@ impl Index {
         let mut sequences = Vec::new();
         for _ in 0..references {
             let mut reference = ReferenceIndex::default();
-            for _ in 0..count(input)? {
-                let bin = int(input)?;
-                let mut chunks = Vec::new();
-                for _ in 0..count(input)? {
-                    chunks.push(TPair64::new(long(input)?, long(input)?));
+            let bins = count(input)?;
+            // Cap reservations independently of declared sizes. Grow
+            // only as complete entries arrive.
+            reference.bins = Bins::Ordered(Vec::with_capacity((bins as usize).min(4096)));
+            for _ in 0..bins {
+                // A one-chunk bin occupies exactly 24 bytes. On a split
+                // BGZF member or any other count, leave the cursor untouched
+                // and preserve the original scalar checks and error order.
+                if let Some((bin, pair)) = input.takeBuffered(|data| {
+                    let bytes = data.first_chunk::<24>()?;
+                    if bytes[4..8] != 1i32.to_le_bytes() { return None; }
+                    let bin = i32::from_le_bytes(bytes[..4].try_into().ok()?);
+                    let start = i64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                    let end = i64::from_le_bytes(bytes[16..24].try_into().ok()?);
+                    Some((24, (bin, TPair64::new(start, end))))
+                }) {
+                    reference.bins.insert(bin, BinChunks::One(pair));
+                    continue;
                 }
+                let bin = int(input)?;
+                let n = count(input)?;
+                let chunks = if n == 1 {
+                    BinChunks::One(TPair64::new(long(input)?, long(input)?))
+                } else {
+                    let mut list = Vec::with_capacity((n as usize).min(8));
+                    for _ in 0..n {
+                        list.push(TPair64::new(long(input)?, long(input)?));
+                    }
+                    BinChunks::List(list)
+                };
                 reference.bins.insert(bin, chunks);
             }
-            for _ in 0..count(input)? {
-                reference.linear.push(long(input)?);
+            let offsets = count(input)?;
+            reference.linear.reserve((offsets as usize).min(4096));
+            while reference.linear.len() < offsets as usize {
+                let remain = offsets as usize - reference.linear.len();
+                // Only complete little-endian words can be borrowed.
+                // Finish a word split across members with the normal read.
+                if let Some(words) = input.takeBuffered(|data| {
+                    let (words, _) = data.as_chunks::<8>();
+                    let n = words.len().min(remain);
+                    (n != 0).then_some((n * 8, &words[..n]))
+                }) {
+                    reference.linear.extend(words.iter().copied().map(i64::from_le_bytes));
+                } else {
+                    reference.linear.push(long(input)?);
+                }
             }
             sequences.push(reference);
         }
@@ -357,7 +459,7 @@ impl Index {
         line: &str,
         tid: i32,
         target_name: &mut Option<&'r str>,
-    ) -> Option<TIntv> {
+    ) -> Option<(TIntv, Option<(usize, usize, i32, i32)>)> {
         let rest = if let Some(name) = *target_name {
             line.strip_prefix(name)?.strip_prefix('\t')?
         } else {
@@ -383,12 +485,38 @@ impl Index {
         let info = rest
             .strip_prefix(".\tEND=")
             .or_else(|| rest.strip_prefix("PASS\tEND="))?;
-        let (end, _) = info.split_once('\t')?;
-        Some(TIntv {
-            tid,
-            beg: pos.parse::<i32>().ok()?.wrapping_sub(1).max(0),
-            end: end.parse().ok()?,
-        })
+        let (end, suffix) = info.split_once('\t')?;
+        let first_digit = |v: &str| matches!(v.as_bytes().first(), Some(b'1'..=b'9'));
+        let start = pos.parse::<i32>().ok()?;
+        let stop = end.parse::<i32>().ok()?;
+        let interval = TIntv { tid, beg: start.wrapping_sub(1).max(0), end: stop };
+        // The text codec requires canonical positive coordinates. Keep
+        // textual signs, leading zeros and reversed ranges on its normal path.
+        let checked = if first_digit(pos) && first_digit(end) && stop >= start {
+            Some((target_name.as_ref()?.len(), line.len() - suffix.len(), start, stop))
+        } else {
+            None
+        };
+        Some((interval, checked))
+    }
+
+    /// Only for canonical, ASCII tabix VCF rows from one buffered block.
+    /// Unknown fields, special END handling and invalid positions use the
+    /// full interval parser with its original diagnostics.
+    fn plain_vcf_interval(&self, line: &str, target: Option<&str>, tid: i32) -> Option<TIntv> {
+        let rest = line.strip_prefix(target?)?.strip_prefix('\t')?;
+        let mut tabs = memchr::memchr_iter(b'\t', rest.as_bytes());
+        let pos_end = tabs.next()?;
+        let start = rest[..pos_end].parse::<i32>().ok()?;
+        let reference = tabs.next()? + 1;
+        let length = tabs.next()?.checked_sub(reference)?;
+        let info_start = tabs.nth(2)? + 1;
+        let info_end = tabs.next().unwrap_or(rest.len());
+        let info = &rest[info_start..info_end];
+        if memchr::memmem::find(info.as_bytes(), b"END=").is_some() { return None; }
+        let beg = start.wrapping_sub(1).max(0);
+        let end = if length == 0 { start.max(1) } else { beg.wrapping_add(length as i32) };
+        Some(TIntv { tid, beg, end })
     }
 
     fn interval(&self, record: &str) -> io::Result<TIntv> {
@@ -493,7 +621,7 @@ impl ReferenceIndex {
         let collect = |bin| {
             if let Some(items) = self.bins.get(&bin) {
                 chunks.extend(
-                    items
+                    items.pairs()
                         .iter()
                         .copied()
                         .filter(|p| TabixUtils::less64(min_offset, p.v)),
@@ -547,6 +675,14 @@ pub struct TabixIterator<'r, 'a> {
 
 impl TabixIterator<'_, '_> {
     pub fn nextLine(&mut self) -> io::Result<Option<String>> {
+        Ok(self.next_indexed_line()?.map(|(text, _)| text))
+    }
+
+    // An optional hint belongs to this returned String only. Never retain
+    // positions or a borrowed slice across a BGZF refill or failed lookup.
+    pub(crate) fn next_indexed_line(
+        &mut self,
+    ) -> io::Result<Option<(String, Option<(usize, usize, i32, i32)>)>> {
         if self.eof {
             return Ok(None);
         }
@@ -591,18 +727,22 @@ impl TabixIterator<'_, '_> {
             let block = if self.standard_vcf && matches!(&line, Cow::Borrowed(_)) {
                 self.index
                     .reference_block(&line, self.target.tid, &mut self.target_name)
+                    // Ordinary VCF rows share the interval optimization only.
+                    // They do not carry a checked reference-block prefix.
+                    .or_else(|| self.index.plain_vcf_interval(&line, self.target_name, self.target.tid)
+                        .map(|range| (range, None)))
             } else {
                 None
             };
-            let record = match block {
+            let (record, checked) = match block {
                 Some(interval) => interval,
-                None => self.index.interval(&line)?,
+                None => (self.index.interval(&line)?, None),
             };
             if record.tid != self.target.tid || record.beg >= self.target.end {
                 break;
             }
             if record.end > self.target.beg {
-                return Ok(Some(line.into_owned()));
+                return Ok(Some((line.into_owned(), checked)));
             }
         }
         self.eof = true;

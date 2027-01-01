@@ -911,9 +911,9 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // scan the entire table and check both RG and PG for ASCII, including
     // after a matching key. Every ASCII byte sequence is valid UTF-8.
     #[inline]
-    pub(super) fn checked_scalar_group(input: &[u8]) -> Option<()> {
+    pub(super) fn checked_scalar_group(input: &[u8]) -> Option<bool> {
         let (group, _) = Self::scan_scalar_bytes::<true>(input, |_, _, _| Some(()))?;
-        group.map(|_| ())
+        Some(group.is_some())
     }
 
     // Check the complete common BWA layout in order, including the optional

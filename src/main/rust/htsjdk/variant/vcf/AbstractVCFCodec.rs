@@ -55,7 +55,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, Read},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,6 +283,15 @@ struct SampleLookup {
 
 #[derive(Default)]
 struct ParserState {
+    last_contig: Option<Arc<str>>,
+    // Bounded by both the number of entries and the input token length.
+    table_maps: HashMap<Arc<str>, Arc<OnceLock<String>>>,
+    // A direct lookup can avoid hashing a long repeated INFO token. Length
+    // only chooses a candidate. Confirm the entire string on every hit.
+    table_front: Vec<[Option<(Arc<str>, Arc<OnceLock<String>>)>; 2]>,
+    // Only private, fixed-column readers use this single-token cache.
+    // Keep the parsed value itself, including the sign bit of zero.
+    last_site_quality: Option<(String, f64)>,
     filters: FilterCache,
     // Per-codec interning retains the same immutable string across
     // successive records and header changes, without global state.
@@ -306,6 +315,10 @@ pub struct AbstractVCFCodec {
     legacy: bool,
     has_info_flags: bool,
     keep_info: Option<fn(&str) -> bool>,
+    site_columns: bool,
+    fixed_table: bool,
+    share_table_info: bool,
+    table_info: Option<Arc<[String]>>,
     header: Option<Arc<VCFHeader>>,
     version: Option<Version>,
     state: Arc<Mutex<ParserState>>,
@@ -323,6 +336,10 @@ impl AbstractVCFCodec {
             legacy,
             has_info_flags: true,
             keep_info: None,
+            site_columns: false,
+            fixed_table: false,
+            share_table_info: false,
+            table_info: None,
             header: None,
             version: None,
             state: Arc::default(),
@@ -331,6 +348,20 @@ impl AbstractVCFCodec {
             remap: None,
             optimistic: Defaults::OPTIMISTIC_VCF_4_4,
         }
+    }
+    pub(super) fn retain_table_info(&mut self, keys: &[String]) {
+        // The table may still consume all genotypes even if every site key
+        // is a fixed column. This flag never suppresses genotype decoding.
+        self.fixed_table = keys.iter().all(|key| matches!(
+            key.as_str(), "CHROM" | "POS" | "ID" | "REF" | "ALT" | "QUAL" | "FILTER"
+        ));
+        self.table_info = Some(Arc::from(keys));
+    }
+    pub(super) fn share_table_info(&mut self) {
+        self.share_table_info = true;
+    }
+    pub(super) fn retain_site_columns(&mut self) {
+        self.site_columns = true;
     }
     pub(super) fn project(&mut self, keep_info: fn(&str) -> bool, keys: &'static [&'static str]) {
         self.keep_info = Some(keep_info);
@@ -392,6 +423,8 @@ impl AbstractVCFCodec {
         self.header = Some(header.clone());
         self.version = Some(newVersion);
         let mut state = self.position();
+        state.table_maps.clear();
+        state.table_front.clear();
         state.sample_names.clear();
         state.lookup = None;
         state.header = Some(header.clone());
@@ -697,6 +730,39 @@ impl AbstractVCFCodec {
         state.line = state.line.wrapping_add(1);
         true
     }
+    // Keep the same nine-column split as ParsingUtils, including the
+    // single leading delimiter rule and the untouched tail. Search the
+    // short fixed fields at the current cursor, then use memchr for
+    // longer tokens and INFO. Tabs are always UTF-8 boundaries.
+    #[inline]
+    fn splitTable<'a>(line: &'a str, parts: &mut [&'a str]) -> usize {
+        let line = match line.strip_prefix('\t') {
+            Some("") => return 0,
+            Some(rest) => rest,
+            None => line,
+        };
+        let last = parts.len() - 1;
+        let mut start = 0usize;
+        let bytes = line.as_bytes();
+        for (i, slot) in parts[..last].iter_mut().enumerate() {
+            let mut end = start;
+            if i != 7 {
+                let limit = start.saturating_add(12).min(bytes.len());
+                while end < limit && bytes[end] != b'\t' { end += 1; }
+            }
+            if bytes.get(end) != Some(&b'\t') {
+                let Some(offset) = memchr::memchr(b'\t', &bytes[end..]) else {
+                    *slot = &line[start..];
+                    return i + 1;
+                };
+                end += offset;
+            }
+            *slot = &line[start..end];
+            start = end + 1;
+        }
+        parts[last] = &line[start..];
+        last + 1
+    }
     fn decode_line(
         &self,
         line: &str,
@@ -709,7 +775,7 @@ impl AbstractVCFCodec {
             TribbleException::new("VCF Header cannot be null when decoding a record")
         })?;
         let mut parts = [""; 9];
-        let (n, line_no, contig) = {
+        let (n, line_no, contig, cached_quality, first_quality, shared) = {
             let mut state = self.position();
             if state.fields.is_empty() {
                 state
@@ -717,23 +783,60 @@ impl AbstractVCFCodec {
                     .resize_with(header.getColumnCount().min(9) as usize, String::new);
             }
             let length = state.fields.len();
-            let n = ParsingUtils::splitIntoWithCondense(line, &mut parts[..length], '\t', true)
-                .map_err(Error::bounds)?;
-            for (field, text) in state.fields.iter_mut().zip(&parts[..n]) {
-                field.clear();
-                field.push_str(text);
+            let n = if matches!(length, 8 | 9)
+                && (self.site_columns || self.fixed_table || self.share_table_info)
+            {
+                Self::splitTable(line, &mut parts[..length])
+            } else {
+                ParsingUtils::splitIntoWithCondense(line, &mut parts[..length], '\t', true)
+                    .map_err(Error::bounds)?
+            };
+            // A fixed, sorted header defers genotype validation until use.
+            // Site-only consumers never request it. No materialized or pending
+            // genotype can observe the parser fields on this codec.
+            if !self.site_columns || !header.samplesWereAlreadySorted() {
+                // A private, one-sample table reader needs only positions
+                // 8 and 1 for a deferred excess-value diagnostic. Keep both
+                // current, including during lookahead over a later record.
+                let single = (self.share_table_info || self.fixed_table)
+                    && n == 9 && header.getNGenotypeSamples() == 1
+                    && header.samplesWereAlreadySorted()
+                    && state.genotype_slots.is_none_or(|slots| slots == 2);
+                if single {
+                    for i in [1, 8] {
+                        state.fields[i].clear();
+                        state.fields[i].push_str(parts[i]);
+                    }
+                } else {
+                    for (field, text) in state.fields.iter_mut().zip(&parts[..n]) {
+                        field.clear();
+                        field.push_str(text);
+                    }
+                }
             }
             let expected = if header.hasGenotypingData() { 9 } else { 8 };
             if n != expected {
                 return Err(TribbleException::new(format!("Line {}: there aren't enough columns for line {line} (we expected 9 tokens, and saw {n} )",state.line)).into());
             }
             state.line = state.line.wrapping_add(1);
-            (length, state.line, state.cached_string(parts[0]))
+            let cached = state.last_site_quality.as_ref()
+                .filter(|(token, _)| token == parts[5])
+                .map(|(_, result)| *result);
+            let cells = if self.share_table_info {
+                state.table_slot(parts[7], header.getNGenotypeSamples() <= 1)
+            } else {
+                None
+            };
+            let table = self.site_columns || self.fixed_table || self.share_table_info;
+            let contig = if let Some(last) = state.last_contig.as_ref().filter(|s| table && &***s == parts[0]) {
+                Arc::clone(last)
+            } else {
+                let contig = state.cached_string(parts[0]);
+                if table { state.last_contig = Some(Arc::clone(&contig)); }
+                contig
+            };
+            (length, state.line, contig, cached, state.last_site_quality.is_none(), cells)
         };
-        let mut builder = VariantContextBuilder::new();
-        builder
-            .source(self.getName())
-            .shared_chr(Arc::clone(&contig));
         let pos = parse_integer(parts[1]).map_err(|_| {
             Error::malformed(
                 line_no,
@@ -743,6 +846,125 @@ impl AbstractVCFCodec {
                 ),
             )
         })?;
+        // Keep the one-entry cache private to the projection and only fill
+        // it after successful parsing. Validate ID before consuming QUAL.
+        let quality = || -> Result<f64, Error> {
+            match cached_quality {
+                Some(value) => Ok(value),
+                None => {
+                    // Populate the one-entry cache on the first row so
+                    // constant columns need only a text comparison. Later
+                    // digit-led decimals use the same f64 parser as FormatUtil
+                    // and cannot denote negative missing quality. Avoid
+                    // another codec lock for those varying values. All other
+                    // spellings still use the complete compatibility parser.
+                    let raw = parts[5];
+                    if !first_quality && raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                        if let Ok(q) = raw.parse::<f64>() {
+                            return Ok(q / -10.0);
+                        }
+                    }
+                    let value = Self::parseQual(raw)?;
+                    if parts[5].len() <= 32 {
+                        let mut state = self.position();
+                        let pair = state.last_site_quality.get_or_insert_with(Default::default);
+                        pair.0.clear();
+                        pair.0.push_str(parts[5]);
+                        pair.1 = value;
+                    }
+                    Ok(value)
+                }
+            }
+        };
+        // A cached INFO suffix or a fixed selection can share the
+        // checked, passing-site projection. Samples remain deferred unless
+        // the traversal explicitly requested site columns only.
+        let base_index = |s: &str| match s {
+            "A" => 0, "C" => 1, "G" => 2, "T" => 3, "N" => 4, _ => 5,
+        };
+        let canonical = |s: &str| !s.is_empty()
+            && s.bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'N'));
+        let rendered = shared.as_ref().is_some_and(|slot| slot.get().is_some());
+        let candidate = (self.site_columns || self.fixed_table || rendered)
+            && (!self.share_table_info || rendered)
+            && !self.legacy && header.samplesWereAlreadySorted()
+            && pos > 0 && !parts[2].is_empty() && matches!(parts[6], "PASS" | ".");
+        // A single unsigned END assignment has no escaped delimiters,
+        // duplicate keys or flag semantics. Keep the original text as an
+        // attribute and the parsed integer as the interval endpoint. Every
+        // other END spelling still needs the full parser and validation.
+        let explicit_end = if candidate && base_index(parts[3]) < 5
+            && parts[4] == Allele::NON_REF_STRING
+        {
+            parts[7].strip_prefix("END=").and_then(|raw| {
+                if !raw.as_bytes().first()?.is_ascii_digit() { return None; }
+                let end = raw.parse::<i32>().ok()?;
+                (end >= pos).then_some((raw, end))
+            })
+        } else { None };
+        // For two canonical, distinct sequences the span is the ASCII
+        // reference length. All unsupported combinations use the builder.
+        // A single finder works across rows. Long INFO fields would
+        // otherwise rebuild the same substring search plan each time.
+        static END: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+        let ordinary = candidate && explicit_end.is_none()
+            && parts[3] != parts[4] && canonical(parts[3]) && canonical(parts[4])
+            && parts[3].len() - 1 <= (i32::MAX - pos) as usize
+            && (rendered || (!parts[7].is_empty()
+                && END.get_or_init(|| memchr::memmem::Finder::new(C::END_KEY.as_bytes()))
+                    .find(parts[7].as_bytes()).is_none()
+                && memchr::memchr2(b' ', b'\t', parts[7].as_bytes()).is_none()));
+        if ordinary || explicit_end.is_some() {
+            let quality = quality()?;
+            // Canonical one-byte alleles use immutable singleton storage.
+            // Reuse the ordered pair without caching any record metadata.
+            static PAIRS: [OnceLock<Arc<[Allele]>>; 25] = [const { OnceLock::new() }; 25];
+            static SYMBOLIC: [OnceLock<Arc<[Allele]>>; 5] = [const { OnceLock::new() }; 5];
+            let pair = if explicit_end.is_some() {
+                let slot = &SYMBOLIC[base_index(parts[3])];
+                if let Some(pair) = slot.get() {
+                    Arc::clone(pair)
+                } else {
+                    let pair: Arc<[Allele]> = Arc::from([
+                        Allele::create(parts[3], true)?, Allele::NON_REF_ALLELE,
+                    ]);
+                    let _ = slot.set(Arc::clone(&pair));
+                    pair
+                }
+            } else if parts[3].len() == 1 && parts[4].len() == 1 {
+                let slot = &PAIRS[base_index(parts[3]) * 5 + base_index(parts[4])];
+                if let Some(pair) = slot.get() {
+                    Arc::clone(pair)
+                } else {
+                    let pair: Arc<[Allele]> = Arc::from([
+                        Allele::create(parts[3], true)?, Allele::create(parts[4], false)?,
+                    ]);
+                    let _ = slot.set(Arc::clone(&pair));
+                    pair
+                }
+            } else {
+                Arc::from(Self::parseAlleles(parts[3], parts[4], line_no)?)
+            };
+            let genotypes = (n > Self::NUM_STANDARD_FIELDS && include_genotypes && !self.site_columns)
+                .then(|| self.deferred_table_calls(header, parts[8], Arc::clone(&pair), Arc::clone(&contig), pos));
+            // The fixed-site projection reads only columns 1 through 7
+            // and the checked endpoint. Preserve the original INFO text
+            // whenever keys, a wildcard or deferred samples can use it.
+            let retain_info = !self.site_columns || self.share_table_info || self.table_info.is_some();
+            return VariantContext::projected_columns(
+                self.getName(), contig, pos, parts[2], quality, pair, genotypes,
+                parts[6] == "PASS", explicit_end, retain_info,
+            )
+                .map(|mut record| {
+                    record.table_info = shared;
+                    Some(record)
+                })
+                .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")));
+        }
+        let mut builder = VariantContextBuilder::new();
+        builder
+            .source(self.getName())
+            .shared_chr(Arc::clone(&contig));
         builder.start(i64::from(pos));
         match parts[2] {
             "" => {
@@ -751,7 +973,8 @@ impl AbstractVCFCodec {
                     "The VCF specification requires a valid ID field",
                 ))
             }
-            C::EMPTY_ID_FIELD => builder.noID(),
+            // The fresh builder already contains the canonical missing ID.
+            C::EMPTY_ID_FIELD => &mut builder,
             id => builder.id(id),
         };
         let uppercase;
@@ -762,7 +985,11 @@ impl AbstractVCFCodec {
                 &uppercase
             }
         };
-        builder.log10PError(Self::parseQual(parts[5])?);
+        builder.log10PError(if self.share_table_info || self.fixed_table {
+            quality()?
+        } else {
+            Self::parseQual(parts[5])?
+        });
         if let Some(mut filters) = parse_filters(
             parts[6],
             self.legacy,
@@ -780,7 +1007,13 @@ impl AbstractVCFCodec {
             });
             builder.filters(filters);
         }
-        let (attributes, info_keys) = self.parse_info(parts[7], line_no, header)?;
+        // END keys cannot be cached. An empty reservation, including
+        // one created by the previous row during lookahead, always parses.
+        let (attributes, info_keys) = if rendered {
+            (VariantAttributes::new(), Vec::new())
+        } else {
+            self.parse_info(parts[7], line_no, header)?
+        };
         let stop = if let Some(value) = attributes.get(C::END_KEY) {
             let parsed = match value {
                 Value::String(text) => parse_integer(text),
@@ -796,29 +1029,12 @@ impl AbstractVCFCodec {
         builder
             .stop(i64::from(stop))
             .decoded_attributes(attributes, info_keys, 16);
-        let alleles = Self::parseAlleles(reference, parts[4], line_no)?;
-        if n > Self::NUM_STANDARD_FIELDS && include_genotypes {
+        let alleles: Arc<[Allele]> = Self::parseAlleles(reference, parts[4], line_no)?.into();
+        if n > Self::NUM_STANDARD_FIELDS && include_genotypes
+            && !(self.site_columns && header.samplesWereAlreadySorted())
+        {
             if header.samplesWereAlreadySorted() {
-                let legacy = self.legacy;
-                let state = self.state.clone();
-                let calls = alleles.clone();
-                let lazy = GenotypesContext::deferred_with_current_lookup(
-                    parts[8].to_owned(),
-                    header.getNGenotypeSamples(),
-                    move |raw: &String| {
-                        let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
-                        // setVCFHeader may have replaced the header since the
-                        // record was read. Resolve both tables under this lock.
-                        let (_, items) =
-                            current.genotype_calls(legacy, raw, &calls, &contig, pos)?;
-                        let lookup = current.sample_lookup();
-                        Ok((
-                            items,
-                            Arc::clone(&lookup.offsets),
-                            Arc::clone(&lookup.ordered),
-                        ))
-                    },
-                );
+                let lazy = self.deferred_table_calls(header, parts[8], Arc::clone(&alleles), contig, pos);
                 builder.genotypesNoValidation(lazy);
             } else {
                 // Decode immediately for unsorted headers, including failures.
@@ -836,13 +1052,44 @@ impl AbstractVCFCodec {
                 builder.genotypesNoValidation(context);
             }
         }
-        builder.alleles(alleles);
+        builder.shared_alleles(alleles);
         // The row builder is local to this decode. Transfer its INFO map
         // and ordered keys without cloning all scalar and list values.
-        builder
+        let mut record = builder
             .makeOwned()
-            .map(Some)
-            .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))
+            .map_err(|e| Error::malformed(line_no, e.getMessage().unwrap_or("null")))?;
+        record.table_info = shared;
+        Ok(Some(record))
+    }
+    // The fixed-column and ordinary paths must share both the lookahead
+    // state and error ordering. A borrowed row may still resolve lazily.
+    fn deferred_table_calls(
+        &self,
+        header: &VCFHeader,
+        raw: &str,
+        calls: impl AsRef<[Allele]> + Send + 'static,
+        contig: Arc<str>,
+        pos: i32,
+    ) -> GenotypesContext {
+        let legacy = self.legacy;
+        let state = self.state.clone();
+        GenotypesContext::deferred_with_current_lookup(
+            raw.to_owned(),
+            header.getNGenotypeSamples(),
+            move |raw: &String| {
+                let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
+                // setVCFHeader may have replaced the header since the
+                // record was read. Resolve both tables under this lock.
+                let (_, items) =
+                    current.genotype_calls(legacy, raw, calls.as_ref(), &contig, pos)?;
+                let lookup = current.sample_lookup();
+                Ok((
+                    items,
+                    Arc::clone(&lookup.offsets),
+                    Arc::clone(&lookup.ordered),
+                ))
+            },
+        )
     }
     fn parse_info(
         &self,
@@ -862,10 +1109,18 @@ impl AbstractVCFCodec {
         if memchr::memchr2(b'\t', b' ', field.as_bytes()).is_some() {
             return Err(Error::malformed(line_no,format!("The VCF specification does not allow for whitespace in the INFO field. Offending field value was \"{field}\"")));
         }
+        // No user INFO keys are needed by a columns-only consumer. Keep
+        // the full decoder when END might be present. The empty-field and
+        // whitespace checks above are mandatory, even for discarded INFO.
+        if self.site_columns && !self.share_table_info && !field.contains(C::END_KEY) {
+            return Ok((VariantAttributes::new(), Vec::new()));
+        }
         // Count source tokens before decoding. Duplicate keys and omitted
         // flags can overestimate the count, so bound only the reservation.
         // Java bucket ordering still uses the final number of unique keys.
-        let capacity = if self.keep_info.is_some() {
+        let capacity = if let Some(keys) = &self.table_info {
+            keys.len() + 1
+        } else if self.keep_info.is_some() {
             16
         } else {
             (1 + memchr::memchr_iter(b';', field.as_bytes()).count()).min(256)
@@ -883,6 +1138,18 @@ impl AbstractVCFCodec {
         };
         for token in field.split(';') {
             let assignment = token.split_once('=');
+            if let Some(keys) = &self.table_info {
+                // END determines overlap and must remain visible even when
+                // the table does not print it. Validate the entire INFO field
+                // before discarding any unrequested attributes.
+                let key = assignment.map_or(token, |(key, _)| key);
+                if key != C::END_KEY && !keys.iter().any(|field| {
+                    field == key || (self.share_table_info
+                        && field.strip_suffix('*').is_some_and(|prefix| key.starts_with(prefix)))
+                }) {
+                    continue;
+                }
+            }
             if let Some(keep) = self.keep_info {
                 // Field-level syntax has been checked above. END affects
                 // both interval selection and stop-coordinate validation.
@@ -1127,6 +1394,34 @@ fn parse_filters<T>(
 }
 
 impl ParserState {
+    // The codec state already has a lock while the record is split.
+    // Reuse it to locate or reserve the INFO slot exactly once per line.
+    // A reservation cannot supply rendered cells until the ordinary parser
+    // and the writer have both succeeded on byte-identical INFO text.
+    fn table_slot(&mut self, token: &str, short_table: bool) -> Option<Arc<OnceLock<String>>> {
+        if token.len() > 1024 || token == C::EMPTY_INFO_FIELD { return None; }
+        let index = token.len() & 127;
+        if let Some(bucket) = self.table_front.get(index) {
+            for (key, slot) in bucket.iter().flatten() {
+                if key.as_ref() == token { return Some(Arc::clone(slot)); }
+            }
+        }
+        if let Some(slot) = self.table_maps.get(token) { return Some(Arc::clone(slot)); }
+        if self.table_maps.len() >= 4096 || token.contains(C::END_KEY) { return None; }
+        let slot = Arc::new(OnceLock::new());
+        let key = Arc::<str>::from(token);
+        if short_table {
+            if self.table_front.is_empty() {
+                self.table_front.resize_with(128, || [None, None]);
+            }
+            if let Some(entry) = self.table_front[index].iter_mut().find(|e| e.is_none()) {
+                *entry = Some((Arc::clone(&key), Arc::clone(&slot)));
+            }
+        }
+        self.table_maps.insert(key, Arc::clone(&slot));
+        Some(slot)
+    }
+
     fn cached_string(&mut self, text: &str) -> Arc<str> {
         if let Some(existing) = self.strings.get(text) {
             return Arc::clone(existing);

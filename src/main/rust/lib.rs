@@ -925,7 +925,7 @@ pub mod htsjdk {
             FactorySamReader, SamReaderFactory, SamReaderFactoryError, SamReaderFactoryOption,
         };
         #[doc(hidden)]
-        pub use sam_reader_factory::ReadLengthInput;
+        pub use sam_reader_factory::{ReadLengthInput, ReadLengthProjection};
         #[doc(hidden)]
         pub use sam_record::BAMProgramEditor;
         pub(crate) use sam_record::RecordBytes;
@@ -2901,7 +2901,7 @@ pub mod htsjdk {
             #[doc(hidden)]
             pub use vcf_file_reader::BCFCopyReader;
             pub use vcf_file_reader::{
-                VCFCallsReader, VCFFileReader, VCFSiteReader, VCFStreamCursor, VCFStreamReader,
+                VCFCallsReader, VCFFileReader, VCFSiteReader, VCFStreamCursor, VCFStreamReader, VCFPositionReader,
             };
             pub use vcf_filter_header_line::VCFFilterHeaderLine;
             pub use vcf_format_header_line::VCFFormatHeaderLine;

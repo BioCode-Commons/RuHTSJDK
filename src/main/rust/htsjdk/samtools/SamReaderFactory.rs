@@ -222,6 +222,21 @@ pub enum ReadLengthInput {
     },
 }
 
+/// Read-only projection after BAM record, coordinate, CIGAR, scalar tag
+/// and quality checks. SingleMatch has one positive M with optional end
+/// soft clips. Its length includes the clips. The grouped flag reports
+/// the presence of a string RG field independently of the header.
+#[doc(hidden)]
+pub enum ReadLengthProjection {
+    Full(super::SAMRecord),
+    SingleMatch {
+        reference_index: i32,
+        start: i32,
+        length: i32,
+        grouped: bool,
+    },
+}
+
 impl<'a> FactorySamReader<'a> {
     /// Consume a single unbounded read-only pass. Ok(false) leaves the
     /// original reader untouched. Use a visitor so fallback records need
@@ -230,6 +245,32 @@ impl<'a> FactorySamReader<'a> {
     pub fn try_read_lengths<E>(
         &mut self,
         mut visit: impl FnMut(ReadLengthInput) -> std::result::Result<(), E>,
+        map_error: impl Fn(SamReaderError) -> E,
+    ) -> std::result::Result<bool, E> {
+        self.scan_length_projection(false, |row| match row {
+            ReadLengthProjection::Full(record) => visit(ReadLengthInput::Full(record)),
+            ReadLengthProjection::SingleMatch { reference_index, start, length, grouped } => {
+                debug_assert!(grouped);
+                visit(ReadLengthInput::GroupedMatch { reference_index, start, length })
+            }
+        }, map_error)
+    }
+
+    /// The caller distinguishes a checked absent RG from a valid group.
+    /// Invalid or ambiguous fields continue through the normal decoder.
+    #[doc(hidden)]
+    pub fn try_length_projection<E>(
+        &mut self,
+        visit: impl FnMut(ReadLengthProjection) -> std::result::Result<(), E>,
+        map_error: impl Fn(SamReaderError) -> E,
+    ) -> std::result::Result<bool, E> {
+        self.scan_length_projection(true, visit, map_error)
+    }
+
+    fn scan_length_projection<E>(
+        &mut self,
+        classify_missing: bool,
+        mut visit: impl FnMut(ReadLengthProjection) -> std::result::Result<(), E>,
         map_error: impl Fn(SamReaderError) -> E,
     ) -> std::result::Result<bool, E> {
         let Reader::Bam(reader) = &mut self.input else {
@@ -242,22 +283,23 @@ impl<'a> FactorySamReader<'a> {
         let mut input = reader.getIterator().map_err(&read_error)?;
         let mut pending = None;
         while pending.is_some() || input.hasNext().map_err(&read_error)? {
-            if let Some((reference_index, start, length)) = pending.take() {
-                pending = input.advance_after_read_length().map_err(&read_error)?;
-                visit(ReadLengthInput::GroupedMatch {
+            if let Some((reference_index, start, length, grouped)) = pending.take() {
+                pending = input.advance_after_read_length(classify_missing).map_err(&read_error)?;
+                visit(ReadLengthProjection::SingleMatch {
                     reference_index,
                     start,
                     length,
+                    grouped,
                 })?;
             } else if let Some(row) = input
-                .advance_read_length(&mut pending)
+                .advance_read_length(&mut pending, classify_missing)
                 .map_err(&read_error)?
             {
                 let record = row
                     .intoReaderRecord()
                     .map_err(BAMFileReaderError::from)
                     .map_err(&read_error)?;
-                visit(ReadLengthInput::Full(record))?;
+                visit(ReadLengthProjection::Full(record))?;
             }
         }
         Ok(true)
@@ -568,6 +610,13 @@ impl SamReaderFactory {
     }
     pub fn referenceSequence(&mut self, path: impl AsRef<Path>) -> Result<&mut Self> {
         self.referenceSequenceNullable(Some(path.as_ref()))
+    }
+    /// Opt in for a private read-only reference. Custom reference sources
+    /// and readers with externally shared buffers retain their original path.
+    #[doc(hidden)]
+    pub fn localReferenceRegions(&mut self, path: &Path) -> Result<&mut Self> {
+        let source = ReferenceSource::local_regions(path).map_err(SamReaderError::from)?;
+        Ok(self.setReferenceSource(Some(Box::new(source))))
     }
     pub fn referenceSequenceNullable(&mut self, path: Option<&Path>) -> Result<&mut Self> {
         let source = ReferenceSource::fromOptionalPath(path).map_err(SamReaderError::from)?;

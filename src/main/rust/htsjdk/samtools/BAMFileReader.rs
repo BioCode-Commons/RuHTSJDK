@@ -2028,10 +2028,33 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         Ok(previous)
     }
 
+    // A single M with optional end soft clips consumes exactly the
+    // stored sequence and at most that many reference bases. The caller
+    // has already checked that even this upper bound fits the contig.
+    // S-M, M-S and S-M-S cannot encode an extended CG sentinel.
+    fn clipped_match_tail(data: &[u8], count: u16, length: u32) -> Option<&[u8]> {
+        let (ops, tail) = data.split_at_checked(4 * usize::from(count))?;
+        let shape = match count {
+            2 if ops[0] & 15 == 0 => [0, 4, 0],
+            2 | 3 => [4, 0, 4],
+            _ => return None,
+        };
+        let mut bases = 0;
+        for (bytes, expected) in ops.chunks_exact(4).zip(shape) {
+            let word = u32::from_le_bytes(bytes.try_into().ok()?);
+            if word & 15 != expected || word >> 4 == 0 {
+                return None;
+            }
+            // At most three positive 28-bit lengths.
+            bases += word >> 4;
+        }
+        (bases == length).then_some(tail)
+    }
+
     // None falls back without consuming a record. Some(None) is EOF at
     // a member boundary and must retire the previous lookahead exactly once.
     // The visitor requires can_scan_lengths and an unbounded getIterator.
-    fn project_read_length(&mut self) -> Option<Option<(i32, i32, i32)>> {
+    fn project_read_length(&mut self, classify_missing: bool) -> Option<Option<(i32, i32, i32, bool)>> {
         let header = self.reader.header.as_deref()?;
         let BamInput::Sync(input) = &mut self.reader.stream else {
             return None;
@@ -2041,9 +2064,12 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
         }
         let projection = input.takeBuffered(|data| {
             let (fixed, variable, rest) = BAMRecordCodec::checked_frame(data)?;
-            // Mapped, one CIGAR operator, both reference indices valid.
-            // A different mate index goes through the ordinary factory.
-            if fixed[14] & 4 != 0 || fixed[12..14] != [1, 0] {
+            // Only the separate count projection accepts end soft clips.
+            // Preserve the original one-M contract of try_read_lengths.
+            let count = u16::from_le_bytes([fixed[12], fixed[13]]);
+            if fixed[14] & 4 != 0
+                || (count != 1 && !(classify_missing && matches!(count, 2 | 3)))
+            {
                 return None;
             }
             let int =
@@ -2068,10 +2094,15 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             if name.len() < 2 || name.last() != Some(&0) {
                 return None;
             }
-            let (cigar, variable) = variable.split_first_chunk::<4>()?;
-            if u32::from_le_bytes(*cigar) != (length as u32) << 4 {
-                return None;
-            }
+            let variable = if count == 1 {
+                let (cigar, rest) = variable.split_first_chunk::<4>()?;
+                if u32::from_le_bytes(*cigar) != (length as u32) << 4 {
+                    return None;
+                }
+                rest
+            } else {
+                Self::clipped_match_tail(variable, count, length as u32)?
+            };
             let len = length as usize;
             let (qualities, tags) = variable.get(len.div_ceil(2)..)?.split_at_checked(len)?;
             if qualities.first() == Some(&0xff) {
@@ -2079,8 +2110,11 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             }
             // Parse the whole tag table even after a valid RG. A duplicate
             // key, CG sentinel, wrong tag type or truncated suffix falls back.
-            super::BinaryTagCodec::checked_scalar_group(tags)?;
-            Some((data.len() - rest.len(), (reference, start, length)))
+            let grouped = super::BinaryTagCodec::checked_scalar_group(tags)?;
+            if !grouped && !classify_missing {
+                return None;
+            }
+            Some((data.len() - rest.len(), (reference, start, length, grouped)))
         })?;
         self.ordinal = self.ordinal.wrapping_add(1);
         Some(Some(projection))
@@ -2091,9 +2125,10 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     // through getIterator's original synchronous lookahead.
     pub(super) fn advance_read_length(
         &mut self,
-        pending: &mut Option<(i32, i32, i32)>,
+        pending: &mut Option<(i32, i32, i32, bool)>,
+        classify_missing: bool,
     ) -> Result<Option<BAMRecord>> {
-        if let Some(projected) = self.project_read_length() {
+        if let Some(projected) = self.project_read_length(classify_missing) {
             *pending = projected;
             Ok(self.next.take())
         } else {
@@ -2104,9 +2139,9 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
     // The previous projection lives in the visitor, leaving next empty.
     // Keep consecutive hits on a small return type. A miss must still load
     // and validate the successor before the visitor sees the previous row.
-    pub(super) fn advance_after_read_length(&mut self) -> Result<Option<(i32, i32, i32)>> {
+    pub(super) fn advance_after_read_length(&mut self, classify_missing: bool) -> Result<Option<(i32, i32, i32, bool)>> {
         debug_assert!(self.next.is_none());
-        if let Some(projected) = self.project_read_length() {
+        if let Some(projected) = self.project_read_length(classify_missing) {
             return Ok(projected);
         }
         let previous = self.advance_input()?;

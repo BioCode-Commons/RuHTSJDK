@@ -135,6 +135,199 @@ fn isBlank(text: &str) -> bool {
     })
 }
 
+impl<R: io::Read> FastqReader<BufReader<R>> {
+    /// Like nextRecord, with an optional previously consumed record for storage.
+    /// Inspect only bytes already buffered. Leave split lines, CR line endings,
+    /// blank lines, malformed records and decoding to the normal reader.
+    pub fn nextRecordReusing(
+        &mut self,
+        reuse: Option<FastqRecord>,
+    ) -> io::Result<FastqRecord> {
+        if !self.hasNext() || self.skipLF || self.incomplete[0] != 0 || self.state != ReadState::Ready {
+            return self.nextRecord();
+        }
+        let Some(Source::Plain(r)) = self.reader.as_mut() else {
+            return self.nextRecord();
+        };
+        let Some(mut next) = reuse else {
+            return self.nextRecord();
+        };
+        let Some(consumed) = Self::bufferedRecord(r.buffer(), &mut next) else {
+            return self.nextRecord();
+        };
+        r.consume(consumed);
+        self.line = self.line.wrapping_add(4);
+        Ok(self.nextRecord.replace(next).unwrap())
+    }
+
+    fn bufferedRecord(buf: &[u8], into: &mut FastqRecord) -> Option<usize> {
+        let (consumed, [name, bases, header, qualities]) = Self::bufferedLines(buf, None)?;
+        into.replaceLines(name, bases, header, qualities);
+        Some(consumed)
+    }
+
+    // Validate an existing window once, without filling the reader. The
+    // normal record path still owns split characters and malformed data.
+    fn asciiWindow(buf: &[u8]) -> Option<&str> {
+        buf.is_ascii().then(|| std::str::from_utf8(buf).ok()).flatten()
+    }
+
+    fn bufferedLines<'a>(buf: &'a [u8], window: Option<&'a str>) -> Option<(usize, [&'a str; 4])> {
+        fn line(input: &mut &[u8]) -> Option<usize> {
+            let n = memchr::memchr2(b'\n', b'\r', input)?;
+            if input[n] != b'\n' {
+                return None;
+            }
+            *input = &input[n + 1..];
+            Some(n)
+        }
+        let mut rest = buf;
+        let name_size = line(&mut rest)?;
+        let base_at = buf.len() - rest.len();
+        let base_size = line(&mut rest)?;
+        let header_at = buf.len() - rest.len();
+        let header_size = if rest.starts_with(b"+\n") {
+            rest = &rest[2..];
+            1
+        } else {
+            line(&mut rest)?
+        };
+        let quality_at = buf.len() - rest.len();
+        let quality_size = line(&mut rest)?;
+        let consumed = buf.len() - rest.len();
+        if name_size == 0 || buf[0] != b'@' || header_size == 0 || buf[header_at] != b'+'
+            || base_size != quality_size
+        {
+            return None;
+        }
+        // ASCII has the same number of bytes and Java UTF-16 code units.
+        let text = match window {
+            Some(s) => &s[..consumed],
+            None => Self::asciiWindow(&buf[..consumed])?,
+        };
+        let name = &text[1..name_size];
+        let bases = &text[base_at..base_at + base_size];
+        let header = &text[header_at + 1..header_at + header_size];
+        let qualities = &text[quality_at..quality_at + quality_size];
+        if isBlank(bases) || isBlank(qualities) {
+            return None;
+        }
+        Some((consumed, [name, bases, header, qualities]))
+    }
+
+    /// Visit complete single reads without copying each record into Strings.
+    /// A complete lookahead is required because nextRecord reads it before
+    /// returning the current read. Declining a read leaves it unconsumed.
+    pub fn visitBufferedReads<E>(
+        &mut self,
+        mut visit: impl FnMut(&str, &str, &str) -> Result<bool, E>,
+    ) -> Result<i32, E> {
+        if self.state != ReadState::Ready || self.skipLF || self.incomplete[0] != 0 {
+            return Ok(0);
+        }
+        let (Some(Source::Plain(reader)), Some(first)) =
+            (&mut self.reader, &mut self.nextRecord) else { return Ok(0) };
+        let (Some(name), Some(bases), Some(qualities)) =
+            (first.getReadName(), first.getReadString(), first.getBaseQualityString())
+            else { return Ok(0) };
+        let mut current = (name, bases, qualities);
+        let mut count = 0_i32;
+        let mut offset = 0;
+        let mut pending = None;
+        let mut failure = None;
+        let data = reader.buffer();
+        let mut window = None;
+        loop {
+            // Avoid rescanning large buffers when the consumer declines
+            // a record or returns early for a non-standard encoding.
+            if count == 4 { window = Self::asciiWindow(data); }
+            let Some((size, next)) = Self::bufferedLines(&data[offset..], window.map(|s| &s[offset..]))
+                else { break };
+            match visit(current.0, current.1, current.2) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => failure = Some(e),
+            }
+            offset += size;
+            count = count.wrapping_add(1);
+            pending = Some(next);
+            if failure.is_some() { break; }
+            current = (next[0], next[1], next[3]);
+        }
+        if let Some([name, bases, header, qualities]) = pending {
+            first.replaceLines(name, bases, header, qualities);
+            reader.consume(offset);
+            self.line = self.line.wrapping_add(count.wrapping_mul(4));
+        }
+        failure.map_or(Ok(count), Err)
+    }
+
+    /// Visit pairs that already have a complete lookahead on both sides.
+    /// The two triples contain the name, bases and qualities. Ok(false) leaves
+    /// the current pair for the ordinary reader. A writer error consumes it.
+    pub fn visitBufferedPairs<E>(
+        left: &mut Self,
+        right: &mut Self,
+        mut visit: impl FnMut([&str; 3], [&str; 3]) -> Result<bool, E>,
+    ) -> Result<i32, E> {
+        fn current(record: &FastqRecord) -> [&str; 3] {
+            [record.getReadName().unwrap_or_default(),
+             record.getReadString().unwrap_or_default(),
+             record.getBaseQualityString().unwrap_or_default()]
+        }
+        let ready = |r: &Self| r.state == ReadState::Ready && !r.skipLF && r.incomplete[0] == 0;
+        if !ready(left) || !ready(right) {
+            return Ok(0);
+        }
+        let (Some(Source::Plain(a)), Some(Source::Plain(b))) =
+            (&mut left.reader, &mut right.reader) else { return Ok(0) };
+        let (Some(first), Some(second)) = (&mut left.nextRecord, &mut right.nextRecord)
+            else { return Ok(0) };
+        let (mut l, mut r) = (current(first), current(second));
+        let (mut i, mut j, mut count) = (0, 0, 0_i32);
+        let mut pending = None;
+        let mut failure = None;
+        // Inspect only the existing buffers. Stop before a refill, a split
+        // line, or a validation error so nextRecord keeps its error ordering.
+        let (left_data, right_data) = (a.buffer(), b.buffer());
+        let (mut aw, mut bw) = (None, None);
+        loop {
+            if count == 4 {
+                aw = Self::asciiWindow(left_data);
+                bw = Self::asciiWindow(right_data);
+            }
+            let Some((n, x)) = Self::bufferedLines(&left_data[i..], aw.map(|s| &s[i..]))
+                else { break };
+            let Some((m, y)) = Self::bufferedLines(&right_data[j..], bw.map(|s| &s[j..]))
+                else { break };
+            match visit(l, r) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => failure = Some(e),
+            }
+            i += n;
+            j += m;
+            count = count.wrapping_add(1);
+            pending = Some((x, y));
+            if failure.is_some() { break; }
+            l = [x[0], x[1], x[3]];
+            r = [y[0], y[1], y[3]];
+        }
+        if let Some((x, y)) = pending {
+            first.replaceLines(x[0], x[1], x[2], x[3]);
+            second.replaceLines(y[0], y[1], y[2], y[3]);
+            a.consume(i);
+            b.consume(j);
+            left.line = left.line.wrapping_add(count.wrapping_mul(4));
+            right.line = right.line.wrapping_add(count.wrapping_mul(4));
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(count),
+        }
+    }
+}
+
 impl<R: BufRead> FastqReader<R> {
     pub fn new(reader: R) -> io::Result<Self> {
         Self::withReader(None, reader, false)

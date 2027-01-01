@@ -235,6 +235,16 @@ impl VCFEncoder {
         self.write_fields(output, context, true)
     }
 
+    // A live byte buffer may change after this read. Borrow the exact
+    // snapshot when valid and keep the Java decoder for malformed UTF-8.
+    fn display_text(allele: &Allele) -> Cow<'_, str> {
+        let bytes = allele.getDisplayBases();
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => Cow::Owned(crate::htsjdk::samtools::util::decode_utf8(bytes.to_vec())),
+        }
+    }
+
     fn write_fields<W: fmt::Write + ?Sized>(
         &self,
         output: &mut W,
@@ -248,14 +258,14 @@ impl VCFEncoder {
             context.getContig(),
             context.getStart(),
             context.getID(),
-            context.getReference().getDisplayString()
+            Self::display_text(context.getReference())
         )?;
         if context.isVariant() {
             for (i, alt) in context.getAlternateAlleles().iter().enumerate() {
                 if i > 0 {
                     output.write_char(',')?;
                 }
-                output.write_str(&alt.getDisplayString())?;
+                output.write_str(&Self::display_text(alt))?;
             }
         } else {
             output.write_str(C::EMPTY_ALTERNATE_ALLELE_FIELD)?;
@@ -395,7 +405,7 @@ impl VCFEncoder {
         Err(Error::state(format!("Key {id} found in VariantContext field {field} at {}:{} but this key isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers by default.", vc.getContig(), vc.getStart())))
     }
 
-    fn filter_string(&self, vc: &VariantContext, header: &VCFHeader) -> Result<String, Error> {
+    fn filter_string(&self, vc: &VariantContext, header: &VCFHeader) -> Result<Cow<'static, str>, Error> {
         if !vc.isFiltered() {
             return Ok(if vc.filtersWereApplied() {
                 C::PASSES_FILTERS_v4
@@ -437,7 +447,7 @@ impl VCFEncoder {
         }
         let mut filters = vc.filter_order.clone();
         filters.sort_by(|a, b| a.javaCompareTo(b).cmp(&0));
-        Ok(filters.join(";"))
+        Ok(Cow::Owned(filters.join(";")))
     }
 
     // Dense records normally contain most of the same INFO keys. Visit
@@ -527,6 +537,7 @@ impl VCFEncoder {
             }
             let text = match value {
                 Value::String(text) => Cow::Borrowed(text.as_str()),
+                Value::Null | Value::Missing => Cow::Borrowed(C::MISSING_VALUE_v4),
                 _ => match Self::formatVCFField(value)? {
                     Some(text) => Cow::Owned(text),
                     None => continue,

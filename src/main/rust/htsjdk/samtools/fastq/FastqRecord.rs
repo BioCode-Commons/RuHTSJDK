@@ -36,6 +36,28 @@ pub struct FastqRecord {
 }
 
 impl FastqRecord {
+    /// Reuse owned line allocations while preserving the constructor's
+    /// treatment of empty headers.
+    pub(super) fn replaceLines(&mut self, name: &str, bases: &str, header: &str, qualities: &str) {
+        fn assign(slot: &mut Option<String>, value: &str) {
+            let buf = slot.get_or_insert_with(String::new);
+            buf.clear();
+            buf.push_str(value);
+        }
+        if name.is_empty() {
+            self.readName = None;
+        } else {
+            assign(&mut self.readName, name);
+        }
+        assign(&mut self.readString, bases);
+        if header.is_empty() {
+            self.qualityHeader = None;
+        } else {
+            assign(&mut self.qualityHeader, header);
+        }
+        assign(&mut self.baseQualityString, qualities);
+    }
+
     /// Names omit their leading markers. Only empty header fields normalize to None.
     /// Length checks belong to FastqReader. Quality decoding is deferred to getBaseQualities.
     pub fn new(

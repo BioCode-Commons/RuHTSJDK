@@ -655,6 +655,15 @@ impl IOUtil {
     pub fn openFileForBufferedReading(path: impl AsRef<Path>) -> Result<BufReader<Box<dyn Read>>> {
         Ok(Self::toBufferedStream(Self::openFileForReading(path)?))
     }
+    /// Buffer compressed regular files for a complete sequential pass.
+    /// Stream inputs and small files keep the default read-ahead policy.
+    pub fn openFileForSequentialReading(path: impl AsRef<Path>) -> Result<BufReader<Box<dyn Read>>> {
+        let path = path.as_ref();
+        if Self::hasGzipFileExtension(path) {
+            return Ok(Self::toBufferedStream(Self::open_gzip(path, true)?));
+        }
+        Self::openFileForBufferedReading(path)
+    }
     pub fn openFileForBufferedUtf8Reading(
         path: impl AsRef<Path>,
     ) -> Result<BufReader<Box<dyn Read>>> {

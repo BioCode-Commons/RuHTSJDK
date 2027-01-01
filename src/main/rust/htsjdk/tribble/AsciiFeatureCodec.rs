@@ -41,6 +41,17 @@ pub trait AsciiFeatureCodec: FeatureCodec {
         self.decodeLine(line)
     }
 
+    /// Indexed ASCII input can carry a validated VCF prefix for this line.
+    /// All ordinary codecs still receive their original mutable text.
+    #[doc(hidden)]
+    fn decodeIndexedBlock(
+        &mut self,
+        line: &mut String,
+        _prefix: (usize, usize, i32, i32),
+    ) -> io::Result<Option<Self::Record>> {
+        self.decodeLineBuffer(line)
+    }
+
     fn readActualHeader(
         &mut self,
         source: &mut dyn LineIterator,

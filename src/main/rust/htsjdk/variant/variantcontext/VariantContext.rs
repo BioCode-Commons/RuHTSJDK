@@ -194,11 +194,12 @@ pub struct VariantContext {
     start: i64,
     stop: i64,
     id: String,
-    alleles: Arc<[Allele]>,
+    pub(super) alleles: Arc<[Allele]>,
     pub(super) genotypes: Option<Arc<GenotypesContext>>,
     pub(crate) filter_order: Vec<String>,
     pub(super) null_filter: NullFilter,
     pub(super) info_order: Vec<String>,
+    pub(crate) table_info: Option<Arc<OnceLock<String>>>,
     fully_decoded: bool,
     types: [OnceLock<Type>; 2],
     genotype_counts: OnceLock<[i32; 6]>,
@@ -319,12 +320,63 @@ impl VariantContext {
         attributes: Option<VariantAttributes>,
         info_order: Vec<String>,
     ) -> Result<Self, Error> {
+        Self::build_parts(b, attributes, info_order, b.id.clone(), b.source.clone(), None)
+    }
+
+    /// The default table writer may store an immutable rendering of just the
+    /// header-declared INFO cells. It never includes coordinates or calls.
+    #[doc(hidden)]
+    pub fn tableInfoCell(&self) -> Option<&OnceLock<String>> {
+        self.table_info.as_deref()
+    }
+
+    /// Checked site projection. The codec established two distinct alleles,
+    /// checked the reference span and validated any explicit END token.
+    /// Preserve CommonInfo validation and a distinct record identity.
+    pub(crate) fn projected_columns(
+        source: Option<&str>, contig: Arc<str>, position: i32,
+        id: &str, quality: f64, alleles: Arc<[Allele]>, genotypes: Option<GenotypesContext>,
+        pass: bool, explicit_end: Option<(&str, i32)>, retain_info: bool,
+    ) -> Result<Self, Error> {
+        let stop = match explicit_end {
+            Some((_, end)) => i64::from(end),
+            None => i64::from(position) + i64::from(alleles[0].length()) - 1,
+        };
+        let (attributes, info_order) = if let Some((raw, _)) = explicit_end.filter(|_| retain_info) {
+            let mut attrs = VariantAttributes::with_capacity(1);
+            attrs.insert(C::END_KEY.to_owned(), Value::String(raw.to_owned()));
+            (Some(attrs), vec![C::END_KEY.to_owned()])
+        } else {
+            (None, Vec::new())
+        };
+        let common = CommonInfo::new(source.map(str::to_owned), quality, pass.then(HashSet::new), attributes)?;
+        Ok(Self {
+            common, contig, start: i64::from(position), stop,
+            id: id.to_owned(), alleles,
+            genotypes: genotypes.map(|calls| {
+                calls.freeze();
+                Arc::new(calls)
+            }),
+            filter_order: Vec::new(), null_filter: NullFilter::Absent,
+            info_order, table_info: None, fully_decoded: false, types: Default::default(),
+            genotype_counts: OnceLock::new(), monomorphic: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn build_parts(
+        b: &Builder,
+        attributes: Option<VariantAttributes>,
+        info_order: Vec<String>,
+        id: Option<String>,
+        source: Option<String>,
+        owned: Option<Arc<[Allele]>>,
+    ) -> Result<Self, Error> {
         let contig = b
             .contig
             .clone()
             .ok_or_else(|| Error::argument("Contig cannot be null"))?;
         let id =
-            b.id.clone().filter(|s| !s.is_empty()).ok_or_else(|| {
+            id.filter(|s| !s.is_empty()).ok_or_else(|| {
                 Error::argument("ID field cannot be the null or the empty string")
             })?;
         let (filter_order, null_filter) = Self::collect_filters(b.filters.iter().flatten());
@@ -332,15 +384,12 @@ impl VariantContext {
             .filters
             .as_ref()
             .map(|_| filter_order.iter().cloned().collect());
-        let common = CommonInfo::new(b.source.clone(), b.log_error, filters, attributes)?;
-        let input = b
-            .alleles
-            .as_deref()
+        let common = CommonInfo::new(source, b.log_error, filters, attributes)?;
+        let input = owned.as_deref().or(b.alleles.as_deref())
             .ok_or_else(|| Error::argument("Alleles cannot be null"))?;
-        let mut alleles = Vec::with_capacity(input.len());
-        let mut has_ref = false;
-        for a in input {
-            if alleles
+        let mut reference_index = None;
+        for (i, a) in input.iter().enumerate() {
+            if input[..i]
                 .iter()
                 .any(|prev| a.equalsWithReferenceState(prev, true))
             {
@@ -349,14 +398,11 @@ impl VariantContext {
                 )));
             }
             if a.isReference() {
-                if has_ref {
+                if reference_index.is_some() {
                     return Err(Error::argument(format!(
                     "Alleles for a VariantContext must contain at most one reference allele: {}",list(input))));
                 }
-                alleles.insert(0, a.clone());
-                has_ref = true;
-            } else {
-                alleles.push(a.clone());
+                reference_index = Some(i);
             }
         }
         if input.is_empty() {
@@ -364,11 +410,19 @@ impl VariantContext {
                 "Cannot create a VariantContext with an empty allele list",
             ));
         }
-        if !has_ref {
+        if reference_index.is_none() {
             return Err(Error::argument(format!(
                 "Alleles for a VariantContext must contain at least one reference allele: {}",
                 list(input)
             )));
+        }
+        let reference_index = reference_index.unwrap();
+        let mut alleles = match owned {
+            Some(v) => v,
+            None => Arc::clone(b.alleles.as_ref().unwrap()),
+        };
+        if reference_index != 0 {
+            Arc::make_mut(&mut alleles)[..=reference_index].rotate_right(1);
         }
         // HTSJDK freezes the original context after checking the ID and
         // alleles, before validating the completed record.
@@ -381,11 +435,12 @@ impl VariantContext {
             start: b.start,
             stop: b.stop,
             id,
-            alleles: Arc::from(alleles),
+            alleles,
             genotypes: b.genotypes.clone(),
             filter_order,
             null_filter,
             info_order,
+            table_info: None,
             fully_decoded: b.fully_decoded,
             types: Default::default(),
             genotype_counts: OnceLock::new(),

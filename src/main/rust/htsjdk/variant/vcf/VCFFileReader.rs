@@ -422,7 +422,42 @@ impl VCFFileReader {
     ) -> io::Result<Self> {
         Self::open(path.as_ref(), Some(indexPath.as_ref()), requireIndex)
     }
+    /// An empty selection requests only fixed site columns. A nonempty
+    /// selection retains its INFO keys and normal genotype decoding.
+    #[doc(hidden)]
+    pub fn withTableColumns(path: &Path, required: bool, keys: &[String]) -> io::Result<Self> {
+        Self::open_inner(path, None, required, Some(VCFCodec::table_columns(keys)))
+    }
+    /// A table with an explicit, independent suffix can reuse rendered
+    /// INFO cells. Keep any deferred calls needed after that suffix.
+    #[doc(hidden)]
+    pub fn withCachedTableColumns(
+        path: &Path, required: bool, keys: &[String], site_only: bool,
+    ) -> io::Result<Self> {
+        let mut codec = VCFCodec::default_table();
+        codec.retain_table_info(keys);
+        if site_only { codec.retain_site_columns(); }
+        Self::open_inner(path, None, required, Some(codec))
+    }
+    /// Fixed columns and wildcard INFO only. This request never reads the
+    /// genotype cells. Reuse the default rendering cache with that constraint.
+    #[doc(hidden)]
+    pub fn withWildcardTable(path: &Path, required: bool) -> io::Result<Self> {
+        let mut codec = VCFCodec::default_table();
+        codec.retain_site_columns();
+        Self::open_inner(path, None, required, Some(codec))
+    }
+    /// Private projection for the default table writer. After a caller
+    /// supplies an INFO cell rendering, repeated records may return that
+    /// text instead of the INFO map. The regular reader is unchanged.
+    #[doc(hidden)]
+    pub fn withDefaultTable(path: &Path, required: bool) -> io::Result<Self> {
+        Self::open_inner(path, None, required, Some(VCFCodec::default_table()))
+    }
     fn open(path: &Path, index: Option<&Path>, required: bool) -> io::Result<Self> {
+        Self::open_inner(path, index, required, None)
+    }
+    fn open_inner(path: &Path, index: Option<&Path>, required: bool, table: Option<VCFCodec>) -> io::Result<Self> {
         let uri = file_uri(path)?;
         let index_uri = index.map(file_uri).transpose()?;
         let reader: Box<dyn FeatureReader<Record = VariantContext, Header = Arc<VCFHeader>>> =
@@ -437,7 +472,7 @@ impl VCFFileReader {
                 AbstractFeatureReader::getFeatureReaderWithOptions(
                     &uri,
                     index_uri.as_deref(),
-                    VCFCodec::new(),
+                    table.unwrap_or_else(VCFCodec::new),
                     required,
                 )?
             };
@@ -832,5 +867,50 @@ impl TextPlan {
             site,
             calls,
         ))
+    }
+}
+
+#[doc(hidden)]
+pub struct VCFPositionReader {
+    reader: Box<dyn FeatureReader<Record = super::vcf_codec::Position, Header = Arc<VCFHeader>>>,
+}
+impl VCFPositionReader {
+    /// Metadata-only traversal for local text VCF. BCF uses the ordinary reader.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
+            &file_uri(path)?, None, super::vcf_codec::PositionCodec::new(), false,
+        )?;
+        if reader.getHeader().is_none() {
+            return Err(io::Error::other(TribbleException::invalidHeader(
+                "No VCF header found",
+            )));
+        }
+        Ok(Self { reader })
+    }
+    pub fn getHeader(&self) -> &Arc<VCFHeader> {
+        self.reader.getHeader().expect("header checked on open")
+    }
+    pub fn isQueryable(&mut self) -> io::Result<bool> { self.reader.isQueryable() }
+    pub fn forEachPosition<E>(
+        &mut self,
+        range: Option<(&str, i32, i32)>,
+        mut apply: impl FnMut(&str, i32, i32) -> Result<(), E>,
+        mut map_error: impl FnMut(io::Error) -> E,
+    ) -> Result<(), E> {
+        use crate::htsjdk::samtools::util::Locatable;
+        let cursor = match range {
+            Some((contig, start, end)) => self.reader.query(contig, start, end),
+            None => self.reader.iterator(),
+        };
+        for row in cursor.map_err(iterator_failure).map_err(&mut map_error)? {
+            let row = row.map_err(&mut map_error)?;
+            apply(row.getContig().unwrap_or_default(), row.getStart(), row.getEnd())?;
+        }
+        Ok(())
+    }
+    pub fn close(&mut self) -> io::Result<()> {
+        self.reader.close().map_err(|error| {
+            translate(error, "Could not close a variant context feature reader.")
+        })
     }
 }
