@@ -947,10 +947,15 @@ impl AbstractVCFCodec {
             };
             let genotypes = (n > Self::NUM_STANDARD_FIELDS && include_genotypes && !self.site_columns)
                 .then(|| self.deferred_table_calls(header, parts[8], Arc::clone(&pair), Arc::clone(&contig), pos));
-            // The fixed-site projection reads only columns 1 through 7
-            // and the checked endpoint. Preserve the original INFO text
-            // whenever keys, a wildcard or deferred samples can use it.
-            let retain_info = !self.site_columns || self.share_table_info || self.table_info.is_some();
+            // An explicit fixed-column projection never selects INFO/END,
+            // even when FORMAT values are requested. Keep the validated
+            // endpoint for interval tests without allocating an unused map.
+            // The default, wildcard and INFO projections retain attributes.
+            let retain_info = self.share_table_info || if self.site_columns {
+                self.table_info.is_some()
+            } else {
+                !self.fixed_table
+            };
             return VariantContext::projected_columns(
                 self.getName(), contig, pos, parts[2], quality, pair, genotypes,
                 parts[6] == "PASS", explicit_end, retain_info,
