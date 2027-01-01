@@ -45,9 +45,6 @@ impl KNOWN_DIGESTS {
         Self::values().iter().copied().find(|kind|kind.name()==name)
         .ok_or_else(||format!("No enum constant htsjdk.samtools.cram.digest.ContentDigests.KNOWN_DIGESTS.{name}"))
     }
-    pub fn valueOfNullable(name: Option<&str>) -> Result<Self, String> {
-        Self::valueOf(name.ok_or("Name is null")?)
-    }
     pub const fn ordinal(self) -> i32 {
         self as i32
     }

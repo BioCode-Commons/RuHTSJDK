@@ -610,10 +610,6 @@ impl VariantContext {
             .enumerate()
             .map(move |(i, name)| (Some(i) != null).then_some(name.as_str()))
     }
-    /// Applied filters in the reader's order, before VCFEncoder sorting.
-    pub fn filtersInIterationOrder(&self) -> &[String] {
-        &self.filter_order
-    }
     // Only the shared builder adapter mutates a private snapshot.
     pub(super) fn mutable_common_info(&mut self) -> &mut CommonInfo {
         &mut self.common

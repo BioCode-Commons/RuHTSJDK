@@ -90,7 +90,7 @@ macro_rules! version_codec {
             io::IOPath,
             samtools::util::BlockCompressedStreamConstants,
         };
-        use super::super::{VCFCodec,VariantsCodecUtils as Utils};
+        use super::super::VCFCodec;
         #[derive(Clone, Copy, Default, Debug)]
         #[allow(non_camel_case_types)]
         pub struct $name;
@@ -127,9 +127,6 @@ macro_rules! version_codec {
             fn getEncoder(&self,bundle:&Bundle,options:&VariantsEncoderOptions)->Result<Box<Self::Encoder>,Error>{
                 super::super::vcf_codec::version_codec!(@encoder bundle, options $(, $encoder)?)
             }
-            fn tryRunVersionUpgrade(&mut self,_source:&HtsVersion,_target:&HtsVersion)->Result<bool,Error>{
-                Err(Utils::unsupported("Version upgrade not yet implemented"))
-            }
         }
     };
     (@encoder $bundle:ident,$options:ident,$encoder:ident) => {
@@ -137,7 +134,7 @@ macro_rules! version_codec {
     };
     (@encoder $bundle:ident,$options:ident) => {{
         let _ = ($bundle,$options);
-        Err(Utils::unsupported("Version v4.3 VCF encoder not yet implemented"))
+        Err(super::super::VariantsCodecUtils::unsupported("Version v4.3 VCF encoder not yet implemented"))
     }};
 }
 pub(super) use version_codec;

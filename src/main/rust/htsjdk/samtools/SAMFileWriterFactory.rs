@@ -343,9 +343,6 @@ impl SAMFileWriterFactory {
     pub fn getCRAMEncodingStrategy(&self) -> &CRAMEncodingStrategy {
         &self.0.strategy
     }
-    pub fn getCRAMEncodingStrategyMut(&mut self) -> &mut CRAMEncodingStrategy {
-        &mut self.0.strategy
-    }
     pub fn toString(&self) -> String {
         self.to_string()
     }

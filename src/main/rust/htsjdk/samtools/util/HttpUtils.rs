@@ -242,12 +242,6 @@ pub trait HttpTransport: Send + Sync {
         let url = request.url;
         self.execute(request)?.intoInputStream(url)
     }
-
-    /// GATK's optional HTTP filesystem uses the JDK HTTP client's redirect
-    /// policy. Injected transports may implement it or return a final response.
-    fn executeForPath(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
-        self.execute(request)
-    }
 }
 impl<F> HttpTransport for F
 where
@@ -283,14 +277,11 @@ fn restricted_header(name: &str, value: &str) -> bool {
 pub struct NativeHttpTransport;
 impl HttpTransport for NativeHttpTransport {
     fn execute(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
-        Self::send(request, false, None).map(|(response, _)| response)
+        Self::send(request).map(|(response, _)| response)
     }
     fn executeForInputStream(&self, request: HttpRequest<'_>) -> Result<Box<dyn Read + Send>> {
-        let (response, effective_url) = Self::send(request, false, None)?;
+        let (response, effective_url) = Self::send(request)?;
         response.intoInputStream(&effective_url)
-    }
-    fn executeForPath(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
-        Self::send(request, true, None).map(|(response, _)| response)
     }
 }
 // Only legacy URLConnection readers use this adapter. Explicit transports,
@@ -320,7 +311,7 @@ impl Read for LegacyUrlBody {
 impl LegacyUrlTransport {
     fn send(request: HttpRequest<'_>) -> Result<(HttpResponse, String)> {
         let read_body = request.method == HttpMethod::Get;
-        let (mut response, url) = NativeHttpTransport::send(request, false, None)?;
+        let (mut response, url) = NativeHttpTransport::send(request)?;
         if read_body && response.status < 400 {
             response.body = Box::new(LegacyUrlBody(response.body));
         }
@@ -341,130 +332,7 @@ impl NativeHttpTransport {
         LegacyUrlTransport
     }
 
-    // The existing URL client serializes url::Url after normalization.
-    // http::Uri keeps the original request target. Share the same Rustls
-    // crypto provider between the clients without changing process defaults.
-    fn path_agent(timeout: Option<Duration>, root: Option<&[u8]>) -> ureq3::Agent {
-        use ureq3::tls::{Certificate, RootCerts, TlsConfig};
-        // Rustls 0.23.48 deprecated ring for its lack of post-quantum
-        // algorithms. Select the same backend as the existing ureq client
-        // for this agent only, without changing the global TLS provider.
-        #[allow(deprecated)]
-        let mut tls = TlsConfig::builder().unversioned_rustls_crypto_provider(
-            ureq::rustls::crypto::ring::default_provider().into(),
-        );
-        if let Some(der) = root {
-            tls = tls.root_certs(RootCerts::from([Certificate::from_der(der).to_owned()]));
-        }
-        ureq3::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_recv_response(timeout)
-            .timeout_recv_body(timeout)
-            .tls_config(tls.build())
-            .build()
-            .new_agent()
-    }
-
-    fn path_target(origin: &str, url: &str) -> Result<String> {
-        use std::fmt::Write as _;
-        let invalid = || HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL");
-        let (_, rest) = url.split_once("://").ok_or_else(invalid)?;
-        let start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let path = rest[start..].split('#').next().unwrap_or_default();
-        if start == 0 || rest[..start].contains('\\') {
-            return Err(invalid());
-        }
-        // The validated origin excludes user-info. Keep escaped bytes
-        // exactly as supplied, and encode non-ASCII URI bytes as UTF-8.
-        let mut target = origin.to_owned();
-        if !path.starts_with('/') {
-            target.push('/');
-        }
-        for byte in path.bytes() {
-            if byte.is_ascii_graphic() {
-                target.push(char::from(byte));
-            } else if byte.is_ascii() {
-                return Err(invalid());
-            } else {
-                write!(target, "%{byte:02X}").expect("writing to String");
-            }
-        }
-        Ok(target)
-    }
-
-    fn path_request(
-        agent: &ureq3::Agent,
-        target: &str,
-        method: HttpMethod,
-        query: &ureq::Request,
-        body: Option<&[u8]>,
-    ) -> Result<HttpResponse> {
-        let mut builder = ureq3::http::Request::builder()
-            .method(method.as_str())
-            .uri(target);
-        for name in query.header_names() {
-            if let Some(value) = query.header(&name) {
-                builder = builder.header(name.as_str(), value);
-            }
-        }
-        let invalid = |_| HttpError::new("java.net.MalformedURLException", "Invalid HTTP request");
-        let response = if method == HttpMethod::Post {
-            agent.run(builder.body(body.unwrap_or_default()).map_err(invalid)?)
-        } else {
-            agent.run(builder.body(()).map_err(invalid)?)
-        }
-        .map_err(|error| {
-            let class = match &error {
-                ureq3::Error::HostNotFound => "java.net.UnknownHostException",
-                ureq3::Error::ConnectionFailed => "java.net.ConnectException",
-                ureq3::Error::Timeout(_) => "java.net.SocketTimeoutException",
-                ureq3::Error::Http(_) | ureq3::Error::BadUri(_) => "java.net.MalformedURLException",
-                _ => "java.io.IOException",
-            };
-            HttpError {
-                cause: Some(Box::new(error)),
-                ..HttpError::new(class, "HTTP provider request failed")
-            }
-        })?;
-        let (parts, body) = response.into_parts();
-        let headers = parts
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        Ok(HttpResponse {
-            status: parts.status.as_u16(),
-            reason: parts
-                .status
-                .canonical_reason()
-                .unwrap_or_default()
-                .to_owned(),
-            version: format!("{:?}", parts.version),
-            headers,
-            body: Box::new(body.into_reader()),
-        })
-    }
-
-    fn send(
-        request: HttpRequest<'_>,
-        provider: bool,
-        root: Option<&[u8]>,
-    ) -> Result<(HttpResponse, String)> {
-        if request.proxy.is_some() && root.is_some() {
-            return Err(HttpError::new(
-                "java.lang.UnsupportedOperationException",
-                "Custom HTTP path roots require a direct connection",
-            ));
-        }
-        let path_agent = (provider && request.proxy.is_none())
-            .then(|| Self::path_agent(request.read_timeout, root));
+    fn send(request: HttpRequest<'_>) -> Result<(HttpResponse, String)> {
         let mut builder = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0);
@@ -485,8 +353,7 @@ impl NativeHttpTransport {
         let mut url = request.url.to_owned();
         let mut forward_headers = true;
         let mut forward_range = true;
-        let attempts = if provider { 5 } else { 20 };
-        for attempt in 0..attempts {
+        for _ in 0..20 {
             let mut query = agent.request(method.as_str(), &url);
             let current = query.request_url().map_err(|_| {
                 HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL")
@@ -543,78 +410,42 @@ impl NativeHttpTransport {
             if let Some((start, end)) = request.range.filter(|_| forward_range) {
                 query = query.set("Range", &format!("bytes={start}-{end}"));
             }
-            let response = if let Some(client) = &path_agent {
-                let target = Self::path_target(&parsed.origin().ascii_serialization(), &url)?;
-                Self::path_request(client, &target, method, &query, request.body)?
+            let result = if method == HttpMethod::Post {
+                query.send_bytes(request.body.unwrap_or_default())
             } else {
-                if provider {
-                    // The optional legacy proxy uses the original URL client.
-                    // Do not send a normalized request to a different resource.
-                    let target = Self::path_target(&parsed.origin().ascii_serialization(), &url)?;
-                    let wire = parsed.as_str().split('#').next().unwrap_or_default();
-                    if target != wire {
-                        return Err(HttpError::new(
-                            "java.lang.UnsupportedOperationException",
-                            "The HTTP proxy cannot preserve this request target",
-                        ));
-                    }
+                query.call()
+            };
+            let response = match result {
+                Ok(value) | Err(ureq::Error::Status(_, value)) => value,
+                Err(ureq::Error::Transport(e)) => return Err(HttpError::transport(e)),
+            };
+            // ureq exposes lowercase names. Keep wire order and repeated
+            // values so getHeaderField returns the final occurrence.
+            let mut headers = Vec::new();
+            for name in response.headers_names() {
+                if headers.iter().any(|(k, _): &(String, String)| k == &name) {
+                    continue;
                 }
-                let result = if method == HttpMethod::Post {
-                    query.send_bytes(request.body.unwrap_or_default())
-                } else {
-                    query.call()
-                };
-                let response = match result {
-                    Ok(value) | Err(ureq::Error::Status(_, value)) => value,
-                    Err(ureq::Error::Transport(e)) => return Err(HttpError::transport(e)),
-                };
-                // ureq exposes lowercase names. Keep wire order and repeated
-                // values so getHeaderField returns the final occurrence.
-                let mut headers = Vec::new();
-                for name in response.headers_names() {
-                    if headers.iter().any(|(k, _): &(String, String)| k == &name) {
-                        continue;
-                    }
-                    headers.extend(
-                        response
-                            .all(&name)
-                            .into_iter()
-                            .map(|v| (name.clone(), v.to_owned())),
-                    );
-                }
-                HttpResponse {
-                    status: response.status(),
-                    reason: response.status_text().into(),
-                    version: response.http_version().into(),
-                    headers,
-                    body: response.into_reader(),
-                }
+                headers.extend(
+                    response
+                        .all(&name)
+                        .into_iter()
+                        .map(|v| (name.clone(), v.to_owned())),
+                );
+            }
+            let response = HttpResponse {
+                status: response.status(),
+                reason: response.status_text().into(),
+                version: response.http_version().into(),
+                headers,
+                body: response.into_reader(),
             };
             let status = response.status;
-            let follow = if provider {
-                attempt + 1 < attempts && matches!(status, 301 | 302 | 303 | 307 | 308)
-            } else {
-                matches!(status, 300 | 301 | 302 | 303 | 307)
-            };
-            if follow {
-                // HttpURLConnection reads the last matching header. The NIO
-                // provider uses the JDK HTTP client's firstValue instead.
-                let location = if provider {
-                    response
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("Location"))
-                        .map(|(_, value)| value.as_str())
-                } else {
-                    response.getHeaderField("Location")
-                };
-                if let Some(location) = location {
+            if matches!(status, 300 | 301 | 302 | 303 | 307) {
+                if let Some(location) = response.getHeaderField("Location") {
                     if let Ok(next) = current.as_url().join(location) {
                         if next.scheme() == current.scheme() {
                             let same_origin = current.as_url().origin() == next.origin();
-                            if provider && status == 303 && method == HttpMethod::Head {
-                                method = HttpMethod::Get;
-                            }
                             if method == HttpMethod::Post {
                                 if status != 307 {
                                     // HttpURLConnection changes POST to a fresh GET.
@@ -629,21 +460,7 @@ impl NativeHttpTransport {
                                 }
                             }
                             forward_headers &= same_origin;
-                            // URI.resolve preserves an absolute Location path.
-                            // Only relative paths require dot-segment resolution.
-                            url = if provider && location.starts_with("//") {
-                                format!("{}:{location}", next.scheme())
-                            } else if provider && location.starts_with('/') {
-                                format!("{}{location}", next.origin().ascii_serialization())
-                            } else if provider
-                                && location.split_once("://").is_some_and(|(scheme, _)| {
-                                    scheme.eq_ignore_ascii_case(next.scheme())
-                                })
-                            {
-                                location.to_owned()
-                            } else {
-                                next.to_string()
-                            };
+                            url = next.to_string();
                             continue;
                         }
                     }

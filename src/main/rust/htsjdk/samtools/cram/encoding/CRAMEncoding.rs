@@ -43,31 +43,6 @@ pub trait CRAMEncoding<T> {
     fn stream(&self) -> EncodingStream {
         EncodingStream::Core
     }
-    /// Build from a slice's reader lookup, passing through a missing stream.
-    /// The lookup borrows only the selected stream, so independent codecs can
-    /// be used concurrently on the same slice.
-    fn buildReadCodecFrom<'a>(
-        &self,
-        select: impl FnOnce(EncodingStream) -> Option<Self::ReadStreams<'a>>,
-    ) -> io::Result<Self::Codec<'a>> {
-        self.buildCodec(select(self.stream()), None)
-    }
-    /// Select the destination by content ID or by core-stream identity.
-    fn buildWriteCodecFrom<'a>(
-        &self,
-        select: impl FnOnce(EncodingStream) -> Option<Self::WriteStreams<'a>>,
-    ) -> io::Result<Self::Codec<'a>> {
-        self.buildCodec(None, select(self.stream()))
-    }
-    /// Bind both directions when the caller has input and output slices.
-    fn buildCodecFrom<'a>(
-        &self,
-        input: impl FnOnce(EncodingStream) -> Option<Self::ReadStreams<'a>>,
-        output: impl FnOnce(EncodingStream) -> Option<Self::WriteStreams<'a>>,
-    ) -> io::Result<Self::Codec<'a>> {
-        let stream = self.stream();
-        self.buildCodec(input(stream), output(stream))
-    }
     fn toSerializedEncodingParams(&self) -> io::Result<Vec<u8>>;
     fn toEncodingDescriptor(&self) -> io::Result<EncodingDescriptor> {
         Ok(EncodingDescriptor::new(

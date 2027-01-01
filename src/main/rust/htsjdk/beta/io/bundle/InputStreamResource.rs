@@ -89,19 +89,6 @@ impl InputStreamResource {
             buffered: Arc::new(Mutex::new(None)),
         })
     }
-    /// Supply the description and object hash of a caller-defined stream.
-    pub fn withStreamMetadata(
-        input: impl Read + Send + 'static,
-        name: &str,
-        content_type: &str,
-        format: Option<&str>,
-        description: &str,
-        hash: i32,
-    ) -> Result<Self> {
-        let mut resource = Self::new(input, name, content_type, format)?;
-        resource.info = StreamInfo::named(description, hash);
-        Ok(resource)
-    }
 }
 impl BundleResource for InputStreamResource {
     fn base(&self) -> &BundleResourceBase {

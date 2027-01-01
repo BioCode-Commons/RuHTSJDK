@@ -223,13 +223,6 @@ impl StreamInfo {
             hash: id as i32,
         }
     }
-    pub(super) fn named(text: &str, hash: i32) -> Self {
-        Self {
-            id: next_id(),
-            text: text.into(),
-            hash,
-        }
-    }
 }
 pub(super) fn prefix(len: i32) -> Result<Vec<u8>> {
     if len < 0 {

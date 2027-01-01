@@ -161,9 +161,6 @@ impl AbstractSAMHeaderRecord for SAMFileHeader {
         // a rejected null SO value. Either path leaves that tag unchanged.
         let _ = Self::setAttribute(self, key, value);
     }
-    fn getStandardTags(&self) -> &'static [&'static str] {
-        Self::STANDARD_TAGS
-    }
     fn getSAMString(&self) -> String {
         Self::getSAMString(self)
     }

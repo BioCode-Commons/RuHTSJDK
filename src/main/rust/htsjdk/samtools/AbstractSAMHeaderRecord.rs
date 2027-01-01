@@ -34,7 +34,6 @@ use std::fmt;
 pub trait AbstractSAMHeaderRecord {
     fn getAttributes(&self) -> &[(String, String)];
     fn setAttribute(&mut self, key: &str, value: Option<&str>);
-    fn getStandardTags(&self) -> &'static [&'static str];
     fn getSAMString(&self) -> String;
 
     fn getAttribute(&self, key: &str) -> Option<&str> {
@@ -145,7 +144,6 @@ macro_rules! header_record {
         impl super::AbstractSAMHeaderRecord for $record {
             fn getAttributes(&self) -> &[(String,String)] { Self::getAttributes(self) }
             fn setAttribute(&mut self,key:&str,value:Option<&str>) { Self::setAttribute(self,key,value); }
-            fn getStandardTags(&self) -> &'static [&'static str] { Self::STANDARD_TAGS }
             fn getSAMString(&self)->String { Self::getSAMString(self) }
             $(fn getId(&self)->Result<Option<&str>,String> { Ok(self.$id()) })?
         }

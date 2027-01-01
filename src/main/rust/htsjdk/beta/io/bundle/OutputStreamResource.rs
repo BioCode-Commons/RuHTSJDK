@@ -49,18 +49,6 @@ impl OutputStreamResource {
             info: StreamInfo::new::<T>(),
         })
     }
-    pub fn withStreamMetadata(
-        output: impl Write + Send + 'static,
-        name: &str,
-        content_type: &str,
-        format: Option<&str>,
-        description: &str,
-        hash: i32,
-    ) -> Result<Self> {
-        let mut resource = Self::new(output, name, content_type, format)?;
-        resource.info = StreamInfo::named(description, hash);
-        Ok(resource)
-    }
 }
 impl BundleResource for OutputStreamResource {
     fn base(&self) -> &BundleResourceBase {

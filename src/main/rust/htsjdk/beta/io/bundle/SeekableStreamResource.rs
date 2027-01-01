@@ -122,18 +122,6 @@ impl SeekableStreamResource {
             info: StreamInfo::new::<T>(),
         })
     }
-    pub fn withStreamMetadata(
-        source: impl SeekableStream + Send + 'static,
-        name: &str,
-        content_type: &str,
-        format: Option<&str>,
-        description: &str,
-        hash: i32,
-    ) -> Result<Self> {
-        let mut resource = Self::new(source, name, content_type, format)?;
-        resource.info = StreamInfo::named(description, hash);
-        Ok(resource)
-    }
 }
 impl BundleResource for SeekableStreamResource {
     fn base(&self) -> &BundleResourceBase {

@@ -24,14 +24,6 @@ pub trait BinaryFeatureCodec: FeatureCodec {
         &mut self,
         source: &mut PositionalBufferedStream<R>,
     ) -> io::Result<FeatureCodecHeader<Self::Header>>;
-
-    /// The already-buffered branch of both Java source factories.
-    fn makeSourceFromPositional<R: Read>(
-        &self,
-        source: PositionalBufferedStream<R>,
-    ) -> PositionalBufferedStream<R> {
-        source
-    }
 }
 
 impl<C: BinaryFeatureCodec, R: Read> CodecSource<C> for PositionalBufferedStream<R> {
