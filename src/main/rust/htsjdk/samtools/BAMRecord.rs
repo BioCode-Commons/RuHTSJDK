@@ -72,7 +72,10 @@ impl BAMRecordError {
         match self {
             Self::Record(e) => e.getMessageOrNull().map(str::to_owned),
             Self::Tag(e) => e.getMessage(),
-            Self::Io(e) => Some(e.to_string()),
+            Self::Io(e) => Some(
+                super::util::BlockGunzipper::intel_error_message(e)
+                    .map_or_else(|| e.to_string(), str::to_owned),
+            ),
             Self::Runtime(s) | Self::StringIndex(s) => Some(s.clone()),
             Self::NegativeArraySize(n) => Some(n.to_string()),
         }

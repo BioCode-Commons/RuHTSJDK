@@ -320,6 +320,9 @@ impl<'a> BinaryCodec<'a> {
         if let Some(e) = cause.downcast_ref::<RuntimeIOException>() {
             return Some(e.getClassName());
         }
+        if super::BlockGunzipper::intel_error_message(error).is_some() {
+            return Some("java.lang.RuntimeException");
+        }
         // Opening a subsequent htsget block may throw a runtime exception.
         // Only checked IOExceptions are wrapped with the codec diagnostic.
         if let Some(e) = cause.downcast_ref::<super::htsget::HtsgetResponseError>() {

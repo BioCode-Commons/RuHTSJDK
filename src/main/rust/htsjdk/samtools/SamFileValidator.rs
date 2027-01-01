@@ -45,7 +45,7 @@ use super::{
     ValidationStringency,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     fs::File,
     io::{self, Read, Write},
@@ -176,6 +176,11 @@ pub trait SamValidationHooks {
     fn startRecords(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Opt in only if progress never inspects or retains the record.
+    /// The default preserves lazy array sharing for callbacks.
+    fn ignores_progress_record(&self) -> bool {
+        false
+    }
     fn progress(&mut self, _record: &SAMRecord) -> io::Result<()> {
         Ok(())
     }
@@ -206,6 +211,7 @@ pub struct SamFileValidator<W, H = ()> {
     warnings: i32,
     errors: i32,
     missing_dictionary: bool,
+    has_null_group: bool,
     quality_count: i32,
     builtin_order: bool,
 }
@@ -234,6 +240,7 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             warnings: 0,
             errors: 0,
             missing_dictionary: false,
+            has_null_group: false,
             quality_count: 0,
             builtin_order: false,
         }
@@ -539,22 +546,41 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
             self.report(Kind::MISSING_READ_GROUP, "Read groups is empty")?;
         }
         let programs = header.getProgramRecords();
-        for (i, program) in programs.iter().enumerate() {
-            let id = program.getProgramGroupId();
-            for other in &programs[i + 1..] {
-                if id == other.getProgramGroupId() {
-                    self.report(
-                        Kind::DUPLICATE_PROGRAM_GROUP_ID,
-                        &format!("Duplicate program group id: {}", id.unwrap_or("null")),
-                    )?;
+        if programs.len() > 1 {
+            // Emit one diagnostic per equal pair in left-endpoint order.
+            // Java calls equals on the left ID only, never on the final ID.
+            let mut remaining = HashMap::<&str, usize>::new();
+            for id in programs.iter().filter_map(|p| p.getProgramGroupId()) {
+                *remaining.entry(id).or_default() += 1;
+            }
+            for program in &programs[..programs.len() - 1] {
+                let id = program.getProgramGroupId().ok_or_else(|| {
+                    SAMRecordError::NullPointer(
+                        r#"Cannot invoke "String.equals(Object)" because the return value of "htsjdk.samtools.SAMProgramRecord.getProgramGroupId()" is null"#.into(),
+                    )
+                })?;
+                let count = remaining.get_mut(id).expect("counted program ID");
+                *count -= 1;
+                if *count > 0 && !self.ignored.contains(&Kind::DUPLICATE_PROGRAM_GROUP_ID) {
+                    let message = format!("Duplicate program group id: {id}");
+                    for _ in 0..*count {
+                        self.report(Kind::DUPLICATE_PROGRAM_GROUP_ID, &message)?;
+                    }
                 }
             }
         }
+        // In-memory headers can contain a null ID. Java distinguishes it
+        // from the four characters "null" except when rendering a message.
         let mut groups = HashSet::new();
+        self.has_null_group = false;
         for group in header.getReadGroups() {
             let id = group.getReadGroupId();
-            let name = id.unwrap_or("null");
-            if !groups.insert(name.to_owned()) {
+            let duplicate = match id {
+                Some(name) => !groups.insert(name.to_owned()),
+                None => std::mem::replace(&mut self.has_null_group, true),
+            };
+            if duplicate {
+                let name = id.unwrap_or("null");
                 self.report(
                     Kind::DUPLICATE_READ_GROUP_ID,
                     &format!("Duplicate read group id: {name}"),
@@ -580,19 +606,44 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
         let mut detector = QualityEncodingDetector::new();
         let comparator = order.getComparatorInstance();
         let mut previous: Option<SAMRecord> = None;
+        let borrow_qualities = self.hooks.ignores_progress_record();
         for result in iter {
             let mut record = result?;
-            let quality_missing = match record.tryGetBaseQualities()? {
-                // One actual Phred 9 also encodes as "*" in the Java check.
-                Some(scores) if detector.observe_valid_phred(scores) => scores == [b'*' - 33],
-                _ => {
-                    let text = record.getBaseQualityString()?.unwrap_or_default();
-                    detector.addSamRecord(&Quality(&text))?;
-                    text == "*"
+            // The detector accepts only non-empty, in-range scores. A miss
+            // does not change it and must still take the checked getter.
+            let borrowed = if borrow_qualities {
+                record
+                    .pending_bam_qualities()
+                    .filter(|q| detector.observe_valid_phred(q))
+            } else {
+                None
+            };
+            let quality_missing = if let Some(scores) = borrowed {
+                scores == [b'*' - 33]
+            } else {
+                match record.tryGetBaseQualities()? {
+                    // One actual Phred 9 also encodes as "*" in the Java check.
+                    Some(scores) if detector.observe_valid_phred(scores) => scores == [b'*' - 33],
+                    _ => {
+                        let text = record.getBaseQualityString()?.unwrap_or_default();
+                        detector.addSamRecord(&Quality(&text))?;
+                        text == "*"
+                    }
                 }
             };
             let number = progress.wrapping_add(1);
-            if let Some(errors) = record.isValid()? {
+            let errors = if let Some(scores) = borrowed {
+                SAMRecord::validate_fields_with_quality_length(
+                    &mut &record,
+                    false,
+                    false,
+                    false,
+                    Some(scores.len() as i32),
+                )?
+            } else {
+                record.isValid()?
+            };
+            if let Some(errors) = errors {
                 for mut error in errors {
                     error.setRecordNumber(number);
                     self.add(error)?;
@@ -620,7 +671,11 @@ impl<W: Write, H: SamValidationHooks> SamFileValidator<W, H> {
                     Some("A record is missing a read group"),
                     name,
                 ))?,
-                Some(rg) if !groups.contains(rg.getId().unwrap_or("null")) => {
+                Some(rg)
+                    if !rg
+                        .getId()
+                        .map_or(self.has_null_group, |id| groups.contains(id)) =>
+                {
                     self.add(Diagnostic::new(
                         Kind::READ_GROUP_NOT_FOUND,
                         Some("A record has a read group not found in the header: "),

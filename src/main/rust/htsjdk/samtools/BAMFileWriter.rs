@@ -298,6 +298,10 @@ impl<'a> BAMFileWriter<'a> {
         // ordered so the BAI always sees committed virtual offsets.
         let limit = self.writer.getWriter().stream.preview_limit();
         let window = limit.saturating_mul(BLOCK);
+        // With four available CPUs, stage up to one extra window of bytes
+        // from the same input batch. Only committed blocks release slots.
+        let refill = limit == 8 && !cfg!(feature = "scoped-bgzf");
+        let stage_limit = if refill { window * 2 } else { window };
         let record_limit = limit.saturating_mul(256).clamp(4096, 65536);
         let mut ends = Vec::new();
         let result = produce(&mut |rows| {
@@ -344,15 +348,17 @@ impl<'a> BAMFileWriter<'a> {
                         }
                         sent += BLOCK;
                     }
-                    if sent == window || bytes.len() >= window || ends.len() == record_limit {
+                    if bytes.len() >= stage_limit || ends.len() == record_limit {
                         break;
                     }
                 }
                 let sink = self.writer.getWriter();
+                let staged = ends.last().map_or(0, |e| e.0);
                 let mut consumed = 0;
                 for (end, span) in &mut ends {
                     let end = *end;
                     let row = &mut rows[first];
+                    let previous = consumed;
                     let pos = sink.advance_index(row, &bytes, &mut consumed, end)?;
                     if let Err(e) = sink.index_at(row, start, pos, true, span.take()) {
                         sink.stream.return_index_tail(bytes, consumed, end);
@@ -360,6 +366,17 @@ impl<'a> BAMFileWriter<'a> {
                     }
                     start = pos;
                     first += 1;
+                    if refill && consumed != previous {
+                        // Oversized records may have used the serial fallback.
+                        // Never requeue a block whose address was committed.
+                        sent = sent.max(consumed);
+                        while staged.saturating_sub(sent) >= BLOCK && sent - consumed < window {
+                            if !sink.stream.queue_index_block(&bytes[sent..sent + BLOCK]) {
+                                break;
+                            }
+                            sent += BLOCK;
+                        }
+                    }
                 }
                 let end = bytes.len();
                 if failure.as_ref().is_some_and(|x| x.1)

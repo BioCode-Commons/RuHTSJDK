@@ -507,7 +507,22 @@ impl State<'_> {
         // Fall back in order for bad DEFLATE or ISIZE. The serial path
         // retains the preceding destination tail on an overstated ISIZE,
         // checks CRCs and performs any rejection callback exactly once.
-        let result = if job.exact && self.allow_inflate {
+        // Verify in stream order using the checksum policy in force when
+        // this member is consumed. Replay a failure through the original
+        // decoder to preserve its error and destination buffer semantics.
+        let result = if job.exact
+            && self.allow_inflate
+            && (!self.gunzipper.checks_crc()
+                || self
+                    .gunzipper
+                    .verify_crc(
+                        &job.bytes,
+                        u32::from_le_bytes(
+                            job.wire[job.length - 8..job.length - 4].try_into().unwrap(),
+                        ),
+                    )
+                    .is_ok())
+        {
             let old = self.current.take().map(|b| b.bytes).unwrap_or_default();
             let bytes = std::mem::replace(&mut job.bytes, old);
             Ok(DecompressedBlock::new(
@@ -658,13 +673,19 @@ impl<'a> BlockCompressedInputStream<'a> {
     pub fn setCheckCrcs(&mut self, check: bool) {
         let state = self.state.get_mut();
         state.gunzipper.setCheckCrcs(check);
-        if check {
-            state.allow_inflate = false;
-        }
     }
 
     /// Private opt-in for a disposable sequential local BGZF iterator.
     pub(crate) fn start_inflate(&mut self, count: usize) -> bool {
+        if self.state.get_mut().gunzipper.checks_crc() {
+            return false;
+        }
+        self.start_ordered_inflate(count)
+    }
+
+    // A single forward scan can opt into read-ahead with CRCs enabled.
+    // Indexed seeks and other readers keep their existing serial fallback.
+    pub(in crate::htsjdk::samtools) fn start_ordered_inflate(&mut self, count: usize) -> bool {
         let state = self.state.get_mut();
         if count == 0 || !state.allow_inflate || !matches!(state.source, Source::File(_)) {
             return false;

@@ -587,6 +587,9 @@ impl<'a> BlockCompressedOutputStream<'a> {
         self.preview.as_ref().map_or(1, |q| q.block_limit)
     }
     pub(in crate::htsjdk::samtools) fn queue_index_block(&mut self, block: &[u8]) -> bool {
+        if self.deferred_error.is_some() || self.block_len != 0 {
+            return false;
+        }
         let Some(q) = &mut self.preview else {
             return false;
         };

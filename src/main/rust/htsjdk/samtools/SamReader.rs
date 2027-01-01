@@ -63,7 +63,12 @@ impl SamReaderError {
             Self::Prefetch(e) => e.className(),
             Self::Index(e) => e.className(),
             Self::Indexing(e) => e.getClassName(),
-            Self::Io(e) if super::cram::structure::block::Block::is_crc_mismatch(e) => {
+            // Format detection inflates the first BGZF member before a
+            // BinaryCodec exists. Preserve unchecked decoder failures here too.
+            Self::Io(e)
+                if super::cram::structure::block::Block::is_crc_mismatch(e)
+                    || super::util::BlockGunzipper::intel_error_message(e).is_some() =>
+            {
                 "java.lang.RuntimeException"
             }
             Self::Io(_) => "htsjdk.samtools.util.RuntimeIOException",
@@ -101,7 +106,10 @@ impl fmt::Display for SamReaderError {
             Self::Prefetch(e) => fmt::Display::fmt(e, f),
             Self::Index(e) => fmt::Display::fmt(e, f),
             Self::Indexing(e) => fmt::Display::fmt(e, f),
-            Self::Io(e) => fmt::Display::fmt(e, f),
+            Self::Io(e) => match super::util::BlockGunzipper::intel_error_message(e) {
+                Some(message) => f.write_str(message),
+                None => fmt::Display::fmt(e, f),
+            },
             Self::Record(e) => fmt::Display::fmt(e, f),
             Self::Header(e) => fmt::Display::fmt(e, f),
             Self::Line(e) => fmt::Display::fmt(e, f),

@@ -14,6 +14,19 @@ enum Fault {
     Lookback,
 }
 
+// GKL throws an unchecked exception for malformed input. Keep its type
+// through Read so BinaryCodec can distinguish it from an I/O failure.
+#[derive(Debug)]
+pub(super) struct InflateError(pub(super) &'static str);
+
+impl std::fmt::Display for InflateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "java.lang.RuntimeException: {}", self.0)
+    }
+}
+
+impl std::error::Error for InflateError {}
+
 type Result<T> = std::result::Result<T, Fault>;
 
 struct Bits<'a> {
@@ -265,13 +278,13 @@ pub(super) fn inflate(
     };
     let message = match prefix.decode(&mut bits) {
         Ok(()) | Err(Fault::NeedInput) => return Ok(prefix.produced.min(prefix.output.len())),
-        Err(Fault::Block) => "java.lang.RuntimeException: Invalid deflate block found.",
-        Err(Fault::Symbol) => "java.lang.RuntimeException: Invalid deflate symbol found.",
-        Err(Fault::Lookback) => "java.lang.RuntimeException: Invalid lookback distance found.",
+        Err(Fault::Block) => "Invalid deflate block found.",
+        Err(Fault::Symbol) => "Invalid deflate symbol found.",
+        Err(Fault::Lookback) => "Invalid lookback distance found.",
     };
     Err((
         prefix.produced.min(prefix.output.len()),
-        io::Error::new(io::ErrorKind::InvalidData, message),
+        io::Error::new(io::ErrorKind::InvalidData, InflateError(message)),
     ))
 }
 

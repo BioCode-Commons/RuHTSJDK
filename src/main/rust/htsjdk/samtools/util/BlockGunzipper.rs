@@ -154,7 +154,17 @@ impl BlockGunzipper {
         Ok(std::mem::replace(&mut self.scratch, previous))
     }
 
-    fn verify_crc(&self, output: &[u8], crc: u32) -> io::Result<()> {
+    pub(in crate::htsjdk::samtools) fn intel_error_message(
+        error: &io::Error,
+    ) -> Option<&'static str> {
+        error.get_ref()?.downcast_ref::<intel_inflater::InflateError>().map(|e| e.0)
+    }
+
+    pub(super) fn checks_crc(&self) -> bool {
+        self.check_crcs
+    }
+
+    pub(super) fn verify_crc(&self, output: &[u8], crc: u32) -> io::Result<()> {
         if self.check_crcs && crc32fast::hash(output) != crc {
             return Err(invalid("CRC mismatch"));
         }

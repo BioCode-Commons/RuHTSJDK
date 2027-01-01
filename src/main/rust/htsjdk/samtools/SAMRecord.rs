@@ -4616,6 +4616,18 @@ impl SAMRecord {
         packed: bool,
         final_tags: bool,
     ) -> Result<Option<Vec<SAMValidationError>>, I::Error> {
+        Self::validate_fields_with_quality_length(input, firstOnly, packed, final_tags, None)
+    }
+
+    // The file validator can supply the length of raw BAM qualities it
+    // already inspected. Do not move this check ahead of tag diagnostics.
+    pub(super) fn validate_fields_with_quality_length<I: ValidationInput>(
+        input: &mut I,
+        firstOnly: bool,
+        packed: bool,
+        final_tags: bool,
+        verified: Option<i32>,
+    ) -> Result<Option<Vec<SAMValidationError>>, I::Error> {
         use SAMValidationErrorType::*;
         let mut errors = Vec::new();
         macro_rules! report {
@@ -4779,7 +4791,7 @@ impl SAMRecord {
             None if final_tags && packed_tags => input.checkedQualityLength(),
             None => None,
         };
-        let qual_len = match checked_quality {
+        let qual_len = match verified.or(checked_quality) {
             Some(qualities) => qualities,
             None => input.qualities()?.ok_or_else(||RecordError::NullPointer(
                 "Cannot read the array length because the return value of \"htsjdk.samtools.SAMRecord.getBaseQualities()\" is null".into()))?.len() as i32,

@@ -299,6 +299,25 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         program: Option<&str>,
         out: &mut Vec<u8>,
     ) -> Option<Option<std::ops::Range<usize>>> {
+        // In this BWA layout the only changes needed for Java tag order
+        // are inserting PG before RG and moving BQ ahead of MQ and XT.
+        // The quality reader ignores the contents of XA, MD and BQ. For
+        // writing we must validate those strings before copying any data.
+        if let Some((rg, am, _)) = Self::bwa_layout(input) {
+            if input[8..rg].is_ascii() && input[am + 23..].is_ascii() {
+                out.extend_from_slice(&input[..rg]);
+                if let Some(pg) = program {
+                    out.extend_from_slice(b"PGZ");
+                    out.extend_from_slice(pg.as_bytes());
+                    out.push(0);
+                }
+                let group = out.len() + 3..out.len() + (am - rg) - 1;
+                out.extend_from_slice(&input[rg..am + 12]);
+                out.extend_from_slice(&input[am + 20..]);
+                out.extend_from_slice(&input[am + 12..am + 20]);
+                return Some(Some(group));
+            }
+        }
         let edit = program.map(|value| (i16::from_le_bytes(*b"PG"), value));
         Self::canonical_group_impl::<true, true>(input, edit.as_slice(), out, false)
     }
@@ -902,6 +921,12 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
     // Other tag orders and integer widths use the general scalar visitor.
     #[inline]
     pub(super) fn bwa_quality_tags(input: &[u8]) -> Option<i32> {
+        Self::bwa_layout(input).map(|(_, _, mq)| mq)
+    }
+
+    // Return the offsets of RG and AM and the signed mate mapping quality.
+    #[inline]
+    fn bwa_layout(input: &[u8]) -> Option<(usize, usize, i32)> {
         let (prefix, mut rest) = input.split_first_chunk::<8>()?;
         if &prefix[..3] != b"X0c" || &prefix[4..7] != b"X1c" {
             return None;
@@ -925,7 +950,9 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         {
             return None;
         }
-        Some(i32::from(scalars[15] as i8))
+        let rg = input.len() - group.len() - 3;
+        let am = input.len() - tail.len() - 23;
+        Some((rg, am, i32::from(scalars[15] as i8)))
     }
 
     // Check both the type widths and the entire table, including any

@@ -430,6 +430,16 @@ impl Slice {
         cache: &mut CompressorCache,
         stringency: ValidationStringency,
     ) -> io::Result<Vec<Record>> {
+        self.fold_records(cache, stringency, Vec::with_capacity, Vec::push)
+    }
+
+    fn fold_records<T>(
+        &self,
+        cache: &mut CompressorCache,
+        stringency: ValidationStringency,
+        init: impl FnOnce(usize) -> T,
+        mut accept: impl FnMut(&mut T, Record),
+    ) -> io::Result<T> {
         let header = self
             .header
             .try_borrow()
@@ -445,12 +455,12 @@ impl Slice {
             return Err(argument(format!("Illegal Capacity: {}", self.records)));
         }
         // Reserve a complete default slice, never an unbounded file count.
-        let mut records = Vec::with_capacity(self.records.min(10_000) as usize);
+        let mut records = init(self.records.min(10_000) as usize);
         let mut start = self.alignment.getAlignmentStart();
         for i in 0..self.records {
             let record = reader.readCRAMRecord(self.counter.wrapping_add(i64::from(i)), start)?;
             start = record.getAlignmentStart();
-            records.push(record);
+            accept(&mut records, record);
         }
         Ok(records)
     }
@@ -705,9 +715,19 @@ impl Slice {
         }
         let mut spans = BTreeMap::new();
         let mut order = SpanOrder::new();
-        for record in self.deserializeCRAMRecords(cache, stringency)? {
-            Self::mergeRecordSpan(&record, &mut spans, &mut order)?;
-        }
+        // An index only needs the spans. Drop each decoded record after
+        // merging, but finish decoding the entire slice even on a bad span:
+        // decoding errors precede span errors in the original two passes.
+        self.fold_records(
+            cache,
+            stringency,
+            |_| Ok(()),
+            |result, record| {
+                if result.is_ok() {
+                    *result = Self::mergeRecordSpan(&record, &mut spans, &mut order);
+                }
+            },
+        )??;
         Ok(MultiRefAlignmentSpans {
             keys: order.into_keys(),
             spans,

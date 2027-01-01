@@ -103,6 +103,9 @@ impl BAMFileReaderError {
     }
     pub fn getMessage(&self) -> Option<String> {
         match self {
+            Self::Io(e) => Some(
+                BlockGunzipper::intel_error_message(e).map_or_else(|| e.to_string(), str::to_owned),
+            ),
             Self::Index(e) => e.getMessage(),
             Self::Record(e) => e.getMessage(),
             _ => Some(self.to_string()),
@@ -1522,7 +1525,7 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
             && it.reader.factory.supports_read_end_projection()
         {
             if let BamInput::Sync(stream) = &mut it.reader.stream {
-                stream.start_inflate(it.reader.inflate_workers);
+                stream.start_ordered_inflate(it.reader.inflate_workers);
             }
         }
         Ok(it)
@@ -2221,7 +2224,15 @@ impl<'reader, 'input> BAMFileIterator<'reader, 'input> {
                 // Coverage of the entire tag list matters even after RG.
                 // BWA supplies one MQ. The plain scalar path proves both MC
                 // and MQ are absent, preserving the distinct chimera rule.
-                let bwa_mq = if inserts || scalar_pair || scan == QualityScan::PicardAlignment {
+                // Quality-only scans already accept the complete BWA layout
+                // through scan_mate_quality. Check it before plain_pair_tags
+                // to avoid visiting the same fields again after reaching RG.
+                let bwa_mq = if inserts
+                    || scalar_pair
+                    || matches!(
+                        scan,
+                        QualityScan::PicardAlignment | QualityScan::ScalarMetrics
+                    ) {
                     super::BinaryTagCodec::bwa_quality_tags(tags)
                 } else {
                     None
