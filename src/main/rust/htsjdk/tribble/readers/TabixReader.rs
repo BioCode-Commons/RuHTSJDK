@@ -159,10 +159,19 @@ impl<'a> TabixReader<'a> {
     }
 
     pub fn withIndex(file_path: &str, index_path: Option<&str>) -> io::Result<Self> {
-        Self::fromSeekable(
+        Self::withIndexTarget(file_path, index_path, None)
+    }
+
+    pub(crate) fn withIndexTarget(
+        file_path: &str,
+        index_path: Option<&str>,
+        target: Option<&str>,
+    ) -> io::Result<Self> {
+        Self::fromSeekableTarget(
             file_path,
             index_path,
             SeekableBufferedStream::new(open(file_path)?),
+            target,
         )
     }
 
@@ -182,6 +191,15 @@ impl<'a> TabixReader<'a> {
         index_path: Option<&str>,
         stream: impl SeekableStream + 'a,
     ) -> io::Result<Self> {
+        Self::fromSeekableTarget(file_path, index_path, stream, None)
+    }
+
+    fn fromSeekableTarget(
+        file_path: &str,
+        index_path: Option<&str>,
+        stream: impl SeekableStream + 'a,
+        target: Option<&str>,
+    ) -> io::Result<Self> {
         let default_index;
         let path = if let Some(path) = index_path {
             path
@@ -190,7 +208,7 @@ impl<'a> TabixReader<'a> {
             &default_index
         };
         let index = SeekableBufferedStream::withBufferSize(open(path)?, 128000)?;
-        Self::fromStreams(file_path, stream, index)
+        Self::fromStreamsTarget(file_path, stream, index, target)
     }
 
     pub fn fromSeekableWithWrapper(
@@ -209,9 +227,18 @@ impl<'a> TabixReader<'a> {
         stream: impl SeekableStream + 'a,
         index_stream: impl SeekableStream,
     ) -> io::Result<Self> {
+        Self::fromStreamsTarget(file_path, stream, index_stream, None)
+    }
+
+    fn fromStreamsTarget(
+        file_path: &str,
+        stream: impl SeekableStream + 'a,
+        index_stream: impl SeekableStream,
+        target: Option<&str>,
+    ) -> io::Result<Self> {
         let input = BlockCompressedInputStream::fromSeekable(stream);
         let mut raw = BlockCompressedInputStream::fromSeekable(index_stream);
-        let index = Index::read(&mut raw)?;
+        let index = Index::read(&mut raw, target)?;
         raw.close()?;
         Ok(Self {
             file_path: file_path.to_owned(),
@@ -337,7 +364,7 @@ impl fmt::Display for TabixReader<'_> {
 }
 
 impl Index {
-    fn read(input: &mut BlockCompressedInputStream<'_>) -> io::Result<Self> {
+    fn read(input: &mut BlockCompressedInputStream<'_>, target: Option<&str>) -> io::Result<Self> {
         // The structural decoder requires complete fields and grows its
         // collections as entries arrive. This prevents a truncated file
         // from fabricating arbitrarily many entries from EOF padding.
@@ -368,6 +395,23 @@ impl Index {
             }
         }
 
+        // Chunk endpoints and linear offsets are opaque 64-bit values. Consume
+        // all words, including split words, without allocating for other IDs.
+        fn consume_words(input: &mut BlockCompressedInputStream<'_>, mut count: usize) -> io::Result<()> {
+            while count != 0 {
+                if let Some(n) = input.takeBuffered(|data| {
+                    let n = (data.len() / 8).min(count);
+                    (n != 0).then_some((n * 8, n))
+                }) {
+                    count -= n;
+                } else {
+                    long(input)?;
+                    count -= 1;
+                }
+            }
+            Ok(())
+        }
+
         input.read_exact(&mut [0; 4])?;
         let references = count(input)?;
         let format = TabixFormat::withColumns(
@@ -387,10 +431,24 @@ impl Index {
             }
             names.insert(name, i as i32);
         }
+        // Resolve after parsing every name, using the same last-ID rule as
+        // chr2tid. An absent target still requires a full index validation.
+        let requested = target.map(|name| names.get(name).copied().unwrap_or(-1));
         let mut sequences = Vec::new();
-        for _ in 0..references {
+        for tid in 0..references {
             let mut reference = ReferenceIndex::default();
             let bins = count(input)?;
+            if requested.is_some_and(|id| id != tid) {
+                for _ in 0..bins {
+                    int(input)?;
+                    let chunks = count(input)?;
+                    consume_words(input, chunks as usize * 2)?;
+                }
+                let offsets = count(input)?;
+                consume_words(input, offsets as usize)?;
+                sequences.push(reference);
+                continue;
+            }
             // Cap reservations independently of declared sizes. Grow
             // only as complete entries arrive.
             reference.bins = Bins::Ordered(Vec::with_capacity((bins as usize).min(4096)));
@@ -683,6 +741,15 @@ impl TabixIterator<'_, '_> {
     pub(crate) fn next_indexed_line(
         &mut self,
     ) -> io::Result<Option<(String, Option<(usize, usize, i32, i32)>)>> {
+        self.next_indexed_with(String::new())
+    }
+
+    // The caller can donate a line whose previous record has been released.
+    // Long, split and non-ASCII lines keep their original owned allocation.
+    pub(crate) fn next_indexed_with(
+        &mut self,
+        mut reusable: String,
+    ) -> io::Result<Option<(String, Option<(usize, usize, i32, i32)>)>> {
         if self.eof {
             return Ok(None);
         }
@@ -703,14 +770,7 @@ impl TabixIterator<'_, '_> {
             // Borrow ASCII records in one BGZF block until the range check.
             // Keep readLineFrom for split blocks, non-ASCII bytes and unterminated
             // lines. Only LF terminates a record, and CR is part of its contents.
-            let line = if let Some((line, current)) = self.input.takeBufferedWithPointer(|bytes| {
-                let end = memchr::memchr(b'\n', bytes)?;
-                let prefix = &bytes[..end];
-                if !prefix.is_ascii() {
-                    return None;
-                }
-                Some((end + 1, std::str::from_utf8(prefix).ok()?))
-            }) {
+            let line = if let Some((line, current)) = self.input.takeAsciiLineWithPointer() {
                 self.current = current;
                 Cow::Borrowed(line)
             } else if let Some(line) = TabixReader::readLineFrom(self.input)? {
@@ -742,7 +802,16 @@ impl TabixIterator<'_, '_> {
                 break;
             }
             if record.end > self.target.beg {
-                return Ok(Some((line.into_owned(), checked)));
+                let text = match line {
+                    Cow::Borrowed(text) if reusable.capacity() >= text.len()
+                        && reusable.capacity() <= 4096 => {
+                        reusable.clear();
+                        reusable.push_str(text);
+                        reusable
+                    }
+                    other => other.into_owned(),
+                };
+                return Ok(Some((text, checked)));
             }
         }
         self.eof = true;

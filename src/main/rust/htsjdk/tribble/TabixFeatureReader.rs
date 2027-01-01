@@ -47,6 +47,7 @@ pub struct TabixFeatureReader<C: AsciiFeatureCodec> {
     header: FeatureCodecHeader<C::Header>,
     tabix: TabixReader<'static>,
     names: Vec<String>,
+    index_target: Option<String>,
 }
 
 impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
@@ -62,12 +63,27 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
     pub fn withWrappers(
         file: &str,
         index: Option<&str>,
-        mut codec: C,
+        codec: C,
         wrapper: Option<fn(File) -> File>,
         index_wrapper: Option<fn(File) -> File>,
     ) -> io::Result<Self> {
+        Self::withTarget(file, index, codec, wrapper, index_wrapper, None)
+    }
+
+    pub(super) fn withTarget(
+        file: &str,
+        index: Option<&str>,
+        mut codec: C,
+        wrapper: Option<fn(File) -> File>,
+        index_wrapper: Option<fn(File) -> File>,
+        target: Option<&str>,
+    ) -> io::Result<Self> {
         let path = codec.getPathToDataFile(file).map_err(io::Error::other)?;
-        let tabix = TabixReader::withWrappers(&path, index, wrapper, index_wrapper)?;
+        let tabix = if target.is_some() {
+            TabixReader::withIndexTarget(&path, index, target)?
+        } else {
+            TabixReader::withWrappers(&path, index, wrapper, index_wrapper)?
+        };
         let names = sequence_names(&tabix);
         let header = Self::readHeader(&path, &mut codec)
             .map_err(|err| AbstractFeatureReader::headerError(&path, err))?;
@@ -77,6 +93,7 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
             header,
             tabix,
             names,
+            index_target: target.map(str::to_owned),
         })
     }
 
@@ -159,6 +176,10 @@ impl<C: AsciiFeatureCodec> FeatureReader for TabixFeatureReader<C> {
         start: i32,
         end: i32,
     ) -> io::Result<Box<dyn CloseableTribbleIterator<C::Record> + '_>> {
+        if self.index_target.as_deref().is_some_and(|name| name != chr) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "Tabix reader was opened for a different sequence"));
+        }
         let tid = self.tabix.chr2tid(chr);
         if tid < 0 {
             return Ok(Box::new(EmptyIterator::<C::Record>::new()));
@@ -235,7 +256,7 @@ impl<'a, C: AsciiFeatureCodec> TabixFeatureIterator<'a, C> {
         loop {
             let prefix = match &mut self.lines {
                 Input::Indexed(query) => {
-                    let next = query.next_indexed_line()
+                    let next = query.next_indexed_with(std::mem::take(line))
                         .map_err(|e| io::Error::new(e.kind(), RuntimeIOException::withCause(e)))?;
                     let Some((text, prefix)) = next else { break };
                     *line = text;

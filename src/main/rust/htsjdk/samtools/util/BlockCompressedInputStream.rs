@@ -84,12 +84,58 @@ impl fmt::Display for FileTermination {
     }
 }
 
+// Text queries validate the entire decompressed member once. A classified
+// member still owns exactly the original allocation, including if a file
+// is mixed, interrupted by a split UTF-8 sequence, or read as raw bytes.
+enum MemberBytes {
+    Raw(Vec<u8>),
+    Ascii(String),
+    Mixed(Vec<u8>),
+}
+
+impl MemberBytes {
+    fn classify(&mut self) {
+        let Self::Raw(bytes) = self else { return };
+        *self = if bytes.is_ascii() {
+            match String::from_utf8(std::mem::take(bytes)) {
+                Ok(text) => Self::Ascii(text),
+                Err(error) => Self::Mixed(error.into_bytes()),
+            }
+        } else {
+            Self::Mixed(std::mem::take(bytes))
+        };
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Raw(bytes) | Self::Mixed(bytes) => bytes,
+            Self::Ascii(text) => text.into_bytes(),
+        }
+    }
+}
+
+impl std::ops::Deref for MemberBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Raw(bytes) | Self::Mixed(bytes) => bytes,
+            Self::Ascii(text) => text.as_bytes(),
+        }
+    }
+}
+
+impl fmt::Debug for MemberBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
 /// A decompressed member or a deferred input error, corresponding to the
 /// protected nested Java class used by the block reader.
 #[derive(Debug)]
 pub struct DecompressedBlock {
     address: i64,
-    bytes: Vec<u8>,
+    bytes: MemberBytes,
     compressed_size: i32,
     exception: Option<io::Error>,
 }
@@ -98,7 +144,7 @@ impl DecompressedBlock {
     pub fn new(address: i64, bytes: Vec<u8>, compressed_size: i32) -> Self {
         Self {
             address,
-            bytes,
+            bytes: MemberBytes::Raw(bytes),
             compressed_size,
             exception: None,
         }
@@ -107,7 +153,7 @@ impl DecompressedBlock {
     pub fn withException(address: i64, compressed_size: i32, exception: io::Error) -> Self {
         Self {
             address,
-            bytes: Vec::new(),
+            bytes: MemberBytes::Raw(Vec::new()),
             compressed_size,
             exception: Some(exception),
         }
@@ -284,7 +330,7 @@ impl State<'_> {
         if block.compressed_size == 0 {
             return Ok(None);
         }
-        Ok(Some((block.bytes.as_slice(), &mut self.offset)))
+        Ok(Some((&block.bytes[..], &mut self.offset)))
     }
 
     fn remaining(&self) -> &[u8] {
@@ -432,7 +478,7 @@ impl State<'_> {
         length: usize,
         size: usize,
     ) -> io::Result<DecompressedBlock> {
-        let previous = current.take().map(|b| b.bytes).unwrap_or_default();
+        let previous = current.take().map(|b| b.bytes.into_bytes()).unwrap_or_default();
         let bytes = gunzipper.unzip_owned(previous, &wire[..length], size)?;
         Ok(DecompressedBlock::new(address, bytes, length as i32))
     }
@@ -523,7 +569,7 @@ impl State<'_> {
                     )
                     .is_ok())
         {
-            let old = self.current.take().map(|b| b.bytes).unwrap_or_default();
+            let old = self.current.take().map(|b| b.bytes.into_bytes()).unwrap_or_default();
             let bytes = std::mem::replace(&mut job.bytes, old);
             Ok(DecompressedBlock::new(
                 job.address,
@@ -766,6 +812,32 @@ impl<'a> BlockCompressedInputStream<'a> {
         select: impl FnOnce(&'b [u8]) -> Option<(usize, T)>,
     ) -> Option<T> {
         self.take_buffered_prefix(select).map(|(value, _, _)| value)
+    }
+
+    // Consume an ASCII line from a single BGZF member. If the current line is
+    // split, lacks LF or contains a non-ASCII byte, leave the position intact.
+    pub(in crate::htsjdk) fn takeAsciiLineWithPointer(&mut self) -> Option<(&str, i64)> {
+        let state = self.state.get_mut();
+        let block = state.current.as_mut()?;
+        if block.bytes.len() > 1 << 16 {
+            return None;
+        }
+        block.bytes.classify();
+        let at = state.offset;
+        let remaining = block.bytes.get(at..)?;
+        let end = memchr::memchr(b'\n', remaining)?;
+        let prefix = match &block.bytes {
+            MemberBytes::Ascii(text) => text.get(at..at + end)?,
+            _ => {
+                let prefix = &remaining[..end];
+                if !prefix.is_ascii() {
+                    return None;
+                }
+                std::str::from_utf8(prefix).ok()?
+            }
+        };
+        state.offset = at + end + 1;
+        Some((prefix, block.file_pointer(state.offset)))
     }
 
     /// Return the post-read virtual position while a view of the consumed

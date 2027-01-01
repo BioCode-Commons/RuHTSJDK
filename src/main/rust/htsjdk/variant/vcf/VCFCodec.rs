@@ -62,7 +62,7 @@ impl VCFCodec {
     pub fn intoIndexCodec(self) -> impl crate::htsjdk::tribble::index::FactoryCodec {
         VCFStreamCodec {
             codec: self,
-            block_sample: None,
+            ..Default::default()
         }
     }
 
@@ -99,16 +99,64 @@ pub enum VCFStreamRecord {
 /// Keep the immutable text, validated offsets and input sample together.
 /// Replacing just the text would invalidate both the interval and the index.
 pub struct VCFReferenceBlock {
-    text: String,
+    data: BlockStorage,
     contig_len: usize,
     start: i32,
     end: i32,
+}
+
+struct BlockLine {
+    text: String,
     sample: Arc<str>,
+}
+
+enum BlockStorage {
+    Owned(BlockLine),
+    Indexed(Arc<BlockLine>),
+}
+
+impl BlockStorage {
+    fn line(&self) -> &BlockLine {
+        match self {
+            Self::Owned(line) => line,
+            Self::Indexed(line) => line,
+        }
+    }
+}
+
+// The Tribble cursor eagerly reads the next record before returning the
+// current one. Rotate two small buffers. If a caller retained an earlier
+// record it still has an Arc, so get_mut refuses to overwrite its contents.
+#[derive(Default)]
+struct IndexedLines {
+    buffers: [Option<Arc<BlockLine>>; 2],
+    next: usize,
+}
+
+impl IndexedLines {
+    fn capture(&mut self, text: &mut String, sample: &Arc<str>) -> BlockStorage {
+        if text.capacity() <= 4096 {
+            let slot = self.next;
+            self.next ^= 1;
+            let line = self.buffers[slot].get_or_insert_with(|| Arc::new(BlockLine {
+                text: String::new(),
+                sample: Arc::clone(sample),
+            }));
+            if let Some(reusable) = Arc::get_mut(line) {
+                std::mem::swap(&mut reusable.text, text);
+                return BlockStorage::Indexed(Arc::clone(line));
+            }
+        }
+        BlockStorage::Owned(BlockLine {
+            text: std::mem::take(text),
+            sample: Arc::clone(sample),
+        })
+    }
 }
 impl std::ops::Deref for VCFReferenceBlock {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.text
+        &self.data.line().text
     }
 }
 impl VCFReferenceBlock {
@@ -124,7 +172,7 @@ impl VCFReferenceBlock {
         .then_some(sample.as_str())
     }
     pub(crate) fn matches_header(&self, header: &VCFHeader) -> bool {
-        Self::sample_name(header) == Some(&*self.sample)
+        Self::sample_name(header) == Some(&*self.data.line().sample)
     }
 }
 
@@ -154,6 +202,7 @@ impl Feature for VCFStreamRecord {}
 pub(super) struct VCFStreamCodec {
     codec: VCFCodec,
     block_sample: Option<Arc<str>>,
+    indexed_lines: IndexedLines,
 }
 
 impl FeatureCodec for VCFStreamCodec {
@@ -174,7 +223,7 @@ impl FeatureCodec for VCFStreamCodec {
 
 impl VCFStreamCodec {
     pub(super) fn site_columns() -> Self {
-        Self { codec: VCFCodec::site_columns(), block_sample: None }
+        Self { codec: VCFCodec::site_columns(), ..Default::default() }
     }
     pub(super) fn projected(keep_info: fn(&str) -> bool, keys: &'static [&'static str]) -> Self {
         let mut stream = Self::default();
@@ -255,6 +304,7 @@ impl AsciiFeatureCodec for VCFStreamCodec {
         lines: &mut dyn LineIterator,
     ) -> io::Result<Option<Self::Header>> {
         let header = AsciiFeatureCodec::readActualHeader(&mut self.codec, lines)?;
+        self.indexed_lines = IndexedLines::default();
         self.block_sample = header
             .as_deref()
             .and_then(VCFReferenceBlock::sample_name)
@@ -265,11 +315,10 @@ impl AsciiFeatureCodec for VCFStreamCodec {
         if let Some((contig_len, start, end, sample)) = self.block(line) {
             return Ok(Some(VCFStreamRecord::ReferenceBlock {
                 line: VCFReferenceBlock {
-                    text: line.to_owned(),
+                    data: BlockStorage::Owned(BlockLine { text: line.to_owned(), sample }),
                     contig_len,
                     start,
                     end,
-                    sample,
                 },
             }));
         }
@@ -280,14 +329,14 @@ impl AsciiFeatureCodec for VCFStreamCodec {
         line: &mut String,
         (contig_len, suffix, start, end): (usize, usize, i32, i32),
     ) -> io::Result<Option<Self::Record>> {
-        if let Some(sample) = self.indexed_block(line, contig_len, suffix) {
+        if self.indexed_block(line, contig_len, suffix).is_some() {
+            let sample = self.block_sample.as_ref().expect("validated single-sample header");
             return Ok(Some(VCFStreamRecord::ReferenceBlock {
                 line: VCFReferenceBlock {
-                    text: std::mem::take(line),
+                    data: self.indexed_lines.capture(line, sample),
                     contig_len,
                     start,
                     end,
-                    sample: Arc::clone(sample),
                 },
             }));
         }
@@ -298,11 +347,10 @@ impl AsciiFeatureCodec for VCFStreamCodec {
         if let Some((contig_len, start, end, sample)) = self.block(line) {
             return Ok(Some(VCFStreamRecord::ReferenceBlock {
                 line: VCFReferenceBlock {
-                    text: std::mem::take(line),
+                    data: BlockStorage::Owned(BlockLine { text: std::mem::take(line), sample }),
                     contig_len,
                     start,
                     end,
-                    sample,
                 },
             }));
         }

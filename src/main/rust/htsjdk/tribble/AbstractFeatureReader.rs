@@ -149,14 +149,27 @@ impl AbstractFeatureReader {
         wrapper: Option<fn(File) -> File>,
         index_wrapper: Option<fn(File) -> File>,
     ) -> io::Result<Reader<'a, C>> {
+        Self::openWithTarget(resource, index, codec, require_index, wrapper, index_wrapper, None)
+    }
+
+    pub(crate) fn openWithTarget<'a, C: AsciiFeatureCodec + 'a>(
+        resource: &str,
+        index: Option<&str>,
+        codec: C,
+        require_index: bool,
+        wrapper: Option<fn(File) -> File>,
+        index_wrapper: Option<fn(File) -> File>,
+        target: Option<&str>,
+    ) -> io::Result<Reader<'a, C>> {
         let open = || -> io::Result<Reader<'a, C>> {
             if Self::detect(resource, index, &codec)? {
-                Ok(Box::new(TabixFeatureReader::withWrappers(
+                Ok(Box::new(TabixFeatureReader::withTarget(
                     resource,
                     index,
                     codec,
                     wrapper,
                     index_wrapper,
+                    target,
                 )?))
             } else {
                 Ok(Box::new(TribbleIndexedFeatureReader::withWrappers(

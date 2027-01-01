@@ -95,9 +95,19 @@ impl VCFStreamReader {
         }
         Self::openText(path, index, required)
     }
+    /// Open an indexed stream for queries on one chromosome. For a Tabix
+    /// source all index fields are checked, but only this sequence's tables
+    /// are kept. BCF and non-Tabix readers use their ordinary index.
+    pub fn openForChromosome(path: &Path, index: Option<&Path>, chrom: &str) -> io::Result<Self> {
+        if VCFFileReader::isBCF(path) {
+            return Self::open(path, index);
+        }
+        Self::openStream(path, index, true, VCFStreamCodec::default(), Some(chrom))
+    }
+
     /// Request the text codec explicitly, without inferring BCF from the suffix.
     pub fn openText(path: &Path, index: Option<&Path>, required: bool) -> io::Result<Self> {
-        Self::openStream(path, index, required, VCFStreamCodec::default())
+        Self::openStream(path, index, required, VCFStreamCodec::default(), None)
     }
     /// Retain END and requested INFO keys, unphased alleles, and selected
     /// extended FORMAT fields in decoded text VCF calls. Primary FORMAT
@@ -119,6 +129,7 @@ impl VCFStreamReader {
             index,
             required,
             VCFStreamCodec::projected(keep_info, keys),
+            None,
         )
     }
     fn openStream(
@@ -126,14 +137,18 @@ impl VCFStreamReader {
         index: Option<&Path>,
         required: bool,
         codec: VCFStreamCodec,
+        target: Option<&str>,
     ) -> io::Result<Self> {
         let uri = file_uri(path)?;
         let index_uri = index.map(file_uri).transpose()?;
-        let reader = AbstractFeatureReader::getFeatureReaderWithOptions(
+        let reader = AbstractFeatureReader::openWithTarget(
             &uri,
             index_uri.as_deref(),
             codec,
             required,
+            None,
+            None,
+            target,
         )?;
         if reader.getHeader().is_none() {
             return Err(io::Error::other(TribbleException::invalidHeader(
