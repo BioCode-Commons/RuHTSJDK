@@ -286,10 +286,10 @@ impl<'a> Gff3Writer<'a> {
                 )),
             )
         };
-        self.output()?.write_all(b"=").map_err(&delimiter_error)?;
+        self.output()?.write_all(b"=").map_err(delimiter_error)?;
         for (i, value) in values.iter().enumerate() {
             if i != 0 {
-                self.output()?.write_all(b",").map_err(&delimiter_error)?;
+                self.output()?.write_all(b",").map_err(delimiter_error)?;
             }
             self.text(&Self::escaped(value))?;
         }

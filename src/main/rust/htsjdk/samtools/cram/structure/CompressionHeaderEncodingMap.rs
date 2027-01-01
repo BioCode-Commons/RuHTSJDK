@@ -35,8 +35,7 @@ use super::{
 use crate::htsjdk::samtools::{
     cram::{
         compression::{
-            nametokenisation::NameTokenisationDecode, range::RangeParams, rans::RANSOrder,
-            ExternalCompressor, TrialCompressor,
+            nametokenisation::NameTokenisationDecode, ExternalCompressor, TrialCompressor,
         },
         encoding::{
             external::{
@@ -415,81 +414,3 @@ pub(super) fn write_map(out: &mut (impl Write + ?Sized), data: &[u8]) -> io::Res
     out.write_all(data)
 }
 
-// These private helpers are retained for source correspondence. The Java
-// constructor uses the profile map directly, including trial compressors.
-#[allow(
-    dead_code,
-    reason = "These private HTSJDK methods have no production callers"
-)]
-impl CompressionHeaderEncodingMap {
-    fn putExternalByteArrayStopTabGzipEncoding<M>(
-        &mut self,
-        strategy: &CRAMEncodingStrategy<M>,
-        series: DataSeries,
-    ) -> io::Result<()> {
-        let descriptor =
-            ByteArrayStopEncoding::new(b'\t' as i8, series.getExternalBlockContentId())
-                .toEncodingDescriptor()?;
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::GZIP,
-            strategy.getGZIPCompressionLevel(),
-        ))?;
-        self.putExternalEncoding(series, descriptor, codec)
-    }
-    fn putByteArrayStopNameTokEncoding<M>(
-        &mut self,
-        _strategy: &CRAMEncodingStrategy<M>,
-        series: DataSeries,
-    ) -> io::Result<()> {
-        let descriptor = ByteArrayStopEncoding::new(
-            NameTokenisationDecode::NAME_SEPARATOR as i8,
-            series.getExternalBlockContentId(),
-        )
-        .toEncodingDescriptor()?;
-        let codec = self.compressor(&CompressorDescriptor::withArg(Method::NAME_TOKENISER, 0))?;
-        self.putExternalEncoding(series, descriptor, codec)
-    }
-    fn putExternalGzipEncoding<M>(
-        &mut self,
-        strategy: &CRAMEncodingStrategy<M>,
-        series: DataSeries,
-    ) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::GZIP,
-            strategy.getGZIPCompressionLevel(),
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRansOrderOneEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::RANSNx16,
-            RANSOrder::ONE.ordinal(),
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRansOrderZeroEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::RANSNx16,
-            RANSOrder::ZERO.ordinal(),
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalFQZCompEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(Method::FQZCOMP, 0))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRangeOrderOneEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::ADAPTIVE_ARITHMETIC,
-            RangeParams::ORDER_FLAG_MASK,
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRangeOrderZeroEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::ADAPTIVE_ARITHMETIC,
-            0,
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-}

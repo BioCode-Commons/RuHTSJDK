@@ -1236,8 +1236,7 @@ impl<'p> BAMProgramEditor<'p> {
         // Invalidate the previous hit before the first scratch modification.
         self.length = None;
         self.output.clear();
-        self.group =
-            SAMRecord::stage_program_tags(tags, length, self.program, &mut self.output, true)?;
+        self.group = SAMRecord::stage_program_tags(tags, length, self.program, &mut self.output)?;
         self.input.clear();
         self.input.extend_from_slice(tags);
         self.length = Some(length);
@@ -1854,13 +1853,6 @@ impl SAMRecord {
         self.setAttribute(SAMTag::OQ, oq)?;
         Ok(())
     }
-    /// Prepare the variable BAM block for immediate output after inserting
-    /// missing string tags. Return false without edits if any input field
-    /// needs normal decoding. A None value asserts the tag is absent.
-    pub fn try_insert_bam_strings_for_output(&mut self, edits: &[(i16, Option<&str>)]) -> bool {
-        self.try_insert_bam_strings_with_buffer(edits, &mut Vec::new())
-    }
-
     /// Reuse a caller-owned tag buffer for a sequence of output records.
     /// Validate all edits before touching the retained BAM or its aliases.
     pub fn try_insert_bam_strings_with_buffer(
@@ -2366,41 +2358,6 @@ impl SAMRecord {
         Some(offset)
     }
 
-    /// Insert PG on a private, clean BAM record with neither PG nor DT.
-    /// Validate the entire edit before touching the record. The returned RG
-    /// borrows scratch so the record can immediately be flagged and emitted.
-    pub fn try_stage_bam_program<'a>(
-        &mut self,
-        program: &str,
-        scratch: &'a mut Vec<u8>,
-    ) -> Option<Option<&'a str>> {
-        self.stage_bam_program_impl(program, scratch, false)
-    }
-
-    /// Allow checked mixed tag tables only on a private final BAM pass.
-    /// A rejected record remains untouched for ordinary attribute access.
-    #[doc(hidden)]
-    pub fn try_stage_final_bam_program<'a>(
-        &mut self,
-        program: &str,
-        scratch: &'a mut Vec<u8>,
-    ) -> Option<Option<&'a str>> {
-        self.stage_bam_program_impl(program, scratch, true)
-    }
-
-    fn stage_bam_program_impl<'a>(
-        &mut self,
-        program: &str,
-        scratch: &'a mut Vec<u8>,
-        allow_wide: bool,
-    ) -> Option<Option<&'a str>> {
-        let (raw, offset) = self.checked_program_prefix(program)?;
-        let tags = raw.bytes.get(offset..)?;
-        scratch.clear();
-        let range = Self::stage_program_tags(tags, raw.read_length, program, scratch, allow_wide)?;
-        self.commit_bam_program(offset, scratch, range)
-    }
-
     fn checked_program_prefix(&self, program: &str) -> Option<(&BAMVariableData, usize)> {
         if program.len() > 60 || !program.is_ascii() || program.as_bytes().contains(&0) {
             return None;
@@ -2419,9 +2376,8 @@ impl SAMRecord {
         length: i32,
         program: &str,
         scratch: &mut Vec<u8>,
-        allow_wide: bool,
     ) -> Option<Option<std::ops::Range<usize>>> {
-        if allow_wide && tags.len() > 256 {
+        if tags.len() > 256 {
             super::BinaryTagCodec::stage_wide_program(
                 tags,
                 usize::try_from(length).ok()?,
@@ -3834,8 +3790,7 @@ impl SAMRecord {
 
     /// Format a final owned record without populating unobserved BAM
     /// caches. Ordinary getters still expose the usual shared buffers.
-    #[doc(hidden)]
-    pub fn into_sam_string_buffer(self, mut line: String) -> RecordResult<String> {
+    fn into_sam_string_buffer(self, mut line: String) -> RecordResult<String> {
         line.clear();
         self.sam_text::<true>(line)
     }
@@ -5029,7 +4984,7 @@ mod program_editor_tests {
                 for b in inputs {
                     for (tag, len) in [(*a, 3), (*a, 3), (*b, 3), (*a, 3), (*a, 4)] {
                         let mut scratch = Vec::new();
-                        let before = SAMRecord::stage_program_tags(tag, len, pg, &mut scratch, true);
+                        let before = SAMRecord::stage_program_tags(tag, len, pg, &mut scratch);
                         let after = editor.prepare(tag, len);
                         assert_eq!(before.is_some(), after.is_some());
                         if let Some(range) = before {

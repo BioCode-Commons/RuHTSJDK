@@ -215,7 +215,7 @@ pub(super) struct StreamInfo {
     pub hash: i32,
 }
 impl StreamInfo {
-    pub fn new<T>() -> Self {
+    pub(super) fn new<T>() -> Self {
         let id = next_id();
         Self {
             id,
@@ -223,7 +223,7 @@ impl StreamInfo {
             hash: id as i32,
         }
     }
-    pub fn named(text: &str, hash: i32) -> Self {
+    pub(super) fn named(text: &str, hash: i32) -> Self {
         Self {
             id: next_id(),
             text: text.into(),

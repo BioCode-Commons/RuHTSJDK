@@ -2089,7 +2089,6 @@ pub mod htsjdk {
             pub use block_compressed_output_stream::{BgzfOutput, BlockCompressedOutputStream};
             pub use block_compressed_stream_constants::BlockCompressedStreamConstants;
             pub use block_gunzipper::BlockGunzipper;
-            #[allow(unused_imports)]
             pub(crate) use buffered_line_reader::decode_utf8;
             pub use buffered_line_reader::BufferedLineReader;
             pub use cigar_util::CigarUtil;
@@ -2114,7 +2113,6 @@ pub mod htsjdk {
             pub use file_append_stream_lru_cache::FileAppendStreamLRUCache;
             pub use file_extensions::FileExtensions;
             pub use format_util::{FormatType, FormatUtil, FormatValue};
-            #[allow(unused_imports)]
             pub(crate) use gzi_index::{absolute_path, file_uri};
             pub use gzi_index::{GZIIndex, GZIIndexer, IndexEntry as GZIIndexEntry};
             pub use gzip_codec::{GzipCodec, GzipFormat};

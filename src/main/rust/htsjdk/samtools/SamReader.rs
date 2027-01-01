@@ -821,14 +821,6 @@ impl<'r> ReadEndIterator<'r> {
         FragmentReadEndIterator(self)
     }
 
-    /// For an existing read-end projection, also consider common multi-operation
-    /// CIGARs. This has no effect when projection was disabled by the caller
-    /// or the input requires sort checks, full decoding or validation.
-    pub fn with_cigar_projection(mut self) -> Self {
-        self.checked_tags = Some(Default::default());
-        self
-    }
-
     pub fn hasNext(&mut self) -> bool {
         self.pending.is_some() || self.records.hasNext()
     }

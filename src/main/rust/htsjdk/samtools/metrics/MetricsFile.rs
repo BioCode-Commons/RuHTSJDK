@@ -480,8 +480,9 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
             .iter()
             .find(|s| s.class == owner)
             .and_then(|s| s.columns.iter().find(|c| c.name == field.name));
-        let kind = column.map_or_else(
-            || match &field.value {
+        let kind = match column {
+            Some(c) => c.kind,
+            None => match &field.value {
                 V::Short(_) => T::Short,
                 V::Int(_) => T::Int,
                 V::Long(_) => T::Long,
@@ -495,8 +496,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                 V::Iso8601Date(_) => T::Iso8601Date,
                 V::Null | V::Object(_) | V::Enum(_) => T::Other("java.lang.Object"),
             },
-            |c| c.kind,
-        );
+        };
         let boxed = column.is_some_and(|c| c.nullable);
         let primitive = |raw, class| if boxed { class } else { raw };
         let ty = match kind {

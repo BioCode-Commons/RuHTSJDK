@@ -282,9 +282,8 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self::canonical_group::<true>(input, &[], out, false)
     }
 
-    #[allow(unused_mut)] // Retain the original declaration for source correspondence.
     fn canonical_group<const GROUP: bool>(
-        mut input: &[u8],
+        input: &[u8],
         edits: &[(i16, &str)],
         out: &mut Vec<u8>,
         trim: bool,

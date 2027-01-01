@@ -303,14 +303,7 @@ impl VCFFileReader {
     /// Open a text VCF with an optional compact representation for sites
     /// requiring no genotype, annotation or allele conversion.
     pub fn openSites(path: &Path) -> io::Result<VCFSiteReader> {
-        Self::openSitesWithRequirement(path, false)
-    }
-
-    /// Open a text-only compact reader with the same index requirement
-    /// as the ordinary VCFFileReader constructor.
-    #[doc(hidden)]
-    pub fn openSitesWithRequirement(path: &Path, require_index: bool) -> io::Result<VCFSiteReader> {
-        Self::open_site_reader::<false, false>(path, require_index)
+        Self::open_site_reader::<false, false>(path, false)
     }
 
     /// Open a VCF or BCF for copying calls unchanged. Canonical annotated
