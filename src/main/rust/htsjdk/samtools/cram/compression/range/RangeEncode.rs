@@ -21,7 +21,7 @@ impl RangeEncode {
     /// The input spans index zero through the Java buffer's limit.
     /// Arithmetic coding and packing use absolute indices starting at zero.
     /// STRIPE and the unpacked CAT and EXT paths consume the active region.
-    pub fn compressBuffer(
+    pub(crate) fn compressBuffer(
         &self,
         input: &[u8],
         position: &mut usize,

@@ -52,7 +52,7 @@ impl AbstractIndex<IntervalChrIndex> {
         self.printTreeTo(io::stdout().lock())
     }
 
-    pub fn printTreeTo(&self, mut output: impl Write) -> io::Result<()> {
+    pub(crate) fn printTreeTo(&self, mut output: impl Write) -> io::Result<()> {
         for chr in self.getChrIndices() {
             writeln!(output, "{}:", chr.getName())?;
             chr.printTreeTo(&mut output)?;
@@ -103,7 +103,7 @@ impl IntervalChrIndex {
         self.printTreeTo(io::stdout().lock())
     }
 
-    pub fn printTreeTo(&self, mut output: impl Write) -> io::Result<()> {
+    pub(crate) fn printTreeTo(&self, mut output: impl Write) -> io::Result<()> {
         let text = self.tree().toString();
         writeln!(output, "{text}")
     }

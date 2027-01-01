@@ -671,7 +671,7 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
     /// Write a record from a disposable batch without moving it to the
     /// output thread's allocator. Its file source is not updated. The batch
     /// owner clears the records after the writer returns.
-    pub fn add_for_recycling(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+    pub(crate) fn add_for_recycling(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         if self.prepare_alignment(alignment)? {
             self.sink.write_consumed(alignment)
         } else {

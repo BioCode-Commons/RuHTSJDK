@@ -85,7 +85,7 @@ impl Interval {
     }
 
     /// Mutable access to the stored block mirrors mutation through getBlock().
-    pub fn getBlockMut(&mut self) -> Option<&mut Block> {
+    pub(crate) fn getBlockMut(&mut self) -> Option<&mut Block> {
         self.block.as_mut()
     }
 }

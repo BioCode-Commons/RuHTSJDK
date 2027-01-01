@@ -111,7 +111,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self { output }
     }
 
-    pub fn getTagValueType(value: &Value) -> Result<char, Error> {
+    pub(crate) fn getTagValueType(value: &Value) -> Result<char, Error> {
         if let Some(number) = value.asInteger() {
             return match number {
                 -128..=127 => Ok('c'),

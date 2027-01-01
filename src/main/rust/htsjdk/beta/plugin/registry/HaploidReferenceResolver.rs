@@ -88,23 +88,16 @@ impl HaploidReferenceResolver {
         Self::referenceBundleFromSharedFastaPath(Arc::new(path))
     }
 
-    pub fn referenceBundleFromFastaPathWith<T: IOPath + Send + Sync + 'static>(
-        path: impl IOPath + Send + Sync + 'static,
-        make: impl FnMut(&str) -> Result<T>,
-    ) -> Result<Bundle> {
-        Self::referenceBundleFromSharedFastaPathWith(Arc::new(path), make)
-    }
-
     /// Retain the caller's existing path object, including its provider and
     /// stream configuration, when constructing the primary bundle resource.
-    pub fn referenceBundleFromSharedFastaPath(
+    pub(crate) fn referenceBundleFromSharedFastaPath(
         path: Arc<dyn IOPath + Send + Sync>,
     ) -> Result<Bundle> {
         let source = Arc::clone(&path);
         Self::referenceBundleFromSharedFastaPathWith(path, |uri| Ok(source.providerSibling(uri)?))
     }
 
-    pub fn referenceBundleFromSharedFastaPathWith<T: IOPath + Send + Sync + 'static>(
+    pub(crate) fn referenceBundleFromSharedFastaPathWith<T: IOPath + Send + Sync + 'static>(
         path: Arc<dyn IOPath + Send + Sync>,
         mut make: impl FnMut(&str) -> Result<T>,
     ) -> Result<Bundle> {

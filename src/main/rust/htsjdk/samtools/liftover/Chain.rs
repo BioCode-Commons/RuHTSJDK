@@ -100,10 +100,10 @@ pub struct ContinuousBlock {
     pub blockLength: i32,
 }
 impl ContinuousBlock {
-    pub fn getFromEnd(&self) -> i32 {
+    pub(crate) fn getFromEnd(&self) -> i32 {
         self.fromStart.wrapping_add(self.blockLength)
     }
-    pub fn getToEnd(&self) -> i32 {
+    pub(crate) fn getToEnd(&self) -> i32 {
         self.toStart.wrapping_add(self.blockLength)
     }
     pub fn equals(&self, other: &Self) -> bool {
@@ -193,14 +193,6 @@ impl Chain {
         ]
         .into_iter()
         .fold(initial, combine)
-    }
-    pub fn getBlock(&self, i: i32) -> Result<&ContinuousBlock> {
-        self.blocks.get(i as usize).ok_or_else(|| {
-            ChainError::new(
-                "java.lang.IndexOutOfBoundsException",
-                format!("Index {i} out of bounds for length {}", self.blocks.len()),
-            )
-        })
     }
     pub fn getBlocks(&self) -> &[ContinuousBlock] {
         &self.blocks
@@ -342,13 +334,13 @@ impl Chain {
         }
         Ok(())
     }
-    pub fn loadChains(path: impl AsRef<Path>) -> Result<OverlapDetector<Arc<Self>>> {
+    pub(crate) fn loadChains(path: impl AsRef<Path>) -> Result<OverlapDetector<Arc<Self>>> {
         let path = path.as_ref();
         IOUtil::assertFileIsReadable(path)?;
         let mut reader = BufferedLineReader::new(IOUtil::openFileForReading(path)?);
         Self::loadChainsFromReader(&mut reader, &path.to_string_lossy())
     }
-    pub fn loadChainsFromReader<R: Read>(
+    pub(crate) fn loadChainsFromReader<R: Read>(
         reader: &mut BufferedLineReader<R>,
         sourceName: &str,
     ) -> Result<OverlapDetector<Arc<Self>>> {

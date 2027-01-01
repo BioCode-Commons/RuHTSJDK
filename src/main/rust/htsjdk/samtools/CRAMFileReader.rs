@@ -371,14 +371,14 @@ impl<'a> CRAMFileReader<'a> {
         })
     }
 
-    pub fn enableIndexCaching(&mut self, enabled: bool) {
+    pub(crate) fn enableIndexCaching(&mut self, enabled: bool) {
         self.caching = enabled;
     }
-    pub fn enableIndexMemoryMapping(&mut self, enabled: bool) {
+    pub(crate) fn enableIndexMemoryMapping(&mut self, enabled: bool) {
         self.mapping = enabled;
     }
-    pub fn enableCrcChecking(&mut self, _enabled: bool) {}
-    pub fn setSAMRecordFactory(&mut self, _factory: Factory) {}
+    pub(crate) fn enableCrcChecking(&mut self, _enabled: bool) {}
+    pub(crate) fn setSAMRecordFactory(&mut self, _factory: Factory) {}
     pub fn hasIndex(&self) -> bool {
         self.index.is_some() || self.index_path.is_some()
     }
@@ -435,7 +435,7 @@ impl<'a> CRAMFileReader<'a> {
         Ok(self.index.as_mut())
     }
     /// An unrecognized lazy index suffix returns null in the Java reader.
-    pub fn getIndexOrNull(&mut self) -> Result<Option<&mut (dyn BAMIndex + 'a)>> {
+    pub(crate) fn getIndexOrNull(&mut self) -> Result<Option<&mut (dyn BAMIndex + 'a)>> {
         Ok(self.load_index()?.map(LoadedIndex::as_index))
     }
     pub fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
@@ -613,7 +613,7 @@ impl<'a> CRAMFileReader<'a> {
     pub fn r#type(&self) -> SamReaderType {
         SamReaderType::CRAM_TYPE
     }
-    pub fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
+    pub(crate) fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
         self.iterator
             .setFileSource(if enabled { reader } else { None });
     }

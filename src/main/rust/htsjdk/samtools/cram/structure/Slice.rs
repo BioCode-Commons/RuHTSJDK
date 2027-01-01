@@ -455,7 +455,7 @@ impl Slice {
     ) -> io::Result<()> {
         self.normalizeCRAMRecordsWithWarning(records, region, |message| eprintln!("{message}"))
     }
-    pub fn normalizeCRAMRecordsWithWarning(
+    pub(crate) fn normalizeCRAMRecordsWithWarning(
         &self,
         records: &mut [Record],
         region: &mut CRAMReferenceRegion<'_>,
@@ -622,7 +622,7 @@ impl Slice {
     pub fn validateReferenceBases(&self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
         self.validateReferenceBasesWithWarning(region, |msg| eprintln!("{msg}"))
     }
-    pub fn validateReferenceBasesWithWarning(
+    pub(crate) fn validateReferenceBasesWithWarning(
         &self,
         region: &CRAMReferenceRegion<'_>,
         warn: impl FnOnce(&str),
@@ -645,7 +645,7 @@ impl Slice {
     pub fn setReferenceMD5(&mut self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
         self.setReferenceMD5WithWarning(region, |msg| eprintln!("{msg}"))
     }
-    pub fn setReferenceMD5WithWarning(
+    pub(crate) fn setReferenceMD5WithWarning(
         &mut self,
         region: &CRAMReferenceRegion<'_>,
         warn: impl FnOnce(&str),

@@ -522,7 +522,7 @@ impl<R: BufRead> FastqReader<R> {
         let _ = self.tryClose();
     }
 
-    pub fn tryClose(&mut self) -> io::Result<()> {
+    pub(crate) fn tryClose(&mut self) -> io::Result<()> {
         self.reader = None;
         Ok(())
     }

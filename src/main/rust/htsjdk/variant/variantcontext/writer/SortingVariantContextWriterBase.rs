@@ -69,9 +69,6 @@ impl<W: VariantContextWriter> SortingVariantContextWriterBase<W> {
     pub fn mostUpstreamWritableLoc(&self) -> Option<i32> {
         self.most_upstream
     }
-    pub fn setMostUpstreamWritableLoc(&mut self, loc: Option<i32>) {
-        self.most_upstream = loc;
-    }
     pub fn innerWriter(&self) -> &W {
         &self.inner
     }

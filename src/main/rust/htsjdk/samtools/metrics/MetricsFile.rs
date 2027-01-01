@@ -729,20 +729,8 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     pub fn readBeans(path: impl AsRef<Path>) -> io::Result<Vec<MetricBase>> {
         Ok(Self::load(path.as_ref(), None, true)?.metrics)
     }
-    pub fn readBeansWithSchema(
-        path: impl AsRef<Path>,
-        schema: &MetricSchema,
-    ) -> io::Result<Vec<MetricBase>> {
-        Ok(Self::load(path.as_ref(), Some(schema), true)?.metrics)
-    }
     pub fn readHeaders(path: impl AsRef<Path>) -> io::Result<Vec<MetricHeader>> {
         Ok(Self::load(path.as_ref(), None, false)?.headers)
-    }
-    pub fn readHeadersWithSchema(
-        path: impl AsRef<Path>,
-        schema: &MetricSchema,
-    ) -> io::Result<Vec<MetricHeader>> {
-        Ok(Self::load(path.as_ref(), Some(schema), false)?.headers)
     }
     pub fn areMetricsEqualFiles(
         file1: impl AsRef<Path>,
@@ -758,7 +746,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     }
     /// File comparisons ignore headers. Both inputs use the same registered
     /// bean declaration. Histogram comparison is optional.
-    pub fn compareFiles(
+    pub(crate) fn compareFiles(
         file1: impl AsRef<Path>,
         file2: impl AsRef<Path>,
         schema: Option<&MetricSchema>,

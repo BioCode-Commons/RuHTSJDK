@@ -183,12 +183,6 @@ impl LibdeflateDeflater {
     pub fn finished(&self) -> bool {
         self.finishing && self.done
     }
-    pub fn total_in(&self) -> u64 {
-        self.counts.0
-    }
-    pub fn total_out(&self) -> u64 {
-        self.counts.1
-    }
 
     /// A short destination returns zero and leaves finished() false.
     pub fn deflate(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<usize> {

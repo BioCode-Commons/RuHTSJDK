@@ -416,7 +416,7 @@ impl BAMRecord {
             Ok(self.record.getCigarLength()?)
         }
     }
-    pub fn isSentinelCigar(cigar: &Cigar, readLength: i32) -> bool {
+    pub(crate) fn isSentinelCigar(cigar: &Cigar, readLength: i32) -> bool {
         matches!(cigar.getCigarElements(),[soft,skip] if
             soft.getOperator()==CigarOperator::S && skip.getOperator()==CigarOperator::N &&
             (soft.getLength()==readLength || readLength==0))
@@ -518,12 +518,6 @@ impl BAMRecord {
             self.decodeCigar()?;
         }
         Ok(self.record.getAlignmentEnd()?)
-    }
-    pub fn computeIndexingBin(&mut self) -> Result<i32> {
-        if !self.getReadUnmappedFlag() {
-            self.decodeCigar()?;
-        }
-        Ok(self.record.computeIndexingBin()?)
     }
     fn decodeAttributes(&mut self) -> Result<()> {
         if self.attributes_decoded {
@@ -708,7 +702,7 @@ impl BAMRecord {
         Ok(self.asSAMRecord()?.getSAMString()?)
     }
     /// Materialize all fields without invalidating the reusable BAM payload.
-    pub fn asSAMRecord(&mut self) -> Result<&SAMRecord> {
+    pub(crate) fn asSAMRecord(&mut self) -> Result<&SAMRecord> {
         self.decodeAll()?;
         Ok(&self.record)
     }

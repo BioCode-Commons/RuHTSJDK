@@ -406,7 +406,7 @@ impl<'a> BlockCompressedOutputStream<'a> {
 
     /// Write a loadable .gzi with checked 64-bit logical offsets and
     /// an implicit initial block. Call before the first block is emitted.
-    pub fn addIndexer64(&mut self, output: impl Write + 'a) -> io::Result<()> {
+    pub(crate) fn addIndexer64(&mut self, output: impl Write + 'a) -> io::Result<()> {
         self.attach_indexer(output, true)
     }
 

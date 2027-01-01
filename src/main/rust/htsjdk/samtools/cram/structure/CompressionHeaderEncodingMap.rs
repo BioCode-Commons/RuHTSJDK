@@ -141,7 +141,7 @@ impl CompressionHeaderEncodingMap {
     pub fn fromInputStream(input: &mut (impl CramInput + ?Sized)) -> io::Result<Self> {
         Self::fromInputStreamWithWarning(input, |msg| eprintln!("{msg}"))
     }
-    pub fn fromInputStreamWithWarning(
+    pub(crate) fn fromInputStreamWithWarning(
         input: &mut (impl CramInput + ?Sized),
         mut warn: impl FnMut(&str),
     ) -> io::Result<Self> {
@@ -256,7 +256,7 @@ impl CompressionHeaderEncodingMap {
         })
     }
     /// The overload that chooses a single external encoding by value type.
-    pub fn putDefaultExternalEncoding(
+    pub(crate) fn putDefaultExternalEncoding(
         &mut self,
         series: DataSeries,
         codec: Compressor,
@@ -270,22 +270,6 @@ impl CompressionHeaderEncodingMap {
             DataSeriesType::LONG => ExternalLongEncoding::new(id).toEncodingDescriptor()?,
         };
         self.putExternalEncoding(series, d, codec)
-    }
-    pub fn putCoreEncoding(
-        &mut self,
-        series: DataSeries,
-        descriptor: EncodingDescriptor,
-    ) -> io::Result<()> {
-        if descriptor.getEncodingID().isExternalEncoding() {
-            return Err(invalid(
-                "Attempt to use an external encoding as a core encoding",
-            ));
-        }
-        self.putEncoding(series, descriptor);
-        self.compressors
-            .borrow_mut()
-            .remove(&series.getExternalBlockContentId());
-        Ok(())
     }
     fn putEncoding(&self, series: DataSeries, descriptor: EncodingDescriptor) {
         self.entries.borrow_mut().insert(series, descriptor);

@@ -2,24 +2,20 @@
 //! HTTP, HTTPS and FTP. Another protocol can be supplied by a URLHelperFactory.
 #![allow(non_snake_case)]
 use super::{FTPHelper, HTTPHelper, URLHelper, URLHelperFactory, URLInputStream};
-use crate::htsjdk::samtools::util::{HttpError, HttpTransport, NativeHttpTransport};
-use std::sync::Arc;
+use crate::htsjdk::samtools::util::HttpError;
 
 pub struct RemoteURLHelper {
     helper: Box<dyn URLHelper>,
 }
 impl RemoteURLHelper {
     pub fn new(url: &str) -> Result<Self, HttpError> {
-        Self::withTransport(url, Arc::new(NativeHttpTransport::forUrlConnection()))
-    }
-    pub fn withTransport(url: &str, transport: Arc<dyn HttpTransport>) -> Result<Self, HttpError> {
         let protocol = url
             .split_once(':')
             .map_or("", |(s, _)| s)
             .to_ascii_lowercase();
         if protocol == "http" || protocol == "https" {
             Ok(Self {
-                helper: Box::new(HTTPHelper::withTransport(url, transport)),
+                helper: Box::new(HTTPHelper::new(url)),
             })
         } else if protocol.starts_with("ftp") {
             Ok(Self {

@@ -35,7 +35,7 @@ impl SAMBinaryTagAndUnsignedArrayValue {
     pub fn new(tag: i16, value: impl Into<SAMTagValue>) -> Result<Self, String> {
         Self::fromOptionalValue(tag, Some(value.into()))
     }
-    pub fn fromOptionalValue(tag: i16, value: Option<SAMTagValue>) -> Result<Self, String> {
+    pub(crate) fn fromOptionalValue(tag: i16, value: Option<SAMTagValue>) -> Result<Self, String> {
         let value = value.ok_or("SAMBinaryTagAndValue value may not be null")?;
         if !SAMBinaryTagAndValue::isAllowedAttributeValue(&value) {
             return Err(format!(
@@ -56,7 +56,7 @@ impl SAMBinaryTagAndUnsignedArrayValue {
         }
         Ok(Self(SAMBinaryTagAndValue::decoded(tag, value, true)))
     }
-    pub fn intoTag(self) -> SAMBinaryTagAndValue {
+    pub(crate) fn intoTag(self) -> SAMBinaryTagAndValue {
         self.0
     }
 }

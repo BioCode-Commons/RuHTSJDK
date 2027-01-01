@@ -39,7 +39,4 @@ impl DeflaterFactory {
     ) -> Result<LibdeflateDeflater, &'static str> {
         LibdeflateDeflater::new(compressionLevel, gzipCompatible)
     }
-    pub const fn isLibdeflateAvailable() -> bool {
-        cfg!(feature = "libdeflate")
-    }
 }

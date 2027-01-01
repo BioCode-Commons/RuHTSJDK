@@ -226,9 +226,6 @@ impl<const USE_PARENT_BOUNDS: bool> BEDExon<USE_PARENT_BOUNDS> {
             .wrapping_add(i32::from(!USE_PARENT_BOUNDS))
             .max(0)
     }
-    pub fn getReadingShift(&self) -> i32 {
-        self.reading_frame
-    }
     pub fn getNumber(&self) -> i32 {
         self.number
     }

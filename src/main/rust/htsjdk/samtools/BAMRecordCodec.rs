@@ -377,13 +377,6 @@ impl<'stream> BAMRecordCodec<'stream> {
         )
     }
 
-    pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
-        Self::writeBAM(
-            &mut BinaryCodec::fromOutputStream(stream),
-            &mut self.warned,
-            alignment,
-        )
-    }
     // SAMFileWriterImpl supplies its own default codec per record. Most
     // encodes only need the borrowed record, not a factory or a header Arc.
     pub(super) fn encode_spill(

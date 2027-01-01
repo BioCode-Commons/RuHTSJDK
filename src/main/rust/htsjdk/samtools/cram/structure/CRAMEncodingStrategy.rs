@@ -37,8 +37,8 @@ use std::{
     sync::Arc,
 };
 
-pub type CompressorMap = BTreeMap<DataSeries, CompressorDescriptor>;
-pub type TrialCandidatesMap = BTreeMap<DataSeries, Arc<[CompressorDescriptor]>>;
+pub(crate) type CompressorMap = BTreeMap<DataSeries, CompressorDescriptor>;
+pub(crate) type TrialCandidatesMap = BTreeMap<DataSeries, Arc<[CompressorDescriptor]>>;
 
 #[derive(Clone, Debug)]
 pub struct CRAMEncodingStrategy<M = ()> {

@@ -154,7 +154,7 @@ impl<'a> CRAMReferenceRegion<'a> {
         self.fetchReferenceBasesByRegionWithWarning(index, start, length, |s| eprintln!("{s}"))
     }
     /// Supply a warning callback when integrating a native logging policy.
-    pub fn fetchReferenceBasesByRegionWithWarning(
+    pub(crate) fn fetchReferenceBasesByRegionWithWarning(
         &mut self,
         index: i32,
         start: i32,
@@ -211,7 +211,7 @@ impl<'a> CRAMReferenceRegion<'a> {
         self.length = length.min(n);
         Ok(())
     }
-    pub fn fetchReferenceBasesByAlignmentContext(
+    pub(crate) fn fetchReferenceBasesByAlignmentContext(
         &mut self,
         context: &AlignmentContext,
     ) -> Result<(), String> {

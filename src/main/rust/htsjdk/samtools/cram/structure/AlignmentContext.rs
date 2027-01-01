@@ -83,7 +83,7 @@ impl AlignmentContext {
     }
 
     /// Supply the native equivalent of the Java warning logger.
-    pub fn validateWithWarning(
+    pub(crate) fn validateWithWarning(
         strict: bool,
         reference: ReferenceContext,
         start: i32,

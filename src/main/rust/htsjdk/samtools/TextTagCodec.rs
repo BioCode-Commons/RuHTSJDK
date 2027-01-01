@@ -168,7 +168,7 @@ impl TextTagCodec {
         }
         Ok(())
     }
-    pub fn encodeUnsignedArray(&self, name: &str, array: &Value) -> Result<String, String> {
+    pub(crate) fn encodeUnsignedArray(&self, name: &str, array: &Value) -> Result<String, String> {
         let mut text = String::with_capacity(name.len() + 16);
         self.encode_into(&mut text, name, array, true)?;
         Ok(text)
@@ -281,7 +281,7 @@ impl TextTagCodec {
 
     /// Parse ISO-8601 first, then common English date/time forms in UTC.
     /// The legacy JVM Date parser's locale-specific grammar is not portable.
-    pub fn decodeDate(&self, text: &str) -> Result<Iso8601Date, InvalidDateException> {
+    pub(crate) fn decodeDate(&self, text: &str) -> Result<Iso8601Date, InvalidDateException> {
         Iso8601Date::new(text).or_else(|_| {
             legacy_date(text).ok_or_else(|| {
                 InvalidDateException::withMessage(format!("Could not parse as date: {text}"))

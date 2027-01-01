@@ -428,13 +428,6 @@ impl GZIIndex {
         Self::scan(path.as_ref(), Offset::Compatible(0))
     }
 
-    /// Use checked 64-bit uncompressed offsets, including beyond 2 GiB.
-    /// The resulting index uses the same little-endian pairs as buildIndex.
-    /// Entry count and BGZF virtual pointer limits are unchanged.
-    pub fn buildIndex64(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::scan(path.as_ref(), Offset::Wide(0))
-    }
-
     fn scan(path: &Path, mut offset: Offset) -> io::Result<Self> {
         let input = BufReader::new(File::open(path)?);
         let mut stream = BlockCompressedInputStream::new(input);
@@ -469,11 +462,6 @@ impl GZIIndex {
     /// exclusively, including when a concurrent creator wins during the scan.
     pub fn createIndex(path: impl AsRef<Path>, overwrite: bool) -> io::Result<Self> {
         Self::create_with_offset(path.as_ref(), overwrite, Offset::Compatible(0))
-    }
-
-    /// Build and save a .gzi sidecar using checked 64-bit logical offsets.
-    pub fn createIndex64(path: impl AsRef<Path>, overwrite: bool) -> io::Result<Self> {
-        Self::create_with_offset(path.as_ref(), overwrite, Offset::Wide(0))
     }
 
     fn create_with_offset(path: &Path, overwrite: bool, offset: Offset) -> io::Result<Self> {
@@ -600,13 +588,6 @@ impl GZIIndexer<BufWriter<File>> {
 impl<W: Write> GZIIndexer<W> {
     pub fn new(output: W) -> Self {
         Self::with_offset(output, Offset::Compatible(0), false)
-    }
-
-    /// A checked 64-bit accumulator. Like new, this records each supplied
-    /// block start explicitly. Use addIndexer64 on the BGZF writer when
-    /// the first start should be implicit in a loadable sidecar.
-    pub fn new64(output: W) -> Self {
-        Self::with_offset(output, Offset::Wide(0), false)
     }
 
     pub(super) fn for_stream64(output: W) -> Self {

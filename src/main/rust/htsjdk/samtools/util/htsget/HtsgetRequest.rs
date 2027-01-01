@@ -137,7 +137,10 @@ impl HtsgetHttpRequest {
         })?;
         Self::parse_response(response)
     }
-    pub fn sendWithTransport(&self, transport: &dyn HttpTransport) -> Result<HtsgetResponse> {
+    pub(crate) fn sendWithTransport(
+        &self,
+        transport: &dyn HttpTransport,
+    ) -> Result<HtsgetResponse> {
         let method = if self.method == "POST" {
             HttpMethod::Post
         } else {
@@ -428,7 +431,7 @@ impl HtsgetRequest {
     ) -> Result<HtsgetResponse> {
         self.getConnection()?.send(transport)
     }
-    pub fn getResponseWithTransport(
+    pub(crate) fn getResponseWithTransport(
         &self,
         transport: &dyn HttpTransport,
     ) -> Result<HtsgetResponse> {

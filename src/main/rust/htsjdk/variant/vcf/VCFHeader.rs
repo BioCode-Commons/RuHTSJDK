@@ -114,7 +114,7 @@ macro_rules! metadata {
             pub fn hashCode(&self)->i32 {
                 match self {$(Self::$variant(line)=>line.hashCode()),+}
             }
-            pub fn shouldBeAddedToDictionary(&self)->bool {
+            pub(crate) fn shouldBeAddedToDictionary(&self)->bool {
                 match self {$(Self::$variant(line)=>line.shouldBeAddedToDictionary()),+}
             }
         }
@@ -132,7 +132,7 @@ impl VCFMetadataLine {
     pub fn getValue(&self) -> Option<&str> {
         self.base().getValue()
     }
-    pub fn asIDHeaderLine(&self) -> Option<&dyn VCFIDHeaderLine> {
+    pub(crate) fn asIDHeaderLine(&self) -> Option<&dyn VCFIDHeaderLine> {
         Some(match self {
             Self::Plain(_) => return None,
             Self::Simple(x) => x,

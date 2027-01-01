@@ -35,7 +35,7 @@ impl PluginReferenceSource {
     pub fn new<S: CRAMReferenceSource + 'static>(source: S) -> Self {
         Self::withDescription(source, std::any::type_name::<S>())
     }
-    pub fn withDescription(
+    pub(crate) fn withDescription(
         source: impl CRAMReferenceSource + 'static,
         description: impl Into<Rc<str>>,
     ) -> Self {

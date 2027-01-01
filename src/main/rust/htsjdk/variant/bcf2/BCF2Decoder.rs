@@ -73,16 +73,7 @@ impl BCF2Decoder {
         blockSizeInBytes: i32,
         stream: &mut (impl Read + ?Sized),
     ) -> Result<(), Error> {
-        self.readNextBlockFromInput(blockSizeInBytes, &mut NativeInput(stream))
-    }
-    /// Java-style range callbacks can observe the original destination and
-    /// cumulative offset when a source returns short reads.
-    pub fn readNextBlockFromInput(
-        &mut self,
-        blockSizeInBytes: i32,
-        stream: &mut (impl CramInput + ?Sized),
-    ) -> Result<(), Error> {
-        self.read_record(blockSizeInBytes, stream, usize::MAX)
+        self.read_record(blockSizeInBytes, &mut NativeInput(stream), usize::MAX)
     }
     /// BCF2Codec obtains sizes from an untrusted file. Grow those internal
     /// reads only as bytes arrive instead of allocating the entire declared
@@ -134,16 +125,7 @@ impl BCF2Decoder {
         blockSizeInBytes: i32,
         stream: &mut (impl Read + ?Sized),
     ) -> Result<(), Error> {
-        self.skipNextBlockFromInput(blockSizeInBytes, &mut NativeInput(stream))
-    }
-    /// A Java InputStream may implement skip without reading. A short
-    /// skip is a failed block, not a request to try skipping again.
-    pub fn skipNextBlockFromInput(
-        &mut self,
-        blockSizeInBytes: i32,
-        stream: &mut (impl CramInput + ?Sized),
-    ) -> Result<(), Error> {
-        let skipped = stream
+        let skipped = NativeInput(stream)
             .skip_bytes(i64::from(blockSizeInBytes))
             .map_err(block_error)?;
         Self::validate_read(skipped, 1, blockSizeInBytes)?;

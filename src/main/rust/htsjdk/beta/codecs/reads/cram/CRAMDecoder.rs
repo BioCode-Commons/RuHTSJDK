@@ -43,7 +43,7 @@ fn toggleIteratorExists(active: &mut bool, next: bool, name: &str) -> Result<(),
     Ok(())
 }
 
-pub struct CRAMIteratorMonitor<'a> {
+pub(crate) struct CRAMIteratorMonitor<'a> {
     cursor: SamReadIterator<'a>,
     active: &'a mut bool,
     name: &'a str,
@@ -72,13 +72,13 @@ impl CRAMIteratorMonitor<'_> {
 
     /// Probe the underlying CRAM reader without taking a record. A queued
     /// error from the boolean probe is returned before another read attempt.
-    pub fn tryHasNext(&mut self) -> Result<bool, Error> {
+    pub(crate) fn tryHasNext(&mut self) -> Result<bool, Error> {
         self.cursor.try_has_next_cram().map_err(Self::cursorError)
     }
 
     /// CloseableIterator has an infallible close method. This overload
     /// exposes the Java exception when the same monitor is closed twice.
-    pub fn tryClose(&mut self) -> Result<(), Error> {
+    pub(crate) fn tryClose(&mut self) -> Result<(), Error> {
         toggleIteratorExists(self.active, false, self.name)?;
         self.cursor.close();
         Ok(())
@@ -173,10 +173,10 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
             name: &self.name,
         })
     }
-    pub fn iteratorMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
+    pub(crate) fn iteratorMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
         self.getIteratorMonitor(|r| r.iterator().map_err(Utils::readError))
     }
-    pub fn queryNullable(
+    pub(crate) fn queryNullable(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,
@@ -184,7 +184,7 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
         Ok(Box::new(self.queryMonitor(intervals, rule)?))
     }
     /// Concrete query cursor with fallible lookahead and close.
-    pub fn queryMonitor(
+    pub(crate) fn queryMonitor(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,
@@ -200,7 +200,7 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
         })
     }
     /// Concrete alignment-start cursor with fallible lookahead and close.
-    pub fn queryStartMonitor(
+    pub(crate) fn queryStartMonitor(
         &mut self,
         name: Option<&str>,
         start: i64,
@@ -213,10 +213,10 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
         })
     }
     /// Concrete unmapped cursor with fallible lookahead and close.
-    pub fn queryUnmappedMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
+    pub(crate) fn queryUnmappedMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
         self.getIteratorMonitor(|r| r.queryUnmapped().map_err(Utils::readError))
     }
-    pub fn queryMateNullable(
+    pub(crate) fn queryMateNullable(
         &mut self,
         rec: Option<&SAMRecord>,
     ) -> Result<Option<SAMRecord>, Error> {

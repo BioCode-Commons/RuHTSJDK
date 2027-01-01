@@ -45,7 +45,7 @@ impl<'a> DataSeriesReader<'a> {
 
     /// Pass the requested length to the codec, including zero or invalid
     /// lengths. Some codecs reject this overload without consuming data.
-    pub fn readDataArray(&mut self, length: i32) -> io::Result<FactoryValue> {
+    pub(crate) fn readDataArray(&mut self, length: i32) -> io::Result<FactoryValue> {
         self.codec.readLength(length)
     }
 }

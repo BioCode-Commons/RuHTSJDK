@@ -220,7 +220,10 @@ impl<'a> Gff3Writer<'a> {
     pub fn escapeString(&self, value: &str) -> String {
         Self::encodeString(value)
     }
-    pub fn writeAttributes(&mut self, attributes: &[(String, Vec<String>)]) -> io::Result<()> {
+    pub(crate) fn writeAttributes(
+        &mut self,
+        attributes: &[(String, Vec<String>)],
+    ) -> io::Result<()> {
         if attributes.is_empty() {
             return self.output()?.write_all(b".");
         }
@@ -232,7 +235,7 @@ impl<'a> Gff3Writer<'a> {
         }
         Ok(())
     }
-    pub fn writeKeyValuePair(&mut self, key: &str, values: &[String]) -> io::Result<()> {
+    pub(crate) fn writeKeyValuePair(&mut self, key: &str, values: &[String]) -> io::Result<()> {
         self.text(key)?;
         let delimiter_error = |e: io::Error| {
             if unchecked(&e) {

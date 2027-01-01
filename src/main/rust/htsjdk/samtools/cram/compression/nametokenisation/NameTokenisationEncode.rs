@@ -61,7 +61,7 @@ impl NameTokenisationEncode {
 
     /// The entire input up to the buffer limit is needed for the stored
     /// size. Only complete names from the initial position are tokenized.
-    pub fn compressBuffer(
+    pub(crate) fn compressBuffer(
         &mut self,
         input: &[u8],
         position: &mut usize,

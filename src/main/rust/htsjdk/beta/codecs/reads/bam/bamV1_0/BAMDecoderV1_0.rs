@@ -32,7 +32,7 @@ impl BAMDecoderV1_0 {
             reader,
         })
     }
-    pub fn queryNullable(
+    pub(crate) fn queryNullable(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,
@@ -50,7 +50,7 @@ impl BAMDecoderV1_0 {
                 .query(&intervals, rule == HtsQueryRule::CONTAINED),
         )
     }
-    pub fn queryMateNullable(
+    pub(crate) fn queryMateNullable(
         &mut self,
         record: Option<&SAMRecord>,
     ) -> Result<Option<SAMRecord>, Error> {

@@ -80,7 +80,7 @@ impl SortOrder {
 
     /// Comparator metadata for dispatch by downstream SAMRecord implementations.
     /// No SAMRecord comparison is performed by this header type.
-    pub const fn comparatorClassName(self) -> Option<&'static str> {
+    pub(crate) const fn comparatorClassName(self) -> Option<&'static str> {
         match self {
             Self::unsorted | Self::unknown => None,
             Self::queryname => Some("htsjdk.samtools.SAMRecordQueryNameComparator"),
@@ -200,9 +200,6 @@ impl SAMFileHeader {
     pub fn getCreator(&self) -> Option<&str> {
         self.getAttribute("CR")
     }
-    pub fn getStandardTags(&self) -> &'static [&'static str] {
-        Self::STANDARD_TAGS
-    }
     pub fn getAttribute(&self, key: &str) -> Option<&str> {
         self.attributes.get(key)
     }
@@ -239,7 +236,7 @@ impl SAMFileHeader {
     pub fn getSequenceDictionary(&self) -> &SAMSequenceDictionary {
         &self.dictionary
     }
-    pub fn getSequenceDictionaryMut(&mut self) -> &mut SAMSequenceDictionary {
+    pub(crate) fn getSequenceDictionaryMut(&mut self) -> &mut SAMSequenceDictionary {
         &mut self.dictionary
     }
     pub fn setSequenceDictionary(&mut self, mut dictionary: SAMSequenceDictionary) {
@@ -433,7 +430,6 @@ impl SAMFileHeader {
 #[derive(Debug, Clone)]
 pub struct PgIdGenerator {
     ids: HashSet<String>,
-    null_taken: bool,
     counter: i32,
 }
 impl PgIdGenerator {
@@ -448,11 +444,7 @@ impl PgIdGenerator {
             }
         }
         let counter = (ids.len() as i32).wrapping_add(i32::from(null_taken));
-        Self {
-            ids,
-            null_taken,
-            counter,
-        }
+        Self { ids, counter }
     }
     fn suffix(mut n: i32) -> String {
         if n == 0 {
@@ -478,17 +470,6 @@ impl PgIdGenerator {
             self.counter = self.counter.wrapping_add(1);
             if self.ids.insert(candidate.clone()) {
                 return candidate;
-            }
-        }
-    }
-    pub fn getNonCollidingOptionalId(&mut self, id: Option<&str>) -> Option<String> {
-        match id {
-            Some(id) => Some(self.getNonCollidingId(id)),
-            None if self.null_taken => Some(self.nextId("null")),
-            None => {
-                self.null_taken = true;
-                self.counter = self.counter.wrapping_add(1);
-                None
             }
         }
     }

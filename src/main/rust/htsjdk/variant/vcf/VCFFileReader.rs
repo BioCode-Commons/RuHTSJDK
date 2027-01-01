@@ -146,8 +146,6 @@ impl VCFStreamReader {
             index_uri.as_deref(),
             codec,
             required,
-            None,
-            None,
             target,
         )?;
         if reader.getHeader().is_none() {

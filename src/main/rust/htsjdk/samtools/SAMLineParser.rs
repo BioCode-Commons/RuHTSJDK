@@ -348,7 +348,7 @@ impl SAMLineParser {
 
     /// Route lenient line diagnostics to a caller-provided sink. Strict
     /// failures retain the original line and its optional path and number.
-    pub fn parseLineWithWarnings(
+    pub(crate) fn parseLineWithWarnings(
         &self,
         line: &str,
         lineNumber: i32,

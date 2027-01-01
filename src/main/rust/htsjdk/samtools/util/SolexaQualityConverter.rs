@@ -83,21 +83,4 @@ impl SolexaQualityConverter {
             *ch = ch.wrapping_sub(Self::SOLEXA_ADDEND as u8)
         }
     }
-    /// Java convertSolexa_1_3_QualityCharsToPhredBinary(int, int, byte[]).
-    /// An out-of-bounds index leaves earlier decoded values in the buffer.
-    pub fn convertSolexa_1_3_QualityCharsToPhredBinaryRange(
-        &self,
-        offset: i32,
-        length: i32,
-        qualities: &mut [u8],
-    ) -> Result<(), String> {
-        let size = qualities.len();
-        for i in offset..offset.wrapping_add(length) {
-            let ch = qualities
-                .get_mut(i as usize)
-                .ok_or_else(|| format!("Index {i} out of bounds for length {size}"))?;
-            *ch = ch.wrapping_sub(Self::SOLEXA_ADDEND as u8);
-        }
-        Ok(())
-    }
 }

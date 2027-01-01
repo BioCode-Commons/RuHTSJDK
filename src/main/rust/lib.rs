@@ -85,7 +85,8 @@ pub mod htsjdk {
                     #[doc = crate::internal_api_notice!()]
                     pub use cram_codec::CRAMCodec;
                     #[doc = crate::internal_api_notice!()]
-                    pub use cram_decoder::{CRAMDecoder, CRAMIteratorMonitor};
+                    pub use cram_decoder::CRAMDecoder;
+
                     pub use cram_decoder_options::{
                         CRAMDecoderOptions, CRAMOptionsError, PluginReferenceSource,
                     };
@@ -813,7 +814,8 @@ pub mod htsjdk {
         pub use bam_index_meta_data::BAMIndexMetaData;
         pub use bam_index_validator::{BamIndexValidator, IndexValidationStringency};
         pub use bam_index_writer::BAMIndexWriter;
-        pub use bam_indexer::{BAMIndexInput, BAMIndexer, SharedBAMFileSpan};
+        pub(crate) use bam_indexer::SharedBAMFileSpan;
+        pub use bam_indexer::{BAMIndexInput, BAMIndexer};
         pub use bam_iterator_filter::{
             BAMIteratorFilter, FilteringIteratorState, IntervalComparison,
         };
@@ -855,10 +857,11 @@ pub mod htsjdk {
         pub use cram_iterator::CRAMIterator;
         pub use crambai_indexer::CRAMBAIIndexer;
         pub use cramcrai_indexer::CRAMCRAIIndexer;
-        pub use csi_index::{CSIIndex, CSIIndexBinList, CSIIndexContent};
+        pub use csi_index::{CSIIndex, CSIIndexContent};
+
         pub use custom_reader_factory::{CustomReaderFactory, ICustomReaderFactory};
         pub use default_sam_record_factory::DefaultSAMRecordFactory;
-        pub use defaults::{DefaultSettings, DefaultValue, Defaults};
+        pub use defaults::{DefaultValue, Defaults};
         pub use disk_based_bam_file_index::DiskBasedBAMFileIndex;
         pub use downsampling_iterator::DownsamplingIterator;
         pub use downsampling_iterator_factory::{
@@ -1593,9 +1596,8 @@ pub mod htsjdk {
                 pub use cram_codec_model_context::{CRAMCodecModelContext, CodecRecord};
                 pub use cram_compression_profile::CRAMCompressionProfile;
                 pub use cram_compression_record::CRAMCompressionRecord;
-                pub use cram_encoding_strategy::{
-                    CRAMEncodingStrategy, CompressorMap, TrialCandidatesMap,
-                };
+                pub use cram_encoding_strategy::CRAMEncodingStrategy;
+                pub(crate) use cram_encoding_strategy::{CompressorMap, TrialCandidatesMap};
                 pub use cram_header::CramHeader;
                 pub use cram_record_read_features::{
                     CRAMReadFeature, CRAMRecordReadFeatures, DecodeResult,
@@ -2215,7 +2217,8 @@ pub mod htsjdk {
                 #[path = "FTPUtils.rs"]
                 mod ftp_utils;
 
-                pub use ftp_client::{FTPClient, FTPEndpoint};
+                pub use ftp_client::FTPClient;
+                pub(crate) use ftp_client::FTPEndpoint;
                 pub use ftp_reply::FTPReply;
                 pub use ftp_stream::FTPStream;
                 pub use ftp_utils::FTPUtils;
@@ -2273,8 +2276,9 @@ pub mod htsjdk {
                 mod libdeflate_inflater;
 
                 pub use deflater_factory::DeflaterFactory;
+                pub use inflater_factory::InflaterFactory;
                 pub(super) use inflater_factory::InflaterMode;
-                pub use inflater_factory::{InflaterFactory, RejectedBlock};
+
                 pub use libdeflate_deflater::{LibdeflateDeflater, LibdeflateInput};
                 pub use libdeflate_inflater::LibdeflateInflater;
             }
@@ -2330,12 +2334,11 @@ pub mod htsjdk {
         pub use name_aware_codec::NameAwareCodec;
         pub use named_feature::NamedFeature;
         pub use simple_feature::SimpleFeature;
-        pub use tabix_feature_reader::{TabixFeatureIterator, TabixFeatureReader};
+        pub use tabix_feature_reader::TabixFeatureReader;
+
         pub use tribble_exception::{TribbleException, TribbleExceptionKind};
         pub use tribble_impl::Tribble;
-        pub use tribble_indexed_feature_reader::{
-            TribbleFeatureIterator, TribbleIndexedFeatureReader,
-        };
+        pub use tribble_indexed_feature_reader::TribbleIndexedFeatureReader;
 
         pub mod annotation {
             #[path = "Strand.rs"]
@@ -2653,6 +2656,7 @@ pub mod htsjdk {
             pub use sam_sequence_dictionary_extractor::{
                 DictionaryType, SAMSequenceDictionaryExtractor,
             };
+
             pub use vcf_header_reader::VCFHeaderReader;
         }
 

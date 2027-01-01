@@ -613,7 +613,7 @@ impl SamReaderFactory {
         let source = ReferenceSource::fromOptionalPath(path).map_err(SamReaderError::from)?;
         Ok(self.setReferenceSource(Some(Box::new(source))))
     }
-    pub fn setReferenceSource(
+    pub(crate) fn setReferenceSource(
         &mut self,
         reference: Option<Box<dyn CRAMReferenceSource>>,
     ) -> &mut Self {

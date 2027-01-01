@@ -57,7 +57,7 @@ impl<W: Write> SBIIndexMerger<W> {
     /// The SBI merger advances by the file length recorded in the part's
     /// header. The common interface's separate part length is ignored.
     /// A custom log destination can capture the mixed-granularity warning.
-    pub fn processIndexWithLog(
+    pub(crate) fn processIndexWithLog(
         &mut self,
         index: &SBIIndex,
         _part_length: i64,

@@ -381,7 +381,7 @@ impl GenotypeLikelihoods {
             (-10.0 * (v - maximum)).round() as i32
         })
     }
-    pub fn calcNumLikelihoods(numAlleles: i32, ploidy: i32) -> Result<i32, Error> {
+    pub(crate) fn calcNumLikelihoods(numAlleles: i32, ploidy: i32) -> Result<i32, Error> {
         let n = numAlleles.wrapping_add(ploidy).wrapping_sub(1);
         let count = BinomialCoefficientUtil::binomialCoefficient(n, ploidy)?;
         i32::try_from(count).map_err(|_| Error::Arithmetic(Some("integer overflow".into())))

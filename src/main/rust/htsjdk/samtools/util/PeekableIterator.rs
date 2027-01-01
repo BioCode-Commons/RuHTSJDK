@@ -37,12 +37,7 @@ pub struct PeekableIterator<I: Iterator> {
 impl<I: Iterator> PeekableIterator<I> {
     /// Source with no explicit close operation. Construction reads the first item.
     pub fn new(source: I) -> Self {
-        Self::withClose(source, |_| {})
-    }
-
-    /// Supply the close callback for an iterator with independent cleanup.
-    pub fn withClose(source: I, close: fn(&mut I)) -> Self {
-        Self::wrap(source, I::next, close)
+        Self::wrap(source, I::next, |_| {})
     }
 
     fn wrap(mut source: I, advance: fn(&mut I) -> Option<I::Item>, close: fn(&mut I)) -> Self {

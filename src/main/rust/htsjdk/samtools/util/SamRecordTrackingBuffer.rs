@@ -209,7 +209,7 @@ impl<F: FnMut(Option<&mut SAMRecord>, i64, bool) + Clone> SamRecordTrackingBuffe
     ) -> bool {
         self.containsOrdinal(item.getRecordOrdinal())
     }
-    pub fn containsOrdinal(&self, ordinal: i64) -> bool {
+    pub(crate) fn containsOrdinal(&self, ordinal: i64) -> bool {
         self.blocks.iter().any(|block| block.contains(ordinal))
     }
     pub fn setResultState<G: FnMut(Option<&mut SAMRecord>, i64, bool)>(

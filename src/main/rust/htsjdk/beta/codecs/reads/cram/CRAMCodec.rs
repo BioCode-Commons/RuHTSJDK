@@ -45,7 +45,7 @@ impl CRAMCodec {
     }
     /// Resolve the registered FASTA decoder and transfer its file to the
     /// reference source so indexed access and cached state remain available.
-    pub fn getCRAMReferenceSource(
+    pub(crate) fn getCRAMReferenceSource(
         path: Arc<dyn IOPath + Send + Sync>,
     ) -> Result<Box<dyn CRAMReferenceSource>, Error> {
         let resolver = HtsDefaultRegistry::getHaploidReferenceResolver();

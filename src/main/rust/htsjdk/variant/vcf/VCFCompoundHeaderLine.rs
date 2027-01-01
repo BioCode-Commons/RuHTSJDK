@@ -390,7 +390,12 @@ impl VCFCompoundHeaderLine {
     }
     /// Evaluate the Java hash formula for caller-supplied enum identities.
     /// HTSJDK includes Source and Version in the hash but ignores them in equality.
-    pub fn hashCodeWithEnumHashes(&self, countHash: i32, typeHash: i32, lineHash: i32) -> i32 {
+    pub(crate) fn hashCodeWithEnumHashes(
+        &self,
+        countHash: i32,
+        typeHash: i32,
+        lineHash: i32,
+    ) -> i32 {
         [
             self.name.javaHashCode(),
             self.count_fields().1,

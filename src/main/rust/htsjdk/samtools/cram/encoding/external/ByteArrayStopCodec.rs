@@ -20,7 +20,7 @@ impl<'a> ByteArrayStopCodec<'a> {
     }
 }
 impl<'a, T: AsRef<[u8]>> ByteArrayStopCodec<'a, T> {
-    pub fn withBuffer(
+    pub(crate) fn withBuffer(
         input: Option<&'a mut CRAMByteReader<T>>,
         output: Option<&'a mut CRAMByteWriter>,
         stop: i8,

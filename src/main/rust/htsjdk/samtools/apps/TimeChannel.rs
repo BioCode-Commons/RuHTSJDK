@@ -36,7 +36,11 @@ impl TimeChannel {
         Self::mainTo(args, io::stdout(), io::stderr())
     }
 
-    pub fn mainTo(args: &[String], mut out: impl Write, mut err: impl Write) -> io::Result<()> {
+    pub(crate) fn mainTo(
+        args: &[String],
+        mut out: impl Write,
+        mut err: impl Write,
+    ) -> io::Result<()> {
         let path = args.first().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

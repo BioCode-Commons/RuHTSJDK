@@ -184,10 +184,6 @@ impl<R: Read> BufferedLineReader<R> {
         self.line_number
     }
 
-    pub fn setLineNumber(&mut self, number: i32) {
-        self.line_number = number;
-    }
-
     pub fn close(&mut self) {
         self.input = None;
     }

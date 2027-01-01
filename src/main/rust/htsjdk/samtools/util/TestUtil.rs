@@ -177,7 +177,7 @@ impl TestUtil {
     pub fn serializeAndDeserialize<T: TestSerialization>(input: &T) -> io::Result<T> {
         Self::serializeAndDeserializeWith(input, T::serializeForTest, T::deserializeForTest)
     }
-    pub fn serializeAndDeserializeWith<T>(
+    pub(crate) fn serializeAndDeserializeWith<T>(
         input: &T,
         encode: impl FnOnce(&T) -> io::Result<Vec<u8>>,
         decode: impl FnOnce(&[u8]) -> io::Result<T>,

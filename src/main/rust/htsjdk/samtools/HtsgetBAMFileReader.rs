@@ -96,7 +96,7 @@ impl HtsgetBAMFileReader {
         )
     }
     /// HTSJDK retries with HTTP only after a RuntimeIOException from HTTPS.
-    pub fn fromHtsgetURIWithTransport(
+    pub(crate) fn fromHtsgetURIWithTransport(
         source: &str,
         eager: bool,
         policy: ValidationStringency,
@@ -146,7 +146,7 @@ impl HtsgetBAMFileReader {
             BlockGunzipper::getDefaultInflaterFactory(),
         )
     }
-    pub fn withInflaterFactory(
+    pub(crate) fn withInflaterFactory(
         source: &str,
         eager: bool,
         policy: ValidationStringency,
@@ -164,7 +164,7 @@ impl HtsgetBAMFileReader {
             Arc::new(NativeHttpTransport),
         )
     }
-    pub fn withTransport(
+    pub(crate) fn withTransport(
         source: &str,
         eager: bool,
         policy: ValidationStringency,
@@ -273,12 +273,12 @@ impl HtsgetBAMFileReader {
     pub fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
         self.settings.options.write().unwrap().origin = if enabled { reader } else { None };
     }
-    pub fn enableIndexCaching(&mut self, _: bool) -> Result<()> {
+    pub(crate) fn enableIndexCaching(&mut self, _: bool) -> Result<()> {
         Err(SamReaderError::Unsupported(Some(
             "Cannot enable index caching in HtsgetBAMFileReader",
         )))
     }
-    pub fn enableIndexMemoryMapping(&mut self, _: bool) -> Result<()> {
+    pub(crate) fn enableIndexMemoryMapping(&mut self, _: bool) -> Result<()> {
         Err(SamReaderError::Unsupported(Some(
             "Cannot enable index memory mapping in HtsgetBAMFileReader",
         )))

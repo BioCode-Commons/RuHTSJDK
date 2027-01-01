@@ -28,7 +28,7 @@ impl IOPathResource {
     ) -> Result<Self> {
         Self::fromShared(Arc::new(path), content_type, format)
     }
-    pub fn fromShared(
+    pub(crate) fn fromShared(
         path: Arc<dyn IOPath + Send + Sync>,
         content_type: &str,
         format: Option<&str>,
@@ -75,11 +75,6 @@ impl BundleResource for IOPathResource {
     fn getSeekableStream(&self) -> Result<Option<Box<dyn SeekableStream + Send>>> {
         if !self.hasSeekableStream() {
             return Err(BundleResourceError::argument(format!("A SeekableStream cannot be obtained for a URI ({}) for which no file system provider is installed",self.path.getURI())));
-        }
-        if let Some(provider) = self.path.openProviderStream() {
-            return provider
-                .map(Some)
-                .map_err(|e| BundleResourceError::io(self.toString(), e));
         }
         if ["http", "https", "ftp"]
             .iter()

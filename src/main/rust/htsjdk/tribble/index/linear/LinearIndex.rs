@@ -130,7 +130,7 @@ impl LinearChrIndex {
         }
     }
 
-    pub fn addBlock(&mut self, block: Block) {
+    pub(crate) fn addBlock(&mut self, block: Block) {
         self.blocks_initialized = true;
         self.blocks.push(block);
     }

@@ -8,17 +8,6 @@ use std::{error::Error, fmt, str::FromStr};
 pub enum CRAMVersionError {
     NumberFormatException(String),
     ArrayIndexOutOfBoundsException { index: usize, length: usize },
-    NullPointerException,
-}
-
-impl CRAMVersionError {
-    pub const fn exceptionClassName(&self) -> &'static str {
-        match self {
-            Self::NumberFormatException(_) => "NumberFormatException",
-            Self::ArrayIndexOutOfBoundsException { .. } => "ArrayIndexOutOfBoundsException",
-            Self::NullPointerException => "NullPointerException",
-        }
-    }
 }
 
 impl fmt::Display for CRAMVersionError {
@@ -27,9 +16,6 @@ impl fmt::Display for CRAMVersionError {
             Self::NumberFormatException(s) => write!(f, "For input string: \"{s}\""),
             Self::ArrayIndexOutOfBoundsException { index, length } => {
                 write!(f, "Index {index} out of bounds for length {length}")
-            }
-            Self::NullPointerException => {
-                f.write_str("Cannot invoke \"String.split(String)\" because \"version\" is null")
             }
         }
     }
@@ -72,10 +58,6 @@ impl CRAMVersion {
         };
         // Parse the major field before checking whether the minor field exists.
         Ok(Self::new(number(0)?, number(1)?))
-    }
-
-    pub fn fromNullableString(version: Option<&str>) -> Result<Self, CRAMVersionError> {
-        Self::fromString(version.ok_or(CRAMVersionError::NullPointerException)?)
     }
 
     pub const fn getMajor(&self) -> i32 {

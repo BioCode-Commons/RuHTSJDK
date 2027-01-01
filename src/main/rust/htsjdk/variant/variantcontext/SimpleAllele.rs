@@ -223,19 +223,6 @@ impl SimpleAllele {
         })
     }
 
-    /// Uppercase the borrowed input in place. Use fromSharedBases to keep a
-    /// live handle to the original array after the constructor returns.
-    pub fn fromMutableBases(bases: &mut [u8], isRef: bool) -> Result<Self, AlleleError> {
-        let Some(symbolic) = Self::prepare(bases, isRef)? else {
-            return Ok(Self::new_no_call());
-        };
-        Ok(Self {
-            bases: Bases::Shared(bases.to_vec().into()),
-            reference: isRef,
-            symbolic,
-        })
-    }
-
     /// The protected Java byte-array constructor keeps the caller's storage.
     /// The public create factory still copies its byte-array argument.
     pub fn fromSharedBases(

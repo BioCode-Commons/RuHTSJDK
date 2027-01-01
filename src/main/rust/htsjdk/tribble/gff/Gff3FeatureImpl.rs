@@ -231,7 +231,7 @@ impl Gff3FeatureImpl {
 
     /// Expose recursive descent and membership errors to the caller.
     /// The infallible accessor returns an empty list on a cycle.
-    pub fn tryGetDescendents(&self) -> Result<Vec<Self>, TribbleException> {
+    pub(crate) fn tryGetDescendents(&self) -> Result<Vec<Self>, TribbleException> {
         let nodes = self.collect_descendants()?;
         Self::check_comparisons(Self::comparisons(nodes.clone()))?;
         Ok(nodes)

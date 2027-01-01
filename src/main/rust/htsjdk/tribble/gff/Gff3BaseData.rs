@@ -145,7 +145,7 @@ impl Gff3BaseData {
         self.hash
     }
     /// Supply the enum identity hash to reproduce a specific JVM's hash.
-    pub fn hashCodeWithStrandHash(&self, strand_hash: i32) -> i32 {
+    pub(crate) fn hashCodeWithStrandHash(&self, strand_hash: i32) -> i32 {
         let attr_hash = self.attributes.iter().fold(0_i32, |sum, (key, values)| {
             sum.wrapping_add(key.javaHashCode() ^ list_hash(values))
         });

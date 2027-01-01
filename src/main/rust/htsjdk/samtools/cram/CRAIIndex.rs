@@ -10,11 +10,7 @@ use crate::htsjdk::samtools::{
     seekablestream::SeekableMemoryStream, util::FileExtensions, CRAMBAIIndexer, CRAMCRAIIndexer,
     SAMFileHeader, SAMSequenceDictionary, SortOrder,
 };
-use std::{
-    fs::File,
-    io::{self, Read, Write},
-    path::Path,
-};
+use std::io::{self, Read, Write};
 
 #[derive(Default)]
 pub struct CRAIIndex {
@@ -53,13 +49,6 @@ impl CRAIIndex {
         self.entries
             .extend(container.getCRAIEntries(&mut self.cache)?);
         Ok(())
-    }
-
-    pub fn openCraiPathAsBaiStream(
-        path: impl AsRef<Path>,
-        dictionary: &SAMSequenceDictionary,
-    ) -> io::Result<SeekableMemoryStream> {
-        Self::openCraiFileAsBaiStream(File::open(path)?, dictionary)
     }
 
     pub fn openCraiFileAsBaiStream(

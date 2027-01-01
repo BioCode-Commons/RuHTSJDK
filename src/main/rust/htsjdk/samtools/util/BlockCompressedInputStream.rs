@@ -654,7 +654,7 @@ impl<'a> BlockCompressedInputStream<'a> {
         )
     }
 
-    pub fn withInflaterFactory(reader: impl Read + 'a, factory: InflaterFactory) -> Self {
+    pub(crate) fn withInflaterFactory(reader: impl Read + 'a, factory: InflaterFactory) -> Self {
         Self::withOptions(reader, true, factory)
     }
 
@@ -997,7 +997,11 @@ impl<'a> BlockCompressedInputStream<'a> {
     }
 
     /// Convenience overload for an uncompressed byte offset in a .gzi index.
-    pub fn seekWithIndex(&mut self, index: &GZIIndex, uncompressed_offset: i64) -> io::Result<()> {
+    pub(crate) fn seekWithIndex(
+        &mut self,
+        index: &GZIIndex,
+        uncompressed_offset: i64,
+    ) -> io::Result<()> {
         let virtual_offset = index
             .getVirtualOffsetForSeek(uncompressed_offset)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;

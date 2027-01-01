@@ -77,10 +77,10 @@ impl LibdeflateInflater {
             s.reset(zlib_header);
         }
     }
-    pub fn total_in(&self) -> u64 {
+    pub(crate) fn total_in(&self) -> u64 {
         self.stream.as_ref().map_or(0, Decompress::total_in)
     }
-    pub fn total_out(&self) -> u64 {
+    pub(crate) fn total_out(&self) -> u64 {
         self.stream.as_ref().map_or(0, Decompress::total_out)
     }
     /// Streaming extension for unknown output lengths and caller overrides.

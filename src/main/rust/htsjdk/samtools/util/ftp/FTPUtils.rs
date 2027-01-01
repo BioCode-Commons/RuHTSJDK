@@ -96,15 +96,13 @@ impl FTPUtils {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     pub fn resourceAvailable(url: &str) -> bool {
-        Self::resourceAvailableAt(url, FTPEndpoint::default())
+        Self::firstByte(url).unwrap_or(false)
     }
-    pub fn resourceAvailableAt(url: &str, endpoint: FTPEndpoint) -> bool {
-        Self::firstByte(url, endpoint).unwrap_or(false)
-    }
-    fn firstByte(url: &str, mut endpoint: FTPEndpoint) -> Result<bool> {
+    fn firstByte(url: &str) -> Result<bool> {
+        let mut endpoint = FTPEndpoint::default();
         let (host, user, path) = Self::parts(url)?;
         // URLConnection, unlike FTPClient, honors a port in the URL.
-        if endpoint.address().is_none() {
+        {
             let authority = url
                 .split_once("//")
                 .unwrap()
@@ -143,12 +141,9 @@ impl FTPUtils {
         }
     }
     pub fn getContentLength(url: &str) -> i64 {
-        Self::getContentLengthAt(url, FTPEndpoint::default())
-    }
-    pub fn getContentLengthAt(url: &str, endpoint: FTPEndpoint) -> i64 {
         let query = || -> Option<i32> {
             let (host, user, path) = Self::parts(url).ok()?;
-            let mut ftp = Self::connectAt(host, user, None, endpoint).ok()?;
+            let mut ftp = Self::connect(host, user, None).ok()?;
             let reply = ftp.executeCommand(&format!("size {path}")).ok()?;
             FormatUtil::new().parseInt(reply.getReplyString()?).ok()
         };
@@ -161,7 +156,7 @@ impl FTPUtils {
     ) -> Result<FTPClient> {
         Self::connectAt(host, user_info, input, FTPEndpoint::default())
     }
-    pub fn connectAt(
+    pub(crate) fn connectAt(
         host: &str,
         user_info: Option<&str>,
         input: Option<&mut dyn UserPasswordInput>,

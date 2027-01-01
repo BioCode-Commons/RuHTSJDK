@@ -7,8 +7,8 @@ use super::{
     SERIES,
 };
 use crate::htsjdk::samtools::{
-    cram::structure::CRAMCompressionRecord, util::Log, SAMBinaryTagAndValue as Tag, SAMRecord,
-    SAMTag, SAMTagValue,
+    cram::structure::CRAMCompressionRecord, util::Log, SAMBinaryTagAndValue as Tag, SAMTag,
+    SAMTagValue,
 };
 use md5::Digest;
 use sha1::Sha1;
@@ -155,12 +155,6 @@ impl ContentDigests {
             }
         }
         Ok(Self { digesters })
-    }
-    pub fn addSAMRecord(&mut self, record: &SAMRecord) -> io::Result<()> {
-        for digest in &mut self.digesters {
-            digest.add(digest.series.getBytes(record))?;
-        }
-        Ok(())
     }
     pub fn add(&mut self, record: &CRAMCompressionRecord) -> io::Result<()> {
         for digest in &mut self.digesters {

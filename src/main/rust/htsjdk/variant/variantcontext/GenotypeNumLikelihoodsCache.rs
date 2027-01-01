@@ -12,7 +12,7 @@ impl GenotypeNumLikelihoodsCache {
     pub fn new() -> Self {
         Self::withDimensions(5, 10).expect("default likelihood counts fit in i32")
     }
-    pub fn withDimensions(numAlleles: i32, ploidy: i32) -> Result<Self, Error> {
+    pub(crate) fn withDimensions(numAlleles: i32, ploidy: i32) -> Result<Self, Error> {
         for n in [numAlleles, ploidy] {
             if n < 0 {
                 return Err(Error::NegativeArraySize(n.to_string()));

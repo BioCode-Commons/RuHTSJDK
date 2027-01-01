@@ -208,7 +208,7 @@ encodings! {
 }
 
 impl FactoryEncoding {
-    pub const fn valueType(&self) -> DataSeriesType {
+    pub(crate) const fn valueType(&self) -> DataSeriesType {
         match self {
             Self::ExternalByte(_) | Self::CanonicalHuffmanByte(_) => DataSeriesType::BYTE,
             Self::CanonicalHuffmanInteger(_)
@@ -269,7 +269,7 @@ pub enum FactoryValue {
     ByteArray(Vec<u8>),
 }
 impl FactoryValue {
-    pub const fn valueType(&self) -> DataSeriesType {
+    pub(crate) const fn valueType(&self) -> DataSeriesType {
         match self {
             Self::Byte(_) => DataSeriesType::BYTE,
             Self::Integer(_) => DataSeriesType::INT,
@@ -309,11 +309,11 @@ macro_rules! streams {
             pub fn new() -> Self {
                 Self::default()
             }
-            pub fn withCore(mut self, core: &'a mut dyn $bit) -> Self {
+            pub(crate) fn withCore(mut self, core: &'a mut dyn $bit) -> Self {
                 self.core = Some(Rc::new(RefCell::new(core)));
                 self
             }
-            pub fn withExternal(mut self, id: i32, stream: &'a mut $bytes) -> Self {
+            pub(crate) fn withExternal(mut self, id: i32, stream: &'a mut $bytes) -> Self {
                 self.external.insert(id, Rc::new(RefCell::new(stream)));
                 self
             }
@@ -421,7 +421,7 @@ enum Bound<'a> {
     Shared(Box<SharedLeaf<'a>>),
 }
 impl FactoryCodec<'_> {
-    pub fn valueType(&self) -> DataSeriesType {
+    pub(crate) fn valueType(&self) -> DataSeriesType {
         match &self.0 {
             Bound::Byte(_) => DataSeriesType::BYTE,
             Bound::Integer(_) => DataSeriesType::INT,

@@ -166,7 +166,7 @@ impl BCF2FieldWriter {
     pub fn kind(&self) -> Kind {
         self.kind
     }
-    pub fn getValuesPerGenotype(&self) -> i32 {
+    pub(crate) fn getValuesPerGenotype(&self) -> i32 {
         self.width
     }
     fn encoding_type(&self) -> Result<Type, Error> {

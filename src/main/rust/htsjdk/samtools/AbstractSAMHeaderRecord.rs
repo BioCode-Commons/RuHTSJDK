@@ -139,7 +139,6 @@ macro_rules! header_record {
             pub fn setObjectAttribute(&mut self,key:&str,value:Option<&dyn std::fmt::Display>) {
                 super::AbstractSAMHeaderRecord::setObjectAttribute(self,key,value);
             }
-            pub fn getStandardTags(&self) -> &'static [&'static str] { Self::STANDARD_TAGS }
             pub fn equals(&self,other:&Self) -> bool { self==other }
             pub fn toString(&self)->String { self.to_string() }
         }

@@ -93,17 +93,6 @@ impl VCFIteratorBuilder {
             failed: false,
         }))
     }
-    pub fn openOptional<'a, R: Read + 'a>(
-        &self,
-        input: Option<R>,
-    ) -> io::Result<Box<dyn VCFIterator + 'a>> {
-        self.open(input.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                VCFCodecError::new("java.lang.IllegalArgumentException", "input stream is null"),
-            )
-        })?)
-    }
     pub fn openPath(&self, path: impl AsRef<Path>) -> io::Result<Box<dyn VCFIterator>> {
         self.open(SeekablePathStream::new(path)?)
     }

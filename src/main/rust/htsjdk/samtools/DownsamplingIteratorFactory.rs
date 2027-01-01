@@ -126,22 +126,8 @@ impl DownsamplingIteratorFactory {
         I: Iterator<Item = T> + 'a,
         T: Borrow<SAMRecord> + 'a,
     {
-        Self::makeNullable(Some(iterator), strategy, proportion, accuracy, seed)
-    }
-
-    pub fn makeNullable<'a, I, T>(
-        iterator: Option<I>,
-        strategy: impl Into<Option<DownsamplingStrategy>>,
-        proportion: f64,
-        accuracy: f64,
-        seed: i32,
-    ) -> Result<Sampler<'a, T>, &'static str>
-    where
-        I: Iterator<Item = T> + 'a,
-        T: Borrow<SAMRecord> + 'a,
-    {
         let strategy = strategy.into().ok_or("strategy may not be null")?;
-        let input = iterator.ok_or("iterator may not be null")?;
+        let input = iterator;
         if proportion < 0.0 {
             return Err("proportion must be greater than 0");
         }
@@ -183,16 +169,7 @@ impl DownsamplingIteratorFactory {
         accuracy: f64,
         seed: i32,
     ) -> Result<ReaderDownsamplingIterator<'static>, String> {
-        Self::makeFileNullable(Some(path.as_ref()), strategy, proportion, accuracy, seed)
-    }
-    pub fn makeFileNullable(
-        path: Option<&Path>,
-        strategy: impl Into<Option<DownsamplingStrategy>>,
-        proportion: f64,
-        accuracy: f64,
-        seed: i32,
-    ) -> Result<ReaderDownsamplingIterator<'static>, String> {
-        let path = path.ok_or("Cannot check readability of null file.")?;
+        let path = path.as_ref();
         let url = || {
             SamInputResource::ofPath(path).data().asUrl().map_or_else(
                 || path.display().to_string(),
@@ -279,30 +256,6 @@ impl<'a> ReaderDownsamplingIterator<'a> {
         let next = self.inner.nextRecord();
         self.check()?;
         next.map_err(str::to_owned)
-    }
-    pub fn getSeenCount(&self) -> i64 {
-        self.inner.getSeenCount()
-    }
-    pub fn getAcceptedCount(&self) -> i64 {
-        self.inner.getAcceptedCount()
-    }
-    pub fn getDiscardedCount(&self) -> i64 {
-        self.inner.getDiscardedCount()
-    }
-    pub fn getAcceptedFraction(&self) -> f64 {
-        self.inner.getAcceptedFraction()
-    }
-    pub fn getDiscardedFraction(&self) -> f64 {
-        self.inner.getDiscardedFraction()
-    }
-    pub fn getTargetProportion(&self) -> f64 {
-        self.inner.getTargetProportion()
-    }
-    pub fn isHigherAccuracy(&self) -> bool {
-        self.inner.isHigherAccuracy()
-    }
-    pub fn resetStatistics(&mut self) {
-        self.inner.resetStatistics();
     }
 }
 impl Iterator for ReaderDownsamplingIterator<'_> {

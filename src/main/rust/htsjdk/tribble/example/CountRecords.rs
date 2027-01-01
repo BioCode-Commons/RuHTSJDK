@@ -88,7 +88,7 @@ impl CountRecords {
         Self::runWithIndexTo(input, codec, threshold, io::stderr())
     }
 
-    pub fn runWithIndexTo(
+    pub(crate) fn runWithIndexTo(
         input: impl AsRef<Path>,
         mut codec: impl FactoryCodec,
         threshold: i32,
@@ -143,7 +143,7 @@ impl CountRecords {
         Self::loadIndexTo(input, codec, io::stderr())
     }
 
-    pub fn loadIndexTo(
+    pub(crate) fn loadIndexTo(
         input: impl AsRef<Path>,
         codec: &mut impl FactoryCodec,
         mut err: impl Write,

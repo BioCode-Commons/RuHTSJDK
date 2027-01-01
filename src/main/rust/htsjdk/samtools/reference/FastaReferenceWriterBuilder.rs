@@ -133,12 +133,6 @@ impl<'a> FastaReferenceWriterBuilder<'a> {
         self.make_gzi = enabled;
         self
     }
-    /// Opt into 64-bit uncompressed offsets and an implicit first block for
-    /// interoperable GZI sidecars. The default follows HTSJDK 5.0.0.
-    pub fn setUse64BitGziIndex(&mut self, enabled: bool) -> &mut Self {
-        self.wide = enabled;
-        self
-    }
     pub fn setBasesPerLine(&mut self, basesPerLine: i32) -> &mut Self {
         self.width = basesPerLine;
         self

@@ -79,7 +79,7 @@ impl BlockGunzipper {
     pub fn new() -> Self {
         Self::withInflaterFactory(Self::getDefaultInflaterFactory())
     }
-    pub fn withInflaterFactory(factory: InflaterFactory) -> Self {
+    pub(crate) fn withInflaterFactory(factory: InflaterFactory) -> Self {
         Self {
             inflater: factory.makeInflater(true),
             scratch: Vec::new(),

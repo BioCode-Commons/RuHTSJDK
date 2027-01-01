@@ -206,13 +206,13 @@ impl<'a> BinaryCodec<'a> {
         self.writing = false;
     }
 
-    pub fn setCramInput(&mut self, input: impl CramInput + 'a) {
+    pub(crate) fn setCramInput(&mut self, input: impl CramInput + 'a) {
         self.input = Some(Input::Cram(CramReader(Box::new(input))));
         self.writing = false;
     }
 
     /// Equivalent to installing a Java ByteArrayInputStream.
-    pub fn setInputBytes(&mut self, bytes: &'a [u8]) {
+    pub(crate) fn setInputBytes(&mut self, bytes: &'a [u8]) {
         self.input = Some(Input::Bytes(bytes));
         self.writing = false;
     }

@@ -34,7 +34,11 @@ impl NameTokenisationDecode {
         self.uncompressBuffer(&mut input, separator)
     }
 
-    pub fn uncompressBuffer(&mut self, input: &mut &[u8], separator: u8) -> io::Result<Vec<u8>> {
+    pub(crate) fn uncompressBuffer(
+        &mut self,
+        input: &mut &[u8],
+        separator: u8,
+    ) -> io::Result<Vec<u8>> {
         let length = i32::from_le_bytes(take(input)?);
         let count = i32::from_le_bytes(take(input)?);
         let [arith] = take(input)?;

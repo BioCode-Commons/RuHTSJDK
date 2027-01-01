@@ -109,7 +109,7 @@ impl<S: CramInput> CramContainerIterator<S> {
     pub fn getSamFileHeader(&self) -> &SAMFileHeader {
         &self.sam
     }
-    pub fn sharedSamFileHeader(&self) -> Arc<SAMFileHeader> {
+    pub(crate) fn sharedSamFileHeader(&self) -> Arc<SAMFileHeader> {
         self.sam.clone()
     }
     pub fn getCount(&self) -> i64 {

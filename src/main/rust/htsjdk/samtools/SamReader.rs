@@ -1419,28 +1419,4 @@ impl<'a, R: PrimitiveSamReader<'a>> SamReader<'a> for PrimitiveSamReaderToSamRea
     }
 }
 
-impl super::BAMIndexer<'_> {
-    /// Build a BAI using the reader's own header. Enable file sources before
-    /// reading so that each placed record carries its original BAM span.
-    /// The reader remains open and belongs to the caller.
-    pub fn createIndexFromReader(
-        reader: &mut dyn SamReader<'_>,
-        output: impl AsRef<std::path::Path>,
-    ) -> Result<()> {
-        Self::createIndexFromReaderWithLog(reader, output, None)
-    }
-
-    /// Report progress after each million records fetched. Errors returned by
-    /// the reader are propagated before the corresponding record is indexed.
-    pub fn createIndexFromReaderWithLog(
-        reader: &mut dyn SamReader<'_>,
-        output: impl AsRef<std::path::Path>,
-        log: Option<&super::util::Log>,
-    ) -> Result<()> {
-        let header = reader
-            .getFileHeader()
-            .ok_or_else(|| SamReaderError::illegal_state("File reader is closed"))?;
-        let indexer = Self::fromFile(output, header)?;
-        indexer.index_records(reader.iterator()?, log)
-    }
-}
+impl super::BAMIndexer<'_> {}

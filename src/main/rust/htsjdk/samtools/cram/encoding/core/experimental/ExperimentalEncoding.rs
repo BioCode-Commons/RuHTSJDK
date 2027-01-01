@@ -27,7 +27,10 @@ pub struct ExperimentalEncoding {
 impl ExperimentalEncoding {
     /// Override warnings for experimental codecs and encodings on this thread
     /// during the operation. The handler receives a class name and a message.
-    pub fn withWarningHandler<T>(handler: fn(&str, &str), operation: impl FnOnce() -> T) -> T {
+    pub(crate) fn withWarningHandler<T>(
+        handler: fn(&str, &str),
+        operation: impl FnOnce() -> T,
+    ) -> T {
         let _restore = RestoreHandler(WARN.replace(handler));
         operation()
     }

@@ -15,7 +15,11 @@ impl<D: Digest + FixedOutputReset, C: Combine<Vec<u8>>> MessageDigestHasher<D, C
     pub fn new(digest: D, combine: C, value: Option<Vec<u8>>) -> Self {
         Self::withOptionalCombine(digest, Some(combine), value)
     }
-    pub fn withOptionalCombine(digest: D, combine: Option<C>, value: Option<Vec<u8>>) -> Self {
+    pub(crate) fn withOptionalCombine(
+        digest: D,
+        combine: Option<C>,
+        value: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             digest,
             combine,

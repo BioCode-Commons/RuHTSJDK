@@ -485,7 +485,7 @@ impl<'a> BAMFileWriter<'a> {
     pub fn writeBinaryHeader(output: &mut BinaryCodec<'_>, header: &SAMFileHeader) -> Result<()> {
         Self::writeBinaryHeaderWithText(output, header, &SAMTextHeaderCodec::render(header, true))
     }
-    pub fn writeBinaryHeaderWithText(
+    pub(crate) fn writeBinaryHeaderWithText(
         output: &mut BinaryCodec<'_>,
         header: &SAMFileHeader,
         text: &str,

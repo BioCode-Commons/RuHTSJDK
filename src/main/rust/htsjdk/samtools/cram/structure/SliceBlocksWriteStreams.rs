@@ -37,7 +37,7 @@ impl<'a> SliceBlocksWriteStreams<'a> {
         self.external.get_mut(&id)
     }
     /// Multiple codecs can share these handles and advance the same writer.
-    pub fn factoryWriteStreams(&mut self) -> FactoryWriteStreams<'_> {
+    pub(crate) fn factoryWriteStreams(&mut self) -> FactoryWriteStreams<'_> {
         let mut streams = FactoryWriteStreams::new().withCore(&mut self.core);
         for (&id, writer) in &mut self.external {
             streams = streams.withExternal(id, writer);

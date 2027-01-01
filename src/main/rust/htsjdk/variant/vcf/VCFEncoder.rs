@@ -180,29 +180,17 @@ impl VCFEncoder {
         }
     }
 
-    /// Nullable counterpart to the constructor for applications with an optional header.
-    pub fn fromOptionalHeader(
-        header: Option<Arc<VCFHeader>>,
-        allowMissingFieldsInHeader: bool,
-        outputTrailingFormatFields: bool,
-    ) -> Result<Self, Error> {
-        Ok(Self::new(
-            header.ok_or_else(|| Error::null("The VCF header must not be null."))?,
-            allowMissingFieldsInHeader,
-            outputTrailingFormatFields,
-        ))
-    }
     pub fn setVCFHeader(&mut self, header: impl Into<Option<Arc<VCFHeader>>>) {
         self.header = header.into();
         self.info_plan.take();
     }
-    pub fn getVCFHeader(&self) -> Option<&VCFHeader> {
+    pub(crate) fn getVCFHeader(&self) -> Option<&VCFHeader> {
         self.header.as_deref()
     }
     pub fn setAllowMissingFieldsInHeader(&mut self, allow: bool) {
         self.allowMissingFieldsInHeader = allow;
     }
-    pub fn getAllowMissingFieldsInHeader(&self) -> bool {
+    pub(crate) fn getAllowMissingFieldsInHeader(&self) -> bool {
         self.allowMissingFieldsInHeader
     }
 
@@ -661,7 +649,7 @@ impl VCFEncoder {
     }
 
     /// Empty strings represent present flags. None suppresses an absent flag.
-    pub fn formatVCFField(value: &Value) -> Result<Option<String>, Error> {
+    pub(crate) fn formatVCFField(value: &Value) -> Result<Option<String>, Error> {
         Ok(Some(match value {
             Value::Null | Value::Missing => C::MISSING_VALUE_v4.to_owned(),
             Value::Double(n) => Self::formatVCFDouble(*n),
@@ -746,13 +734,7 @@ impl VCFEncoder {
         }
         VariantContext::format_decimal(d, if d < 1.0 { 3 } else { 2 })
     }
-    pub fn countOccurrences(c: char, s: &str) -> i32 {
-        if c.len_utf16() != 1 {
-            return 0;
-        }
-        s.encode_utf16().filter(|unit| *unit == c as u16).count() as i32
-    }
-    pub fn isMissingValue(s: &str) -> bool {
+    pub(crate) fn isMissingValue(s: &str) -> bool {
         s.bytes().all(|c| matches!(c, b'.' | b','))
     }
 

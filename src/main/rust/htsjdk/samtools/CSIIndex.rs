@@ -11,8 +11,8 @@ use super::{
     AbstractBAMFileIndex, BAMFileConstants as Constants, BAMFileSpan, BAMIndex, BAMIndexContent,
     BAMIndexError as Error, BAMIndexMetaData, Bin, BinList, BinWithOffset,
     BinningIndexContentBinList, BrowseableBAMIndex, CandidateBins, Chunk,
-    GenomicIndexUtil as Genomic, IndexFileBuffer, IndexFileBufferFactory as Buffers, LinearIndex,
-    SAMException, SAMSequenceDictionary,
+    GenomicIndexUtil as Genomic, IndexFileBuffer, IndexFileBufferFactory as Buffers, SAMException,
+    SAMSequenceDictionary,
 };
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -21,23 +21,20 @@ type Result<T> = std::result::Result<T, Error>;
 /// The CSI variant of the populated bin list. Only bins present in the
 /// index occupy memory, including those with no chunks in the query region.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CSIIndexBinList {
+pub(crate) struct CSIIndexBinList {
     bins: BTreeMap<i32, BinWithOffset>,
     pub numberOfNonNullBins: i32,
     pub maxBinNumber: i32,
 }
 
 impl CSIIndexBinList {
-    pub fn getBin(&self, number: i32) -> Result<Option<&BinWithOffset>> {
+    pub(crate) fn getBin(&self, number: i32) -> Result<Option<&BinWithOffset>> {
         if number < 0 {
             return Err(index_error(number, self.maxBinNumber.wrapping_add(1)));
         }
         Ok(self.bins.get(&number))
     }
-    pub const fn getNumberOfNonNullBins(&self) -> i32 {
-        self.numberOfNonNullBins
-    }
-    pub fn iterator(&self) -> impl Iterator<Item = &BinWithOffset> {
+    pub(crate) fn iterator(&self) -> impl Iterator<Item = &BinWithOffset> {
         self.bins.values()
     }
 }
@@ -61,22 +58,10 @@ impl CSIIndexContent {
     pub const fn getReferenceSequence(&self) -> i32 {
         self.reference
     }
-    pub const fn getBins(&self) -> &CSIIndexBinList {
-        &self.bins
-    }
-    pub const fn getNumberOfNonNullBins(&self) -> i32 {
-        self.bins.numberOfNonNullBins
-    }
-    pub fn containsBin(&self, bin: &Bin) -> Result<bool> {
-        Ok(self.bins.getBin(bin.getBinNumber())?.is_some())
-    }
     pub const fn getMetaData(&self) -> Option<&BAMIndexMetaData> {
         Some(&self.metadata)
     }
-    pub const fn getLinearIndex(&self) -> Option<&LinearIndex> {
-        None
-    }
-    pub fn getAllChunks(&self) -> Vec<Chunk> {
+    pub(crate) fn getAllChunks(&self) -> Vec<Chunk> {
         self.bins
             .iterator()
             .flat_map(|b| b.getChunkList())
@@ -85,7 +70,7 @@ impl CSIIndexContent {
     }
     /// Adapt to APIs accepting plain BAM bins. The result drops CSI lower
     /// offsets and allocates one slot for each possible bin of this contig.
-    pub fn toBAMIndexContent(&self) -> Result<BAMIndexContent> {
+    pub(crate) fn toBAMIndexContent(&self) -> Result<BAMIndexContent> {
         let length = (self.bins.maxBinNumber + 1) as usize;
         let mut bins = Vec::new();
         bins.try_reserve_exact(length)
@@ -315,7 +300,7 @@ impl<'a> CSIIndex<'a> {
     pub fn getLevelForBin(&self, bin: &Bin) -> Result<i32> {
         self.getLevelForOptionalBin(Some(bin))
     }
-    pub fn getLevelForOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
+    pub(crate) fn getLevelForOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
         self.level_for_bin(bin, false)
     }
     fn level_for_bin(&self, bin: Option<&Bin>, with_offset: bool) -> Result<i32> {
@@ -345,12 +330,6 @@ impl<'a> CSIIndex<'a> {
     }
     pub fn getLastLocusInBin(&self, bin: &Bin) -> Result<i32> {
         self.locus(Some(bin), false)
-    }
-    pub fn getFirstLocusInOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
-        self.locus(bin, true)
-    }
-    pub fn getLastLocusInOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
-        self.locus(bin, false)
     }
     pub fn getParentBinNumber(&self, number: i32) -> Result<i32> {
         if number >= self.getMaxBins() {

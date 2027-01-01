@@ -3,18 +3,14 @@
 #![allow(non_snake_case)]
 use super::{URLHelper, URLInputStream};
 use crate::htsjdk::samtools::util::{
-    ftp::{FTPEndpoint, FTPStream, FTPUtils},
+    ftp::{FTPStream, FTPUtils},
     HttpError,
 };
 pub struct FTPHelper {
     url: String,
-    endpoint: FTPEndpoint,
 }
 impl FTPHelper {
     pub fn new(url: &str) -> Result<Self, HttpError> {
-        Self::withEndpoint(url, FTPEndpoint::default())
-    }
-    pub fn withEndpoint(url: &str, endpoint: FTPEndpoint) -> Result<Self, HttpError> {
         let protocol = url
             .split_once(':')
             .map_or("", |(scheme, _)| scheme)
@@ -28,7 +24,6 @@ impl FTPHelper {
         FTPUtils::parts(url)?;
         Ok(Self {
             url: url.to_owned(),
-            endpoint,
         })
     }
 }
@@ -37,12 +32,12 @@ impl URLHelper for FTPHelper {
         &self.url
     }
     fn getContentLength(&self) -> Result<i64, HttpError> {
-        Ok(FTPUtils::getContentLengthAt(&self.url, self.endpoint))
+        Ok(FTPUtils::getContentLength(&self.url))
     }
     fn openInputStream(&self) -> Result<URLInputStream, HttpError> {
         let (host, user, path) = FTPUtils::parts(&self.url)?;
         let file = FTPUtils::decoded(path)?;
-        let mut ftp = FTPUtils::connectAt(host, user, None, self.endpoint)?;
+        let mut ftp = FTPUtils::connect(host, user, None)?;
         ftp.pasv()?;
         ftp.retr(&file)?;
         Ok(URLInputStream::new(FTPStream::new(ftp)))
@@ -54,6 +49,6 @@ impl URLHelper for FTPHelper {
         ))
     }
     fn exists(&self) -> Result<bool, HttpError> {
-        Ok(FTPUtils::resourceAvailableAt(&self.url, self.endpoint))
+        Ok(FTPUtils::resourceAvailable(&self.url))
     }
 }

@@ -122,13 +122,7 @@ impl ValidationUtils {
         object: Option<T>,
         message: impl FnOnce() -> M,
     ) -> Result<T> {
-        Self::nonNullWithNullableMessage(object, || Some(message().into()))
-    }
-    pub fn nonNullWithNullableMessage<T>(
-        object: Option<T>,
-        message: impl FnOnce() -> Option<String>,
-    ) -> Result<T> {
-        object.ok_or_else(|| ValidationError(message()))
+        object.ok_or_else(|| ValidationError(Some(message().into())))
     }
     pub fn nonEmpty<T: ValidationTarget>(value: Option<T>) -> Result<T> {
         Self::nonEmptyNamed(value, T::DEFAULT_NAME)
@@ -150,23 +144,14 @@ impl ValidationUtils {
     pub fn validateArg(condition: bool, message: impl Into<String>) -> Result<()> {
         Self::validateArgWithMessage(condition, || message)
     }
-    pub fn validateArgNullable(condition: bool, message: Option<&str>) -> Result<()> {
-        Self::validateArgWithNullableMessage(condition, || message.map(str::to_owned))
-    }
     pub fn validateArgWithMessage<M: Into<String>>(
         condition: bool,
         message: impl FnOnce() -> M,
     ) -> Result<()> {
-        Self::validateArgWithNullableMessage(condition, || Some(message().into()))
-    }
-    pub fn validateArgWithNullableMessage(
-        condition: bool,
-        message: impl FnOnce() -> Option<String>,
-    ) -> Result<()> {
         if condition {
             Ok(())
         } else {
-            Err(ValidationError(message()))
+            Err(ValidationError(Some(message().into())))
         }
     }
 }

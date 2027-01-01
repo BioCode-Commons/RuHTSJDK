@@ -392,7 +392,7 @@ impl<'a> CRAMIterator<'a> {
     }
     /// Borrow the current record directly from the container cache.
     /// A subsequent advance may return to the same record.
-    pub fn nextRecordMut(&mut self) -> Result<Option<&mut SAMRecord>> {
+    pub(crate) fn nextRecordMut(&mut self) -> Result<Option<&mut SAMRecord>> {
         if !self.hasNext()? {
             return Ok(None);
         }
@@ -485,7 +485,7 @@ impl<'a> CRAMIterator<'a> {
     pub fn getSAMFileHeader(&self) -> &SAMFileHeader {
         &self.sam
     }
-    pub fn sharedSAMFileHeader(&self) -> Arc<SAMFileHeader> {
+    pub(crate) fn sharedSAMFileHeader(&self) -> Arc<SAMFileHeader> {
         self.sam.clone()
     }
 }

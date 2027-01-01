@@ -157,7 +157,7 @@ impl<C: ChrIndex> AbstractIndex<C> {
         }
     }
 
-    pub fn putChrIndex(&mut self, index: C) {
+    pub(crate) fn putChrIndex(&mut self, index: C) {
         if let Some(&i) = self.lookup.get(index.getName()) {
             self.indices[i] = index;
         } else {
@@ -167,11 +167,11 @@ impl<C: ChrIndex> AbstractIndex<C> {
         }
     }
 
-    pub fn getChrIndices(&self) -> &[C] {
+    pub(crate) fn getChrIndices(&self) -> &[C] {
         &self.indices
     }
 
-    pub fn getChrIndex(&self, chr: &str) -> io::Result<&C> {
+    pub(crate) fn getChrIndex(&self, chr: &str) -> io::Result<&C> {
         self.lookup
             .get(chr)
             .map(|&i| &self.indices[i])
@@ -183,13 +183,9 @@ impl<C: ChrIndex> AbstractIndex<C> {
             })
     }
 
-    pub fn getChrIndexMut(&mut self, chr: &str) -> Option<&mut C> {
+    pub(crate) fn getChrIndexMut(&mut self, chr: &str) -> Option<&mut C> {
         let &index = self.lookup.get(chr)?;
         self.indices.get_mut(index)
-    }
-
-    pub fn getAllBlocks(&self, chr: &str) -> io::Result<Option<&[Block]>> {
-        Ok(self.getChrIndex(chr)?.getAllBlocks())
     }
 
     pub fn getChrIndexClass(&self) -> &'static str {

@@ -421,7 +421,7 @@ impl CRAMCompressionRecord {
             self.name = Some(self.index.to_string());
         }
     }
-    pub fn assignReadNameInSlice(records: &mut [Self], index: usize) -> Result<(), String> {
+    pub(crate) fn assignReadNameInSlice(records: &mut [Self], index: usize) -> Result<(), String> {
         let current = segment(records, index)?;
         if current.name.is_some() {
             return Ok(());
@@ -436,7 +436,7 @@ impl CRAMCompressionRecord {
         }
         Ok(())
     }
-    pub fn setIsNormalized(&mut self) {
+    pub(crate) fn setIsNormalized(&mut self) {
         self.normalized = true;
     }
     pub fn isNormalized(&self) -> bool {
@@ -521,7 +521,7 @@ impl CRAMCompressionRecord {
         self.bases = RecordBytes::new(bases);
         Ok(())
     }
-    pub fn restoreBasesAndTags(
+    pub(crate) fn restoreBasesAndTags(
         &mut self,
         region: &CRAMReferenceRegion<'_>,
         matrix: &SubstitutionMatrix,
@@ -609,13 +609,13 @@ impl CRAMCompressionRecord {
         self.setHasMateDownStream(false);
         self.distance = -1;
     }
-    pub fn setRecordsToNextFragment(&mut self, distance: i32) {
+    pub(crate) fn setRecordsToNextFragment(&mut self, distance: i32) {
         self.distance = distance;
     }
     pub fn isPlaced(&self) -> bool {
         self.isPlacedWithWarning(|warning| eprintln!("{warning}"))
     }
-    pub fn isPlacedWithWarning(&self, warn: impl FnOnce(&str)) -> bool {
+    pub(crate) fn isPlacedWithWarning(&self, warn: impl FnOnce(&str)) -> bool {
         let placed = self.alignment_start != SAMRecord::NO_ALIGNMENT_START;
         let reason = if placed && self.reference_index == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
             Some("has an valid alignment start but not a valid reference index.")
@@ -660,7 +660,7 @@ impl CRAMCompressionRecord {
     pub fn getTags(&self) -> Option<&[ReadTag]> {
         self.tags.as_deref()
     }
-    pub fn getTagsMut(&mut self) -> Option<&mut Vec<ReadTag>> {
+    pub(crate) fn getTagsMut(&mut self) -> Option<&mut Vec<ReadTag>> {
         self.tags.as_mut()
     }
     pub fn getRecordsToNextFragment(&self) -> i32 {
@@ -669,7 +669,7 @@ impl CRAMCompressionRecord {
     pub fn getReadFeatures(&self) -> &[Feature] {
         self.features.getReadFeaturesList()
     }
-    pub fn getReadFeaturesMut(&mut self) -> &mut Vec<Feature> {
+    pub(crate) fn getReadFeaturesMut(&mut self) -> &mut Vec<Feature> {
         self.features.getReadFeaturesListMut()
     }
     pub fn getReadGroupID(&self) -> i32 {
@@ -757,13 +757,13 @@ impl CRAMCompressionRecord {
     pub fn isLastSegment(&self) -> bool {
         Flag::SECOND_OF_PAIR.isSet(self.bam_flags)
     }
-    pub fn setHasMateDownStream(&mut self, value: bool) {
+    pub(crate) fn setHasMateDownStream(&mut self, value: bool) {
         flag(&mut self.cram_flags, Self::CF_HAS_MATE_DOWNSTREAM, value);
     }
     pub fn setDetached(&mut self, value: bool) {
         flag(&mut self.cram_flags, Self::CF_DETACHED, value);
     }
-    pub fn isSupplementary(&self) -> bool {
+    pub(crate) fn isSupplementary(&self) -> bool {
         Flag::SUPPLEMENTARY_ALIGNMENT.isSet(self.bam_flags)
     }
     fn setSecondaryAlignment(&mut self, value: bool) {

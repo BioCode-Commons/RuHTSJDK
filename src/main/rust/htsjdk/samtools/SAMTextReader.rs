@@ -90,18 +90,18 @@ impl<'a> SAMTextReader<'a> {
     pub fn enableFileSource(&mut self, reader: Option<Identity>, enabled: bool) {
         self.source = if enabled { reader } else { None };
     }
-    pub fn enableIndexCaching(&mut self, _enabled: bool) -> Result<()> {
+    pub(crate) fn enableIndexCaching(&mut self, _enabled: bool) -> Result<()> {
         Err(Error::Unsupported(Some(
             "Cannot enable index caching for a SAM text reader",
         )))
     }
-    pub fn enableIndexMemoryMapping(&mut self, _enabled: bool) -> Result<()> {
+    pub(crate) fn enableIndexMemoryMapping(&mut self, _enabled: bool) -> Result<()> {
         Err(Error::Unsupported(Some(
             "Cannot enable index memory mapping for a SAM text reader",
         )))
     }
-    pub fn enableCrcChecking(&mut self, _enabled: bool) {}
-    pub fn setSAMRecordFactory(&mut self, factory: Factory) {
+    pub(crate) fn enableCrcChecking(&mut self, _enabled: bool) {}
+    pub(crate) fn setSAMRecordFactory(&mut self, factory: Factory) {
         self.factory = Some(factory);
     }
     // Only the reader factory knows when it installed the built-in factory.
@@ -120,7 +120,7 @@ impl<'a> SAMTextReader<'a> {
     pub fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
         Err(Error::Unsupported(None))
     }
-    pub fn hasBrowseableIndex(&mut self) -> Result<bool> {
+    pub(crate) fn hasBrowseableIndex(&mut self) -> Result<bool> {
         Ok(false)
     }
     pub fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'a> + 'a)> {

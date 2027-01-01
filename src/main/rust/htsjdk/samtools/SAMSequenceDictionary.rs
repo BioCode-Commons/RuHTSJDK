@@ -294,7 +294,7 @@ impl SAMSequenceDictionary {
     pub fn getSequenceByIndex(&self, index: i32) -> Option<&SAMSequenceRecord> {
         self.sequences.get(index as usize)
     }
-    pub fn getSequenceByIndexMut(&mut self, index: i32) -> Option<&mut SAMSequenceRecord> {
+    pub(crate) fn getSequenceByIndexMut(&mut self, index: i32) -> Option<&mut SAMSequenceRecord> {
         let view = self.active_view();
         let record = self.sequences.get_mut(index as usize)?;
         if let Some(view) = view {
@@ -520,7 +520,7 @@ impl SAMSequenceDictionary {
     /// Merge attributes into a fresh dictionary with identical primary
     /// names in identical order. For optional conflicts the first dictionary
     /// wins and the supplied callback receives the upstream warning text.
-    pub fn mergeDictionariesWithWarnings(
+    pub(crate) fn mergeDictionariesWithWarnings(
         first: &Self,
         second: &Self,
         tags: &[&str],

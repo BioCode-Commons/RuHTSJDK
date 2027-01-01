@@ -107,7 +107,7 @@ impl VCFHeaderFields {
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.insertOptional(key, Some(value.into()));
     }
-    pub fn insertOptional(&mut self, key: impl Into<String>, value: Option<String>) {
+    pub(crate) fn insertOptional(&mut self, key: impl Into<String>, value: Option<String>) {
         let key = key.into();
         if let Some((_, old)) = self.0.iter_mut().find(|(k, _)| k == &key) {
             *old = value;

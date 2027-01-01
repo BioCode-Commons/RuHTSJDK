@@ -296,7 +296,11 @@ impl<
         O: PairInfoOrder<K>,
     > CoordinateSortedPairInfoMap<K, V, C, O>
 {
-    pub fn newWithOrder(maxOpenFiles: i32, codec: C, order: O) -> Result<Self, PairInfoMapError> {
+    pub(crate) fn newWithOrder(
+        maxOpenFiles: i32,
+        codec: C,
+        order: O,
+    ) -> Result<Self, PairInfoMapError> {
         let streams = FileAppendStreamLRUCache::new(maxOpenFiles)
             .map_err(PairInfoMapError::IllegalArgument)?;
         Ok(Self {

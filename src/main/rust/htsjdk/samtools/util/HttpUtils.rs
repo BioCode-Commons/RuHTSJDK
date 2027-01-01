@@ -38,7 +38,7 @@ impl HttpError {
             cause: None,
         }
     }
-    pub fn statusError(status: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn statusError(status: u16, message: impl Into<String>) -> Self {
         Self {
             status: Some(status),
             ..Self::new("java.io.IOException", message)
@@ -58,40 +58,7 @@ impl HttpError {
     pub fn getMessageOrNull(&self) -> Option<&str> {
         self.message.as_deref()
     }
-    fn early_disconnect(&self) -> bool {
-        let Some(cause) = self.cause.as_deref() else {
-            return false;
-        };
-        let error = if let Some(ureq3::Error::Io(e)) = cause.downcast_ref::<ureq3::Error>() {
-            e
-        } else if let Some(e) = cause.downcast_ref::<io::Error>() {
-            e
-        } else {
-            return false;
-        };
-        matches!(
-            error.kind(),
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-        )
-    }
 
-    pub(crate) fn out_of_retries(
-        cause: impl std::error::Error + Send + Sync + 'static,
-        waited: Duration,
-    ) -> Self {
-        Self {
-            cause: Some(Box::new(cause)),
-            ..Self::new(
-                "org.broadinstitute.http.nio.OutOfRetriesException",
-                format!(
-                    "All 3 retries failed. Waited a total of {} ms between attempts.",
-                    waited.as_millis()
-                ),
-            )
-        }
-    }
     pub fn intoIOError(self) -> io::Error {
         let kind = match self.class {
             "java.io.FileNotFoundException" => io::ErrorKind::NotFound,
@@ -239,14 +206,14 @@ impl HttpResponse {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
-    pub fn statusLine(&self) -> String {
+    pub(crate) fn statusLine(&self) -> String {
         if self.reason.is_empty() {
             format!("{} {}", self.version, self.status)
         } else {
             format!("{} {} {}", self.version, self.status, self.reason)
         }
     }
-    pub fn intoInputStream(self, url: &str) -> Result<Box<dyn Read + Send>> {
+    pub(crate) fn intoInputStream(self, url: &str) -> Result<Box<dyn Read + Send>> {
         if self.status < 400 {
             return Ok(self.body);
         }
@@ -695,57 +662,9 @@ pub struct HttpUtils;
 impl HttpUtils {
     // The Broad HTTP NIO provider delays after each failed attempt, even
     // the final one. Measure the sleep itself and exclude request time.
-    pub(crate) fn provider_wait(attempt: u32) -> Duration {
-        let delay = Duration::from_millis(1 << attempt.min(7));
-        let start = std::time::Instant::now();
-        std::thread::sleep(delay);
-        start.elapsed()
-    }
     // The optional filesystem retries reads independently of ordinary
     // HttpURLConnection requests. Only the HTTP client retries a disconnect
     // before response headers, once within each filesystem attempt.
-    pub(crate) fn providerRequest(
-        transport: &dyn HttpTransport,
-        request: HttpRequest<'_>,
-    ) -> Result<HttpResponse> {
-        if request.method == HttpMethod::Post {
-            return transport.executeForPath(request);
-        }
-        let mut attempts = 0;
-        let mut waited = Duration::ZERO;
-        loop {
-            let mut response = transport.executeForPath(request.clone());
-            if matches!(&response,Err(e) if e.early_disconnect()) {
-                response = transport.executeForPath(request.clone());
-            }
-            let cause = match response {
-                Ok(r) if matches!(r.status, 408 | 429 | 500 | 502 | 503 | 504) => HttpError::new(
-                    "org.broadinstitute.http.nio.UnexpectedHttpResponseException",
-                    format!(
-                        "Unexpected http response code: {} when requesting {}",
-                        r.status, request.url
-                    ),
-                ),
-                Err(e)
-                    if matches!(
-                        e.className(),
-                        "java.io.IOException"
-                            | "java.io.EOFException"
-                            | "java.net.ConnectException"
-                            | "java.net.SocketTimeoutException"
-                    ) =>
-                {
-                    e
-                }
-                result => return result,
-            };
-            attempts += 1;
-            waited += Self::provider_wait(attempts);
-            if attempts == 4 {
-                return Err(HttpError::out_of_retries(cause, waited));
-            }
-        }
-    }
 
     pub fn getETag(url: &str) -> Option<String> {
         Self::getHeaderField(url, "ETag")
@@ -753,25 +672,15 @@ impl HttpUtils {
     pub fn getHeaderField(url: &str, name: &str) -> Option<String> {
         Self::getHeaderFieldWithTransport(url, name, &NativeHttpTransport)
     }
-    pub fn getHeaderFieldWithTransport(
+    pub(crate) fn getHeaderFieldWithTransport(
         url: &str,
         name: &str,
-        transport: &dyn HttpTransport,
-    ) -> Option<String> {
-        Self::getHeaderFieldNullable(url, Some(name), transport)
-    }
-    pub fn getHeaderFieldNullable(
-        url: &str,
-        name: Option<&str>,
         transport: &dyn HttpTransport,
     ) -> Option<String> {
         let mut request = HttpRequest::new(HttpMethod::Head, url);
         request.read_timeout = Some(Duration::from_millis(3000));
         let response = transport.execute(request).ok()?;
-        match name {
-            Some(key) => response.getHeaderField(key).map(str::to_owned),
-            None => Some(response.statusLine()),
-        }
+        response.getHeaderField(name).map(str::to_owned)
     }
     pub fn resourceAvailable(url: &str) -> bool {
         Self::getETag(url).is_some()
@@ -783,7 +692,7 @@ impl HttpUtils {
             eprintln!("{}: {error}", error.className());
         }
     }
-    pub fn printHeaderFieldsTo(
+    pub(crate) fn printHeaderFieldsTo(
         url: &str,
         transport: &dyn HttpTransport,
         mut output: impl Write,

@@ -86,16 +86,6 @@ impl<W: Write> CustomGzipOutputStream<W> {
         self.encoder()?.write_all(data)
     }
 
-    pub fn writeRange(&mut self, data: &[u8], offset: i32, length: i32) -> io::Result<()> {
-        let slice = data
-            .get(offset as usize..)
-            .and_then(|s| s.get(..length as usize))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "IndexOutOfBoundsException")
-            })?;
-        self.write(slice)
-    }
-
     /// The Java constructor disables syncFlush. Flush only the wrapped sink.
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(encoder) = &mut self.encoder {

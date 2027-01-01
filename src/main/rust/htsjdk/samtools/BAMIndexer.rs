@@ -45,28 +45,25 @@ use std::{
 /// independent indexer, or use ordinary BAMFileSpan for value semantics.
 /// Attach via SAMFileSource::withSpan and retrieve via `getSpan::<SharedBAMFileSpan>()`.
 #[derive(Clone, Debug, Default)]
-pub struct SharedBAMFileSpan {
+pub(crate) struct SharedBAMFileSpan {
     chunk: Option<Arc<Mutex<Chunk>>>,
 }
 impl SharedBAMFileSpan {
-    pub fn fromChunk(chunk: Chunk) -> Self {
+    pub(crate) fn fromChunk(chunk: Chunk) -> Self {
         Self {
             chunk: Some(Arc::new(Mutex::new(chunk))),
         }
     }
-    pub fn getSingleChunk(&self) -> Result<Chunk, String> {
+    pub(crate) fn getSingleChunk(&self) -> Result<Chunk, String> {
         self.chunk
             .as_ref()
             .map(|c| *c.lock().unwrap_or_else(|e| e.into_inner()))
             .ok_or_else(|| "Expecting a single chunk for span. Found 0".into())
     }
-    pub fn snapshot(&self) -> BAMFileSpan {
+    pub(crate) fn snapshot(&self) -> BAMFileSpan {
         self.getSingleChunk()
             .map(BAMFileSpan::fromChunk)
             .unwrap_or_default()
-    }
-    pub fn sharesChunkWith(&self, other: &Self) -> bool {
-        matches!((&self.chunk,&other.chunk),(Some(a),Some(b)) if Arc::ptr_eq(a,b))
     }
     fn extendTo(&self, end: i64) {
         if let Some(chunk) = &self.chunk {
@@ -451,18 +448,8 @@ impl<'a> BAMIndexer<'a> {
         header: &SAMFileHeader,
         output: impl AsRef<Path>,
     ) -> Result<(), SAMException> {
-        Self::createIndexWithLog(records, header, output, None)
-    }
-
-    /// Emit the optional progress line before indexing every millionth record.
-    pub fn createIndexWithLog<R: Borrow<SAMRecord>>(
-        records: impl IntoIterator<Item = R>,
-        header: &SAMFileHeader,
-        output: impl AsRef<Path>,
-        log: Option<&super::util::Log>,
-    ) -> Result<(), SAMException> {
         let writer = Self::fromFile(output, header)?;
-        writer.index_records(records.into_iter().map(Ok), log)
+        writer.index_records(records.into_iter().map(Ok), None)
     }
 
     /// Consume a stream once, preserving the first record or index error.

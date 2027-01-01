@@ -69,7 +69,7 @@ impl FASTADecoderV1_0 {
 
     /// Transfer the open reference file to a consumer retaining it beyond
     /// the decoder's lifetime. The consumer becomes responsible for closing it.
-    pub fn intoReferenceSequenceFile(self) -> Box<dyn ReferenceSequenceFile> {
+    pub(crate) fn intoReferenceSequenceFile(self) -> Box<dyn ReferenceSequenceFile> {
         self.reference
     }
 

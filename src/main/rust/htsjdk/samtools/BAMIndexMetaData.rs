@@ -185,19 +185,19 @@ impl BAMIndexMetaData {
     pub fn getFirstOffset(&self) -> i64 {
         self.first
     }
-    pub fn getLastOffset(&self) -> i64 {
+    pub(crate) fn getLastOffset(&self) -> i64 {
         self.last
     }
-    pub fn newReference(&mut self) {
+    pub(crate) fn newReference(&mut self) {
         *self = Self {
             unplaced: self.unplaced,
             ..Self::new()
         };
     }
-    pub fn incrementNoCoordinateRecordCount(&mut self) {
+    pub(crate) fn incrementNoCoordinateRecordCount(&mut self) {
         self.unplaced = self.unplaced.wrapping_add(1);
     }
-    pub fn recordMetaData(&mut self, record: &SAMRecord) -> Result<(), SAMException> {
+    pub(crate) fn recordMetaData(&mut self, record: &SAMRecord) -> Result<(), SAMException> {
         if record.getAlignmentStart() == SAMRecord::NO_ALIGNMENT_START {
             self.incrementNoCoordinateRecordCount();
             return Ok(());
@@ -231,7 +231,7 @@ impl BAMIndexMetaData {
             self.last = chunk.getChunkEnd();
         }
     }
-    pub fn recordBAIEntry(&mut self, entry: &BAIEntry) {
+    pub(crate) fn recordBAIEntry(&mut self, entry: &BAIEntry) {
         self.aligned = self.aligned.wrapping_add(entry.getMappedReadsCount());
         self.unplaced = self
             .unplaced

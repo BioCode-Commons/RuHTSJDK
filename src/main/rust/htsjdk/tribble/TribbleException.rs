@@ -55,22 +55,6 @@ impl TribbleException {
             cause: None,
         }
     }
-    /// Construct an exception from its stored fields, including a nullable
-    /// base message, source and cause. For formatted decode and header errors
-    /// use the corresponding named constructors to add their message prefixes.
-    pub fn fromOptionalFields(
-        kind: TribbleExceptionKind,
-        message: Option<&str>,
-        source: Option<&str>,
-        cause: Option<Box<dyn Error + Send + Sync>>,
-    ) -> Self {
-        Self {
-            kind,
-            message: message.map(str::to_owned),
-            source_file: source.map(str::to_owned),
-            cause,
-        }
-    }
     pub fn withMessageAndCause(
         message: impl Into<String>,
         cause: impl Error + Send + Sync + 'static,
@@ -111,7 +95,7 @@ impl TribbleException {
     pub fn getMessage(&self) -> String {
         self.getMessageOption().unwrap_or_default()
     }
-    pub fn getMessageOption(&self) -> Option<String> {
+    pub(crate) fn getMessageOption(&self) -> Option<String> {
         (self.message.is_some() || self.source_file.is_some()).then(|| self.to_string())
     }
     pub fn toString(&self) -> String {

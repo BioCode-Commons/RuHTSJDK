@@ -38,11 +38,11 @@ use super::{
 use crate::htsjdk::samtools::{
     cram::io::CramInput,
     seekablestream::{SeekableFileStream, SeekablePathStream, SeekableStream},
-    DefaultSettings, Defaults,
+    Defaults,
 };
 use std::{
     cell::RefCell,
-    io::{self, BufReader, ErrorKind, Read},
+    io::{self, ErrorKind, Read},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -346,7 +346,7 @@ impl AsyncBlockCompressedInputStream {
     pub fn new(input: impl Read + Send + 'static) -> Self {
         Self::withInflaterFactory(input, BlockGunzipper::getDefaultInflaterFactory())
     }
-    pub fn withInflaterFactory(
+    pub(crate) fn withInflaterFactory(
         input: impl Read + Send + 'static,
         factory: InflaterFactory,
     ) -> Self {
@@ -356,32 +356,7 @@ impl AsyncBlockCompressedInputStream {
             DEPTH,
         )
     }
-    /// Apply an explicit settings snapshot. Zero disables input buffering
-    /// while retaining the default number of read-ahead slots.
-    pub fn withSettings(
-        input: impl Read + Send + 'static,
-        factory: InflaterFactory,
-        settings: &DefaultSettings,
-    ) -> io::Result<Self> {
-        let depth = usize::try_from(settings.NON_ZERO_BUFFER_SIZE)
-            .ok()
-            .map(|n| n.div_ceil(Constants::MAX_COMPRESSED_BLOCK_SIZE))
-            .filter(|&n| n != 0)
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Invalid BGZF buffer size"))?;
-        let size = usize::try_from(settings.BUFFER_SIZE)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Invalid BGZF buffer size"))?;
-        Ok(Self::lazy(
-            Box::new(move || {
-                if size == 0 {
-                    Bgzf::withOptions(input, false, factory)
-                } else {
-                    Bgzf::withOptions(BufReader::with_capacity(size, input), false, factory)
-                }
-            }),
-            None,
-            depth,
-        ))
-    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::fromSeekable(SeekablePathStream::new(path)?))
     }

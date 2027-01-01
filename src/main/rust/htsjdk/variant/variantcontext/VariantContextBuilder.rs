@@ -155,12 +155,6 @@ impl VariantContextBuilder {
         let values = parent.mutable_common_info().take_attributes();
         Self::from_parts(&parent, values, keys)
     }
-    pub fn fromOptionalVariant(parent: Option<&VariantContext>) -> Result<Self, Error> {
-        parent.map(Self::fromVariant).ok_or_else(|| {
-            Error::argument(
-            "BUG: VariantContextBuilder parent argument cannot be null in VariantContextBuilder")
-        })
-    }
     pub fn fromBuilder(parent: &Self) -> Self {
         let mut b = Self::new();
         b.source = parent.source.clone();
@@ -181,13 +175,6 @@ impl VariantContextBuilder {
             b.set_filters(filters.clone());
         }
         b
-    }
-    pub fn fromOptionalBuilder(parent: Option<&Self>) -> Result<Self, Error> {
-        parent.map(Self::fromBuilder).ok_or_else(|| {
-            Error::argument(
-                "BUG: VariantContext parent argument cannot be null in VariantContextBuilder",
-            )
-        })
     }
     pub fn copy(&self) -> Self {
         Self::fromBuilder(self)
@@ -463,19 +450,9 @@ impl VariantContextBuilder {
         self
     }
     pub fn filters(&mut self, filters: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
-        self.filtersOptional(Some(
-            filters
-                .into_iter()
-                .map(|s| Some(s.as_ref().to_owned()))
-                .collect(),
-        ))
-    }
-    pub fn filtersOptional(&mut self, filters: Option<Vec<Option<String>>>) -> &mut Self {
-        let Some(values) = filters else {
-            return self.unfiltered();
-        };
-        let mut ordered = Vec::with_capacity(values.len());
-        for value in values {
+        let mut ordered = Vec::new();
+        for s in filters {
+            let value = Some(s.as_ref().to_owned());
             if !ordered.contains(&value) {
                 ordered.push(value);
             }

@@ -24,7 +24,7 @@
 
 //! One reference of a BAM index, with optional statistics in its metadata bin.
 #![allow(non_snake_case)]
-use super::{BAMIndexMetaData, Bin, BinningIndexContent, BinningIndexContentBinList, LinearIndex};
+use super::{BAMIndexMetaData, BinningIndexContent, BinningIndexContentBinList, LinearIndex};
 use std::ops::Deref;
 
 #[derive(Clone, Debug)]
@@ -54,20 +54,6 @@ impl BAMIndexContent {
             meta: metaData.into(),
             has_linear,
         }
-    }
-    pub fn fromBins(
-        referenceSequence: i32,
-        bins: Vec<Option<Bin>>,
-        numberOfBins: i32,
-        metaData: impl Into<Option<BAMIndexMetaData>>,
-        linearIndex: impl Into<Option<LinearIndex>>,
-    ) -> Self {
-        Self::new(
-            referenceSequence,
-            BinningIndexContentBinList::new(bins, numberOfBins),
-            metaData,
-            linearIndex,
-        )
     }
     pub fn fromIndex(
         index: BinningIndexContent,

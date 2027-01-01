@@ -14,17 +14,8 @@ impl HtsjdkIOException {
     ) -> Self {
         Self::from_base(HtsjdkException::withMessageAndCause(message, cause))
     }
-    pub fn withOptionalMessageAndCause(
-        message: Option<&str>,
-        cause: Option<Box<dyn Error + Send + Sync>>,
-    ) -> Self {
-        Self::from_base(HtsjdkException::withOptionalMessageAndCause(message, cause))
-    }
     pub fn withCause(cause: impl Error + Send + Sync + 'static) -> Self {
         Self::from_base(HtsjdkException::withCause(cause))
-    }
-    pub fn withOptionalCause(cause: Option<Box<dyn Error + Send + Sync>>) -> Self {
-        Self::from_base(HtsjdkException::withOptionalCause(cause))
     }
 }
 impl From<std::io::Error> for HtsjdkIOException {

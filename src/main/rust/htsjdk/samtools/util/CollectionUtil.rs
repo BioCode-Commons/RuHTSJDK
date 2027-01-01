@@ -50,7 +50,7 @@ impl ObjectToStringComparator {
 
     /// Like Java's compareToIgnoreCase, return a character difference or
     /// the difference in UTF-16 lengths. Case mapping is per code point.
-    pub fn compareStrings(a: &str, b: &str) -> i32 {
+    pub(crate) fn compareStrings(a: &str, b: &str) -> i32 {
         fn fold(c: char) -> char {
             let mut upper = c.to_uppercase();
             let first = upper.next().unwrap_or(c);

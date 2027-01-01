@@ -87,7 +87,7 @@ impl IntervalListCodec {
     }
 
     /// Capture warnings independently of the application's logging backend.
-    pub fn decodeWithWarnings(
+    pub(crate) fn decodeWithWarnings(
         &self,
         line: &str,
         mut warn: impl FnMut(&str),

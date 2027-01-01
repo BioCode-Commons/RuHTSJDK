@@ -139,7 +139,7 @@ impl SAMTestUtil {
         Self::assertReadValidTo(read, io::stdout().lock())
     }
     /// Route the diagnostic lines to an explicitly selected destination.
-    pub fn assertReadValidTo<'r>(
+    pub(crate) fn assertReadValidTo<'r>(
         read: impl Into<Option<&'r SAMRecord>>,
         mut out: impl Write,
     ) -> Result<(), SAMTestError> {

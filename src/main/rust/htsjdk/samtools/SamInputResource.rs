@@ -192,7 +192,7 @@ impl<'a> InputResource<'a> {
     pub fn path(path: impl Into<PathBuf>) -> Self {
         Self::local(InputResourceType::PATH, IOUtil::java_file(&path.into()))
     }
-    pub fn wrappedPath<C: Read + Seek + Send + 'static>(
+    pub(crate) fn wrappedPath<C: Read + Seek + Send + 'static>(
         path: impl Into<PathBuf>,
         wrapper: impl Fn(File) -> io::Result<C> + 'a,
     ) -> Self {
@@ -214,22 +214,28 @@ impl<'a> InputResource<'a> {
         resource.path = path;
         resource
     }
-    pub fn inputStream(input: impl Read + 'a, label: impl Into<String>) -> Self {
+    pub(crate) fn inputStream(input: impl Read + 'a, label: impl Into<String>) -> Self {
         let mut resource = Self::named(InputResourceType::INPUT_STREAM, label.into());
         resource.input = Some(Input::Local(Box::new(input)));
         resource
     }
-    pub fn seekableStream(stream: impl SeekableStream + 'a, label: impl Into<String>) -> Self {
+    pub(crate) fn seekableStream(
+        stream: impl SeekableStream + 'a,
+        label: impl Into<String>,
+    ) -> Self {
         let mut resource = Self::named(InputResourceType::SEEKABLE_STREAM, label.into());
         resource.seekable = Some(Cursor::Local(Box::new(stream)));
         resource
     }
-    pub fn ownedInputStream(input: impl Read + Send + 'static, label: impl Into<String>) -> Self {
+    pub(crate) fn ownedInputStream(
+        input: impl Read + Send + 'static,
+        label: impl Into<String>,
+    ) -> Self {
         let mut resource = Self::named(InputResourceType::INPUT_STREAM, label.into());
         resource.input = Some(Input::Owned(Box::new(input)));
         resource
     }
-    pub fn ownedSeekableStream(
+    pub(crate) fn ownedSeekableStream(
         stream: impl SeekableStream + Send + 'static,
         label: impl Into<String>,
     ) -> Self {
@@ -240,10 +246,10 @@ impl<'a> InputResource<'a> {
     pub fn r#type(&self) -> InputResourceType {
         self.kind
     }
-    pub fn asHtsgetURI(&self) -> Option<&str> {
+    pub(crate) fn asHtsgetURI(&self) -> Option<&str> {
         (self.kind == InputResourceType::HTSGET).then_some(self.label.as_str())
     }
-    pub fn asFile(&self) -> Option<&Path> {
+    pub(crate) fn asFile(&self) -> Option<&Path> {
         match self.kind {
             InputResourceType::FILE => self.path.as_deref(),
             InputResourceType::PATH => {
@@ -264,7 +270,7 @@ impl<'a> InputResource<'a> {
             _ => None,
         }
     }
-    pub fn asPath(&self) -> Option<&Path> {
+    pub(crate) fn asPath(&self) -> Option<&Path> {
         self.path.as_deref()
     }
     pub fn asUrl(&self) -> Option<String> {
@@ -334,7 +340,7 @@ impl<'a> InputResource<'a> {
         }));
         Ok(())
     }
-    pub fn asUnbufferedSeekableStream(
+    pub(crate) fn asUnbufferedSeekableStream(
         &mut self,
     ) -> io::Result<Option<&mut (dyn SeekableStream + 'a)>> {
         if self.seekable.is_some() && self.non_regular_file().is_some() {
@@ -353,17 +359,6 @@ impl<'a> InputResource<'a> {
             }
         }
         Ok(())
-    }
-    pub fn asUnbufferedInputStream(&mut self) -> io::Result<Option<&mut dyn Read>> {
-        if self.kind == InputResourceType::FILE && self.seekable.is_some() {
-            self.input = self.non_regular_file().map(Self::file_input).transpose()?;
-        }
-        self.open_input()?;
-        if self.kind == InputResourceType::HTSGET {
-            Ok(None)
-        } else {
-            Ok(Some(self))
-        }
     }
     pub(super) fn intoSeekable(mut self) -> io::Result<Option<SeekInput<'a>>> {
         self.open_seekable()?;
@@ -475,7 +470,7 @@ impl<'a> SamInputResource<'a> {
         };
         Self::new(InputResource::local(kind, path))
     }
-    pub fn ofPathWithWrapper<C: Read + Seek + Send + 'static>(
+    pub(crate) fn ofPathWithWrapper<C: Read + Seek + Send + 'static>(
         path: impl Into<PathBuf>,
         wrapper: impl Fn(File) -> io::Result<C> + 'a,
     ) -> Self {
@@ -534,9 +529,6 @@ impl<'a> SamInputResource<'a> {
     }
     pub fn data(&self) -> &InputResource<'a> {
         &self.data
-    }
-    pub fn indexMaybe(&self) -> Option<&InputResource<'a>> {
-        self.index.as_ref()
     }
     /// Replacing an index preserves the data stream's current position.
     pub fn index(&mut self, index: InputResource<'a>) -> &mut Self {

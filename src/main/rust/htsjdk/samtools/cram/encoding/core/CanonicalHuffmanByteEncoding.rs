@@ -40,11 +40,6 @@ impl CanonicalHuffmanByteEncoding {
             params: HuffmanParams::new(signed, lengths.as_ref()),
         }
     }
-    pub fn withSignedSymbols(symbols: impl AsRef<[i8]>, lengths: impl AsRef<[i32]>) -> Self {
-        Self {
-            params: HuffmanParams::new(symbols.as_ref(), lengths.as_ref()),
-        }
-    }
     pub fn fromSerializedEncodingParams(mut data: &[u8]) -> io::Result<Self> {
         let count = Header::count(&mut data)?;
         let (symbols, mut tail) = data.split_at(count);

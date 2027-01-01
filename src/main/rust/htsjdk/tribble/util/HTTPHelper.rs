@@ -37,15 +37,12 @@ pub struct HTTPHelper {
 }
 impl HTTPHelper {
     pub fn new(url: impl Into<String>) -> Self {
-        Self::withTransport(url, Arc::new(NativeHttpTransport::forUrlConnection()))
-    }
-    pub fn withTransport(url: impl Into<String>, transport: Arc<dyn HttpTransport>) -> Self {
         // The original constructor clears the shared proxy for all helpers.
         // The native transport has no URLConnection cache to disable.
         Self::setProxy(None);
         Self {
             url: url.into(),
-            transport,
+            transport: Arc::new(NativeHttpTransport::forUrlConnection()),
         }
     }
     pub fn setProxy(proxy: Option<HttpProxy>) {

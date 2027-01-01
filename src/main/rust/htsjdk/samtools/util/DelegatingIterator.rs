@@ -27,27 +27,16 @@ impl<I: Iterator> DelegatingIterator<Peekable<I>> {
 impl<I: CloseableIterator> DelegatingIterator<I> {
     /// Forward close, hasNext and remove directly, without adding lookahead.
     pub fn fromCloseable(source: I) -> Self {
-        Self::withCallbacks(source, I::hasNext, I::close, I::remove)
+        Self {
+            source,
+            has_next: I::hasNext,
+            close: I::close,
+            remove: I::remove,
+        }
     }
 }
 
 impl<I: Iterator> DelegatingIterator<I> {
-    /// Specify operations that have no counterparts on Rust's Iterator
-    /// trait, for example removal on a mutable collection iterator.
-    pub fn withCallbacks(
-        source: I,
-        has_next: fn(&mut I) -> bool,
-        close: fn(&mut I),
-        remove: fn(&mut I) -> Result<(), IteratorError>,
-    ) -> Self {
-        Self {
-            source,
-            has_next,
-            close,
-            remove,
-        }
-    }
-
     pub fn close(&mut self) {
         (self.close)(&mut self.source);
     }

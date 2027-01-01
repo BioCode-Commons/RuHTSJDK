@@ -29,7 +29,6 @@ use crate::htsjdk::samtools::util::{
     CloseableIterator, FileExtensions, IteratorError, Locatable, RuntimeIOException,
 };
 use std::{
-    fs::File,
     io,
     marker::PhantomData,
     path::Path,
@@ -79,17 +78,6 @@ impl AbstractFeatureReader {
             .is_some_and(|name| Self::hasBlockCompressedExtension(&name.to_string_lossy()))
     }
 
-    /// The URI overload checks the path, ignoring query and fragment.
-    pub fn hasBlockCompressedUriExtension(uri: &str) -> bool {
-        let value = uri.split(['?', '#']).next().unwrap_or_default();
-        let path = if let Some((_, rest)) = value.split_once("://") {
-            rest.split_once('/').map_or("", |(_, p)| p)
-        } else {
-            value
-        };
-        Self::hasBlockCompressedExtension(path)
-    }
-
     pub fn isTabix(resource_path: &str, index_path: Option<&str>) -> io::Result<bool> {
         if !Self::hasBlockCompressedExtension(resource_path) {
             return Ok(false);
@@ -137,19 +125,7 @@ impl AbstractFeatureReader {
         codec: C,
         require_index: bool,
     ) -> io::Result<Reader<'a, C>> {
-        Self::getFeatureReaderWithWrappers(resource, index, codec, require_index, None, None)
-    }
-
-    /// Local files bypass provider-specific channel wrappers.
-    pub fn getFeatureReaderWithWrappers<'a, C: AsciiFeatureCodec + 'a>(
-        resource: &str,
-        index: Option<&str>,
-        codec: C,
-        require_index: bool,
-        wrapper: Option<fn(File) -> File>,
-        index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Reader<'a, C>> {
-        Self::openWithTarget(resource, index, codec, require_index, wrapper, index_wrapper, None)
+        Self::openWithTarget(resource, index, codec, require_index, None)
     }
 
     pub(crate) fn openWithTarget<'a, C: AsciiFeatureCodec + 'a>(
@@ -157,28 +133,19 @@ impl AbstractFeatureReader {
         index: Option<&str>,
         codec: C,
         require_index: bool,
-        wrapper: Option<fn(File) -> File>,
-        index_wrapper: Option<fn(File) -> File>,
         target: Option<&str>,
     ) -> io::Result<Reader<'a, C>> {
         let open = || -> io::Result<Reader<'a, C>> {
             if Self::detect(resource, index, &codec)? {
                 Ok(Box::new(TabixFeatureReader::withTarget(
-                    resource,
-                    index,
-                    codec,
-                    wrapper,
-                    index_wrapper,
-                    target,
+                    resource, index, codec, target,
                 )?))
             } else {
-                Ok(Box::new(TribbleIndexedFeatureReader::withWrappers(
+                Ok(Box::new(TribbleIndexedFeatureReader::withIndexFile(
                     resource,
                     index,
                     codec,
                     require_index,
-                    wrapper,
-                    index_wrapper,
                 )?))
             }
         };

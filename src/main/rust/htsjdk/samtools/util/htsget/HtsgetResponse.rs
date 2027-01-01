@@ -593,13 +593,7 @@ impl HtsgetBlock {
         self.data_class
     }
     pub fn getData(&self) -> Result<Box<dyn Read + Send>> {
-        self.getDataWithTransport(&NativeHttpTransport)
-    }
-    pub fn getDataWithTransport(
-        &self,
-        transport: &dyn HttpTransport,
-    ) -> Result<Box<dyn Read + Send>> {
-        Ok(Box::new(self.open(transport)?))
+        Ok(Box::new(self.open(&NativeHttpTransport)?))
     }
     fn open(&self, transport: &dyn HttpTransport) -> Result<BlockInput> {
         let scheme = self
@@ -766,16 +760,10 @@ impl HtsgetResponse {
     /// SequenceInputStream opens its first element at construction and each
     /// subsequent element only after the previous one reaches EOF.
     pub fn getDataStream(&self) -> Result<HtsgetDataStream<'_>> {
-        self.getDataStreamWithTransport(Arc::new(NativeHttpTransport))
-    }
-    pub fn getDataStreamWithTransport(
-        &self,
-        transport: Arc<dyn HttpTransport>,
-    ) -> Result<HtsgetDataStream<'_>> {
-        HtsgetDataStream::new(Cow::Borrowed(&self.blocks), transport)
+        HtsgetDataStream::new(Cow::Borrowed(&self.blocks), Arc::new(NativeHttpTransport))
     }
     /// Transfer block metadata to a long-lived reader without copying payloads.
-    pub fn intoDataStreamWithTransport(
+    pub(crate) fn intoDataStreamWithTransport(
         self,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<HtsgetDataStream<'static>> {

@@ -39,7 +39,7 @@ use super::{
 use crate::htsjdk::samtools::util::{
     BlockCompressedInputStream, CloseableIterator, IteratorError, Locatable, RuntimeIOException, TupleElement,
 };
-use std::{fs::File, io};
+use std::io;
 
 pub struct TabixFeatureReader<C: AsciiFeatureCodec> {
     path: String,
@@ -56,34 +56,17 @@ impl<C: AsciiFeatureCodec> TabixFeatureReader<C> {
     }
 
     pub fn withIndex(file: &str, index: Option<&str>, codec: C) -> io::Result<Self> {
-        Self::withWrappers(file, index, codec, None, None)
-    }
-
-    /// Local files bypass the custom-provider channel wrappers.
-    pub fn withWrappers(
-        file: &str,
-        index: Option<&str>,
-        codec: C,
-        wrapper: Option<fn(File) -> File>,
-        index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Self> {
-        Self::withTarget(file, index, codec, wrapper, index_wrapper, None)
+        Self::withTarget(file, index, codec, None)
     }
 
     pub(super) fn withTarget(
         file: &str,
         index: Option<&str>,
         mut codec: C,
-        wrapper: Option<fn(File) -> File>,
-        index_wrapper: Option<fn(File) -> File>,
         target: Option<&str>,
     ) -> io::Result<Self> {
         let path = codec.getPathToDataFile(file).map_err(io::Error::other)?;
-        let tabix = if target.is_some() {
-            TabixReader::withIndexTarget(&path, index, target)?
-        } else {
-            TabixReader::withWrappers(&path, index, wrapper, index_wrapper)?
-        };
+        let tabix = TabixReader::withIndexTarget(&path, index, target)?;
         let names = sequence_names(&tabix);
         let header = Self::readHeader(&path, &mut codec)
             .map_err(|err| AbstractFeatureReader::headerError(&path, err))?;
@@ -220,7 +203,7 @@ enum Input<'a> {
 
 /// The Java inner FeatureIterator eagerly reads the first matching record.
 /// The lower bound is exclusive and the upper bound is inclusive.
-pub struct TabixFeatureIterator<'a, C: AsciiFeatureCodec> {
+pub(crate) struct TabixFeatureIterator<'a, C: AsciiFeatureCodec> {
     path: &'a str,
     codec: &'a mut C,
     lines: Input<'a>,

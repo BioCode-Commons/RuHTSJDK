@@ -135,7 +135,7 @@ impl StringUtil {
     }
     /// Lossless Java wordWrap over UTF-16 code units, including unpaired
     /// surrogates. Java String.split removes trailing empty lines.
-    pub fn wordWrapUtf16(units: &[u16], maxLineLength: usize) -> Result<Vec<u16>, String> {
+    pub(crate) fn wordWrapUtf16(units: &[u16], maxLineLength: usize) -> Result<Vec<u16>, String> {
         let mut result = Vec::with_capacity(units.len());
         let end = units.iter().rposition(|&u| u != 10).map_or(0, |i| i + 1);
         for line in units[..end].split(|&u| u == 10) {
@@ -159,7 +159,7 @@ impl StringUtil {
         String::from_utf16(&wrapped).map_err(|_| "Line break splits a UTF-16 surrogate pair".into())
     }
     /// Preserve the exact sequence of Java char values around each inserted LF.
-    pub fn wordWrapSingleLineUtf16(
+    pub(crate) fn wordWrapSingleLineUtf16(
         units: &[u16],
         maxLineLength: usize,
     ) -> Result<Vec<u16>, String> {
@@ -279,38 +279,6 @@ impl StringUtil {
             return Err(format!("Index {index} out of bounds for length {size}"));
         }
         Ok(())
-    }
-    /// Java signed offsets and length. Nonpositive lengths perform no array
-    /// accesses, including when either offset is out of bounds.
-    pub fn charsToBytesSigned(
-        chars: &[u16],
-        charOffset: i32,
-        length: i32,
-        bytes: &mut [u8],
-        byteOffset: i32,
-    ) -> Result<(), String> {
-        if length <= 0 {
-            return Ok(());
-        }
-        if charOffset < 0 || charOffset as usize >= chars.len() {
-            return Err(format!(
-                "Index {charOffset} out of bounds for length {}",
-                chars.len()
-            ));
-        }
-        if byteOffset < 0 {
-            return Err(format!(
-                "Index {byteOffset} out of bounds for length {}",
-                bytes.len()
-            ));
-        }
-        Self::charsToBytes(
-            chars,
-            charOffset as usize,
-            length as usize,
-            bytes,
-            byteOffset as usize,
-        )
     }
     pub const fn charToByte(unit: u16) -> u8 {
         unit as u8

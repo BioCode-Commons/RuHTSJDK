@@ -363,11 +363,6 @@ impl IOUtil {
         !path.exists() || path.is_file()
     }
     pub fn assertInputIsValid(input: &str) -> Result<()> {
-        Self::assertInputIsValidNullable(Some(input))
-    }
-    pub fn assertInputIsValidNullable(input: Option<&str>) -> Result<()> {
-        let input =
-            input.ok_or_else(|| IOUtilError::argument("Cannot check validity of null input."))?;
         if Self::isUrl(input) {
             Ok(())
         } else {

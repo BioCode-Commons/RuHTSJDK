@@ -65,10 +65,6 @@ impl<'a, M> SliceFactory<'a, M> {
         Self { strategy, staged }
     }
 
-    pub fn getEncodingStrategy(&self) -> &Strategy<M> {
-        &self.strategy
-    }
-
     pub fn createNewSliceEntry(&mut self, current: i32, records: &[SAMRecord]) -> io::Result<i64> {
         self.staged
             .add_entry(current, &self.strategy, records.iter().map(Ok))

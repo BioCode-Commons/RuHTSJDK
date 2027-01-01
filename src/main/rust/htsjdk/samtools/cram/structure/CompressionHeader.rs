@@ -86,7 +86,7 @@ impl CompressionHeader {
     ) -> io::Result<Self> {
         Self::fromInputStreamWithWarning(version, input, |s| eprintln!("{s}"))
     }
-    pub fn fromInputStreamWithWarning(
+    pub(crate) fn fromInputStreamWithWarning(
         version: &CRAMVersion,
         input: &mut (impl CramInput + ?Sized),
         warn: impl FnMut(&str),

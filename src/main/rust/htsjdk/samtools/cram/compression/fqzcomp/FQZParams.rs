@@ -60,7 +60,7 @@ impl FQZParams {
     pub fn getFQZParamList(&self) -> &[FQZParam] {
         &self.blocks
     }
-    pub fn getFQZParamListMut(&mut self) -> &mut Vec<FQZParam> {
+    pub(crate) fn getFQZParamListMut(&mut self) -> &mut Vec<FQZParam> {
         &mut self.blocks
     }
     pub const fn getMaxSelector(&self) -> i32 {

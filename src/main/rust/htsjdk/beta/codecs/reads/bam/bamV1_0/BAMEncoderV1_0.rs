@@ -27,7 +27,10 @@ impl BAMEncoderV1_0 {
             writer: None,
         })
     }
-    pub fn setHeaderNullable(&mut self, header: Option<Arc<SAMFileHeader>>) -> Result<(), Error> {
+    pub(crate) fn setHeaderNullable(
+        &mut self,
+        header: Option<Arc<SAMFileHeader>>,
+    ) -> Result<(), Error> {
         let header = ValidationUtils::nonNullNamed(header, "samFileHeader")?;
         self.writer = Some(self.getBAMFileWriter(self.getReadsEncoderOptions(), header)?);
         Ok(())
@@ -63,7 +66,7 @@ impl BAMEncoderV1_0 {
             true,
         )
     }
-    pub fn writeNullable(&mut self, record: Option<SAMRecord>) -> Result<(), Error> {
+    pub(crate) fn writeNullable(&mut self, record: Option<SAMRecord>) -> Result<(), Error> {
         let record = ValidationUtils::nonNullNamed(record, "record")?;
         let name = self.base.getDisplayName();
         let writer = self.writer.as_mut().ok_or_else(|| {

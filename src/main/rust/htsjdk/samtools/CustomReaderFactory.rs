@@ -80,17 +80,6 @@ impl CustomReaderFactory {
             ..Self::new(config)
         }
     }
-    /// On a matching URL, resolve a configured native factory once. Failed
-    /// lookups are retried on the next match, as in the upstream implementation.
-    pub fn withResolver(
-        config: &str,
-        resolver: impl Fn(&str, &str) -> Option<Arc<dyn ICustomReaderFactory>> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            resolver: Some(Arc::new(resolver)),
-            ..Self::new(config)
-        }
-    }
     fn default_instance() -> Arc<Self> {
         DEFAULT_FACTORY
             .get_or_init(|| Arc::new(Self::default()))

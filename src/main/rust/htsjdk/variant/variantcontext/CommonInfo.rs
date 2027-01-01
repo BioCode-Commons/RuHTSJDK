@@ -199,17 +199,6 @@ impl CommonInfo {
         }
         Ok(())
     }
-    pub fn addFiltersOptional(
-        &mut self,
-        filters: Option<&[String]>,
-    ) -> Result<(), CommonInfoError> {
-        match filters {
-            Some(filters) => self.addFilters(filters),
-            None => Err(CommonInfoError::IllegalArgument(format!(
-                "BUG: Attempting to add null filters at{self}"
-            ))),
-        }
-    }
 
     pub fn hasLog10PError(&self) -> bool {
         self.log10_p_error != Self::NO_LOG10_PERROR

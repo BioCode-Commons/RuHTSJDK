@@ -37,10 +37,6 @@ impl HtsVersion {
         Ok(Self::new(number(a)?, number(b)?, number(c)?))
     }
 
-    pub fn fromNullableString(version: Option<&str>) -> Result<Self, String> {
-        Self::fromString(version.ok_or("object cannot be null.")?)
-    }
-
     /// Shared by the two version parsers. Integer.parseInt uses Character.digit
     /// on individual UTF-16 units and accepts only ASCII signs. Supplementary
     /// decimal digits are therefore invalid even if Unicode assigns them values.
@@ -101,10 +97,6 @@ impl HtsVersion {
         } else {
             self.patch.wrapping_sub(other.patch)
         }
-    }
-
-    pub fn compareToNullable(&self, other: Option<&Self>) -> Result<i32, String> {
-        Ok(self.compareTo(other.ok_or("object cannot be null.")?))
     }
 }
 

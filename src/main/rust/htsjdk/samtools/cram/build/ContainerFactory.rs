@@ -59,7 +59,7 @@ impl<'a> ContainerFactory<'a> {
         ))
     }
 
-    pub fn withCustomEncodingMap(
+    pub(crate) fn withCustomEncodingMap(
         header: &'a Arc<SAMFileHeader>,
         strategy: Strategy<EncodingMap>,
         source: &'a mut dyn CRAMReferenceSource,
@@ -109,7 +109,7 @@ impl<'a, M> ContainerFactory<'a, M> {
         }
     }
 
-    pub fn getEncodingStrategy(&self) -> &Strategy<M> {
+    pub(crate) fn getEncodingStrategy(&self) -> &Strategy<M> {
         self.compression.getEncodingStrategy()
     }
 

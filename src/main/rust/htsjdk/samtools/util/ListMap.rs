@@ -116,16 +116,6 @@ impl<K: Hash + Eq, V> ListMap<K, V> {
         self.values.contains_key(key) || self.nulls.contains(key)
     }
 
-    pub fn containsValue(&self, value: Option<&[V]>) -> bool
-    where
-        V: PartialEq,
-    {
-        match value {
-            None => !self.nulls.is_empty(),
-            Some(v) => self.values.values().any(|list| list.as_slice() == v),
-        }
-    }
-
     pub fn put(&mut self, key: K, values: Vec<V>) -> Option<Vec<V>> {
         self.record(&key);
         self.nulls.remove(&key);

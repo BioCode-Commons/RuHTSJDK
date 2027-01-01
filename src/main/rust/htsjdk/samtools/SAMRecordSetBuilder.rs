@@ -157,7 +157,7 @@ impl BuilderRecord {
     pub fn borrow(&self) -> Result<Ref<'_, SAMRecord>> {
         self.0.try_borrow().map_err(|_| Failure::borrowed())
     }
-    pub fn borrowMut(&self) -> Result<RefMut<'_, SAMRecord>> {
+    pub(crate) fn borrowMut(&self) -> Result<RefMut<'_, SAMRecord>> {
         self.0.try_borrow_mut().map_err(|_| Failure::borrowed())
     }
 }

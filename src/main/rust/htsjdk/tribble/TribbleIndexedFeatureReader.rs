@@ -114,18 +114,6 @@ pub struct TribbleIndexedFeatureReader<C: FeatureCodec> {
 
 impl<C: FeatureCodec> TribbleIndexedFeatureReader<C> {
     pub fn new(file: &str, codec: C, require_index: bool) -> io::Result<Self> {
-        Self::withFileWrappers(file, codec, require_index, None, None)
-    }
-
-    /// In this overload an explicitly required index is opened before
-    /// parsing the feature header. Local paths bypass channel wrappers.
-    pub fn withFileWrappers(
-        file: &str,
-        codec: C,
-        require_index: bool,
-        _wrapper: Option<fn(File) -> File>,
-        _index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Self> {
         let path = codec.getPathToDataFile(file).map_err(io::Error::other)?;
         let mut reader = Self {
             path,
@@ -144,26 +132,15 @@ impl<C: FeatureCodec> TribbleIndexedFeatureReader<C> {
         Ok(reader)
     }
 
+    /// With an explicit index resource the header is parsed first. A
+    /// missing resource falls back to the default index lookup.
     pub fn withIndexFile(
         file: &str,
         index_file: Option<&str>,
         codec: C,
         require_index: bool,
     ) -> io::Result<Self> {
-        Self::withWrappers(file, index_file, codec, require_index, None, None)
-    }
-
-    /// With an explicit index resource the header is parsed first. A
-    /// missing resource falls back to the default index lookup.
-    pub fn withWrappers(
-        file: &str,
-        index_file: Option<&str>,
-        codec: C,
-        require_index: bool,
-        wrapper: Option<fn(File) -> File>,
-        index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Self> {
-        let mut reader = Self::withFileWrappers(file, codec, false, wrapper, index_wrapper)?;
+        let mut reader = Self::new(file, codec, false)?;
         if let Some(index) = index_file {
             if ParsingUtils::resourceExists(index)? {
                 reader.index = Some(Box::new(IndexFactory::loadIndex(index)?));
@@ -348,7 +325,7 @@ impl<'a> Query<'a> {
 
 /// Sequential and query cursors share lookahead and decode error reporting.
 /// Only the query cursor switches blocks and applies interval filtering.
-pub struct TribbleFeatureIterator<'a, C: FeatureCodec> {
+pub(crate) struct TribbleFeatureIterator<'a, C: FeatureCodec> {
     path: &'a str,
     codec: &'a mut C,
     query: Option<Query<'a>>,

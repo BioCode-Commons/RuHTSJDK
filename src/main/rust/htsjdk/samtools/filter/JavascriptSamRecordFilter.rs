@@ -81,7 +81,7 @@ impl JavascriptSamRecordFilter {
     pub fn getRecordKey(&self) -> &'static str {
         "record"
     }
-    pub fn tryFilterOut(&self, record: &SAMRecord) -> Result<bool> {
+    pub(crate) fn tryFilterOut(&self, record: &SAMRecord) -> Result<bool> {
         // The ID is only compared in Rust and never sent to the interpreter.
         let header = match record.getHeader() {
             None => Value::Null,
@@ -193,10 +193,19 @@ impl JavascriptSamRecordFilter {
             }
             order >>= 4;
         }
+        fn script_error(
+            msg: Option<&str>,
+            cause: impl std::error::Error + Send + Sync + 'static,
+        ) -> RuntimeScriptException {
+            match msg {
+                Some(m) => RuntimeScriptException::withMessageAndCause(m, cause),
+                None => RuntimeScriptException::withCause(cause),
+            }
+        }
         if let Some(pending) = pending.as_ref().filter(|_| status.escaped) {
-            return Err(RuntimeScriptException::withOptionalMessageAndCause(
+            return Err(script_error(
                 pending.getMessageOrNull(),
-                Some(Box::new(tag_cause.unwrap_or_else(|| pending.clone()))),
+                tag_cause.unwrap_or_else(|| pending.clone()),
             ));
         }
         let failure = match status.failed_getter.map(|key| key >> 16) {
@@ -212,10 +221,7 @@ impl JavascriptSamRecordFilter {
         };
         if let Some(failure) = failure {
             let message = failure.getMessageOrNull().map(str::to_owned);
-            return Err(RuntimeScriptException::withOptionalMessageAndCause(
-                message.as_deref(),
-                Some(Box::new(failure)),
-            ));
+            return Err(script_error(message.as_deref(), failure));
         }
         if let Some(failure) = unsigned_before.or_else(|| {
             status
@@ -223,14 +229,11 @@ impl JavascriptSamRecordFilter {
                 .and_then(|key| attribute_failure(record, key))
         }) {
             let message = failure.getMessageOrNull().map(str::to_owned);
-            return Err(RuntimeScriptException::withOptionalMessageAndCause(
-                message.as_deref(),
-                Some(Box::new(failure)),
-            ));
+            return Err(script_error(message.as_deref(), failure));
         }
         outcome.map(|accepted| !accepted)
     }
-    pub fn tryFilterOutPair(&self, first: &SAMRecord, second: &SAMRecord) -> Result<bool> {
+    pub(crate) fn tryFilterOutPair(&self, first: &SAMRecord, second: &SAMRecord) -> Result<bool> {
         Ok(self.tryFilterOut(first)? && self.tryFilterOut(second)?)
     }
 }

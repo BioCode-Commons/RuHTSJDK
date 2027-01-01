@@ -22,7 +22,7 @@ pub enum RegisteredCodec {
 }
 
 impl RegisteredCodec {
-    pub fn getContentType(&self) -> HtsContentType {
+    pub(crate) fn getContentType(&self) -> HtsContentType {
         match self {
             Self::HaploidReference(codec) => codec.getContentType(),
             Self::Reads(codec) => codec.getContentType(),

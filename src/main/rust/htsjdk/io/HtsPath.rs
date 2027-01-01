@@ -11,10 +11,7 @@
 //! remain local.
 #![allow(non_snake_case)]
 use super::IOPath;
-use crate::htsjdk::samtools::{
-    seekablestream::{SeekableHTTPStream, SeekableStream},
-    util::{decode_utf8, HttpMethod, HttpRequest, HttpTransport, HttpUtils},
-};
+use crate::htsjdk::samtools::util::{decode_utf8, HttpMethod, HttpRequest, HttpTransport};
 use std::{
     fmt,
     fs::File,
@@ -536,14 +533,6 @@ impl HtsPath {
     }
 }
 
-#[derive(Clone)]
-struct ProviderTransport(Arc<dyn HttpTransport>);
-impl fmt::Debug for ProviderTransport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HttpTransport(..)")
-    }
-}
-
 #[derive(Debug)]
 pub struct HtsPath {
     raw: String,
@@ -551,9 +540,7 @@ pub struct HtsPath {
     key: UriKey,
     decoded: Option<String>,
     cached_path: OnceLock<PathBuf>,
-    // The provider's transport target is independent of any local override.
     http_path: Option<Arc<Result<PathBuf>>>,
-    transport: Option<ProviderTransport>,
     failure: OnceLock<String>,
 }
 impl HtsPath {
@@ -571,7 +558,6 @@ impl HtsPath {
                     decoded,
                     cached_path: OnceLock::new(),
                     http_path: None,
-                    transport: None,
                     failure: OnceLock::new(),
                 });
             }
@@ -622,7 +608,6 @@ impl HtsPath {
             decoded: Some(decoded),
             cached_path: OnceLock::from(path),
             http_path: None,
-            transport: None,
             failure: OnceLock::new(),
         })
     }
@@ -674,7 +659,6 @@ impl HtsPath {
             decoded: original.decoded.clone(),
             cached_path: OnceLock::new(),
             http_path: original.http_path.clone(),
-            transport: original.transport.clone(),
             failure: OnceLock::new(),
         }
     }
@@ -694,13 +678,6 @@ impl HtsPath {
     /// prevents invalidating a path borrowed by another caller.
     pub fn setCachedPath(&mut self, path: Option<PathBuf>) {
         self.cached_path = path.map_or_else(OnceLock::new, OnceLock::from);
-    }
-    fn provider_uri(&self) -> &str {
-        self.http_path
-            .as_deref()
-            .and_then(|p| p.as_ref().ok())
-            .and_then(|path| path.to_str())
-            .unwrap_or(&self.uri)
     }
     fn access(&self) -> Result<&Path> {
         if self.http_path.is_some() {
@@ -789,20 +766,11 @@ impl IOPath for HtsPath {
             }
         }
     }
-    fn providerExists(&self) -> Option<bool> {
-        let transport = self.transport.as_ref()?;
-        let request = HttpRequest::new(HttpMethod::Head, self.provider_uri());
-        Some(
-            HttpUtils::providerRequest(transport.0.as_ref(), request)
-                .is_ok_and(|r| r.status == 200),
-        )
-    }
-
     fn providerSibling(&self, uri: &str) -> Result<Self> {
         if self.http_path.is_none() {
             return Self::new(uri);
         }
-        let mut sibling = Self::withHttpPathProvider(uri)?;
+        let sibling = Self::withHttpPathProvider(uri)?;
         // A caller-selected transport belongs only to this origin.
         let same_authority = matches!((&self.key.body, &sibling.key.body),
             (Body::Hierarchical { authority: Some(first), .. },
@@ -812,29 +780,10 @@ impl IOPath for HtsPath {
                 "A provider sibling must have the same origin",
             ));
         }
-        sibling.transport = self.transport.clone();
         Ok(sibling)
     }
 
-    fn openProviderStream(&self) -> Option<io::Result<Box<dyn SeekableStream + Send>>> {
-        self.transport.as_ref().map(|transport| {
-            SeekableHTTPStream::openProvider(self.provider_uri(), transport.0.clone())
-        })
-    }
-
     fn getInputStream(&self) -> Result<Box<dyn Read + Send>> {
-        if let Some(transport) = &self.transport {
-            return SeekableHTTPStream::openProviderInput(self.provider_uri(), &transport.0)
-                .map_err(|error| {
-                    HtsPathError::io(
-                        format!(
-                            "Could not create open input stream for {} (as URI {})",
-                            self.raw, self.uri
-                        ),
-                        error,
-                    )
-                });
-        }
         let file = File::open(self.access()?).map_err(|e| {
             HtsPathError::io(
                 format!(
@@ -847,11 +796,6 @@ impl IOPath for HtsPath {
         Ok(Box::new(file))
     }
     fn getOutputStream(&self) -> Result<Box<dyn Write + Send>> {
-        if self.transport.is_some() {
-            // The Java provider lists these options in unspecified Set order.
-            return Err(HtsPathError::new("java.lang.UnsupportedOperationException",
-                "Only READ is supported for HttpFileSystemProvider, but [WRITE, CREATE, TRUNCATE_EXISTING] options(s) are provided"));
-        }
         let file = File::create(self.access()?).map_err(|e| {
             HtsPathError::io(
                 format!(

@@ -420,7 +420,7 @@ impl SAMRecordAttributes {
             without_cg: OnceLock::new(),
         }
     }
-    pub fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
+    pub(crate) fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
         Self {
             storage: TagStorage::Ready(attributes.map(TagList::new)),
             without_cg: OnceLock::new(),
@@ -1641,7 +1641,7 @@ impl SAMRecord {
     pub fn getReadBasesBuffer(&self) -> Option<SAMRecordBuffer> {
         self.base_buffer().cloned().map(SAMRecordBuffer)
     }
-    pub fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
+    pub(crate) fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.bases.is_none() {
             self.bases = self.base_buffer().cloned();
             if let Some(cache) = self.retained_bam.as_mut()?.recovered.get_mut() {
@@ -1652,7 +1652,7 @@ impl SAMRecord {
     }
     /// Test the identity of the missing-sequence sentinel. A null array
     /// and a separately allocated empty array both return false.
-    pub fn isNullSequenceSentinel(&self) -> bool {
+    pub(crate) fn isNullSequenceSentinel(&self) -> bool {
         self.base_buffer().is_some_and(|v| v.is_sentinel())
     }
     /// An empty vector represents NULL_SEQUENCE. Use setReadBasesArray
@@ -1752,7 +1752,7 @@ impl SAMRecord {
     pub fn getBaseQualitiesBuffer(&self) -> Option<SAMRecordBuffer> {
         self.quality_buffer().cloned().map(SAMRecordBuffer)
     }
-    pub fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
+    pub(crate) fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.qualities.is_none() {
             self.qualities = self.quality_buffer().cloned();
             if let Some(cache) = self.retained_bam.as_mut()?.recovered.get_mut() {
@@ -1763,7 +1763,7 @@ impl SAMRecord {
     }
     /// Test the identity of the missing-qualities sentinel. A null array
     /// and a separately allocated empty array both return false.
-    pub fn isNullQualitiesSentinel(&self) -> bool {
+    pub(crate) fn isNullQualitiesSentinel(&self) -> bool {
         self.quality_buffer().is_some_and(|v| v.is_sentinel())
     }
     /// An empty vector represents NULL_QUALS. Use setBaseQualitiesArray
@@ -3648,7 +3648,7 @@ impl SAMRecord {
         }
         Ok(0)
     }
-    pub fn computeIndexingBin(&self) -> RecordResult<i32> {
+    pub(crate) fn computeIndexingBin(&self) -> RecordResult<i32> {
         Self::alignmentBin(self.start, self.getAlignmentEnd()?)
     }
     pub(super) fn alignmentBin(start: i32, mut end: i32) -> RecordResult<i32> {

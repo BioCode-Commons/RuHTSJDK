@@ -375,7 +375,7 @@ impl<'a> AbstractBAMFileIndex<'a> {
                 Self::getMaxBinNumberForSequenceLength(s.getSequenceLength())
             })
     }
-    pub fn getMaxBinNumberForSequenceLength(length: i32) -> i32 {
+    pub(crate) fn getMaxBinNumberForSequenceLength(length: i32) -> i32 {
         Genomic::LEVEL_STARTS[Genomic::LEVEL_STARTS.len() - 1] + (length >> 14)
     }
     pub fn getMaxAddressibleGenomicLocation(&self) -> i32 {

@@ -43,7 +43,7 @@ impl SliceBlocksReadStreams {
     }
     /// Clone the returned handle set when constructing multiple readers
     /// for interleaved series. No payload or cursor state is copied.
-    pub fn factoryReadStreams(&mut self) -> FactoryReadStreams<'_> {
+    pub(crate) fn factoryReadStreams(&mut self) -> FactoryReadStreams<'_> {
         let mut streams = FactoryReadStreams::new().withCore(&mut self.core);
         for (&id, reader) in &mut self.external {
             streams = streams.withExternal(id, reader);

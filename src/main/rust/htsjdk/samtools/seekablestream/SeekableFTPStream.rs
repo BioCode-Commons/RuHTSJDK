@@ -20,7 +20,7 @@
 //! Seekable FTP cursor. Single-byte reads are unsupported by the original
 //! interface. Use readRange or Rust's Read implementation to read a block.
 #![allow(non_snake_case)]
-use super::super::util::{ftp::FTPEndpoint, HttpError};
+use super::super::util::HttpError;
 use super::{
     seekable_stream::impl_seekable_io, SeekableFTPStreamHelper, SeekableStream, UserPasswordInput,
 };
@@ -37,15 +37,8 @@ impl SeekableFTPStream {
         url: &str,
         input: Option<Box<dyn UserPasswordInput + Send>>,
     ) -> Result<Self, HttpError> {
-        Self::withEndpoint(url, input, FTPEndpoint::default())
-    }
-    pub fn withEndpoint(
-        url: &str,
-        input: Option<Box<dyn UserPasswordInput + Send>>,
-        endpoint: FTPEndpoint,
-    ) -> Result<Self, HttpError> {
         Ok(Self {
-            helper: SeekableFTPStreamHelper::withEndpoint(url, input, endpoint)?,
+            helper: SeekableFTPStreamHelper::new(url, input)?,
             mark: None,
         })
     }

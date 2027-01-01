@@ -181,7 +181,7 @@ impl FastaSequenceIndex {
 
     /// Stream counterpart to write. Flushing a borrowed writer remains the
     /// responsibility of its owner.
-    pub fn writeTo(&self, mut output: impl Write) -> io::Result<()> {
+    pub(crate) fn writeTo(&self, mut output: impl Write) -> io::Result<()> {
         for entry in self {
             writeln!(
                 output,

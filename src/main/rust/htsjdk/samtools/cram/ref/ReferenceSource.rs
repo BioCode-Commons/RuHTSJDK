@@ -106,7 +106,7 @@ impl<'a> ReferenceSource<'a> {
     pub fn fromFile(path: impl AsRef<Path>) -> Result<Self, SAMException> {
         Self::fromPath(path)
     }
-    pub fn fromOptionalPath(path: Option<&Path>) -> Result<Self, SAMException> {
+    pub(crate) fn fromOptionalPath(path: Option<&Path>) -> Result<Self, SAMException> {
         match path {
             Some(path) => Self::fromPath(path),
             None => Ok(Self::new(None)),

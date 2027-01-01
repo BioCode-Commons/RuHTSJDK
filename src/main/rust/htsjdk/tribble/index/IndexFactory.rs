@@ -239,13 +239,6 @@ impl LoadedIndex {
             Self::Tabix(_) => IndexType::TABIX,
         }
     }
-    /// Preserve the nullable Java property map on the concrete wrapper.
-    pub fn getProperties(&self) -> Option<&[(String, String)]> {
-        match self {
-            Self::Tabix(_) => None,
-            _ => Some(Index::getProperties(self)),
-        }
-    }
 }
 
 macro_rules! dispatch {
@@ -342,15 +335,6 @@ impl IndexFactory {
     }
 
     pub fn loadIndex(file: &str) -> io::Result<LoadedIndex> {
-        Self::loadIndexWithWrapper(file, None)
-    }
-
-    /// The channel wrapper is specific to custom filesystem providers.
-    /// Files and file URIs open directly. Legacy URLs use the configured URL helper.
-    pub fn loadIndexWithWrapper(
-        file: &str,
-        wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<LoadedIndex> {
         let unable = |e| {
             io::Error::other(TribbleException::unableToReadIndexFile(
                 "Unable to read index file",
@@ -358,11 +342,7 @@ impl IndexFactory {
                 e,
             ))
         };
-        let input = ParsingUtils::openResourceStreamWithWrapper(
-            file,
-            wrapper.unwrap_or(std::convert::identity),
-        )
-        .map_err(unable)?;
+        let input = ParsingUtils::openResourceStream(file).map_err(unable)?;
         let bytes: Box<dyn Read> = if file.ends_with(".gz") {
             let decoder = MultiGzDecoder::new(input);
             if decoder.header().is_none() {

@@ -21,7 +21,7 @@ impl RangeDecode {
 
     /// Advance the remaining input slice as bytes are read, including on error.
     /// A standalone NOSZ stream has an implied size of zero.
-    pub fn uncompressBuffer(&self, input: &mut &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn uncompressBuffer(&self, input: &mut &[u8]) -> io::Result<Vec<u8>> {
         let mut stack = Vec::<Stripe>::new();
         let mut size = 0;
         loop {

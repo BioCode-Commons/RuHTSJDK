@@ -52,7 +52,7 @@ impl SERIES {
             Self::SCORES => record.getBaseQualities(),
         }
     }
-    pub fn getCRAMBytes(self, record: &CRAMCompressionRecord) -> &[u8] {
+    pub(crate) fn getCRAMBytes(self, record: &CRAMCompressionRecord) -> &[u8] {
         match self {
             Self::BASES => record.getReadBases(),
             Self::SCORES => record.getQualityScores(),
