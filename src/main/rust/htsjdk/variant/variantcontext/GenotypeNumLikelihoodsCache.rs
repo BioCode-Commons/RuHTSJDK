@@ -10,27 +10,20 @@ pub struct GenotypeNumLikelihoodsCache {
 }
 impl GenotypeNumLikelihoodsCache {
     pub fn new() -> Self {
-        Self::withDimensions(5, 10).expect("default likelihood counts fit in i32")
-    }
-    pub(crate) fn withDimensions(numAlleles: i32, ploidy: i32) -> Result<Self, Error> {
-        for n in [numAlleles, ploidy] {
-            if n < 0 {
-                return Err(Error::NegativeArraySize(n.to_string()));
-            }
-        }
-        let mut table = Vec::new();
-        if ploidy != 0 {
-            for a in 1..=numAlleles {
-                let row = (1..=ploidy)
-                    .map(|p| GenotypeLikelihoods::calcNumLikelihoods(a, p))
-                    .collect::<Result<_, _>>()?;
-                table.push(row);
-            }
-        }
-        Ok(Self {
+        let table = (1..=5)
+            .map(|a| {
+                (1..=10)
+                    .map(|p| {
+                        GenotypeLikelihoods::calcNumLikelihoods(a, p)
+                            .expect("default likelihood counts fit in i32")
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
             table,
             dynamic: Mutex::new(HashMap::new()),
-        })
+        }
     }
     pub fn get(&self, numAlleles: i32, ploidy: i32) -> Result<i32, Error> {
         if numAlleles <= 0 || ploidy <= 0 {

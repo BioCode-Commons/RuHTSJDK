@@ -93,17 +93,10 @@ impl HaploidReferenceResolver {
     pub(crate) fn referenceBundleFromSharedFastaPath(
         path: Arc<dyn IOPath + Send + Sync>,
     ) -> Result<Bundle> {
-        let source = Arc::clone(&path);
-        Self::referenceBundleFromSharedFastaPathWith(path, |uri| Ok(source.providerSibling(uri)?))
-    }
-
-    pub(crate) fn referenceBundleFromSharedFastaPathWith<T: IOPath + Send + Sync + 'static>(
-        path: Arc<dyn IOPath + Send + Sync>,
-        mut make: impl FnMut(&str) -> Result<T>,
-    ) -> Result<Bundle> {
         if !path.getScheme().eq_ignore_ascii_case("file") {
-            return Self::provider_bundle(path, make);
+            return Self::provider_bundle(path);
         }
+        let source = Arc::clone(&path);
         let mut builder = BundleBuilder::new();
         let local = path.toPath()?.to_owned();
         builder.addPrimary(Arc::new(IOPathResource::fromShared(
@@ -114,7 +107,7 @@ impl HaploidReferenceResolver {
         let mut secondary = |file: &Path, kind: &str| -> Result<()> {
             let uri = HtsPath::new(&file.to_string_lossy())?;
             builder.addSecondary(Arc::new(IOPathResource::new(
-                make(uri.getURIString())?,
+                source.providerSibling(uri.getURIString())?,
                 kind,
                 None,
             )?));
@@ -144,10 +137,7 @@ impl HaploidReferenceResolver {
         builder.build()
     }
 
-    fn provider_bundle<T: IOPath + Send + Sync + 'static>(
-        path: Arc<dyn IOPath + Send + Sync>,
-        mut make: impl FnMut(&str) -> Result<T>,
-    ) -> Result<Bundle> {
+    fn provider_bundle(path: Arc<dyn IOPath + Send + Sync>) -> Result<Bundle> {
         let location = path.toPath()?.to_string_lossy();
         let base = location.split(['?', '#']).next().unwrap_or_default();
         let extension = Factory::FASTA_EXTENSIONS
@@ -177,7 +167,11 @@ impl HaploidReferenceResolver {
             (index, Type::CT_REFERENCE_INDEX),
         ] {
             if Factory::exists(&path.providerSibling(&uri)?)? {
-                builder.addSecondary(Arc::new(IOPathResource::new(make(&uri)?, kind, None)?));
+                builder.addSecondary(Arc::new(IOPathResource::new(
+                    path.providerSibling(&uri)?,
+                    kind,
+                    None,
+                )?));
             }
         }
         if Factory::provider_block_compressed(path.as_ref()).map_err(|_| {
@@ -188,7 +182,7 @@ impl HaploidReferenceResolver {
         })? {
             let uri = format!("{base}{}", FileExtensions::GZI);
             builder.addSecondary(Arc::new(IOPathResource::new(
-                make(&uri)?,
+                path.providerSibling(&uri)?,
                 Type::CT_REFERENCE_INDEX_GZI,
                 None,
             )?));

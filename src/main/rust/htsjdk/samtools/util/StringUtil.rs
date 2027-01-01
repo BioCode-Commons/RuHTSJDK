@@ -124,48 +124,32 @@ impl StringUtil {
         }
         Ok(s)
     }
-    /// Use `wordWrapUtf16` to preserve an unpaired surrogate at a line break.
     pub fn wordWrap(s: &str, maxLineLength: usize) -> Result<String, String> {
         if s.len() <= maxLineLength && !s.contains('\n') {
             return Ok(s.into());
         }
         let units: Vec<_> = s.encode_utf16().collect();
-        let wrapped = Self::wordWrapUtf16(&units, maxLineLength)?;
-        String::from_utf16(&wrapped).map_err(|_| "Line break splits a UTF-16 surrogate pair".into())
-    }
-    /// Lossless Java wordWrap over UTF-16 code units, including unpaired
-    /// surrogates. Java String.split removes trailing empty lines.
-    pub(crate) fn wordWrapUtf16(units: &[u16], maxLineLength: usize) -> Result<Vec<u16>, String> {
-        let mut result = Vec::with_capacity(units.len());
+        let mut wrapped = Vec::with_capacity(units.len());
         let end = units.iter().rposition(|&u| u != 10).map_or(0, |i| i + 1);
         for line in units[..end].split(|&u| u == 10) {
-            if !result.is_empty() {
-                result.push(10);
+            if !wrapped.is_empty() {
+                wrapped.push(10);
             }
-            Self::append_wrapped_line(line, maxLineLength, &mut result)?;
+            Self::append_wrapped_line(line, maxLineLength, &mut wrapped)?;
         }
         if units.last() == Some(&10) {
-            result.push(10);
+            wrapped.push(10);
         }
-        Ok(result)
+        String::from_utf16(&wrapped).map_err(|_| "Line break splits a UTF-16 surrogate pair".into())
     }
-    /// Use `wordWrapSingleLineUtf16` when wrapping can split a surrogate pair.
     pub fn wordWrapSingleLine(s: &str, maxLineLength: usize) -> Result<String, String> {
         if s.len() <= maxLineLength {
             return Ok(s.into());
         }
         let units: Vec<_> = s.encode_utf16().collect();
-        let wrapped = Self::wordWrapSingleLineUtf16(&units, maxLineLength)?;
+        let mut wrapped = Vec::with_capacity(units.len());
+        Self::append_wrapped_line(&units, maxLineLength, &mut wrapped)?;
         String::from_utf16(&wrapped).map_err(|_| "Line break splits a UTF-16 surrogate pair".into())
-    }
-    /// Preserve the exact sequence of Java char values around each inserted LF.
-    pub(crate) fn wordWrapSingleLineUtf16(
-        units: &[u16],
-        maxLineLength: usize,
-    ) -> Result<Vec<u16>, String> {
-        let mut out = Vec::with_capacity(units.len());
-        Self::append_wrapped_line(units, maxLineLength, &mut out)?;
-        Ok(out)
     }
     fn append_wrapped_line(
         units: &[u16],

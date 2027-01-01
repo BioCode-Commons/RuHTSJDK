@@ -54,22 +54,6 @@ impl VCFSimpleHeaderLine {
     ) -> Result<Self, Error> {
         Self::parseWithRecommended(line, version, key, expectedTagOrdering, &[])
     }
-    /// Use Java ArrayList bounds semantics for the expected-tag sequence.
-    pub fn parseWithArrayList(
-        line: &str,
-        version: VCFHeaderVersion,
-        key: &str,
-        expectedTagOrdering: Option<&[&str]>,
-        recommendedTags: &[&str],
-    ) -> Result<Self, Error> {
-        let fields = VCFHeaderLineTranslator::parseLineWithArrayList(
-            version,
-            line,
-            expectedTagOrdering,
-            recommendedTags,
-        )?;
-        Self::fromFields(key, fields)
-    }
 
     pub fn parseWithRecommended(
         line: &str,

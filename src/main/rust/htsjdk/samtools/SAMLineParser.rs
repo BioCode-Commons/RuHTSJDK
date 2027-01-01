@@ -175,7 +175,12 @@ impl SAMLineParser {
         self.parseLineAt(line, -1)
     }
     pub fn parseLineAt(&self, line: &str, lineNumber: i32) -> LineResult<SAMRecord> {
-        self.parseLineWithWarnings(line, lineNumber, |warning| eprintln!("{warning}"))
+        let mut context = Line {
+            parser: self,
+            line,
+            number: lineNumber,
+        };
+        context.parse()
     }
     // Only the final renderer uses this path. Every tag must be in the
     // exact byte spelling and key order produced by the ordinary writer.
@@ -192,7 +197,6 @@ impl SAMLineParser {
             parser: self,
             line,
             number,
-            warn: &mut |message| eprintln!("{message}"),
         };
         // For a text-only record, validation consults RG after checking
         // placement. CG, arrays, duplicates and all non-scalar tags fell
@@ -345,30 +349,12 @@ impl SAMLineParser {
         }
         Some((required, group, tail))
     }
-
-    /// Route lenient line diagnostics to a caller-provided sink. Strict
-    /// failures retain the original line and its optional path and number.
-    pub(crate) fn parseLineWithWarnings(
-        &self,
-        line: &str,
-        lineNumber: i32,
-        mut warn: impl FnMut(&str),
-    ) -> LineResult<SAMRecord> {
-        let mut context = Line {
-            parser: self,
-            line,
-            number: lineNumber,
-            warn: &mut warn,
-        };
-        context.parse()
-    }
 }
 
 struct Line<'a> {
     parser: &'a SAMLineParser,
     line: &'a str,
     number: i32,
-    warn: &'a mut dyn FnMut(&str),
 }
 impl Line<'_> {
     fn message(&self, reason: &str) -> String {
@@ -401,8 +387,8 @@ impl Line<'_> {
             }
             ValidationStringency::LENIENT => {
                 let message = self.message(reason);
-                (self.warn)("Ignoring SAM validation error due to lenient parsing:");
-                (self.warn)(&message);
+                eprintln!("Ignoring SAM validation error due to lenient parsing:");
+                eprintln!("{message}");
             }
             ValidationStringency::SILENT => (),
         }

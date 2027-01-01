@@ -77,19 +77,6 @@ impl AlignmentContext {
         start: i32,
         span: i32,
     ) -> Result<(), CRAMException> {
-        Self::validateWithWarning(strict, reference, start, span, |message| {
-            eprintln!("WARNING\tAlignmentContext\t{message}")
-        })
-    }
-
-    /// Supply the native equivalent of the Java warning logger.
-    pub(crate) fn validateWithWarning(
-        strict: bool,
-        reference: ReferenceContext,
-        start: i32,
-        span: i32,
-        warn: impl FnOnce(&str),
-    ) -> Result<(), CRAMException> {
         let message = match reference.getType() {
             ReferenceContextType::SINGLE_REFERENCE_TYPE if start < 0 => format!(
                 "Single-reference alignment context with an invalid start detected (index {}/start {start}/span {span})",
@@ -109,7 +96,7 @@ impl AlignmentContext {
         if strict {
             Err(CRAMException::withMessage(message))
         } else {
-            warn(&message);
+            eprintln!("WARNING\tAlignmentContext\t{message}");
             Ok(())
         }
     }

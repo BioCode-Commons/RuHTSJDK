@@ -346,9 +346,8 @@ impl CramComparison {
     /// Native form of the library entry point. An invalid option value
     /// returns its Java parse diagnostic, as run lets that exception escape.
     pub fn run(args: &[&str]) -> Result<i32> {
-        Self::runWithWriter(args, &mut io::stderr().lock())
-    }
-    pub(crate) fn runWithWriter(args: &[&str], err: &mut dyn Write) -> Result<i32> {
+        let mut stderr = io::stderr().lock();
+        let err: &mut dyn Write = &mut stderr;
         let Some(config) = Arguments::parse(args, err)? else {
             return Ok(2);
         };

@@ -453,14 +453,6 @@ impl Slice {
         records: &mut [Record],
         region: &mut CRAMReferenceRegion<'_>,
     ) -> io::Result<()> {
-        self.normalizeCRAMRecordsWithWarning(records, region, |message| eprintln!("{message}"))
-    }
-    pub(crate) fn normalizeCRAMRecordsWithWarning(
-        &self,
-        records: &mut [Record],
-        region: &mut CRAMReferenceRegion<'_>,
-        mut warn: impl FnMut(&str),
-    ) -> io::Result<()> {
         let header = self
             .header
             .try_borrow()
@@ -473,9 +465,8 @@ impl Slice {
                     reference.getReferenceContextID(),
                     start,
                     self.alignment.getAlignmentSpan(),
-                    &mut warn,
                 )?;
-                self.validateReferenceBasesWithWarning(region, &mut warn)?;
+                self.validateReferenceBases(region)?;
             }
         } else if let Some(block) = self.getEmbeddedReferenceBlock() {
             let data = block
@@ -520,7 +511,7 @@ impl Slice {
             if header.isReferenceRequired() && reference.isMultiRef() && !record.isUnknownBases() {
                 let start = record.getAlignmentStart().wrapping_sub(1);
                 let span = record.getAlignmentEnd().wrapping_sub(start);
-                region.fetchRegion(record.getReferenceIndex(), start, span, &mut warn)?;
+                region.fetchRegion(record.getReferenceIndex(), start, span)?;
             }
             let matrix=header.getSubstitutionMatrix().ok_or_else(||invalid(
                 "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.base(byte, byte)\" because \"substitutionMatrix\" is null"
@@ -583,7 +574,6 @@ impl Slice {
     fn validateAlignmentSpanForReference(
         &self,
         region: &CRAMReferenceRegion<'_>,
-        warn: impl FnOnce(&str),
     ) -> io::Result<()> {
         let context = self.alignment.getReferenceContext();
         if context.isUnmappedUnplaced() {
@@ -595,7 +585,7 @@ impl Slice {
             return Err(failure("No reference bases found for mapped slice ."));
         }
         if start.wrapping_sub(1) < region.getRegionStart() || span > region.getRegionLength() {
-            warn(&format!("Slice mapped outside of reference bases length {}: slice reference context={context}, start={start}, span={span}, counter={}.",region.getFullContigLength(),self.counter));
+            eprintln!("Slice mapped outside of reference bases length {}: slice reference context={context}, start={start}, span={span}, counter={}.",region.getFullContigLength(),self.counter);
         }
         Ok(())
     }
@@ -620,17 +610,10 @@ impl Slice {
     }
 
     pub fn validateReferenceBases(&self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
-        self.validateReferenceBasesWithWarning(region, |msg| eprintln!("{msg}"))
-    }
-    pub(crate) fn validateReferenceBasesWithWarning(
-        &self,
-        region: &CRAMReferenceRegion<'_>,
-        warn: impl FnOnce(&str),
-    ) -> io::Result<()> {
         if self.alignment.getReferenceContext().isMappedSingleRef()
             && self.getCompressionHeader().isReferenceRequired()
         {
-            self.validateAlignmentSpanForReference(region, warn)?;
+            self.validateAlignmentSpanForReference(region)?;
             if !Self::referenceMD5IsValid(region, self.alignment.getAlignmentSpan(), &self.md5)? {
                 // Both the upstream format and its final argument end with a period.
                 return Err(failure(format!(
@@ -643,14 +626,7 @@ impl Slice {
     }
 
     pub fn setReferenceMD5(&mut self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
-        self.setReferenceMD5WithWarning(region, |msg| eprintln!("{msg}"))
-    }
-    pub(crate) fn setReferenceMD5WithWarning(
-        &mut self,
-        region: &CRAMReferenceRegion<'_>,
-        warn: impl FnOnce(&str),
-    ) -> io::Result<()> {
-        self.validateAlignmentSpanForReference(region, warn)?;
+        self.validateAlignmentSpanForReference(region)?;
         self.md5 = if !self.alignment.getReferenceContext().isMappedSingleRef()
             && self.alignment.getAlignmentStart() < 1
         {

@@ -32,7 +32,7 @@ pub struct VCFHeaderLineTranslator;
 impl VCFHeaderLineTranslator {
     /// Parse with the bounds errors of a Java ArrayList of expected tags.
     /// Existing slice-based entry points keep Arrays.asList semantics.
-    pub fn parseLineWithArrayList(
+    pub(crate) fn parseLineWithArrayList(
         version: Version,
         valueLine: &str,
         expectedTagOrder: Option<&[&str]>,
@@ -184,7 +184,7 @@ pub struct VCF3Parser;
 impl VCF3Parser {
     /// Parse an expected-tag sequence supplied by an ArrayList in Java.
     /// The representation matters only when a field indexes past the end.
-    pub fn parseLineWithArrayList(
+    fn parseLineWithArrayList(
         &self,
         valueLine: &str,
         expectedTagOrder: Option<&[&str]>,

@@ -296,40 +296,22 @@ impl SAMUtils {
         index: i64,
         policy: Policy,
     ) -> Result<()> {
-        Self::processValidationErrorsWithWarnings(errors, index, policy, |message| {
-            eprintln!("{message}")
-        })
-    }
-    /// Set the number on every error even when STRICT reports only the first.
-    pub(crate) fn processValidationErrorsWithWarnings(
-        errors: Option<&mut [Validation]>,
-        index: i64,
-        policy: Policy,
-        mut warn: impl FnMut(&str),
-    ) -> Result<()> {
         if let Some(errors) = errors {
             for e in errors.iter_mut() {
                 e.setRecordNumber(index);
             }
             for e in errors.iter() {
-                Self::processValidationErrorWithWarnings(e, policy, &mut warn)?;
+                Self::processValidationError(e, policy)?;
             }
         }
         Ok(())
     }
     pub fn processValidationError(error: &Validation, policy: Policy) -> Result<()> {
-        Self::processValidationErrorWithWarnings(error, policy, |message| eprintln!("{message}"))
-    }
-    pub(crate) fn processValidationErrorWithWarnings(
-        error: &Validation,
-        policy: Policy,
-        mut warn: impl FnMut(&str),
-    ) -> Result<()> {
         match policy {
             Policy::STRICT => {
                 return Err(SAMRecordError::Format(format!("SAM validation error: {error}")).into())
             }
-            Policy::LENIENT => warn(&format!("Ignoring SAM validation error: {error}")),
+            Policy::LENIENT => eprintln!("Ignoring SAM validation error: {error}"),
             Policy::SILENT => {}
         }
         Ok(())

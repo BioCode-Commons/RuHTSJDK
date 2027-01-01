@@ -33,15 +33,9 @@ pub struct PluginReferenceSource {
 }
 impl PluginReferenceSource {
     pub fn new<S: CRAMReferenceSource + 'static>(source: S) -> Self {
-        Self::withDescription(source, std::any::type_name::<S>())
-    }
-    pub(crate) fn withDescription(
-        source: impl CRAMReferenceSource + 'static,
-        description: impl Into<Rc<str>>,
-    ) -> Self {
         Self {
             source: Rc::new(RefCell::new(source)),
-            description: description.into(),
+            description: std::any::type_name::<S>().into(),
         }
     }
 }

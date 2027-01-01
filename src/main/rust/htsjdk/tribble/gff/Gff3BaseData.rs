@@ -74,7 +74,7 @@ impl Gff3BaseData {
         }
         Self::single(data.getAttribute(Keys::ID_ATTRIBUTE_KEY))?;
         Self::single(data.getAttribute(Keys::NAME_ATTRIBUTE_KEY))?;
-        data.hash = data.hashCodeWithStrandHash(strand.ordinal());
+        data.hash = data.computeHashCode(strand.ordinal());
         Ok(data)
     }
     pub(super) fn single(values: &[String]) -> Result<Option<&str>, TribbleException> {
@@ -144,8 +144,7 @@ impl Gff3BaseData {
     pub fn hashCode(&self) -> i32 {
         self.hash
     }
-    /// Supply the enum identity hash to reproduce a specific JVM's hash.
-    pub(crate) fn hashCodeWithStrandHash(&self, strand_hash: i32) -> i32 {
+    fn computeHashCode(&self, strand_hash: i32) -> i32 {
         let attr_hash = self.attributes.iter().fold(0_i32, |sum, (key, values)| {
             sum.wrapping_add(key.javaHashCode() ^ list_hash(values))
         });

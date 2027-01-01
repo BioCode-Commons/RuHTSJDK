@@ -136,13 +136,7 @@ impl SAMTestUtil {
         Ok(())
     }
     pub fn assertReadValid<'r>(read: impl Into<Option<&'r SAMRecord>>) -> Result<(), SAMTestError> {
-        Self::assertReadValidTo(read, io::stdout().lock())
-    }
-    /// Route the diagnostic lines to an explicitly selected destination.
-    pub(crate) fn assertReadValidTo<'r>(
-        read: impl Into<Option<&'r SAMRecord>>,
-        mut out: impl Write,
-    ) -> Result<(), SAMTestError> {
+        let mut out = io::stdout().lock();
         let read = read
             .into()
             .ok_or_else(|| SAMRecordError::IllegalArgument("SAMRecord is null".into()))?;

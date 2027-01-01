@@ -173,31 +173,20 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
             name: &self.name,
         })
     }
-    pub(crate) fn iteratorMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
-        self.getIteratorMonitor(|r| r.iterator().map_err(Utils::readError))
-    }
     pub(crate) fn queryNullable(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,
     ) -> Cursor<'_> {
-        Ok(Box::new(self.queryMonitor(intervals, rule)?))
-    }
-    /// Concrete query cursor with fallible lookahead and close.
-    pub(crate) fn queryMonitor(
-        &mut self,
-        intervals: Option<&[&dyn HtsInterval]>,
-        rule: Option<HtsQueryRule>,
-    ) -> Result<CRAMIteratorMonitor<'_>, Error> {
         let intervals = ValidationUtils::nonNullNamed(intervals, "intervals")?;
         let rule = ValidationUtils::nonNullNamed(rule, "queryRule")?;
         let dict = self.getHeader().map(|h| h.getSequenceDictionary());
         let query = HtsIntervalUtils::toQueryIntervalArrayNullable(Some(intervals), dict)
             .map_err(|e| Error::new(e.className(), e.getMessage()))?;
-        self.getIteratorMonitor(|r| {
+        Ok(Box::new(self.getIteratorMonitor(|r| {
             r.query(&query, rule == HtsQueryRule::CONTAINED)
                 .map_err(Utils::readError)
-        })
+        })?))
     }
     /// Concrete alignment-start cursor with fallible lookahead and close.
     pub(crate) fn queryStartMonitor(
@@ -322,7 +311,9 @@ impl<const MAJOR: i32, const MINOR: i32> HtsDecoder<SAMFileHeader, SAMRecord>
 impl<const MAJOR: i32, const MINOR: i32> HtsQuery<SAMRecord> for CRAMDecoder<MAJOR, MINOR> {
     type Error = Error;
     fn iterator(&mut self) -> Cursor<'_> {
-        Ok(Box::new(self.iteratorMonitor()?))
+        Ok(Box::new(self.getIteratorMonitor(|r| {
+            r.iterator().map_err(Utils::readError)
+        })?))
     }
     fn isQueryable(&self) -> bool {
         Utils::bundleContainsIndex(&self.bundle) && self.reader.isQueryable()

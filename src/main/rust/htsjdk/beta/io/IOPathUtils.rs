@@ -176,13 +176,6 @@ impl IOPathUtils {
             })
     }
     pub fn replaceExtension(path: &dyn IOPath, new_extension: &str) -> Result<HtsPath> {
-        Self::replaceExtensionWith(path, new_extension, |raw| Self::sibling_path(path, raw))
-    }
-    pub(crate) fn replaceExtensionWith<T: IOPath>(
-        path: &dyn IOPath,
-        new_extension: &str,
-        make: impl FnOnce(&str) -> Result<T>,
-    ) -> Result<T> {
         let old = path.getExtension().ok_or_else(|| {
             Error::new(
                 "java.lang.RuntimeException",
@@ -208,7 +201,7 @@ impl IOPathUtils {
                 Self::replacement(&Self::extension(new_extension), &name[stem.len()..])?;
             Ok(format!("{stem}{extension}"))
         })?;
-        make(&updated)
+        Self::sibling_path(path, &updated)
     }
     pub fn appendExtension(path: &dyn IOPath, extension: &str) -> Result<HtsPath> {
         Self::appendExtensionWith(path, extension, |raw| Self::sibling_path(path, raw))

@@ -49,7 +49,6 @@ pub enum GenotypeLikelihoodsError {
     IllegalState(String),
     ArrayIndexOutOfBounds(String),
     IndexOutOfBounds(String),
-    NegativeArraySize(String),
     NumberFormat(String),
     Arithmetic(Option<String>),
     NullPointer(String),
@@ -64,7 +63,6 @@ impl GenotypeLikelihoodsError {
             Self::IllegalState(_) => "java.lang.IllegalStateException",
             Self::ArrayIndexOutOfBounds(_) => "java.lang.ArrayIndexOutOfBoundsException",
             Self::IndexOutOfBounds(_) => "java.lang.IndexOutOfBoundsException",
-            Self::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
             Self::NumberFormat(_) => "java.lang.NumberFormatException",
             Self::Arithmetic(_) => "java.lang.ArithmeticException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
@@ -77,7 +75,6 @@ impl GenotypeLikelihoodsError {
             | Self::IllegalState(s)
             | Self::ArrayIndexOutOfBounds(s)
             | Self::IndexOutOfBounds(s)
-            | Self::NegativeArraySize(s)
             | Self::NumberFormat(s)
             | Self::NullPointer(s) => Some(s.clone()),
             Self::Arithmetic(s) => s.clone(),

@@ -515,17 +515,6 @@ impl SAMSequenceDictionary {
     }
 
     pub fn mergeDictionaries(first: &Self, second: &Self, tags: &[&str]) -> Result<Self, String> {
-        Self::mergeDictionariesWithWarnings(first, second, tags, |_| {})
-    }
-    /// Merge attributes into a fresh dictionary with identical primary
-    /// names in identical order. For optional conflicts the first dictionary
-    /// wins and the supplied callback receives the upstream warning text.
-    pub(crate) fn mergeDictionariesWithWarnings(
-        first: &Self,
-        second: &Self,
-        tags: &[&str],
-        mut warn: impl FnMut(&str),
-    ) -> Result<Self, String> {
         if !Self::DEFAULT_DICTIONARY_EQUAL_TAG
             .iter()
             .all(|tag| tags.contains(tag))
@@ -571,12 +560,8 @@ impl SAMSequenceDictionary {
                 let first_value = a.getAttribute(key);
                 let second_value = b.getAttribute(key);
                 if let (Some(left), Some(right)) = (first_value, second_value) {
-                    if left != right {
-                        let message=format!("Found sequence entry for which tags differ: {name} and tag {key} has the two values: {left} and {right}.");
-                        if tags.contains(&key) {
-                            return Err(format!("Cannot merge dictionaries. {message}"));
-                        }
-                        warn(&format!("{message} Using {left}"));
+                    if left != right && tags.contains(&key) {
+                        return Err(format!("Cannot merge dictionaries. Found sequence entry for which tags differ: {name} and tag {key} has the two values: {left} and {right}."));
                     }
                 }
                 record.setAttribute(key, first_value.or(second_value));

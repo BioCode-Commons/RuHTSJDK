@@ -155,14 +155,9 @@ impl SeekableStreamFactory {
             .any(|prefix| path.starts_with(prefix))
     }
     pub fn isBeingHandledByLegacyUrlSupport(path: &str) -> Result<bool> {
-        Ok(Self::isBeingHandledByLegacyUrlSupportForPath(
-            &HtsPath::new(path)?,
-        ))
-    }
-    /// Preserve the provider chosen when creating this identifier.
-    pub(crate) fn isBeingHandledByLegacyUrlSupportForPath(path: &dyn IOPath) -> bool {
-        !path.hasFileSystemProvider()
-            && Self::canBeHandledByLegacyUrlSupport(path.getRawInputString())
+        let path = HtsPath::new(path)?;
+        Ok(!path.hasFileSystemProvider()
+            && Self::canBeHandledByLegacyUrlSupport(path.getRawInputString()))
     }
     /// The upstream default factory skips the wrapper for scheme "file".
     /// Use SeekableWrapper::forStream for channels supplied by a provider.

@@ -613,9 +613,6 @@ impl CRAMCompressionRecord {
         self.distance = distance;
     }
     pub fn isPlaced(&self) -> bool {
-        self.isPlacedWithWarning(|warning| eprintln!("{warning}"))
-    }
-    pub(crate) fn isPlacedWithWarning(&self, warn: impl FnOnce(&str)) -> bool {
         let placed = self.alignment_start != SAMRecord::NO_ALIGNMENT_START;
         let reason = if placed && self.reference_index == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
             Some("has an valid alignment start but not a valid reference index.")
@@ -625,10 +622,10 @@ impl CRAMCompressionRecord {
             None
         };
         if let Some(reason) = reason {
-            warn(&format!(
+            eprintln!(
                 "CRAMRecord [htsjdk.samtools.cram.structure.CRAMCompressionRecord@{:x}] {reason}",
                 self.hashCode() as u32
-            ));
+            );
         }
         placed
     }

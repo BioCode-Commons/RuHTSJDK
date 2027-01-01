@@ -686,49 +686,44 @@ impl HttpUtils {
         Self::getETag(url).is_some()
     }
     pub fn printHeaderFields(url: &str) {
-        if let Err(error) =
-            Self::printHeaderFieldsTo(url, &NativeHttpTransport, io::stdout().lock())
-        {
+        let run = || -> Result<()> {
+            let mut output = io::stdout().lock();
+            let mut request = HttpRequest::new(HttpMethod::Get, url);
+            request.read_timeout = Some(Duration::from_millis(3000));
+            let response = NativeHttpTransport.execute(request)?;
+            // The status line is the null key. HttpURLConnection visits fields
+            // in reverse order when inserting them into its header map.
+            let mut keys = Vec::new();
+            for (name, _) in response.headers.iter().rev() {
+                if !keys.contains(&Some(name.as_str())) {
+                    keys.push(Some(name.as_str()));
+                }
+            }
+            keys.push(None);
+            let mut size = 16;
+            while keys.len() > size * 3 / 4 {
+                size *= 2
+            }
+            keys.sort_by_key(|k| {
+                let h = k.javaHashCode() as u32;
+                (h ^ (h >> 16)) as usize & (size - 1)
+            });
+            for key in keys {
+                if let Some(name) = key {
+                    writeln!(
+                        output,
+                        "{name}\t{}",
+                        response.getHeaderField(name).unwrap_or("null")
+                    )?;
+                } else {
+                    writeln!(output, "null\t{}", response.statusLine())?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = run() {
             eprintln!("{}: {error}", error.className());
         }
-    }
-    pub(crate) fn printHeaderFieldsTo(
-        url: &str,
-        transport: &dyn HttpTransport,
-        mut output: impl Write,
-    ) -> Result<()> {
-        let mut request = HttpRequest::new(HttpMethod::Get, url);
-        request.read_timeout = Some(Duration::from_millis(3000));
-        let response = transport.execute(request)?;
-        // The status line is the null key. HttpURLConnection visits fields
-        // in reverse order when inserting them into its header map.
-        let mut keys = Vec::new();
-        for (name, _) in response.headers.iter().rev() {
-            if !keys.contains(&Some(name.as_str())) {
-                keys.push(Some(name.as_str()));
-            }
-        }
-        keys.push(None);
-        let mut size = 16;
-        while keys.len() > size * 3 / 4 {
-            size *= 2
-        }
-        keys.sort_by_key(|k| {
-            let h = k.javaHashCode() as u32;
-            (h ^ (h >> 16)) as usize & (size - 1)
-        });
-        for key in keys {
-            if let Some(name) = key {
-                writeln!(
-                    output,
-                    "{name}\t{}",
-                    response.getHeaderField(name).unwrap_or("null")
-                )?;
-            } else {
-                writeln!(output, "null\t{}", response.statusLine())?;
-            }
-        }
-        Ok(())
     }
     /// Run the example against an explicitly supplied URL.
     pub fn main(args: &[&str]) -> Result<()> {

@@ -965,7 +965,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         T: Sync,
         F: Sync,
     {
-        self.set_run_sort(|records, compare| {
+        self.custom_sort = Some(|records, compare| {
             if records.len() < 32768
                 || std::thread::available_parallelism().map_or(true, |n| n.get() < 3)
             {
@@ -988,10 +988,6 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                 }
             }
         });
-    }
-
-    pub(crate) fn set_run_sort(&mut self, sort: fn(&mut [T], &F)) {
-        self.custom_sort = Some(sort);
     }
 
     /// A successful projection must supply each source index exactly once
