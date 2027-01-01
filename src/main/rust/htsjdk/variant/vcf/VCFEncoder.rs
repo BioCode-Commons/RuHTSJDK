@@ -513,6 +513,11 @@ impl VCFEncoder {
         let mut seen = 0;
         for (key, flag) in plan {
             let Some(value) = attrs.get(key) else { continue };
+            // A zero-length key can leave the buffer unchanged for a flag.
+            // Only the general formatter tracks such entries independently.
+            if key.is_empty() {
+                return None;
+            }
             seen += 1;
             // A false first item in a list is a conversion error. It must
             // take the normal list path instead of suppressing the field.
