@@ -121,29 +121,14 @@ impl ParsingUtils {
         File::open(local_path(path)?)
     }
 
-    /// HTSJDK only invokes wrappers for custom filesystem providers.
-    pub fn openInputStreamWithWrapper<F>(uri: &str, _wrapper: F) -> io::Result<File>
-    where
-        F: FnOnce(File) -> File,
-    {
-        Self::openInputStream(uri)
-    }
-
     /// Open a file, file URI, or a legacy URL through the selected factory.
-    pub fn openResourceStream(path: &str) -> io::Result<URLInputStream> {
-        Self::openResourceStreamWithWrapper(path, std::convert::identity)
-    }
-    /// Local files and legacy URL providers both bypass channel wrappers.
-    pub fn openResourceStreamWithWrapper<F>(uri: &str, wrapper: F) -> io::Result<URLInputStream>
-    where
-        F: FnOnce(File) -> File,
-    {
+    pub(crate) fn openResourceStream(uri: &str) -> io::Result<URLInputStream> {
         if Self::legacy_url(uri)? {
             return Self::getURLHelper(uri)
                 .and_then(|helper| helper.openInputStream())
                 .map_err(HttpError::intoIOError);
         }
-        Self::openInputStreamWithWrapper(uri, wrapper).map(URLInputStream::new)
+        Self::openInputStream(uri).map(URLInputStream::new)
     }
     fn legacy_url(uri: &str) -> io::Result<bool> {
         if !SeekableStreamFactory::canBeHandledByLegacyUrlSupport(uri) {
@@ -170,13 +155,6 @@ impl ParsingUtils {
             factory,
         );
         drop(previous);
-    }
-    pub fn setURLHelperFactoryNullable(factory: Option<HelperFactory>) -> Result<(), HttpError> {
-        let factory = factory.ok_or_else(|| {
-            HttpError::new("java.lang.NullPointerException", "Null URLHelperFactory")
-        })?;
-        Self::setURLHelperFactory(factory);
-        Ok(())
     }
     pub fn getURLHelperFactory() -> HelperFactory {
         helper_factory()

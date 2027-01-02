@@ -20,14 +20,6 @@ impl<W: Write> CRC32OutputStream<W> {
             close_sink: None,
         }
     }
-    /// Use an explicit close operation for sinks that require it. Ordinary
-    /// Rust sinks are flushed by close and released by Drop.
-    pub fn withClose(out: W, close: fn(&mut W) -> io::Result<()>) -> Self {
-        Self {
-            close_sink: Some(close),
-            ..Self::new(out)
-        }
-    }
     pub fn write(&mut self, value: i32) -> io::Result<()> {
         self.writeBuffer(&[value as u8])
     }

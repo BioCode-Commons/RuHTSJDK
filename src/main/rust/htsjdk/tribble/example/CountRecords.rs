@@ -82,20 +82,12 @@ impl CountRecords {
 
     pub fn runWithIndex(
         input: impl AsRef<Path>,
-        codec: impl FactoryCodec,
-        threshold: i32,
-    ) -> io::Result<i64> {
-        Self::runWithIndexTo(input, codec, threshold, io::stderr())
-    }
-
-    pub fn runWithIndexTo(
-        input: impl AsRef<Path>,
         mut codec: impl FactoryCodec,
         threshold: i32,
-        mut err: impl Write,
     ) -> io::Result<i64> {
+        let mut err = io::stderr();
         let input = input.as_ref();
-        let index = Self::loadIndexTo(input, &mut codec, &mut err)?;
+        let index = Self::loadIndex(input, &mut codec)?;
         if threshold != -1 {
             let LoadedIndex::Linear(linear) = &index else {
                 return Err(io::Error::new(
@@ -140,14 +132,7 @@ impl CountRecords {
         input: impl AsRef<Path>,
         codec: &mut impl FactoryCodec,
     ) -> io::Result<LoadedIndex> {
-        Self::loadIndexTo(input, codec, io::stderr())
-    }
-
-    pub fn loadIndexTo(
-        input: impl AsRef<Path>,
-        codec: &mut impl FactoryCodec,
-        mut err: impl Write,
-    ) -> io::Result<LoadedIndex> {
+        let mut err = io::stderr();
         let input = input.as_ref();
         let dest = Tribble::indexFileForFile(input)?;
         if File::open(&dest).is_ok() {

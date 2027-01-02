@@ -229,26 +229,10 @@ impl Gff3FeatureImpl {
         TribbleException::new("java.lang.StackOverflowError")
     }
 
-    /// Fallible equivalent of Java equals for graphs with recursive equality.
-    pub fn tryEquals(&self, other: &Self) -> Result<bool, TribbleException> {
-        self.checked_equals(other)
-    }
-    /// Preserve the Java error when malformed relationships form a cycle.
-    /// The infallible trait accessor returns an empty list on that error.
-    pub fn tryGetAncestors(&self) -> Result<Vec<Self>, TribbleException> {
-        self.collect_ancestors(true)
-    }
     /// Expose recursive descent and membership errors to the caller.
     /// The infallible accessor returns an empty list on a cycle.
-    pub fn tryGetDescendents(&self) -> Result<Vec<Self>, TribbleException> {
+    pub(crate) fn tryGetDescendents(&self) -> Result<Vec<Self>, TribbleException> {
         let nodes = self.collect_descendants()?;
-        Self::check_comparisons(Self::comparisons(nodes.clone()))?;
-        Ok(nodes)
-    }
-    /// Flatten the graph and report recursive membership errors.
-    pub fn tryFlatten(&self) -> Result<Vec<Self>, TribbleException> {
-        let mut nodes = vec![self.clone()];
-        nodes.extend(self.collect_descendants()?);
         Self::check_comparisons(Self::comparisons(nodes.clone()))?;
         Ok(nodes)
     }

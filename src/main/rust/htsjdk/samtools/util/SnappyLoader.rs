@@ -28,7 +28,7 @@
 #![allow(non_snake_case)]
 
 use super::{
-    super::{DefaultSettings, Defaults, SAMException},
+    super::{Defaults, SAMException},
     SnappyInputStream, SnappyLoaderInternal, SnappyOutputStream,
 };
 use std::io::{self, Read, Write};
@@ -36,7 +36,6 @@ use std::io::{self, Read, Write};
 #[derive(Clone, Copy, Debug)]
 pub struct SnappyLoader {
     available: bool,
-    property_disabled: bool,
 }
 
 impl Default for SnappyLoader {
@@ -46,21 +45,9 @@ impl Default for SnappyLoader {
 }
 impl SnappyLoader {
     pub fn new() -> Self {
-        Self::withDisabled(Defaults::DISABLE_SNAPPY_COMPRESSOR)
-    }
-    /// The boolean constructor controls probing. The exception message still
-    /// comes from the property, independently of this constructor argument.
-    pub fn withDisabled(disable_snappy: bool) -> Self {
-        Self::configured(disable_snappy, Defaults::DISABLE_SNAPPY_COMPRESSOR)
-    }
-    pub fn withSettings(settings: &DefaultSettings) -> Self {
-        let disabled = settings.DISABLE_SNAPPY_COMPRESSOR;
-        Self::configured(disabled, disabled)
-    }
-    fn configured(disabled: bool, property_disabled: bool) -> Self {
         Self {
-            available: !disabled && SnappyLoaderInternal::tryToLoadSnappy(),
-            property_disabled,
+            available: !Defaults::DISABLE_SNAPPY_COMPRESSOR
+                && SnappyLoaderInternal::tryToLoadSnappy(),
         }
     }
     pub fn isSnappyAvailable(&self) -> bool {
@@ -81,12 +68,9 @@ impl SnappyLoader {
         wrapper: impl FnOnce(T) -> io::Result<U>,
     ) -> Result<U, SAMException> {
         if !self.available {
-            let message = if self.property_disabled {
-                format!("Cannot wrap stream with snappy compressor because snappy was disabled via the {} system property.",Defaults::DISABLE_SNAPPY_PROPERTY_NAME)
-            } else {
-                "Cannot wrap stream with snappy compressor because we could not load the snappy library.".to_owned()
-            };
-            return Err(SAMException::withMessage(message));
+            return Err(SAMException::withMessage(
+                "Cannot wrap stream with snappy compressor because we could not load the snappy library.",
+            ));
         }
         wrapper(stream)
             .map_err(|e| SAMException::withMessageAndCause("Error wrapping stream with snappy", e))

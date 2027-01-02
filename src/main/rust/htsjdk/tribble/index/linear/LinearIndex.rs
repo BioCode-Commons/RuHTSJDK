@@ -117,19 +117,6 @@ pub struct LinearChrIndex {
 }
 
 impl LinearChrIndex {
-    // The original private helper has no production callers. Preserve Java
-    // UTF-16 code units including an unpaired surrogate.
-    #[allow(dead_code)]
-    fn dupString(c: u16, n_copies: i32) -> io::Result<Vec<u16>> {
-        let n = usize::try_from(n_copies).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("NegativeArraySizeException: {n_copies}"),
-            )
-        })?;
-        Ok(vec![c; n])
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -143,7 +130,7 @@ impl LinearChrIndex {
         }
     }
 
-    pub fn addBlock(&mut self, block: Block) {
+    pub(crate) fn addBlock(&mut self, block: Block) {
         self.blocks_initialized = true;
         self.blocks.push(block);
     }

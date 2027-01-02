@@ -43,7 +43,7 @@ fn toggleIteratorExists(active: &mut bool, next: bool, name: &str) -> Result<(),
     Ok(())
 }
 
-pub struct CRAMIteratorMonitor<'a> {
+pub(crate) struct CRAMIteratorMonitor<'a> {
     cursor: SamReadIterator<'a>,
     active: &'a mut bool,
     name: &'a str,
@@ -72,18 +72,13 @@ impl CRAMIteratorMonitor<'_> {
 
     /// Probe the underlying CRAM reader without taking a record. A queued
     /// error from the boolean probe is returned before another read attempt.
-    pub fn tryHasNext(&mut self) -> Result<bool, Error> {
+    pub(crate) fn tryHasNext(&mut self) -> Result<bool, Error> {
         self.cursor.try_has_next_cram().map_err(Self::cursorError)
-    }
-    /// Borrow the current CRAM row without advancing the cursor. Validation
-    /// still runs on next. Auto-detected non-CRAM readers have no such view.
-    pub fn tryPeek(&mut self) -> Result<Option<&SAMRecord>, Error> {
-        self.cursor.try_peek_cram().map_err(Self::cursorError)
     }
 
     /// CloseableIterator has an infallible close method. This overload
     /// exposes the Java exception when the same monitor is closed twice.
-    pub fn tryClose(&mut self) -> Result<(), Error> {
+    pub(crate) fn tryClose(&mut self) -> Result<(), Error> {
         toggleIteratorExists(self.active, false, self.name)?;
         self.cursor.close();
         Ok(())
@@ -178,34 +173,23 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
             name: &self.name,
         })
     }
-    pub fn iteratorMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
-        self.getIteratorMonitor(|r| r.iterator().map_err(Utils::readError))
-    }
-    pub fn queryNullable(
+    pub(crate) fn queryNullable(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,
     ) -> Cursor<'_> {
-        Ok(Box::new(self.queryMonitor(intervals, rule)?))
-    }
-    /// Concrete query cursor with fallible lookahead and close.
-    pub fn queryMonitor(
-        &mut self,
-        intervals: Option<&[&dyn HtsInterval]>,
-        rule: Option<HtsQueryRule>,
-    ) -> Result<CRAMIteratorMonitor<'_>, Error> {
         let intervals = ValidationUtils::nonNullNamed(intervals, "intervals")?;
         let rule = ValidationUtils::nonNullNamed(rule, "queryRule")?;
         let dict = self.getHeader().map(|h| h.getSequenceDictionary());
         let query = HtsIntervalUtils::toQueryIntervalArrayNullable(Some(intervals), dict)
             .map_err(|e| Error::new(e.className(), e.getMessage()))?;
-        self.getIteratorMonitor(|r| {
+        Ok(Box::new(self.getIteratorMonitor(|r| {
             r.query(&query, rule == HtsQueryRule::CONTAINED)
                 .map_err(Utils::readError)
-        })
+        })?))
     }
     /// Concrete alignment-start cursor with fallible lookahead and close.
-    pub fn queryStartMonitor(
+    pub(crate) fn queryStartMonitor(
         &mut self,
         name: Option<&str>,
         start: i64,
@@ -218,10 +202,10 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMDecoder<MAJOR, MINOR> {
         })
     }
     /// Concrete unmapped cursor with fallible lookahead and close.
-    pub fn queryUnmappedMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
+    pub(crate) fn queryUnmappedMonitor(&mut self) -> Result<CRAMIteratorMonitor<'_>, Error> {
         self.getIteratorMonitor(|r| r.queryUnmapped().map_err(Utils::readError))
     }
-    pub fn queryMateNullable(
+    pub(crate) fn queryMateNullable(
         &mut self,
         rec: Option<&SAMRecord>,
     ) -> Result<Option<SAMRecord>, Error> {
@@ -327,7 +311,9 @@ impl<const MAJOR: i32, const MINOR: i32> HtsDecoder<SAMFileHeader, SAMRecord>
 impl<const MAJOR: i32, const MINOR: i32> HtsQuery<SAMRecord> for CRAMDecoder<MAJOR, MINOR> {
     type Error = Error;
     fn iterator(&mut self) -> Cursor<'_> {
-        Ok(Box::new(self.iteratorMonitor()?))
+        Ok(Box::new(self.getIteratorMonitor(|r| {
+            r.iterator().map_err(Utils::readError)
+        })?))
     }
     fn isQueryable(&self) -> bool {
         Utils::bundleContainsIndex(&self.bundle) && self.reader.isQueryable()

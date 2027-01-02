@@ -50,7 +50,7 @@ impl HtsLocatable<'_> {
     pub fn getEnd(&self) -> Result<i32> {
         HtsIntervalUtils::toIntegerSafe(self.0.getEnd())
     }
-    pub fn toInterval(&self) -> Result<Interval> {
+    pub(crate) fn toInterval(&self) -> Result<Interval> {
         Ok(Interval::new(
             self.getContig(),
             self.getStart()?,
@@ -89,7 +89,7 @@ impl HtsIntervalUtils {
     pub fn toLocatableList<I: HtsInterval>(intervals: &[I]) -> Vec<HtsLocatable<'_>> {
         intervals.iter().map(|i| Self::toLocatable(i)).collect()
     }
-    pub fn toLocatableListNullable<I: HtsInterval>(
+    pub(crate) fn toLocatableListNullable<I: HtsInterval>(
         intervals: Option<&[I]>,
     ) -> Result<Vec<HtsLocatable<'_>>> {
         Ok(Self::toLocatableList(intervals.ok_or_else(|| {
@@ -105,7 +105,7 @@ impl HtsIntervalUtils {
             .map(|i| Self::toQueryInterval(i, dictionary))
             .collect()
     }
-    pub fn toQueryIntervalArrayNullable<I: HtsInterval>(
+    pub(crate) fn toQueryIntervalArrayNullable<I: HtsInterval>(
         intervals: Option<&[I]>,
         dictionary: Option<&SAMSequenceDictionary>,
     ) -> Result<Vec<QueryInterval>> {

@@ -144,10 +144,6 @@ impl GzipCodec {
         Ok(result)
     }
 
-    pub fn compressInto(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
-        self.compressIntoWithFormat(input, output, GzipFormat::GZIP)
-    }
-
     /// For a valid BGZF block the caller must keep both the encoded and
     /// uncompressed lengths within 64 KiB. This low-level API writes a single
     /// member and, like Java, narrows the encoded size to a 16-bit BSIZE.

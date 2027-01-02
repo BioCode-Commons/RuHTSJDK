@@ -280,7 +280,7 @@ impl PositionalBufferedStream<std::fs::File> {
         Self::mainTo(args, io::stdout())
     }
 
-    pub fn mainTo(args: &[String], mut out: impl io::Write) -> io::Result<()> {
+    pub(crate) fn mainTo(args: &[String], mut out: impl io::Write) -> io::Result<()> {
         use crate::htsjdk::beta::plugin::HtsVersion;
         use std::fs::File;
         let arg = |i: usize| {

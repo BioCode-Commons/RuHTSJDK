@@ -116,16 +116,6 @@ impl<K: Hash + Eq, V> ListMap<K, V> {
         self.values.contains_key(key) || self.nulls.contains(key)
     }
 
-    pub fn containsValue(&self, value: Option<&[V]>) -> bool
-    where
-        V: PartialEq,
-    {
-        match value {
-            None => !self.nulls.is_empty(),
-            Some(v) => self.values.values().any(|list| list.as_slice() == v),
-        }
-    }
-
     pub fn put(&mut self, key: K, values: Vec<V>) -> Option<Vec<V>> {
         self.record(&key);
         self.nulls.remove(&key);
@@ -134,16 +124,6 @@ impl<K: Hash + Eq, V> ListMap<K, V> {
 
     pub fn insert(&mut self, key: K, values: Vec<V>) -> Option<Vec<V>> {
         self.put(key, values)
-    }
-
-    pub fn putNullable(&mut self, key: K, values: Option<Vec<V>>) -> Option<Vec<V>> {
-        if let Some(values) = values {
-            return self.put(key, values);
-        }
-        self.record(&key);
-        let previous = self.values.remove(&key);
-        self.nulls.insert(key);
-        previous
     }
 
     /// A null mapping is replaced, unlike an existing empty list.
@@ -241,10 +221,6 @@ impl<K: Hash + Eq + TupleElement, V> ListMap<K, V> {
 
     pub fn keySet(&self) -> Vec<&K> {
         self.entrySet().into_iter().map(|(k, _)| k).collect()
-    }
-
-    pub fn valuesInJavaOrder(&self) -> Vec<Option<&Vec<V>>> {
-        self.entrySet().into_iter().map(|(_, v)| v).collect()
     }
 }
 

@@ -20,7 +20,6 @@ pub struct HttpError {
     class: &'static str,
     message: Option<String>,
     status: Option<u16>,
-    total_wait: Option<Duration>,
     cause: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 impl HttpError {
@@ -36,11 +35,10 @@ impl HttpError {
             class,
             message: None,
             status: None,
-            total_wait: None,
             cause: None,
         }
     }
-    pub fn statusError(status: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn statusError(status: u16, message: impl Into<String>) -> Self {
         Self {
             status: Some(status),
             ..Self::new("java.io.IOException", message)
@@ -60,46 +58,7 @@ impl HttpError {
     pub fn getMessageOrNull(&self) -> Option<&str> {
         self.message.as_deref()
     }
-    fn early_disconnect(&self) -> bool {
-        let Some(cause) = self.cause.as_deref() else {
-            return false;
-        };
-        let error = if let Some(ureq3::Error::Io(e)) = cause.downcast_ref::<ureq3::Error>() {
-            e
-        } else if let Some(e) = cause.downcast_ref::<io::Error>() {
-            e
-        } else {
-            return false;
-        };
-        matches!(
-            error.kind(),
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-        )
-    }
 
-    /// Actual cumulative sleep time for an exhausted filesystem retry,
-    /// before formatting the diagnostic in whole milliseconds.
-    pub fn getTotalWaitTime(&self) -> Option<Duration> {
-        self.total_wait
-    }
-    pub(crate) fn out_of_retries(
-        cause: impl std::error::Error + Send + Sync + 'static,
-        waited: Duration,
-    ) -> Self {
-        Self {
-            cause: Some(Box::new(cause)),
-            total_wait: Some(waited),
-            ..Self::new(
-                "org.broadinstitute.http.nio.OutOfRetriesException",
-                format!(
-                    "All 3 retries failed. Waited a total of {} ms between attempts.",
-                    waited.as_millis()
-                ),
-            )
-        }
-    }
     pub fn intoIOError(self) -> io::Error {
         let kind = match self.class {
             "java.io.FileNotFoundException" => io::ErrorKind::NotFound,
@@ -153,7 +112,6 @@ impl From<io::Error> for HttpError {
             class,
             message: Some(e.to_string()),
             status: None,
-            total_wait: None,
             cause: Some(Box::new(e)),
         }
     }
@@ -248,14 +206,14 @@ impl HttpResponse {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
-    pub fn statusLine(&self) -> String {
+    pub(crate) fn statusLine(&self) -> String {
         if self.reason.is_empty() {
             format!("{} {}", self.version, self.status)
         } else {
             format!("{} {} {}", self.version, self.status, self.reason)
         }
     }
-    pub fn intoInputStream(self, url: &str) -> Result<Box<dyn Read + Send>> {
+    pub(crate) fn intoInputStream(self, url: &str) -> Result<Box<dyn Read + Send>> {
         if self.status < 400 {
             return Ok(self.body);
         }
@@ -283,12 +241,6 @@ pub trait HttpTransport: Send + Sync {
     fn executeForInputStream(&self, request: HttpRequest<'_>) -> Result<Box<dyn Read + Send>> {
         let url = request.url;
         self.execute(request)?.intoInputStream(url)
-    }
-
-    /// GATK's optional HTTP filesystem uses the JDK HTTP client's redirect
-    /// policy. Injected transports may implement it or return a final response.
-    fn executeForPath(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
-        self.execute(request)
     }
 }
 impl<F> HttpTransport for F
@@ -325,14 +277,11 @@ fn restricted_header(name: &str, value: &str) -> bool {
 pub struct NativeHttpTransport;
 impl HttpTransport for NativeHttpTransport {
     fn execute(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
-        Self::send(request, false, None).map(|(response, _)| response)
+        Self::send(request).map(|(response, _)| response)
     }
     fn executeForInputStream(&self, request: HttpRequest<'_>) -> Result<Box<dyn Read + Send>> {
-        let (response, effective_url) = Self::send(request, false, None)?;
+        let (response, effective_url) = Self::send(request)?;
         response.intoInputStream(&effective_url)
-    }
-    fn executeForPath(&self, request: HttpRequest<'_>) -> Result<HttpResponse> {
-        Self::send(request, true, None).map(|(response, _)| response)
     }
 }
 // Only legacy URLConnection readers use this adapter. Explicit transports,
@@ -362,7 +311,7 @@ impl Read for LegacyUrlBody {
 impl LegacyUrlTransport {
     fn send(request: HttpRequest<'_>) -> Result<(HttpResponse, String)> {
         let read_body = request.method == HttpMethod::Get;
-        let (mut response, url) = NativeHttpTransport::send(request, false, None)?;
+        let (mut response, url) = NativeHttpTransport::send(request)?;
         if read_body && response.status < 400 {
             response.body = Box::new(LegacyUrlBody(response.body));
         }
@@ -382,141 +331,8 @@ impl NativeHttpTransport {
     pub(crate) fn forUrlConnection() -> impl HttpTransport {
         LegacyUrlTransport
     }
-    /// Use a single DER-encoded root certificate for this provider request
-    /// and its redirects. The default trust store is left unchanged. The TLS
-    /// client still verifies the chain, host name and certificate validity.
-    pub fn executeForPathWithTrustRoot(
-        &self,
-        request: HttpRequest<'_>,
-        certificate: &[u8],
-    ) -> Result<HttpResponse> {
-        Self::send(request, true, Some(certificate)).map(|(response, _)| response)
-    }
 
-    // The existing URL client serializes url::Url after normalization.
-    // http::Uri keeps the original request target. Share the same Rustls
-    // crypto provider between the clients without changing process defaults.
-    fn path_agent(timeout: Option<Duration>, root: Option<&[u8]>) -> ureq3::Agent {
-        use ureq3::tls::{Certificate, RootCerts, TlsConfig};
-        // Rustls 0.23.48 deprecated ring for its lack of post-quantum
-        // algorithms. Select the same backend as the existing ureq client
-        // for this agent only, without changing the global TLS provider.
-        #[allow(deprecated)]
-        let mut tls = TlsConfig::builder().unversioned_rustls_crypto_provider(
-            ureq::rustls::crypto::ring::default_provider().into(),
-        );
-        if let Some(der) = root {
-            tls = tls.root_certs(RootCerts::from([Certificate::from_der(der).to_owned()]));
-        }
-        ureq3::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_recv_response(timeout)
-            .timeout_recv_body(timeout)
-            .tls_config(tls.build())
-            .build()
-            .new_agent()
-    }
-
-    fn path_target(origin: &str, url: &str) -> Result<String> {
-        use std::fmt::Write as _;
-        let invalid = || HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL");
-        let (_, rest) = url.split_once("://").ok_or_else(invalid)?;
-        let start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let path = rest[start..].split('#').next().unwrap_or_default();
-        if start == 0 || rest[..start].contains('\\') {
-            return Err(invalid());
-        }
-        // The validated origin excludes user-info. Keep escaped bytes
-        // exactly as supplied, and encode non-ASCII URI bytes as UTF-8.
-        let mut target = origin.to_owned();
-        if !path.starts_with('/') {
-            target.push('/');
-        }
-        for byte in path.bytes() {
-            if byte.is_ascii_graphic() {
-                target.push(char::from(byte));
-            } else if byte.is_ascii() {
-                return Err(invalid());
-            } else {
-                write!(target, "%{byte:02X}").expect("writing to String");
-            }
-        }
-        Ok(target)
-    }
-
-    fn path_request(
-        agent: &ureq3::Agent,
-        target: &str,
-        method: HttpMethod,
-        query: &ureq::Request,
-        body: Option<&[u8]>,
-    ) -> Result<HttpResponse> {
-        let mut builder = ureq3::http::Request::builder()
-            .method(method.as_str())
-            .uri(target);
-        for name in query.header_names() {
-            if let Some(value) = query.header(&name) {
-                builder = builder.header(name.as_str(), value);
-            }
-        }
-        let invalid = |_| HttpError::new("java.net.MalformedURLException", "Invalid HTTP request");
-        let response = if method == HttpMethod::Post {
-            agent.run(builder.body(body.unwrap_or_default()).map_err(invalid)?)
-        } else {
-            agent.run(builder.body(()).map_err(invalid)?)
-        }
-        .map_err(|error| {
-            let class = match &error {
-                ureq3::Error::HostNotFound => "java.net.UnknownHostException",
-                ureq3::Error::ConnectionFailed => "java.net.ConnectException",
-                ureq3::Error::Timeout(_) => "java.net.SocketTimeoutException",
-                ureq3::Error::Http(_) | ureq3::Error::BadUri(_) => "java.net.MalformedURLException",
-                _ => "java.io.IOException",
-            };
-            HttpError {
-                cause: Some(Box::new(error)),
-                ..HttpError::new(class, "HTTP provider request failed")
-            }
-        })?;
-        let (parts, body) = response.into_parts();
-        let headers = parts
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        Ok(HttpResponse {
-            status: parts.status.as_u16(),
-            reason: parts
-                .status
-                .canonical_reason()
-                .unwrap_or_default()
-                .to_owned(),
-            version: format!("{:?}", parts.version),
-            headers,
-            body: Box::new(body.into_reader()),
-        })
-    }
-
-    fn send(
-        request: HttpRequest<'_>,
-        provider: bool,
-        root: Option<&[u8]>,
-    ) -> Result<(HttpResponse, String)> {
-        if request.proxy.is_some() && root.is_some() {
-            return Err(HttpError::new(
-                "java.lang.UnsupportedOperationException",
-                "Custom HTTP path roots require a direct connection",
-            ));
-        }
-        let path_agent = (provider && request.proxy.is_none())
-            .then(|| Self::path_agent(request.read_timeout, root));
+    fn send(request: HttpRequest<'_>) -> Result<(HttpResponse, String)> {
         let mut builder = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0);
@@ -537,8 +353,7 @@ impl NativeHttpTransport {
         let mut url = request.url.to_owned();
         let mut forward_headers = true;
         let mut forward_range = true;
-        let attempts = if provider { 5 } else { 20 };
-        for attempt in 0..attempts {
+        for _ in 0..20 {
             let mut query = agent.request(method.as_str(), &url);
             let current = query.request_url().map_err(|_| {
                 HttpError::new("java.net.MalformedURLException", "Invalid HTTP URL")
@@ -595,78 +410,42 @@ impl NativeHttpTransport {
             if let Some((start, end)) = request.range.filter(|_| forward_range) {
                 query = query.set("Range", &format!("bytes={start}-{end}"));
             }
-            let response = if let Some(client) = &path_agent {
-                let target = Self::path_target(&parsed.origin().ascii_serialization(), &url)?;
-                Self::path_request(client, &target, method, &query, request.body)?
+            let result = if method == HttpMethod::Post {
+                query.send_bytes(request.body.unwrap_or_default())
             } else {
-                if provider {
-                    // The optional legacy proxy uses the original URL client.
-                    // Do not send a normalized request to a different resource.
-                    let target = Self::path_target(&parsed.origin().ascii_serialization(), &url)?;
-                    let wire = parsed.as_str().split('#').next().unwrap_or_default();
-                    if target != wire {
-                        return Err(HttpError::new(
-                            "java.lang.UnsupportedOperationException",
-                            "The HTTP proxy cannot preserve this request target",
-                        ));
-                    }
+                query.call()
+            };
+            let response = match result {
+                Ok(value) | Err(ureq::Error::Status(_, value)) => value,
+                Err(ureq::Error::Transport(e)) => return Err(HttpError::transport(e)),
+            };
+            // ureq exposes lowercase names. Keep wire order and repeated
+            // values so getHeaderField returns the final occurrence.
+            let mut headers = Vec::new();
+            for name in response.headers_names() {
+                if headers.iter().any(|(k, _): &(String, String)| k == &name) {
+                    continue;
                 }
-                let result = if method == HttpMethod::Post {
-                    query.send_bytes(request.body.unwrap_or_default())
-                } else {
-                    query.call()
-                };
-                let response = match result {
-                    Ok(value) | Err(ureq::Error::Status(_, value)) => value,
-                    Err(ureq::Error::Transport(e)) => return Err(HttpError::transport(e)),
-                };
-                // ureq exposes lowercase names. Keep wire order and repeated
-                // values so getHeaderField returns the final occurrence.
-                let mut headers = Vec::new();
-                for name in response.headers_names() {
-                    if headers.iter().any(|(k, _): &(String, String)| k == &name) {
-                        continue;
-                    }
-                    headers.extend(
-                        response
-                            .all(&name)
-                            .into_iter()
-                            .map(|v| (name.clone(), v.to_owned())),
-                    );
-                }
-                HttpResponse {
-                    status: response.status(),
-                    reason: response.status_text().into(),
-                    version: response.http_version().into(),
-                    headers,
-                    body: response.into_reader(),
-                }
+                headers.extend(
+                    response
+                        .all(&name)
+                        .into_iter()
+                        .map(|v| (name.clone(), v.to_owned())),
+                );
+            }
+            let response = HttpResponse {
+                status: response.status(),
+                reason: response.status_text().into(),
+                version: response.http_version().into(),
+                headers,
+                body: response.into_reader(),
             };
             let status = response.status;
-            let follow = if provider {
-                attempt + 1 < attempts && matches!(status, 301 | 302 | 303 | 307 | 308)
-            } else {
-                matches!(status, 300 | 301 | 302 | 303 | 307)
-            };
-            if follow {
-                // HttpURLConnection reads the last matching header. The NIO
-                // provider uses the JDK HTTP client's firstValue instead.
-                let location = if provider {
-                    response
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("Location"))
-                        .map(|(_, value)| value.as_str())
-                } else {
-                    response.getHeaderField("Location")
-                };
-                if let Some(location) = location {
+            if matches!(status, 300 | 301 | 302 | 303 | 307) {
+                if let Some(location) = response.getHeaderField("Location") {
                     if let Ok(next) = current.as_url().join(location) {
                         if next.scheme() == current.scheme() {
                             let same_origin = current.as_url().origin() == next.origin();
-                            if provider && status == 303 && method == HttpMethod::Head {
-                                method = HttpMethod::Get;
-                            }
                             if method == HttpMethod::Post {
                                 if status != 307 {
                                     // HttpURLConnection changes POST to a fresh GET.
@@ -681,21 +460,7 @@ impl NativeHttpTransport {
                                 }
                             }
                             forward_headers &= same_origin;
-                            // URI.resolve preserves an absolute Location path.
-                            // Only relative paths require dot-segment resolution.
-                            url = if provider && location.starts_with("//") {
-                                format!("{}:{location}", next.scheme())
-                            } else if provider && location.starts_with('/') {
-                                format!("{}{location}", next.origin().ascii_serialization())
-                            } else if provider
-                                && location.split_once("://").is_some_and(|(scheme, _)| {
-                                    scheme.eq_ignore_ascii_case(next.scheme())
-                                })
-                            {
-                                location.to_owned()
-                            } else {
-                                next.to_string()
-                            };
+                            url = next.to_string();
                             continue;
                         }
                     }
@@ -714,137 +479,68 @@ pub struct HttpUtils;
 impl HttpUtils {
     // The Broad HTTP NIO provider delays after each failed attempt, even
     // the final one. Measure the sleep itself and exclude request time.
-    pub(crate) fn provider_wait(attempt: u32) -> Duration {
-        let delay = Duration::from_millis(1 << attempt.min(7));
-        let start = std::time::Instant::now();
-        std::thread::sleep(delay);
-        start.elapsed()
-    }
     // The optional filesystem retries reads independently of ordinary
     // HttpURLConnection requests. Only the HTTP client retries a disconnect
     // before response headers, once within each filesystem attempt.
-    pub(crate) fn providerRequest(
-        transport: &dyn HttpTransport,
-        request: HttpRequest<'_>,
-    ) -> Result<HttpResponse> {
-        if request.method == HttpMethod::Post {
-            return transport.executeForPath(request);
-        }
-        let mut attempts = 0;
-        let mut waited = Duration::ZERO;
-        loop {
-            let mut response = transport.executeForPath(request.clone());
-            if matches!(&response,Err(e) if e.early_disconnect()) {
-                response = transport.executeForPath(request.clone());
-            }
-            let cause = match response {
-                Ok(r) if matches!(r.status, 408 | 429 | 500 | 502 | 503 | 504) => HttpError::new(
-                    "org.broadinstitute.http.nio.UnexpectedHttpResponseException",
-                    format!(
-                        "Unexpected http response code: {} when requesting {}",
-                        r.status, request.url
-                    ),
-                ),
-                Err(e)
-                    if matches!(
-                        e.className(),
-                        "java.io.IOException"
-                            | "java.io.EOFException"
-                            | "java.net.ConnectException"
-                            | "java.net.SocketTimeoutException"
-                    ) =>
-                {
-                    e
-                }
-                result => return result,
-            };
-            attempts += 1;
-            waited += Self::provider_wait(attempts);
-            if attempts == 4 {
-                return Err(HttpError::out_of_retries(cause, waited));
-            }
-        }
-    }
 
     pub fn getETag(url: &str) -> Option<String> {
         Self::getHeaderField(url, "ETag")
     }
-    pub fn getETagWithTransport(url: &str, transport: &dyn HttpTransport) -> Option<String> {
-        Self::getHeaderFieldWithTransport(url, "ETag", transport)
-    }
     pub fn getHeaderField(url: &str, name: &str) -> Option<String> {
         Self::getHeaderFieldWithTransport(url, name, &NativeHttpTransport)
     }
-    pub fn getHeaderFieldWithTransport(
+    pub(crate) fn getHeaderFieldWithTransport(
         url: &str,
         name: &str,
-        transport: &dyn HttpTransport,
-    ) -> Option<String> {
-        Self::getHeaderFieldNullable(url, Some(name), transport)
-    }
-    pub fn getHeaderFieldNullable(
-        url: &str,
-        name: Option<&str>,
         transport: &dyn HttpTransport,
     ) -> Option<String> {
         let mut request = HttpRequest::new(HttpMethod::Head, url);
         request.read_timeout = Some(Duration::from_millis(3000));
         let response = transport.execute(request).ok()?;
-        match name {
-            Some(key) => response.getHeaderField(key).map(str::to_owned),
-            None => Some(response.statusLine()),
-        }
+        response.getHeaderField(name).map(str::to_owned)
     }
     pub fn resourceAvailable(url: &str) -> bool {
         Self::getETag(url).is_some()
     }
-    pub fn resourceAvailableWithTransport(url: &str, transport: &dyn HttpTransport) -> bool {
-        Self::getETagWithTransport(url, transport).is_some()
-    }
     pub fn printHeaderFields(url: &str) {
-        if let Err(error) =
-            Self::printHeaderFieldsTo(url, &NativeHttpTransport, io::stdout().lock())
-        {
+        let run = || -> Result<()> {
+            let mut output = io::stdout().lock();
+            let mut request = HttpRequest::new(HttpMethod::Get, url);
+            request.read_timeout = Some(Duration::from_millis(3000));
+            let response = NativeHttpTransport.execute(request)?;
+            // The status line is the null key. HttpURLConnection visits fields
+            // in reverse order when inserting them into its header map.
+            let mut keys = Vec::new();
+            for (name, _) in response.headers.iter().rev() {
+                if !keys.contains(&Some(name.as_str())) {
+                    keys.push(Some(name.as_str()));
+                }
+            }
+            keys.push(None);
+            let mut size = 16;
+            while keys.len() > size * 3 / 4 {
+                size *= 2
+            }
+            keys.sort_by_key(|k| {
+                let h = k.javaHashCode() as u32;
+                (h ^ (h >> 16)) as usize & (size - 1)
+            });
+            for key in keys {
+                if let Some(name) = key {
+                    writeln!(
+                        output,
+                        "{name}\t{}",
+                        response.getHeaderField(name).unwrap_or("null")
+                    )?;
+                } else {
+                    writeln!(output, "null\t{}", response.statusLine())?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = run() {
             eprintln!("{}: {error}", error.className());
         }
-    }
-    pub fn printHeaderFieldsTo(
-        url: &str,
-        transport: &dyn HttpTransport,
-        mut output: impl Write,
-    ) -> Result<()> {
-        let mut request = HttpRequest::new(HttpMethod::Get, url);
-        request.read_timeout = Some(Duration::from_millis(3000));
-        let response = transport.execute(request)?;
-        // The status line is the null key. HttpURLConnection visits fields
-        // in reverse order when inserting them into its header map.
-        let mut keys = Vec::new();
-        for (name, _) in response.headers.iter().rev() {
-            if !keys.contains(&Some(name.as_str())) {
-                keys.push(Some(name.as_str()));
-            }
-        }
-        keys.push(None);
-        let mut size = 16;
-        while keys.len() > size * 3 / 4 {
-            size *= 2
-        }
-        keys.sort_by_key(|k| {
-            let h = k.javaHashCode() as u32;
-            (h ^ (h >> 16)) as usize & (size - 1)
-        });
-        for key in keys {
-            if let Some(name) = key {
-                writeln!(
-                    output,
-                    "{name}\t{}",
-                    response.getHeaderField(name).unwrap_or("null")
-                )?;
-            } else {
-                writeln!(output, "null\t{}", response.statusLine())?;
-            }
-        }
-        Ok(())
     }
     /// Run the example against an explicitly supplied URL.
     pub fn main(args: &[&str]) -> Result<()> {

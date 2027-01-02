@@ -33,8 +33,8 @@
 #![allow(non_snake_case)]
 
 use super::{
-    DecodedTag, SAMBinaryTagAndUnsignedArrayValue, SAMBinaryTagAndValue as Node, SAMTag,
-    SAMTagArray, SAMTagValue as Value, TextTagCodec,
+    SAMBinaryTagAndUnsignedArrayValue, SAMBinaryTagAndValue as Node, SAMTag, SAMTagArray,
+    SAMTagValue as Value, TextTagCodec,
 };
 use std::fmt;
 
@@ -420,7 +420,7 @@ impl SAMRecordAttributes {
             without_cg: OnceLock::new(),
         }
     }
-    pub fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
+    pub(crate) fn fromBinaryAttributes(attributes: Option<Node>) -> Self {
         Self {
             storage: TagStorage::Ready(attributes.map(TagList::new)),
             without_cg: OnceLock::new(),
@@ -518,15 +518,6 @@ impl SAMRecordAttributes {
             }
         }
         Ok(())
-    }
-    pub fn tryIntoBinaryAttributes(mut self) -> Result<Option<Node>, Error> {
-        self.materialize()?;
-        Ok(self.storage.ready_mut().take().map(TagList::into_head))
-    }
-    /// Legacy option-only form. Use tryIntoBinaryAttributes when the source
-    /// may contain malformed binary data.
-    pub fn intoBinaryAttributes(self) -> Option<Node> {
-        self.tryIntoBinaryAttributes().ok().flatten()
     }
     pub fn clearAttributes(&mut self) {
         self.setAttributes(None);
@@ -631,27 +622,6 @@ impl SAMRecordAttributes {
             }
         }
         Ok(())
-    }
-    pub fn setDecodedTag(&mut self, entry: DecodedTag) -> Result<(), Error> {
-        let (key, flagged) = entry.intoParts();
-        self.setAttributeWithSign(key, Some(flagged.value), flagged.isUnsignedArray)
-    }
-    /// Render fields in binary tag order, preserving unsigned array types.
-    pub fn textTags(&self) -> Result<Vec<String>, Error> {
-        let codec = TextTagCodec::new();
-        self.tryGetBinaryAttributes()?
-            .into_iter()
-            .flat_map(Node::iter)
-            .map(|node| {
-                let name = SAMTag::makeStringTag(node.tag()).map_err(Error::Index)?;
-                if node.isUnsignedArray() {
-                    codec.encodeUnsignedArray(name, node.value())
-                } else {
-                    codec.encode(name, node.value())
-                }
-                .map_err(Error::IllegalArgument)
-            })
-            .collect()
     }
     integer_getter!(getIntegerAttribute, i32, "Integer");
     integer_getter!(getShortAttribute, i16, "Short");
@@ -1236,8 +1206,7 @@ impl<'p> BAMProgramEditor<'p> {
         // Invalidate the previous hit before the first scratch modification.
         self.length = None;
         self.output.clear();
-        self.group =
-            SAMRecord::stage_program_tags(tags, length, self.program, &mut self.output, true)?;
+        self.group = SAMRecord::stage_program_tags(tags, length, self.program, &mut self.output)?;
         self.input.clear();
         self.input.extend_from_slice(tags);
         self.length = Some(length);
@@ -1672,7 +1641,7 @@ impl SAMRecord {
     pub fn getReadBasesBuffer(&self) -> Option<SAMRecordBuffer> {
         self.base_buffer().cloned().map(SAMRecordBuffer)
     }
-    pub fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
+    pub(crate) fn getReadBasesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.bases.is_none() {
             self.bases = self.base_buffer().cloned();
             if let Some(cache) = self.retained_bam.as_mut()?.recovered.get_mut() {
@@ -1683,7 +1652,7 @@ impl SAMRecord {
     }
     /// Test the identity of the missing-sequence sentinel. A null array
     /// and a separately allocated empty array both return false.
-    pub fn isNullSequenceSentinel(&self) -> bool {
+    pub(crate) fn isNullSequenceSentinel(&self) -> bool {
         self.base_buffer().is_some_and(|v| v.is_sentinel())
     }
     /// An empty vector represents NULL_SEQUENCE. Use setReadBasesArray
@@ -1783,7 +1752,7 @@ impl SAMRecord {
     pub fn getBaseQualitiesBuffer(&self) -> Option<SAMRecordBuffer> {
         self.quality_buffer().cloned().map(SAMRecordBuffer)
     }
-    pub fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
+    pub(crate) fn getBaseQualitiesMut(&mut self) -> Option<SAMRecordBufferMut<'_>> {
         if self.qualities.is_none() {
             self.qualities = self.quality_buffer().cloned();
             if let Some(cache) = self.retained_bam.as_mut()?.recovered.get_mut() {
@@ -1794,7 +1763,7 @@ impl SAMRecord {
     }
     /// Test the identity of the missing-qualities sentinel. A null array
     /// and a separately allocated empty array both return false.
-    pub fn isNullQualitiesSentinel(&self) -> bool {
+    pub(crate) fn isNullQualitiesSentinel(&self) -> bool {
         self.quality_buffer().is_some_and(|v| v.is_sentinel())
     }
     /// An empty vector represents NULL_QUALS. Use setBaseQualitiesArray
@@ -1854,13 +1823,6 @@ impl SAMRecord {
         self.setAttribute(SAMTag::OQ, oq)?;
         Ok(())
     }
-    /// Prepare the variable BAM block for immediate output after inserting
-    /// missing string tags. Return false without edits if any input field
-    /// needs normal decoding. A None value asserts the tag is absent.
-    pub fn try_insert_bam_strings_for_output(&mut self, edits: &[(i16, Option<&str>)]) -> bool {
-        self.try_insert_bam_strings_with_buffer(edits, &mut Vec::new())
-    }
-
     /// Reuse a caller-owned tag buffer for a sequence of output records.
     /// Validate all edits before touching the retained BAM or its aliases.
     pub fn try_insert_bam_strings_with_buffer(
@@ -2366,41 +2328,6 @@ impl SAMRecord {
         Some(offset)
     }
 
-    /// Insert PG on a private, clean BAM record with neither PG nor DT.
-    /// Validate the entire edit before touching the record. The returned RG
-    /// borrows scratch so the record can immediately be flagged and emitted.
-    pub fn try_stage_bam_program<'a>(
-        &mut self,
-        program: &str,
-        scratch: &'a mut Vec<u8>,
-    ) -> Option<Option<&'a str>> {
-        self.stage_bam_program_impl(program, scratch, false)
-    }
-
-    /// Allow checked mixed tag tables only on a private final BAM pass.
-    /// A rejected record remains untouched for ordinary attribute access.
-    #[doc(hidden)]
-    pub fn try_stage_final_bam_program<'a>(
-        &mut self,
-        program: &str,
-        scratch: &'a mut Vec<u8>,
-    ) -> Option<Option<&'a str>> {
-        self.stage_bam_program_impl(program, scratch, true)
-    }
-
-    fn stage_bam_program_impl<'a>(
-        &mut self,
-        program: &str,
-        scratch: &'a mut Vec<u8>,
-        allow_wide: bool,
-    ) -> Option<Option<&'a str>> {
-        let (raw, offset) = self.checked_program_prefix(program)?;
-        let tags = raw.bytes.get(offset..)?;
-        scratch.clear();
-        let range = Self::stage_program_tags(tags, raw.read_length, program, scratch, allow_wide)?;
-        self.commit_bam_program(offset, scratch, range)
-    }
-
     fn checked_program_prefix(&self, program: &str) -> Option<(&BAMVariableData, usize)> {
         if program.len() > 60 || !program.is_ascii() || program.as_bytes().contains(&0) {
             return None;
@@ -2419,9 +2346,8 @@ impl SAMRecord {
         length: i32,
         program: &str,
         scratch: &mut Vec<u8>,
-        allow_wide: bool,
     ) -> Option<Option<std::ops::Range<usize>>> {
-        if allow_wide && tags.len() > 256 {
+        if tags.len() > 256 {
             super::BinaryTagCodec::stage_wide_program(
                 tags,
                 usize::try_from(length).ok()?,
@@ -3177,10 +3103,6 @@ impl SAMRecord {
         self.prepareTags()?;
         self.attributes.getAttributes()
     }
-    pub fn textTags(&self) -> Result<Vec<String>, Error> {
-        self.prepareTags()?;
-        self.attributes.textTags()
-    }
     record_tag_getters! {
         hasAttribute => bool, getAttribute => Option<&Value>,
         getIntegerAttribute => Option<i32>, getShortAttribute => Option<i16>,
@@ -3211,10 +3133,6 @@ impl SAMRecord {
         self.attributes.isUnsignedArrayAttribute(key)
     }
 
-    pub fn setDecodedTag(&mut self, entry: DecodedTag) -> Result<(), Error> {
-        let (key, flagged) = entry.intoParts();
-        self.setAttributeWithSign(key, Some(flagged.value), flagged.isUnsignedArray)
-    }
     /// Use tryClearAttributes to distinguish a decoding failure from a
     /// successful clear. A failed clear leaves the tags available for retry.
     pub fn clearAttributes(&mut self) {
@@ -3730,7 +3648,7 @@ impl SAMRecord {
         }
         Ok(0)
     }
-    pub fn computeIndexingBin(&self) -> RecordResult<i32> {
+    pub(crate) fn computeIndexingBin(&self) -> RecordResult<i32> {
         Self::alignmentBin(self.start, self.getAlignmentEnd()?)
     }
     pub(super) fn alignmentBin(start: i32, mut end: i32) -> RecordResult<i32> {
@@ -3834,8 +3752,7 @@ impl SAMRecord {
 
     /// Format a final owned record without populating unobserved BAM
     /// caches. Ordinary getters still expose the usual shared buffers.
-    #[doc(hidden)]
-    pub fn into_sam_string_buffer(self, mut line: String) -> RecordResult<String> {
+    fn into_sam_string_buffer(self, mut line: String) -> RecordResult<String> {
         line.clear();
         self.sam_text::<true>(line)
     }
@@ -5019,9 +4936,18 @@ mod program_editor_tests {
     fn adjacent_reuse_and_failed_edits_preserve_exact_tag_bytes() {
         let wide = [b"ZZZ".as_slice(), &[b'x'; 291], b"\0RGZread\0"].concat();
         let inputs: &[&[u8]] = &[
-            b"", b"RGZsample\0", b"RGZ\0", b"MCZ1M\0RGZread\0NMC\x02",
-            b"MCZ1M\0RGZread\0NMC\x03", b"RGZsample\0DTZLB\0", b"PGZold\0",
-            b"XAZbad", b"RGZbad\xff\0", b"CGZbad\0", b"RGZa\0RGZb\0", &wide,
+            b"",
+            b"RGZsample\0",
+            b"RGZ\0",
+            b"MCZ1M\0RGZread\0NMC\x02",
+            b"MCZ1M\0RGZread\0NMC\x03",
+            b"RGZsample\0DTZLB\0",
+            b"PGZold\0",
+            b"XAZbad",
+            b"RGZbad\xff\0",
+            b"CGZbad\0",
+            b"RGZa\0RGZb\0",
+            &wide,
         ];
         for pg in ["", "MarkDuplicates", "other"] {
             let mut editor = BAMProgramEditor::new(pg);
@@ -5029,7 +4955,7 @@ mod program_editor_tests {
                 for b in inputs {
                     for (tag, len) in [(*a, 3), (*a, 3), (*b, 3), (*a, 3), (*a, 4)] {
                         let mut scratch = Vec::new();
-                        let before = SAMRecord::stage_program_tags(tag, len, pg, &mut scratch, true);
+                        let before = SAMRecord::stage_program_tags(tag, len, pg, &mut scratch);
                         let after = editor.prepare(tag, len);
                         assert_eq!(before.is_some(), after.is_some());
                         if let Some(range) = before {

@@ -17,7 +17,7 @@ impl<'a> ExternalByteCodec<'a> {
     }
 }
 impl<'a, T: AsRef<[u8]>> ExternalByteCodec<'a, T> {
-    pub fn withBuffer(
+    pub(crate) fn withBuffer(
         input: Option<&'a mut CRAMByteReader<T>>,
         output: Option<&'a mut CRAMByteWriter>,
     ) -> Self {

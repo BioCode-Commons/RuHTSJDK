@@ -29,9 +29,8 @@
 
 use super::{
     util::{ProgressLoggerInterface, SortingCollection, SortingCollectionCodec},
-    BAMRecord, BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord,
-    SAMRecordCoordinateComparator, SAMRecordError, SAMSortOrderChecker, SAMWriterError,
-    SortOrder,
+    BAMRecordCodec, SAMFileHeader, SAMFileWriter, SAMRecord, SAMRecordCoordinateComparator,
+    SAMRecordError, SAMSortOrderChecker, SAMWriterError, SortOrder,
 };
 use std::{
     io::{self, Read, Write},
@@ -672,24 +671,12 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
     /// Write a record from a disposable batch without moving it to the
     /// output thread's allocator. Its file source is not updated. The batch
     /// owner clears the records after the writer returns.
-    pub fn add_for_recycling(&mut self, alignment: &mut SAMRecord) -> Result<()> {
+    pub(crate) fn add_for_recycling(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         if self.prepare_alignment(alignment)? {
             self.sink.write_consumed(alignment)
         } else {
             self.enqueue(alignment.clone())
         }
-    }
-    /// Preserve header rebinding on the caller's record. A retained alignment
-    /// is copied because the caller may reuse it after this call.
-    pub fn addAlignmentMut(&mut self, alignment: &mut SAMRecord) -> Result<()> {
-        if self.prepare_alignment(alignment)? {
-            self.sink.writeAlignment(alignment)
-        } else {
-            self.enqueue(alignment.clone())
-        }
-    }
-    pub fn addBAMAlignment(&mut self, alignment: BAMRecord) -> Result<()> {
-        self.addAlignment(alignment.intoSAMRecord()?)
     }
     /// Low-level operations bypass header rebinding, order checks and sorting.
     pub fn writeAlignment(&mut self, alignment: &mut SAMRecord) -> Result<()> {
@@ -697,9 +684,6 @@ impl<S: SAMWriterSink> SAMFileWriterImpl<S> {
     }
     pub fn writeHeader(&mut self, text: &str) -> Result<()> {
         self.sink.writeHeader(text)
-    }
-    pub fn writeHeaderRecord(&mut self, header: &SAMFileHeader) -> Result<()> {
-        self.sink.writeHeaderRecord(header)
     }
     pub fn finish(&mut self) -> Result<()> {
         self.sink.finish()
@@ -743,7 +727,8 @@ impl<S: SAMWriterSink> SAMFileWriter for SAMFileWriterImpl<S> {
 
 #[cfg(test)]
 mod deferred_hit_tests {
-    use super::{BAMRecord, SAMRecord, Sorter};
+    use super::{SAMRecord, Sorter};
+    use crate::htsjdk::samtools::BAMRecord;
     use crate::htsjdk::samtools::SAMTag;
 
     fn record(name: u8, tags: &[u8]) -> SAMRecord {

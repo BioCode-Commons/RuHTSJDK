@@ -74,7 +74,7 @@ impl DuplicateSet {
     pub fn add(&mut self, record: SAMRecord) -> SetResult<i32> {
         Ok(self.tryAdd(record)?.0)
     }
-    pub fn tryAdd(&mut self, record: SAMRecord) -> SetResult<(i32, Option<SAMRecord>)> {
+    pub(crate) fn tryAdd(&mut self, record: SAMRecord) -> SetResult<(i32, Option<SAMRecord>)> {
         let better = if let Some(existing) = self.getRepresentative() {
             let cmp = self.comparator.duplicateSetCompare(existing, &record)?;
             if cmp != 0 {

@@ -129,7 +129,7 @@ impl SAMTextHeaderCodec {
     ) -> Result<SAMFileHeader, SAMHeaderError> {
         self.decodeWithWarnings(reader, source, |s| eprintln!("{s}"))
     }
-    pub fn decodeWithWarnings(
+    pub(crate) fn decodeWithWarnings(
         &self,
         reader: &mut impl LineReader,
         source: Option<&str>,

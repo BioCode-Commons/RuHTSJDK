@@ -1,8 +1,6 @@
 //! Record byte series used to compute CRAM content digests.
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
-use crate::htsjdk::samtools::{
-    cram::structure::CRAMCompressionRecord, SAMRecord, SAMRecordBufferMut,
-};
+use crate::htsjdk::samtools::{cram::structure::CRAMCompressionRecord, SAMRecord};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -28,9 +26,6 @@ impl SERIES {
             .find(|s| s.name() == name)
             .ok_or_else(|| format!("No enum constant htsjdk.samtools.cram.digest.SERIES.{name}"))
     }
-    pub fn valueOfNullable(name: Option<&str>) -> Result<Self, String> {
-        Self::valueOf(name.ok_or("Name is null")?)
-    }
     pub const fn ordinal(self) -> i32 {
         self as i32
     }
@@ -54,22 +49,10 @@ impl SERIES {
             Self::SCORES => record.getBaseQualities(),
         }
     }
-    pub fn getBytesMut(self, record: &mut SAMRecord) -> Option<SAMRecordBufferMut<'_>> {
-        match self {
-            Self::BASES => record.getReadBasesMut(),
-            Self::SCORES => record.getBaseQualitiesMut(),
-        }
-    }
-    pub fn getCRAMBytes(self, record: &CRAMCompressionRecord) -> &[u8] {
+    pub(crate) fn getCRAMBytes(self, record: &CRAMCompressionRecord) -> &[u8] {
         match self {
             Self::BASES => record.getReadBases(),
             Self::SCORES => record.getQualityScores(),
-        }
-    }
-    pub fn getCRAMBytesMut(self, record: &mut CRAMCompressionRecord) -> SAMRecordBufferMut<'_> {
-        match self {
-            Self::BASES => record.getReadBasesMut(),
-            Self::SCORES => record.getQualityScoresMut(),
         }
     }
 }

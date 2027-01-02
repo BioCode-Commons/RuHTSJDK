@@ -18,7 +18,7 @@ impl FQZCompDecode {
 
     /// Advance the remaining buffer through all bytes consumed by the
     /// parameter table and the adaptive range coder.
-    pub fn uncompressBuffer(data: &mut &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn uncompressBuffer(data: &mut &[u8]) -> io::Result<Vec<u8>> {
         let size = CompressionUtils::readUint7(data)?;
         let version = FQZUtils::byte(data)?;
         if version != 5 {

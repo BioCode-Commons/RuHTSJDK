@@ -69,17 +69,6 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
         Ok(())
     }
 
-    pub fn addLhsNullable(
-        &mut self,
-        object: Option<T>,
-        interval: Option<&dyn Locatable>,
-    ) -> Result<(), String> {
-        self.addLhs(
-            object.ok_or("null object")?,
-            interval.ok_or("null interval")?,
-        )
-    }
-
     pub fn addAll<I: Locatable>(&mut self, objects: &[T], intervals: &[I]) -> Result<(), String> {
         if objects.len() != intervals.len() {
             return Err(format!(
@@ -92,17 +81,6 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
             self.addLhs(object.clone(), interval)?;
         }
         Ok(())
-    }
-
-    pub fn addAllNullable<I: Locatable>(
-        &mut self,
-        objects: Option<&[T]>,
-        intervals: Option<&[I]>,
-    ) -> Result<(), String> {
-        self.addAll(
-            objects.ok_or("null objects")?,
-            intervals.ok_or("null intervals")?,
-        )
     }
 
     /// The Java API returns a set. Its iteration order is unspecified.
@@ -126,15 +104,6 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
         start <= end && tree.minOverlapper(start, end).is_some()
     }
 
-    pub fn overlapsAnyNullable(
-        &self,
-        locatable: Option<&dyn Locatable>,
-    ) -> Result<bool, &'static str> {
-        locatable
-            .map(|item| self.overlapsAny(item))
-            .ok_or("null locatable")
-    }
-
     pub fn getOverlaps(&self, locatable: &dyn Locatable) -> HashSet<T> {
         let mut matches = HashSet::new();
         let Some(tree) = self.cache.debugGetTree(locatable.getContig()) else {
@@ -150,14 +119,5 @@ impl<T: Clone + Eq + Hash> OverlapDetector<T> {
             }
         }
         matches
-    }
-
-    pub fn getOverlapsNullable(
-        &self,
-        locatable: Option<&dyn Locatable>,
-    ) -> Result<HashSet<T>, &'static str> {
-        locatable
-            .map(|item| self.getOverlaps(item))
-            .ok_or("null locatable")
     }
 }

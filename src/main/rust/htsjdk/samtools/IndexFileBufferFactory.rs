@@ -19,7 +19,7 @@ pub struct IndexFileBufferFactory;
 impl IndexFileBufferFactory {
     /// Files are identified by their BGZF header, regardless of extension.
     /// The memory-mapping option is used only for uncompressed inputs.
-    pub fn getBuffer(
+    pub(crate) fn getBuffer(
         path: impl AsRef<Path>,
         enable_memory_mapping: bool,
     ) -> io::Result<Box<dyn IndexFileBuffer>> {
@@ -51,7 +51,7 @@ impl IndexFileBufferFactory {
     /// Seekable streams are marked, probed with a gzip decoder, then reset.
     /// A readable ordinary gzip member also selects the BGZF reader, as in
     /// IOUtil.isGZIPInputStream.
-    pub fn getBufferFromSeekable<'a>(
+    pub(crate) fn getBufferFromSeekable<'a>(
         mut stream: impl SeekableStream + 'a,
     ) -> io::Result<Box<dyn IndexFileBuffer + 'a>> {
         if !stream.markSupported() {

@@ -203,25 +203,6 @@ impl<I, F: SamRecordFilter> FilteringSamIterator<I, F> {
 impl<'a, I: Iterator<Item = &'a SAMRecord>, F: SamRecordFilter>
     FilteringSamIterator<I, F, &'a SAMRecord>
 {
-    /// Filter an existing collection without cloning bases, qualities or tags.
-    /// The caller owns the records for the lifetime of the iterator and its results.
-    pub fn fromBorrowed(source: I, filter: F, filterByPair: bool) -> FilterResult<Self> {
-        Self::wrap(source, filter, filterByPair, |s| Ok(s.next()), |_| {})
-    }
-
-    /// Borrow records while retaining the source's explicit close operation.
-    pub fn fromBorrowedCloseable(source: I, filter: F, filterByPair: bool) -> FilterResult<Self>
-    where
-        I: CloseableIterator<Item = &'a SAMRecord>,
-    {
-        Self::wrap(
-            source,
-            filter,
-            filterByPair,
-            |s| Ok(if s.hasNext() { s.next() } else { None }),
-            I::close,
-        )
-    }
 }
 
 impl<I, F: SamRecordFilter, T: std::borrow::Borrow<SAMRecord>> FilteringSamIterator<I, F, T> {

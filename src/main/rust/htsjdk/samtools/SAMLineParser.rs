@@ -175,7 +175,12 @@ impl SAMLineParser {
         self.parseLineAt(line, -1)
     }
     pub fn parseLineAt(&self, line: &str, lineNumber: i32) -> LineResult<SAMRecord> {
-        self.parseLineWithWarnings(line, lineNumber, |warning| eprintln!("{warning}"))
+        let mut context = Line {
+            parser: self,
+            line,
+            number: lineNumber,
+        };
+        context.parse()
     }
     // Only the final renderer uses this path. Every tag must be in the
     // exact byte spelling and key order produced by the ordinary writer.
@@ -192,7 +197,6 @@ impl SAMLineParser {
             parser: self,
             line,
             number,
-            warn: &mut |message| eprintln!("{message}"),
         };
         // For a text-only record, validation consults RG after checking
         // placement. CG, arrays, duplicates and all non-scalar tags fell
@@ -211,7 +215,8 @@ impl SAMLineParser {
     pub(super) fn canonical_mapped_pair(&self, line: &str) -> Option<()> {
         use super::SAMFlag::*;
         fn decimal(field: &str) -> Option<i32> {
-            if field.starts_with('+') || field.starts_with("-0")
+            if field.starts_with('+')
+                || field.starts_with("-0")
                 || (field.starts_with('0') && field.len() > 1)
             {
                 return None;
@@ -224,8 +229,10 @@ impl SAMLineParser {
         }
         let (fields, group, _) = Self::canonical_text_tail(line)?;
         let [name, flags, reference, pos, mapq, cigar, mate, mpos, size, seq, qual] = fields;
-        if mate != "=" || matches!(reference, "*" | "=")
-            || name.len() > 254 || name == "*"
+        if mate != "="
+            || matches!(reference, "*" | "=")
+            || name.len() > 254
+            || name == "*"
             || !name.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
             || !reference.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -233,10 +240,15 @@ impl SAMLineParser {
         }
         // Both ends are primary, mapped, paired and on the same reference.
         let required = READ_PAIRED.intValue() | PROPER_PAIR.intValue();
-        let allowed = required | READ_REVERSE_STRAND.intValue() | MATE_REVERSE_STRAND.intValue()
-            | FIRST_OF_PAIR.intValue() | SECOND_OF_PAIR.intValue() | DUPLICATE_READ.intValue();
+        let allowed = required
+            | READ_REVERSE_STRAND.intValue()
+            | MATE_REVERSE_STRAND.intValue()
+            | FIRST_OF_PAIR.intValue()
+            | SECOND_OF_PAIR.intValue()
+            | DUPLICATE_READ.intValue();
         let flags = decimal(flags)?;
-        if flags & required != required || flags & !allowed != 0
+        if flags & required != required
+            || flags & !allowed != 0
             || FIRST_OF_PAIR.isSet(flags) == SECOND_OF_PAIR.isSet(flags)
             || READ_REVERSE_STRAND.isSet(flags) == MATE_REVERSE_STRAND.isSet(flags)
             || !(0..=255).contains(&decimal(mapq)?)
@@ -254,13 +266,16 @@ impl SAMLineParser {
         let pos = decimal(pos)?;
         let mate_pos = decimal(mpos)?;
         let len = decimal(cigar.strip_suffix('M')?)?;
-        if index < 0 || entry.getSequenceIndex() != index
+        if index < 0
+            || entry.getSequenceIndex() != index
             || entry.getSequenceName() != Some(reference)
             || !std::ptr::eq(self.header.getSequenceByIndex(index)?, entry)
             || !(1..=contig_len).contains(&mate_pos)
-            || pos <= 0 || !(1..=0x0fff_ffff).contains(&len)
+            || pos <= 0
+            || !(1..=0x0fff_ffff).contains(&len)
             || pos.checked_add(len - 1)? > contig_len
-            || len as usize != seq.len() || seq.len() != qual.len()
+            || len as usize != seq.len()
+            || seq.len() != qual.len()
         {
             return None;
         }
@@ -272,7 +287,9 @@ impl SAMLineParser {
         let bases = seq.bytes().fold(true, |ok, b| {
             ok & matches!(b, b'A' | b'C' | b'G' | b'T' | b'N')
         });
-        let scores = qual.bytes().fold(true, |ok, b| ok & (33..=126).contains(&b));
+        let scores = qual
+            .bytes()
+            .fold(true, |ok, b| ok & (33..=126).contains(&b));
         (bases && scores && qual != "*").then_some(())
     }
 
@@ -332,30 +349,12 @@ impl SAMLineParser {
         }
         Some((required, group, tail))
     }
-
-    /// Route lenient line diagnostics to a caller-provided sink. Strict
-    /// failures retain the original line and its optional path and number.
-    pub fn parseLineWithWarnings(
-        &self,
-        line: &str,
-        lineNumber: i32,
-        mut warn: impl FnMut(&str),
-    ) -> LineResult<SAMRecord> {
-        let mut context = Line {
-            parser: self,
-            line,
-            number: lineNumber,
-            warn: &mut warn,
-        };
-        context.parse()
-    }
 }
 
 struct Line<'a> {
     parser: &'a SAMLineParser,
     line: &'a str,
     number: i32,
-    warn: &'a mut dyn FnMut(&str),
 }
 impl Line<'_> {
     fn message(&self, reason: &str) -> String {
@@ -388,8 +387,8 @@ impl Line<'_> {
             }
             ValidationStringency::LENIENT => {
                 let message = self.message(reason);
-                (self.warn)("Ignoring SAM validation error due to lenient parsing:");
-                (self.warn)(&message);
+                eprintln!("Ignoring SAM validation error due to lenient parsing:");
+                eprintln!("{message}");
             }
             ValidationStringency::SILENT => (),
         }
@@ -524,27 +523,26 @@ impl Line<'_> {
             r.setReadBasesArray(bases.as_bytes().to_vec());
         } else {
             if !bases.bytes().all(|b| {
-                    matches!(
-                        b.to_ascii_uppercase(),
-                        b'A' | b'C'
-                            | b'M'
-                            | b'G'
-                            | b'R'
-                            | b'S'
-                            | b'V'
-                            | b'T'
-                            | b'W'
-                            | b'Y'
-                            | b'H'
-                            | b'K'
-                            | b'D'
-                            | b'B'
-                            | b'N'
-                            | b'.'
-                            | b'='
-                    )
-                })
-            {
+                matches!(
+                    b.to_ascii_uppercase(),
+                    b'A' | b'C'
+                        | b'M'
+                        | b'G'
+                        | b'R'
+                        | b'S'
+                        | b'V'
+                        | b'T'
+                        | b'W'
+                        | b'Y'
+                        | b'H'
+                        | b'K'
+                        | b'D'
+                        | b'B'
+                        | b'N'
+                        | b'.'
+                        | b'='
+                )
+            }) {
                 self.problem("Invalid character in read bases")?;
             }
             r.setReadString(bases);

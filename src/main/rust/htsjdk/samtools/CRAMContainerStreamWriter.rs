@@ -142,21 +142,13 @@ impl<'a, M> CRAMContainerStreamWriter<'a, M> {
         }
     }
 
-    pub fn getEncodingStrategy(&self) -> &Strategy<M> {
-        self.factory.getEncodingStrategy()
-    }
-    /// The CRAM version for the stream is fixed at construction time.
-    pub fn getEncodingStrategyMut(&mut self) -> &mut Strategy<M> {
-        self.factory.getEncodingStrategyMut()
-    }
-
     pub fn writeAlignment(&mut self, record: Rc<RefCell<SAMRecord>>) -> io::Result<()> {
         if let Some(mut container) = self.factory.getNextContainer(record, self.offset)? {
             self.writeContainer(&mut container)?;
         }
         Ok(())
     }
-    pub fn writeAlignmentOwned(&mut self, record: SAMRecord) -> io::Result<()> {
+    pub(crate) fn writeAlignmentOwned(&mut self, record: SAMRecord) -> io::Result<()> {
         self.writeAlignment(Rc::new(RefCell::new(record)))
     }
 

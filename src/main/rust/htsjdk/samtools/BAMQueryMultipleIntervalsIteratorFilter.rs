@@ -63,7 +63,7 @@ impl BAMQueryMultipleIntervalsIteratorFilter {
             end,
         ))
     }
-    pub fn compareIntervalToBAMRecord(
+    pub(crate) fn compareIntervalToBAMRecord(
         interval: &QueryInterval,
         record: &mut BAMRecord,
     ) -> Result<IntervalComparison, BAMRecordError> {

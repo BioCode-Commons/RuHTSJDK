@@ -318,11 +318,6 @@ impl Gff3Codec {
     pub fn getCommentTexts(&self) -> Vec<&str> {
         self.comments.iter().map(|(_, s)| s.as_str()).collect()
     }
-    pub fn extractSingleAttribute(
-        values: Option<&[String]>,
-    ) -> Result<Option<&str>, TribbleException> {
-        Gff3BaseData::single(values.unwrap_or_default())
-    }
     pub fn decodeAttributeValue(value: &str) -> io::Result<Vec<String>> {
         value
             .split(Keys::VALUE_DELIMITER)

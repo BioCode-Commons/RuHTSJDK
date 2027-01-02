@@ -19,7 +19,7 @@ impl<I: Iterator> IterableOnceIterator<Peekable<I>> {
 
 impl<I: Iterator> IterableOnceIterator<I> {
     /// Use a delegate for a subclass with custom availability and close behavior.
-    pub fn fromDelegate(inner: DelegatingIterator<I>) -> Self {
+    pub(crate) fn fromDelegate(inner: DelegatingIterator<I>) -> Self {
         Self {
             inner,
             iterated: false,

@@ -123,9 +123,6 @@ impl HtsCodec<HaploidReferenceDecoderOptions, HaploidReferenceEncoderOptions> fo
     ) -> Result<Box<Self::Encoder>, Error> {
         Err(Self::unsupported("FASTA encoder not implemented"))
     }
-    fn tryRunVersionUpgrade(&mut self, _: &HtsVersion, _: &HtsVersion) -> Result<bool, Error> {
-        Err(Self::unsupported("Not implemented"))
-    }
 }
 
 impl Upgradeable for FASTACodecV1_0 {

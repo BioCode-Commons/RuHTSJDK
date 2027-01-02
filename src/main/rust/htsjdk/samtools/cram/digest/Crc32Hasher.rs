@@ -15,7 +15,7 @@ impl<C: Combine<i32>> Crc32Hasher<C> {
     }
 
     /// Java does not use the combiner until a second value is added.
-    pub fn withOptionalCombine(combine: Option<C>) -> Self {
+    pub(crate) fn withOptionalCombine(combine: Option<C>) -> Self {
         Self {
             combine,
             value: None,

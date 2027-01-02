@@ -175,15 +175,8 @@ impl TestUtil {
         Self::getTempDirectory(prefix, suffix)
     }
     pub fn serializeAndDeserialize<T: TestSerialization>(input: &T) -> io::Result<T> {
-        Self::serializeAndDeserializeWith(input, T::serializeForTest, T::deserializeForTest)
-    }
-    pub fn serializeAndDeserializeWith<T>(
-        input: &T,
-        encode: impl FnOnce(&T) -> io::Result<Vec<u8>>,
-        decode: impl FnOnce(&[u8]) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let bytes = encode(input)?;
-        decode(&bytes)
+        let bytes = T::serializeForTest(input)?;
+        T::deserializeForTest(&bytes)
     }
     #[deprecated(note = "Use IOUtil::recursiveDelete to observe failures")]
     pub fn recursiveDelete(directory: impl AsRef<Path>) {

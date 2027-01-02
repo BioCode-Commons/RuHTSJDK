@@ -151,12 +151,6 @@ impl TextualBAMIndexWriter {
     fn writeHeader(out: &mut impl Write, references: i32) -> io::Result<()> {
         writeln!(out, "n_ref={references}")
     }
-    // The Java overload with no reference number is not called by writeReference.
-    #[allow(dead_code, reason = "Retain the private no-argument Java overload")]
-    fn writeNullContent(out: &mut impl Write) -> io::Result<()> {
-        writeln!(out, "Reference <unknown> has n_bin=0")?;
-        writeln!(out, "Reference <unknown> has n_intv=0")
-    }
     fn writeNullContentForReference(out: &mut impl Write, reference: i32) -> io::Result<()> {
         writeln!(out, "Reference {reference} has n_bin=0")?;
         writeln!(out, "Reference {reference} has n_intv=0")

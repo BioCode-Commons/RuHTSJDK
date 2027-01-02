@@ -99,15 +99,10 @@ impl CRAMRecordReadFeatures {
             read_features: features,
         }
     }
-    pub fn fromOptionalReadFeatures(features: Option<Vec<Feature>>) -> Result<Self, String> {
-        Ok(Self::fromReadFeatures(
-            features.ok_or("object cannot be null.")?,
-        ))
-    }
     pub fn getReadFeaturesList(&self) -> &[Feature] {
         &self.read_features
     }
-    pub fn getReadFeaturesListMut(&mut self) -> &mut Vec<Feature> {
+    pub(crate) fn getReadFeaturesListMut(&mut self) -> &mut Vec<Feature> {
         &mut self.read_features
     }
 
@@ -172,32 +167,6 @@ impl CRAMRecordReadFeatures {
             }
         }
         Ok(out)
-    }
-
-    /// Empty qualities represent SAMRecord.NULL_QUALS. A null qualities
-    /// array is distinct and is only accessed if a ReadBase feature is needed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn addMismatchReadFeatures(
-        reference: &[u8],
-        alignment_start: i32,
-        features: &mut Vec<Feature>,
-        from_pos: i32,
-        alignment_offset: i32,
-        count: i32,
-        bases: &[u8],
-        qualities: Option<&[u8]>,
-    ) -> Result<(), String> {
-        Self::add_mismatches(
-            reference,
-            alignment_start,
-            features,
-            from_pos,
-            alignment_offset,
-            count,
-            bases,
-            qualities,
-            matches!(qualities, Some([])),
-        )
     }
 
     #[allow(clippy::too_many_arguments)]

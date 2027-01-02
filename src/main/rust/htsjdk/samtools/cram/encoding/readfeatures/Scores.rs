@@ -42,9 +42,6 @@ impl Scores {
     pub fn getScores(&self) -> Option<&[u8]> {
         self.scores.as_deref()
     }
-    pub fn getScoresMut(&mut self) -> Option<&mut [u8]> {
-        self.scores.as_deref_mut()
-    }
     pub fn setScores(&mut self, scores: impl Into<Option<Vec<u8>>>) {
         self.scores = scores.into();
     }

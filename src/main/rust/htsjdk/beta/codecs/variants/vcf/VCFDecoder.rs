@@ -121,10 +121,6 @@ impl<const MAJOR: i32, const MINOR: i32> VCFDecoder<MAJOR, MINOR> {
     pub fn getReadsDecoderOptions(&self) -> &VariantsDecoderOptions {
         &self.options
     }
-    /// Mutate the options shared with the creator of this decoder.
-    pub fn getReadsDecoderOptionsMut(&mut self) -> &mut VariantsDecoderOptions {
-        &mut self.options
-    }
     fn interval_error(e: HtsIntervalError) -> Error {
         Error::new(e.className(), e.getMessage())
     }

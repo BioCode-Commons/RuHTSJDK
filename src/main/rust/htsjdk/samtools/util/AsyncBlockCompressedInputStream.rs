@@ -33,17 +33,16 @@
 use super::{
     buffered_line_reader::decode_utf8, zip::InflaterFactory,
     BlockCompressedFilePointerUtil as Pointer, BlockCompressedInputStream as Bgzf,
-    BlockCompressedStreamConstants as Constants, BlockGunzipper, FileTermination, GZIIndex,
-    LocationAware,
+    BlockCompressedStreamConstants as Constants, BlockGunzipper, FileTermination, LocationAware,
 };
 use crate::htsjdk::samtools::{
     cram::io::CramInput,
     seekablestream::{SeekableFileStream, SeekablePathStream, SeekableStream},
-    DefaultSettings, Defaults,
+    Defaults,
 };
 use std::{
     cell::RefCell,
-    io::{self, BufReader, ErrorKind, Read, Seek},
+    io::{self, ErrorKind, Read},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -347,7 +346,7 @@ impl AsyncBlockCompressedInputStream {
     pub fn new(input: impl Read + Send + 'static) -> Self {
         Self::withInflaterFactory(input, BlockGunzipper::getDefaultInflaterFactory())
     }
-    pub fn withInflaterFactory(
+    pub(crate) fn withInflaterFactory(
         input: impl Read + Send + 'static,
         factory: InflaterFactory,
     ) -> Self {
@@ -357,35 +356,7 @@ impl AsyncBlockCompressedInputStream {
             DEPTH,
         )
     }
-    pub fn fromCramInput(input: impl CramInput + Send + 'static) -> Self {
-        Self::lazy(Box::new(move || Bgzf::fromCramInput(input)), None, DEPTH)
-    }
-    /// Apply an explicit settings snapshot. Zero disables input buffering
-    /// while retaining the default number of read-ahead slots.
-    pub fn withSettings(
-        input: impl Read + Send + 'static,
-        factory: InflaterFactory,
-        settings: &DefaultSettings,
-    ) -> io::Result<Self> {
-        let depth = usize::try_from(settings.NON_ZERO_BUFFER_SIZE)
-            .ok()
-            .map(|n| n.div_ceil(Constants::MAX_COMPRESSED_BLOCK_SIZE))
-            .filter(|&n| n != 0)
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Invalid BGZF buffer size"))?;
-        let size = usize::try_from(settings.BUFFER_SIZE)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Invalid BGZF buffer size"))?;
-        Ok(Self::lazy(
-            Box::new(move || {
-                if size == 0 {
-                    Bgzf::withOptions(input, false, factory)
-                } else {
-                    Bgzf::withOptions(BufReader::with_capacity(size, input), false, factory)
-                }
-            }),
-            None,
-            depth,
-        ))
-    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::fromSeekable(SeekablePathStream::new(path)?))
     }
@@ -435,12 +406,6 @@ impl AsyncBlockCompressedInputStream {
     }
     pub fn seek(&mut self, position: i64) -> io::Result<()> {
         self.state.get_mut().seek(position)
-    }
-    pub fn seekWithIndex(&mut self, index: &GZIIndex, offset: i64) -> io::Result<()> {
-        let point = index
-            .getVirtualOffsetForSeek(offset)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-        self.seek(point)
     }
     pub fn close(&mut self) -> io::Result<()> {
         self.state.get_mut().close()
@@ -520,11 +485,6 @@ impl AsyncBlockCompressedInputStream {
     }
     pub fn checkTermination(path: impl AsRef<Path>) -> io::Result<FileTermination> {
         Bgzf::checkTermination(path)
-    }
-    pub fn checkTerminationChannel(
-        channel: &mut (impl Read + Seek + ?Sized),
-    ) -> io::Result<FileTermination> {
-        Bgzf::checkTerminationChannel(channel)
     }
     pub fn assertNonDefectiveFile(path: impl AsRef<Path>) -> io::Result<()> {
         Bgzf::assertNonDefectiveFile(path)

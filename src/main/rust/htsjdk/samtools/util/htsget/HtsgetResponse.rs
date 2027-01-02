@@ -36,7 +36,6 @@ pub enum HtsgetResponseError {
     Json(String),
     UriSyntax(String),
     NullPointer(Option<String>),
-    Unsupported(&'static str),
     Io(RuntimeIOException),
 }
 impl HtsgetResponseError {
@@ -48,7 +47,6 @@ impl HtsgetResponseError {
             Self::Json(_) => "org.json.JSONException",
             Self::UriSyntax(_) => "java.net.URISyntaxException",
             Self::NullPointer(_) => "java.lang.NullPointerException",
-            Self::Unsupported(_) => "java.lang.UnsupportedOperationException",
             // Block.getData wraps failures while opening a URL. Reads on an
             // already opened stream propagate the checked I/O error instead.
             Self::Io(e) if e.getCause().is_some_and(|cause| cause.is::<io::Error>()) => {
@@ -63,7 +61,6 @@ impl HtsgetResponseError {
             Self::IllegalState(cause) => Some(cause.toString()),
             Self::IllegalArgument(s) | Self::Json(s) | Self::UriSyntax(s) => Some(s.clone()),
             Self::NullPointer(message) => message.clone(),
-            Self::Unsupported(message) => Some((*message).to_owned()),
             Self::Io(e) => e.getMessage().map(str::to_owned),
         }
     }
@@ -596,13 +593,7 @@ impl HtsgetBlock {
         self.data_class
     }
     pub fn getData(&self) -> Result<Box<dyn Read + Send>> {
-        self.getDataWithTransport(&NativeHttpTransport)
-    }
-    pub fn getDataWithTransport(
-        &self,
-        transport: &dyn HttpTransport,
-    ) -> Result<Box<dyn Read + Send>> {
-        Ok(Box::new(self.open(transport)?))
+        Ok(Box::new(self.open(&NativeHttpTransport)?))
     }
     fn open(&self, transport: &dyn HttpTransport) -> Result<BlockInput> {
         let scheme = self
@@ -769,16 +760,10 @@ impl HtsgetResponse {
     /// SequenceInputStream opens its first element at construction and each
     /// subsequent element only after the previous one reaches EOF.
     pub fn getDataStream(&self) -> Result<HtsgetDataStream<'_>> {
-        self.getDataStreamWithTransport(Arc::new(NativeHttpTransport))
-    }
-    pub fn getDataStreamWithTransport(
-        &self,
-        transport: Arc<dyn HttpTransport>,
-    ) -> Result<HtsgetDataStream<'_>> {
-        HtsgetDataStream::new(Cow::Borrowed(&self.blocks), transport)
+        HtsgetDataStream::new(Cow::Borrowed(&self.blocks), Arc::new(NativeHttpTransport))
     }
     /// Transfer block metadata to a long-lived reader without copying payloads.
-    pub fn intoDataStreamWithTransport(
+    pub(crate) fn intoDataStreamWithTransport(
         self,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<HtsgetDataStream<'static>> {

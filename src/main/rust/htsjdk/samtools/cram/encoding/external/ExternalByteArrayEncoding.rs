@@ -37,7 +37,7 @@ impl ExternalByteArrayEncoding {
             external: ExternalEncoding::new(content_id),
         }
     }
-    pub const fn getExternalBlockContentId(&self) -> i32 {
+    pub(crate) const fn getExternalBlockContentId(&self) -> i32 {
         self.external.getExternalBlockContentId()
     }
     pub fn fromSerializedEncodingParams(data: &[u8]) -> io::Result<Self> {

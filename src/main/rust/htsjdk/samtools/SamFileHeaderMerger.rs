@@ -260,23 +260,6 @@ impl SamFileHeaderMerger {
         Self::build(sort_order, headers, merge_dictionaries, snapshots)
     }
 
-    /// Retain the actual readers, including distinct readers with equal
-    /// headers. Their iterators are opened only when the merge starts.
-    pub fn fromOwnedReaders<'input, R: SamReader<'input>>(
-        readers: Vec<R>,
-        sort_order: SortOrder,
-        merge_dictionaries: bool,
-    ) -> Result<SamFileHeaderMerger<R>> {
-        let merger = Self::fromReaders(&readers, sort_order, merge_dictionaries)?;
-        Ok(SamFileHeaderMerger {
-            state: merger.state,
-            retained: Some(ReaderCollection {
-                readers,
-                header: |r| r.getFileHeader(),
-                open: |r| r.iterator(),
-            }),
-        })
-    }
     /// HTSJDK uses an unpadded, uppercase suffix. Negative values give an
     /// empty string even though the public Java method name suggests digits.
     pub fn positiveFourDigitBase36Str(mut value: i32) -> String {
@@ -297,14 +280,6 @@ impl<R> SamFileHeaderMerger<R> {
     pub fn getReaders(&self) -> Option<&[R]> {
         self.retained.as_ref().map(|set| set.readers.as_slice())
     }
-    /// Changes here affect subsequent implicit merges. The original header
-    /// and its translation tables are fixed at construction.
-    pub fn getReadersMut(&mut self) -> Option<&mut Vec<R>> {
-        self.retained.as_mut().map(|set| &mut set.readers)
-    }
-    pub fn intoReaders(self) -> Option<Vec<R>> {
-        self.retained.map(|set| set.readers)
-    }
     pub(super) fn header_view(&self) -> SamFileHeaderMerger {
         SamFileHeaderMerger {
             state: self.state.clone(),
@@ -320,10 +295,6 @@ impl<R> SamFileHeaderMerger<R> {
     /// Distinct headers in first-seen order, following LinkedHashSet equality.
     pub fn getHeaders(&self) -> &[Header] {
         &self.state.headers
-    }
-    /// All inputs, including equal headers owned by different readers.
-    pub fn sourceHeaders(&self) -> &[Header] {
-        &self.state.inputs
     }
     pub fn hasMergedSequenceDictionary(&self) -> bool {
         self.state.sequence_ids.is_some()

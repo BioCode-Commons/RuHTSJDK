@@ -32,21 +32,21 @@ use std::{
 type Result<T> = std::result::Result<T, HttpError>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct FTPEndpoint {
+pub(crate) struct FTPEndpoint {
     address: Option<SocketAddr>,
     timeout: Option<Duration>,
 }
 impl FTPEndpoint {
-    pub fn new(address: SocketAddr) -> Self {
+    pub(crate) fn new(address: SocketAddr) -> Self {
         Self {
             address: Some(address),
             timeout: None,
         }
     }
-    pub fn address(&self) -> Option<SocketAddr> {
+    pub(crate) fn address(&self) -> Option<SocketAddr> {
         self.address
     }
-    pub fn withTimeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn withTimeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
     }
@@ -97,7 +97,7 @@ impl FTPClient {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn withEndpoint(endpoint: FTPEndpoint) -> Self {
+    pub(crate) fn withEndpoint(endpoint: FTPEndpoint) -> Self {
         Self {
             endpoint,
             ..Self::default()

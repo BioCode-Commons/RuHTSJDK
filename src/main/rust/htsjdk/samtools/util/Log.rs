@@ -117,37 +117,6 @@ pub(super) fn now_millis() -> i64 {
     }
 }
 
-/// Java object and primitive array formatting for heterogeneous varargs.
-/// Plain text calls may pass an iterator of strings directly.
-#[derive(Clone, Copy)]
-pub enum LogPart<'a> {
-    Null,
-    Text(&'a str),
-    Value(&'a dyn Display),
-    Booleans(&'a [bool]),
-    Bytes(&'a [i8]),
-    Chars(&'a [char]),
-    Shorts(&'a [i16]),
-    Ints(&'a [i32]),
-    Longs(&'a [i64]),
-    Floats(&'a [f32]),
-    Doubles(&'a [f64]),
-    Objects(&'a [Option<&'a dyn Display>]),
-}
-
-fn array(
-    f: &mut fmt::Formatter<'_>,
-    values: impl IntoIterator<Item = impl Display>,
-) -> fmt::Result {
-    f.write_str("[")?;
-    for (i, value) in values.into_iter().enumerate() {
-        if i != 0 {
-            f.write_str(", ")?;
-        }
-        write!(f, "{value}")?;
-    }
-    f.write_str("]")
-}
 // Java uses plain notation in [1e-3, 1e7), a decimal point even on whole
 // numbers and an uppercase exponent with no explicit plus sign.
 pub(super) fn number_text<T: fmt::Display + fmt::LowerExp + Into<f64> + Copy>(value: T) -> String {
@@ -173,27 +142,6 @@ pub(super) fn number_text<T: fmt::Display + fmt::LowerExp + Into<f64> + Copy>(va
             raw.push_str(".0");
         }
         raw
-    }
-}
-
-impl Display for LogPart<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Null => f.write_str("null"),
-            Self::Text(s) => f.write_str(s),
-            Self::Value(value) => Display::fmt(value, f),
-            Self::Booleans(values) => array(f, values),
-            Self::Bytes(values) => array(f, values),
-            Self::Chars(values) => array(f, values),
-            Self::Shorts(values) => array(f, values),
-            Self::Ints(values) => array(f, values),
-            Self::Longs(values) => array(f, values),
-            Self::Floats(values) => array(f, values.iter().copied().map(number_text)),
-            Self::Doubles(values) => array(f, values.iter().copied().map(number_text)),
-            Self::Objects(values) => {
-                array(f, values.iter().map(|v| v.map_or(Self::Null, Self::Value)))
-            }
-        }
     }
 }
 

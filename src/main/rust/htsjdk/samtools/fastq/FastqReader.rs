@@ -29,9 +29,7 @@
 #![allow(non_snake_case)]
 
 use super::{FastqConstants, FastqRecord};
-use crate::htsjdk::samtools::util::{
-    decode_utf8, BgzfText, BlockCompressedInputStream, GzipInput, IOUtil,
-};
+use crate::htsjdk::samtools::util::{decode_utf8, BlockCompressedInputStream, GzipInput, IOUtil};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -39,7 +37,6 @@ use std::path::{Path, PathBuf};
 
 enum Source<R: BufRead> {
     Plain(R),
-    Bgzf(Box<BufReader<BgzfText<R>>>),
     Gzip(Box<BufReader<GzipInput<R>>>),
 }
 
@@ -47,7 +44,6 @@ impl<R: BufRead> Source<R> {
     fn reader(&mut self) -> &mut dyn BufRead {
         match self {
             Self::Plain(input) => input,
-            Self::Bgzf(input) => input.as_mut(),
             Self::Gzip(input) => input.as_mut(),
         }
     }
@@ -81,7 +77,6 @@ enum ReadState {
 pub struct FastqReader<R: BufRead> {
     file: Option<PathBuf>,
     reader: Option<Source<R>>,
-    close_action: Option<fn(&mut R) -> io::Result<()>>,
     nextRecord: Option<FastqRecord>,
     line: i32,
     skipBlankLines: bool,
@@ -112,19 +107,7 @@ impl FastqReader<BufReader<File>> {
     }
 }
 
-impl<'a> FastqReader<BufReader<BlockCompressedInputStream<'a>>> {
-    /// Wrap a BGZF stream after the caller has selected or positioned it.
-    pub fn fromBlockCompressed(
-        file: Option<&Path>,
-        input: BlockCompressedInputStream<'a>,
-        skipBlankLines: bool,
-    ) -> io::Result<Self> {
-        let source = Source::Bgzf(Box::new(BufReader::new(BgzfText::fastq(input))));
-        let mut reader = Self::withSource(file.map(IOUtil::java_file), source, skipBlankLines)?;
-        reader.close_action = Some(|buffer| buffer.get_mut().close());
-        Ok(reader)
-    }
-}
+impl<'a> FastqReader<BufReader<BlockCompressedInputStream<'a>>> {}
 
 // Character.isWhitespace excludes nonbreaking spaces and includes four ASCII separators.
 fn isBlank(text: &str) -> bool {
@@ -350,7 +333,6 @@ impl<R: BufRead> FastqReader<R> {
         let mut this = Self {
             file,
             reader: Some(reader),
-            close_action: None,
             nextRecord: None,
             line: 1,
             skipBlankLines,
@@ -540,12 +522,8 @@ impl<R: BufRead> FastqReader<R> {
         let _ = self.tryClose();
     }
 
-    /// Check for errors from an explicit BGZF input's close operation.
-    pub fn tryClose(&mut self) -> io::Result<()> {
-        if let (Some(close), Some(Source::Bgzf(reader))) = (self.close_action, self.reader.take()) {
-            let mut inner = reader.into_inner().into_inner();
-            close(&mut inner).map_err(|e| self.error(e.kind(), e))?;
-        }
+    pub(crate) fn tryClose(&mut self) -> io::Result<()> {
+        self.reader = None;
         Ok(())
     }
 

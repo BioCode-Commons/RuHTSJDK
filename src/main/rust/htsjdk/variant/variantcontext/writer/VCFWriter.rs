@@ -35,8 +35,8 @@ use crate::htsjdk::{
     samtools::{util::RuntimeIOException, SAMSequenceDictionary},
     tribble::index::{DynamicIndexCreator, IndexCreator},
     variant::vcf::{
-        BCFCopyReader, VCFCallBlock, VCFEncoder, VCFHeader, VCFHeaderLineType, VCFHeaderVersion, VCFPlainSite,
-        VCFSiteInfo, VCFStreamRecord,
+        BCFCopyReader, VCFCallBlock, VCFEncoder, VCFHeader, VCFHeaderLineType, VCFHeaderVersion,
+        VCFPlainSite, VCFSiteInfo, VCFStreamRecord,
     },
 };
 use std::{
@@ -379,10 +379,15 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         })
     }
     fn addVCFBatch(&mut self, batch: &VCFRecordBatch) -> io::Result<()> {
-        let same = self.getHeader().zip(batch.encoder.getVCFHeader())
+        let same = self
+            .getHeader()
+            .zip(batch.encoder.getVCFHeader())
             .is_some_and(|(a, b)| std::ptr::eq(a, b));
         if !same || !self.written || self.closed || !self.pending.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Incompatible VCF batch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Incompatible VCF batch",
+            ));
         }
         let mut offset = 0;
         for entry in &batch.entries {
@@ -410,9 +415,15 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
 
         struct Point<'a>(&'a str, i32);
         impl Locatable for Point<'_> {
-            fn getContig(&self) -> Option<&str> { Some(self.0) }
-            fn getStart(&self) -> i32 { self.1 }
-            fn getEnd(&self) -> i32 { self.1 }
+            fn getContig(&self) -> Option<&str> {
+                Some(self.0)
+            }
+            fn getStart(&self) -> i32 {
+                self.1
+            }
+            fn getEnd(&self) -> i32 {
+                self.1
+            }
         }
         impl Feature for Point<'_> {}
 
@@ -421,10 +432,15 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         let Some(header) = self.getHeader() else {
             return Ok(false);
         };
-        if !self.pending.is_empty() || self.full_format || position <= 0
-            || contig.is_empty() || !contig.bytes().all(|b| b.is_ascii_graphic())
-            || !b"ACGT".contains(&reference) || !b"ACGT".contains(&alternate)
-            || reference == alternate || info.is_empty()
+        if !self.pending.is_empty()
+            || self.full_format
+            || position <= 0
+            || contig.is_empty()
+            || !contig.bytes().all(|b| b.is_ascii_graphic())
+            || !b"ACGT".contains(&reference)
+            || !b"ACGT".contains(&alternate)
+            || reference == alternate
+            || info.is_empty()
         {
             return Ok(false);
         }
@@ -434,7 +450,8 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         }
         let mut previous = "";
         for &(key, ref value) in info {
-            if key <= previous || key == "END"
+            if key <= previous
+                || key == "END"
                 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
                 return Ok(false);
@@ -444,7 +461,9 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
                 VariantAttribute::Integer(_) => VCFHeaderLineType::Integer,
                 VariantAttribute::String(text)
                     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()) =>
-                    VCFHeaderLineType::String,
+                {
+                    VCFHeaderLineType::String
+                }
                 _ => return Ok(false),
             };
             if !header.getInfoHeaderLine(key).is_some_and(|line| {
@@ -455,10 +474,17 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         }
         self.base.addFeature(&Point(contig, position))?;
         let line = &mut self.pending;
-        write!(line, "{contig}\t{position}\t.\t{}\t{}\t.\t.\t",
-            char::from(reference), char::from(alternate)).unwrap();
+        write!(
+            line,
+            "{contig}\t{position}\t.\t{}\t{}\t.\t.\t",
+            char::from(reference),
+            char::from(alternate)
+        )
+        .unwrap();
         for (i, (key, value)) in info.iter().enumerate() {
-            if i > 0 { line.push(';'); }
+            if i > 0 {
+                line.push(';');
+            }
             line.push_str(key);
             line.push('=');
             match value {
@@ -471,7 +497,9 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
         // missing diploid genotype. Site-only headers have no samples.
         if samples != 0 {
             line.push_str("\tGT");
-            for _ in 0..samples { line.push_str("\t./."); }
+            for _ in 0..samples {
+                line.push_str("\t./.");
+            }
         }
         self.finish_variant()?;
         Ok(true)
@@ -530,9 +558,11 @@ impl<W: Write, I: IndexCreator> VariantContextWriter for VCFWriter<W, I> {
             self.checked_info
                 .as_ref()
                 .is_none_or(|plan| !Arc::ptr_eq(plan, keys) && !plan.same_declarations(keys))
-                && !(keys.canonical() && self.prior_info.iter().any(|known| {
-                    std::ptr::eq(known.as_ptr(), Arc::as_ptr(keys))
-                }))
+                && !(keys.canonical()
+                    && self
+                        .prior_info
+                        .iter()
+                        .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(keys))))
         }) {
             let header = self.getHeader().expect("checked header");
             if !keys.compatible(header) {

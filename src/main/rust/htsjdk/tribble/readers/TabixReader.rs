@@ -43,7 +43,6 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
-    fs::File,
     io::{self, Read},
 };
 
@@ -175,17 +174,6 @@ impl<'a> TabixReader<'a> {
         )
     }
 
-    /// HTSJDK skips the channel wrappers for local files. For custom sources
-    /// supply native seekable streams directly with fromStreams.
-    pub fn withWrappers(
-        file_path: &str,
-        index_path: Option<&str>,
-        _wrapper: Option<fn(File) -> File>,
-        _index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Self> {
-        Self::withIndex(file_path, index_path)
-    }
-
     pub fn fromSeekable(
         file_path: &str,
         index_path: Option<&str>,
@@ -209,15 +197,6 @@ impl<'a> TabixReader<'a> {
         };
         let index = SeekableBufferedStream::withBufferSize(open(path)?, 128000)?;
         Self::fromStreamsTarget(file_path, stream, index, target)
-    }
-
-    pub fn fromSeekableWithWrapper(
-        file_path: &str,
-        index_path: Option<&str>,
-        stream: impl SeekableStream + 'a,
-        _index_wrapper: Option<fn(File) -> File>,
-    ) -> io::Result<Self> {
-        Self::fromSeekable(file_path, index_path, stream)
     }
 
     /// The data stream remains open through the reader's lifetime. The

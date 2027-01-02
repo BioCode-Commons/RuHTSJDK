@@ -103,17 +103,17 @@ impl FQZState {
     pub fn getQualityLengthArray(&self) -> &[i32] {
         &self.lengths
     }
-    pub fn getQualityLengthArrayMut(&mut self) -> &mut [i32] {
+    pub(crate) fn getQualityLengthArrayMut(&mut self) -> &mut [i32] {
         &mut self.lengths
     }
     pub fn getReverseArray(&self) -> &[bool] {
         &self.reverse
     }
-    pub fn getReverseArrayMut(&mut self) -> &mut [bool] {
+    pub(crate) fn getReverseArrayMut(&mut self) -> &mut [bool] {
         &mut self.reverse
     }
     /// A single call doubles capacity at most once, even for a large jump.
-    pub fn resizeArrays(&mut self, reads_seen: i32) {
+    pub(crate) fn resizeArrays(&mut self, reads_seen: i32) {
         if i64::from(reads_seen) >= self.lengths.len() as i64 {
             let n = self.lengths.len() * 2;
             self.lengths.resize(n, 0);

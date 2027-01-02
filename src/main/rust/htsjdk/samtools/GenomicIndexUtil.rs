@@ -65,13 +65,6 @@ impl CandidateBins {
         self.ranges.iter().cloned().flatten()
     }
 
-    pub fn cardinality(&self) -> i32 {
-        self.ranges
-            .iter()
-            .map(|range| range.end - range.start)
-            .sum()
-    }
-
     /// Index immediately after the highest set bit.
     pub fn length(&self) -> i32 {
         self.ranges.last().map_or(0, |range| range.end)

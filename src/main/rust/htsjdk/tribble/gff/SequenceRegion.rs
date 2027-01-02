@@ -12,21 +12,15 @@ pub struct SequenceRegion {
 }
 impl SequenceRegion {
     pub fn new(contig: impl Into<String>, start: i32, end: i32) -> Self {
-        Self::withCircular(contig, start, end, false)
-    }
-    pub fn withCircular(contig: impl Into<String>, start: i32, end: i32, circular: bool) -> Self {
         Self {
             contig: contig.into(),
             start,
             end,
-            circular,
+            circular: false,
         }
     }
-    pub fn setCircular(&mut self, circular: bool) {
+    pub(crate) fn setCircular(&mut self, circular: bool) {
         self.circular = circular;
-    }
-    pub fn markCircular(&mut self) {
-        self.setCircular(true);
     }
     pub fn isCircular(&self) -> bool {
         self.circular

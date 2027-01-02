@@ -44,7 +44,7 @@ impl SAMFileSource {
         Self::withSpan(reader, filePointer.map(Arc::new))
     }
 
-    pub fn withSpan<S: SAMFileSpan + Send + Sync + 'static>(
+    pub(crate) fn withSpan<S: SAMFileSpan + Send + Sync + 'static>(
         reader: Option<Arc<dyn Any + Send + Sync>>,
         filePointer: Option<Arc<S>>,
     ) -> Self {

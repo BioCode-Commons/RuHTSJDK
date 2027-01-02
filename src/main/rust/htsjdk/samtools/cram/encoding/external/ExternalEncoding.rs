@@ -18,7 +18,7 @@ impl ExternalEncoding {
     pub const fn id(&self) -> EncodingID {
         EncodingID::EXTERNAL
     }
-    pub const fn getExternalBlockContentId(&self) -> i32 {
+    pub(crate) const fn getExternalBlockContentId(&self) -> i32 {
         self.content_id
     }
     pub fn toSerializedEncodingParams(&self) -> Vec<u8> {

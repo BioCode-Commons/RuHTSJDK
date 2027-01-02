@@ -74,7 +74,7 @@ impl<T: Copy> SAMTagArray<T> {
     pub fn toVec(&self) -> Vec<T> {
         self.read(<[T]>::to_vec)
     }
-    pub fn sharesStorage(&self, other: &Self) -> bool {
+    pub(crate) fn sharesStorage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.storage, &other.storage)
     }
     pub(super) fn read<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
@@ -242,7 +242,7 @@ impl SAMBinaryTagAndValue {
     pub fn new(tag: i16, value: impl Into<SAMTagValue>) -> Result<Self, String> {
         Self::fromOptionalValue(tag, Some(value.into()))
     }
-    pub fn fromOptionalValue(tag: i16, value: Option<SAMTagValue>) -> Result<Self, String> {
+    pub(crate) fn fromOptionalValue(tag: i16, value: Option<SAMTagValue>) -> Result<Self, String> {
         let value = value.ok_or("SAMBinaryTagAndValue value may not be null")?;
         if !Self::isAllowedAttributeValue(&value) {
             return Err(format!(

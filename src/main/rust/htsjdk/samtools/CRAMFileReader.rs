@@ -371,14 +371,14 @@ impl<'a> CRAMFileReader<'a> {
         })
     }
 
-    pub fn enableIndexCaching(&mut self, enabled: bool) {
+    pub(crate) fn enableIndexCaching(&mut self, enabled: bool) {
         self.caching = enabled;
     }
-    pub fn enableIndexMemoryMapping(&mut self, enabled: bool) {
+    pub(crate) fn enableIndexMemoryMapping(&mut self, enabled: bool) {
         self.mapping = enabled;
     }
-    pub fn enableCrcChecking(&mut self, _enabled: bool) {}
-    pub fn setSAMRecordFactory(&mut self, _factory: Factory) {}
+    pub(crate) fn enableCrcChecking(&mut self, _enabled: bool) {}
+    pub(crate) fn setSAMRecordFactory(&mut self, _factory: Factory) {}
     pub fn hasIndex(&self) -> bool {
         self.index.is_some() || self.index_path.is_some()
     }
@@ -435,7 +435,7 @@ impl<'a> CRAMFileReader<'a> {
         Ok(self.index.as_mut())
     }
     /// An unrecognized lazy index suffix returns null in the Java reader.
-    pub fn getIndexOrNull(&mut self) -> Result<Option<&mut (dyn BAMIndex + 'a)>> {
+    pub(crate) fn getIndexOrNull(&mut self) -> Result<Option<&mut (dyn BAMIndex + 'a)>> {
         Ok(self.load_index()?.map(LoadedIndex::as_index))
     }
     pub fn getIndex(&mut self) -> Result<&mut (dyn BAMIndex + 'a)> {
@@ -613,7 +613,7 @@ impl<'a> CRAMFileReader<'a> {
     pub fn r#type(&self) -> SamReaderType {
         SamReaderType::CRAM_TYPE
     }
-    pub fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
+    pub(crate) fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
         self.iterator
             .setFileSource(if enabled { reader } else { None });
     }
@@ -682,14 +682,6 @@ impl<'a> CRAMIntervalIterator<'a> {
         }
         Ok(self.next.is_some())
     }
-    pub(super) fn peek_record(&mut self) -> Result<Option<&SAMRecord>> {
-        if matches!(self.filter, Filter::Raw) {
-            if let Some(stream) = self.stream.as_mut() {
-                return stream.peek_record();
-            }
-        }
-        Ok(self.next.as_ref())
-    }
     pub fn nextRecord(&mut self) -> Result<Option<SAMRecord>> {
         if matches!(self.filter, Filter::Raw) {
             return match self.stream.as_mut() {
@@ -708,20 +700,6 @@ impl<'a> CRAMIntervalIterator<'a> {
             self.advance()?;
         }
         Ok(current)
-    }
-    /// Explicit Java-style exhaustion diagnostics for callers that expect
-    /// a record and cannot use the optional Iterator return value.
-    pub fn nextRequired(&mut self) -> Result<SAMRecord> {
-        self.nextRecord()?.ok_or_else(|| {
-            match self.filter {
-                Filter::Raw if self.stream.is_none() => {
-                    SAMException::runtimeException("No records.")
-                }
-                Filter::Raw => SAMException::noSuchElement(None),
-                _ => SAMException::noSuchElement(Some("Next called on empty CRAMIntervalIterator")),
-            }
-            .into()
-        })
     }
     pub fn remove(&mut self) -> std::result::Result<(), IteratorError> {
         Err(IteratorError::RuntimeException(match self.filter {

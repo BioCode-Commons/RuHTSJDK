@@ -1,7 +1,7 @@
 //! A replayable, owned prefix for probing file signatures.
 //! The declared probe length and the actual buffer length are independent.
 #![allow(non_snake_case)]
-use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 #[derive(Clone, Debug)]
 pub struct SignatureStream {
@@ -26,7 +26,7 @@ impl SignatureStream {
             .len()
             .saturating_sub(usize::try_from(self.data.position()).unwrap_or(usize::MAX))
     }
-    pub fn markSupported(&self) -> bool {
+    pub(crate) fn markSupported(&self) -> bool {
         true
     }
     pub fn mark(&mut self, _limit: i32) {
@@ -45,7 +45,12 @@ impl SignatureStream {
         i32::from(self.data.get_ref()[pos as usize])
     }
     /// Java's zero-length read also returns -1 at EOF for ByteArrayInputStream.
-    pub fn readInto(&mut self, bytes: &mut [u8], offset: usize, len: usize) -> io::Result<i32> {
+    pub(crate) fn readInto(
+        &mut self,
+        bytes: &mut [u8],
+        offset: usize,
+        len: usize,
+    ) -> io::Result<i32> {
         let dest = bytes
             .get_mut(offset..offset.saturating_add(len))
             .ok_or_else(|| {
@@ -67,13 +72,6 @@ impl SignatureStream {
         let v = self.data.get_ref()[start..].to_vec();
         self.data.set_position((start + n) as u64);
         v
-    }
-    pub fn transferTo(&mut self, out: &mut impl Write) -> io::Result<u64> {
-        let n = self.available();
-        let start = self.data.get_ref().len() - n;
-        out.write_all(&self.data.get_ref()[start..])?;
-        self.data.set_position((start + n) as u64);
-        Ok(n as u64)
     }
     /// Closing a byte-array stream leaves the cursor usable.
     pub fn close(&mut self) {}

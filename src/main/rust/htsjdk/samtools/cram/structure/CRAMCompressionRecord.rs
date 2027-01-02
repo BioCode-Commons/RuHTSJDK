@@ -38,11 +38,11 @@ use crate::htsjdk::samtools::{
         common::{CRAMVersion, CramVersions, MutableInt},
     },
     util::TupleElement,
-    Cigar, CigarOperator as Op, RecordBytes, SAMFileHeader, SAMFlag as Flag, SAMRecord,
-    SAMRecordBufferMut, SAMTag, SAMTagValue as Value,
+    Cigar, CigarOperator as Op, RecordBytes, SAMFileHeader, SAMFlag as Flag, SAMRecord, SAMTag,
+    SAMTagValue as Value,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::Write,
     sync::{Arc, Mutex},
 };
@@ -421,7 +421,7 @@ impl CRAMCompressionRecord {
             self.name = Some(self.index.to_string());
         }
     }
-    pub fn assignReadNameInSlice(records: &mut [Self], index: usize) -> Result<(), String> {
+    pub(crate) fn assignReadNameInSlice(records: &mut [Self], index: usize) -> Result<(), String> {
         let current = segment(records, index)?;
         if current.name.is_some() {
             return Ok(());
@@ -436,7 +436,7 @@ impl CRAMCompressionRecord {
         }
         Ok(())
     }
-    pub fn setIsNormalized(&mut self) {
+    pub(crate) fn setIsNormalized(&mut self) {
         self.normalized = true;
     }
     pub fn isNormalized(&self) -> bool {
@@ -521,7 +521,7 @@ impl CRAMCompressionRecord {
         self.bases = RecordBytes::new(bases);
         Ok(())
     }
-    pub fn restoreBasesAndTags(
+    pub(crate) fn restoreBasesAndTags(
         &mut self,
         region: &CRAMReferenceRegion<'_>,
         matrix: &SubstitutionMatrix,
@@ -609,13 +609,10 @@ impl CRAMCompressionRecord {
         self.setHasMateDownStream(false);
         self.distance = -1;
     }
-    pub fn setRecordsToNextFragment(&mut self, distance: i32) {
+    pub(crate) fn setRecordsToNextFragment(&mut self, distance: i32) {
         self.distance = distance;
     }
     pub fn isPlaced(&self) -> bool {
-        self.isPlacedWithWarning(|warning| eprintln!("{warning}"))
-    }
-    pub fn isPlacedWithWarning(&self, warn: impl FnOnce(&str)) -> bool {
         let placed = self.alignment_start != SAMRecord::NO_ALIGNMENT_START;
         let reason = if placed && self.reference_index == SAMRecord::NO_ALIGNMENT_REFERENCE_INDEX {
             Some("has an valid alignment start but not a valid reference index.")
@@ -625,10 +622,10 @@ impl CRAMCompressionRecord {
             None
         };
         if let Some(reason) = reason {
-            warn(&format!(
+            eprintln!(
                 "CRAMRecord [htsjdk.samtools.cram.structure.CRAMCompressionRecord@{:x}] {reason}",
                 self.hashCode() as u32
-            ));
+            );
         }
         placed
     }
@@ -645,14 +642,8 @@ impl CRAMCompressionRecord {
     pub fn getReadBases(&self) -> &[u8] {
         RecordBytes::current(&self.bases)
     }
-    pub fn getReadBasesMut(&mut self) -> SAMRecordBufferMut<'_> {
-        RecordBytes::edit(&mut self.bases)
-    }
     pub fn getQualityScores(&self) -> &[u8] {
         RecordBytes::current(&self.qualities)
-    }
-    pub fn getQualityScoresMut(&mut self) -> SAMRecordBufferMut<'_> {
-        RecordBytes::edit(&mut self.qualities)
     }
     pub fn getMappingQuality(&self) -> i32 {
         self.mapping_quality
@@ -666,7 +657,7 @@ impl CRAMCompressionRecord {
     pub fn getTags(&self) -> Option<&[ReadTag]> {
         self.tags.as_deref()
     }
-    pub fn getTagsMut(&mut self) -> Option<&mut Vec<ReadTag>> {
+    pub(crate) fn getTagsMut(&mut self) -> Option<&mut Vec<ReadTag>> {
         self.tags.as_mut()
     }
     pub fn getRecordsToNextFragment(&self) -> i32 {
@@ -675,7 +666,7 @@ impl CRAMCompressionRecord {
     pub fn getReadFeatures(&self) -> &[Feature] {
         self.features.getReadFeaturesList()
     }
-    pub fn getReadFeaturesMut(&mut self) -> &mut Vec<Feature> {
+    pub(crate) fn getReadFeaturesMut(&mut self) -> &mut Vec<Feature> {
         self.features.getReadFeaturesListMut()
     }
     pub fn getReadGroupID(&self) -> i32 {
@@ -763,13 +754,13 @@ impl CRAMCompressionRecord {
     pub fn isLastSegment(&self) -> bool {
         Flag::SECOND_OF_PAIR.isSet(self.bam_flags)
     }
-    pub fn setHasMateDownStream(&mut self, value: bool) {
+    pub(crate) fn setHasMateDownStream(&mut self, value: bool) {
         flag(&mut self.cram_flags, Self::CF_HAS_MATE_DOWNSTREAM, value);
     }
     pub fn setDetached(&mut self, value: bool) {
         flag(&mut self.cram_flags, Self::CF_DETACHED, value);
     }
-    pub fn isSupplementary(&self) -> bool {
+    pub(crate) fn isSupplementary(&self) -> bool {
         Flag::SUPPLEMENTARY_ALIGNMENT.isSet(self.bam_flags)
     }
     fn setSecondaryAlignment(&mut self, value: bool) {
@@ -906,33 +897,6 @@ impl CRAMCompressionRecord {
             self.same_fields(o) && self.next == o.next && self.previous == o.previous
         })
     }
-    pub fn equalsInSlices(
-        left: &[Self],
-        a: usize,
-        right: &[Self],
-        b: usize,
-    ) -> Result<bool, String> {
-        let mut seen = HashSet::new();
-        let mut pending = vec![(a, b)];
-        while let Some((a, b)) = pending.pop() {
-            if !seen.insert((a, b)) {
-                continue;
-            }
-            let first = segment(left, a)?;
-            let second = segment(right, b)?;
-            if !first.same_fields(second) {
-                return Ok(false);
-            }
-            for (l, r) in [(first.next, second.next), (first.previous, second.previous)] {
-                match (l, r) {
-                    (Some(x), Some(y)) => pending.push((x, y)),
-                    (None, None) => (),
-                    _ => return Ok(false),
-                }
-            }
-        }
-        Ok(true)
-    }
     fn hash_with_links(&self, next: i32, previous: i32) -> i32 {
         let tags = self.getTags().map_or(0, |tags| {
             tags.iter().fold(1i32, |h, t| combine(h, t.hashCode()))
@@ -967,33 +931,6 @@ impl CRAMCompressionRecord {
     /// includes the Java hashes of both neighbors.
     pub fn hashCode(&self) -> i32 {
         self.hash_with_links(0, 0)
-    }
-    /// Avoid unbounded recursion on a cyclic segment graph.
-    pub fn hashCodeInSlice(records: &[Self], index: usize) -> Result<i32, String> {
-        let mut active = HashSet::new();
-        let mut hashes = HashMap::new();
-        let mut stack = vec![(index, false)];
-        while let Some((i, done)) = stack.pop() {
-            if hashes.contains_key(&i) {
-                continue;
-            }
-            let rec = segment(records, i)?;
-            if done {
-                let next = rec.next.map_or(0, |j| hashes[&j]);
-                let previous = rec.previous.map_or(0, |j| hashes[&j]);
-                hashes.insert(i, rec.hash_with_links(next, previous));
-                active.remove(&i);
-            } else {
-                if !active.insert(i) {
-                    return Err("Cycle in CRAM segment links".into());
-                }
-                stack.push((i, true));
-                for j in [rec.previous, rec.next].into_iter().flatten() {
-                    stack.push((j, false));
-                }
-            }
-        }
-        Ok(hashes[&index])
     }
 }
 fn flag(flags: &mut i32, mask: i32, set: bool) {

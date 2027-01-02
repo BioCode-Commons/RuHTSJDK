@@ -37,8 +37,8 @@ use std::{
     sync::Arc,
 };
 
-pub type CompressorMap = BTreeMap<DataSeries, CompressorDescriptor>;
-pub type TrialCandidatesMap = BTreeMap<DataSeries, Arc<[CompressorDescriptor]>>;
+pub(crate) type CompressorMap = BTreeMap<DataSeries, CompressorDescriptor>;
+pub(crate) type TrialCandidatesMap = BTreeMap<DataSeries, Arc<[CompressorDescriptor]>>;
 
 #[derive(Clone, Debug)]
 pub struct CRAMEncodingStrategy<M = ()> {
@@ -168,9 +168,6 @@ impl<M> CRAMEncodingStrategy<M> {
     pub fn getCompressorMap(&self) -> Option<&CompressorMap> {
         self.compressors.as_ref()
     }
-    pub fn getCompressorMapMut(&mut self) -> Option<&mut CompressorMap> {
-        self.compressors.as_mut()
-    }
     /// Clone the map while sharing immutable candidate sequences.
     pub fn setTrialCandidatesMap(&mut self, map: Option<&TrialCandidatesMap>) -> &mut Self {
         self.candidates = map.cloned();
@@ -179,17 +176,11 @@ impl<M> CRAMEncodingStrategy<M> {
     pub fn getTrialCandidatesMap(&self) -> Option<&TrialCandidatesMap> {
         self.candidates.as_ref()
     }
-    pub fn getTrialCandidatesMapMut(&mut self) -> Option<&mut TrialCandidatesMap> {
-        self.candidates.as_mut()
-    }
     pub fn setCustomCompressionHeaderEncodingMap(&mut self, map: Option<M>) {
         self.custom = map;
     }
     pub fn getCustomCompressionHeaderEncodingMap(&self) -> Option<&M> {
         self.custom.as_ref()
-    }
-    pub fn getCustomCompressionHeaderEncodingMapMut(&mut self) -> Option<&mut M> {
-        self.custom.as_mut()
     }
     pub fn setStoreNM(&mut self, store: bool) -> &mut Self {
         self.store_nm = store;

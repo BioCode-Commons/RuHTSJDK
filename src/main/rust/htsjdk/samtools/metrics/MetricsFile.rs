@@ -145,12 +145,6 @@ impl MetricColumn {
         self.initial = FormatValue::Null;
         self
     }
-
-    /// A field missing from the file keeps its constructor's value.
-    pub fn withDefault(mut self, value: impl Into<FormatValue>) -> Self {
-        self.initial = value.into();
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -480,8 +474,9 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
             .iter()
             .find(|s| s.class == owner)
             .and_then(|s| s.columns.iter().find(|c| c.name == field.name));
-        let kind = column.map_or_else(
-            || match &field.value {
+        let kind = match column {
+            Some(c) => c.kind,
+            None => match &field.value {
                 V::Short(_) => T::Short,
                 V::Int(_) => T::Int,
                 V::Long(_) => T::Long,
@@ -495,8 +490,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
                 V::Iso8601Date(_) => T::Iso8601Date,
                 V::Null | V::Object(_) | V::Enum(_) => T::Other("java.lang.Object"),
             },
-            |c| c.kind,
-        );
+        };
         let boxed = column.is_some_and(|c| c.nullable);
         let primitive = |raw, class| if boxed { class } else { raw };
         let ty = match kind {
@@ -735,20 +729,8 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     pub fn readBeans(path: impl AsRef<Path>) -> io::Result<Vec<MetricBase>> {
         Ok(Self::load(path.as_ref(), None, true)?.metrics)
     }
-    pub fn readBeansWithSchema(
-        path: impl AsRef<Path>,
-        schema: &MetricSchema,
-    ) -> io::Result<Vec<MetricBase>> {
-        Ok(Self::load(path.as_ref(), Some(schema), true)?.metrics)
-    }
     pub fn readHeaders(path: impl AsRef<Path>) -> io::Result<Vec<MetricHeader>> {
         Ok(Self::load(path.as_ref(), None, false)?.headers)
-    }
-    pub fn readHeadersWithSchema(
-        path: impl AsRef<Path>,
-        schema: &MetricSchema,
-    ) -> io::Result<Vec<MetricHeader>> {
-        Ok(Self::load(path.as_ref(), Some(schema), false)?.headers)
     }
     pub fn areMetricsEqualFiles(
         file1: impl AsRef<Path>,
@@ -764,7 +746,7 @@ impl<K: MetricHistogramKey> MetricsFile<K> {
     }
     /// File comparisons ignore headers. Both inputs use the same registered
     /// bean declaration. Histogram comparison is optional.
-    pub fn compareFiles(
+    pub(crate) fn compareFiles(
         file1: impl AsRef<Path>,
         file2: impl AsRef<Path>,
         schema: Option<&MetricSchema>,

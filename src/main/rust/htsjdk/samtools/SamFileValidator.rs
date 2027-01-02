@@ -1228,7 +1228,9 @@ impl PairInfoCodec<String, PairEndInfo> for Codec {
 // Borrow the existing sorted snapshot. Only explicit removal copies a name.
 struct MemoryPairIterator<'a, V> {
     entries: std::vec::IntoIter<(&'a String, &'a V)>,
+    #[cfg(test)]
     current: Option<&'a String>,
+    #[cfg(test)]
     removed: Vec<String>,
 }
 
@@ -1238,12 +1240,15 @@ impl<'a, V> MemoryPairIterator<'a, V> {
     }
     fn next(&mut self) -> std::result::Result<(&'a String, &'a V), PairInfoMapError> {
         let entry = self.entries.next().ok_or(PairInfoMapError::NoSuchElement)?;
-        self.current = Some(entry.0);
+        #[cfg(test)]
+        {
+            self.current = Some(entry.0);
+        }
         Ok(entry)
     }
     // The Java validator only reads the iterator. The private iterator itself
     // supports removal and throws a message-less IllegalStateException.
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn remove(&mut self) -> std::result::Result<(), &'static str> {
         let key = self
             .current
@@ -1265,19 +1270,24 @@ fn visit_unmatched<V, O: PairInfoOrder<String>>(
     let keys = order.keys(false)?;
     let mut it = MemoryPairIterator {
         entries: map.ordered(keys.as_deref())?.into_iter(),
+        #[cfg(test)]
         current: None,
+        #[cfg(test)]
         removed: Vec::new(),
     };
     let result = visit(&mut it);
     it.close();
-    let removed = it.removed;
-    drop(it.entries);
-    for key in removed {
-        match order {
-            MateOrder::Names(table) => table.remove_from_iterator(&key),
-            MateOrder::Hook(hook) => hook.update(&key, false)?,
+    #[cfg(test)]
+    {
+        let removed = it.removed;
+        drop(it.entries);
+        for key in removed {
+            match order {
+                MateOrder::Names(table) => table.remove_from_iterator(&key),
+                MateOrder::Hook(hook) => hook.update(&key, false)?,
+            }
+            map.remove(&key);
         }
-        map.remove(&key);
     }
     result
 }
@@ -1587,6 +1597,7 @@ mod mate_names {
             self.nodes[*root].red = false;
             parent
         }
+        #[cfg(test)]
         pub(super) fn remove_from_iterator(&mut self, label: &str) {
             if self.nodes.len() == self.free.len() {
                 self.update(label, false);

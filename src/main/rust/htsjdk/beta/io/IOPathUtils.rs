@@ -60,28 +60,6 @@ impl IOPathUtils {
         let raw = if path.getScheme().eq_ignore_ascii_case("file") {
             let mut file = fs::File::open(location).map_err(failure)?;
             Self::read_utf8(&mut file, Read::read, |_| false)?
-        } else if let Some(provider) = path.openProviderStream() {
-            let mut channel = provider.map_err(failure)?;
-            let result = Self::read_utf8(
-                &mut channel,
-                |stream, dest| match stream.readChannel(dest)? {
-                    -1 => Ok(0),
-                    n if n > 0 => Ok(n as usize),
-                    _ => Err(io::Error::other(
-                        "Underlying input stream returned zero bytes",
-                    )),
-                },
-                |stream| {
-                    // StreamDecoder treats an IOException in available() as
-                    // "not ready". Successful provider metadata is cached.
-                    let length = stream.length().unwrap_or(0);
-                    length > 0 && stream.position().is_ok_and(|pos| pos < length)
-                },
-            );
-            let close = channel.close();
-            let text = result?;
-            close.map_err(failure)?;
-            text
         } else {
             let mut input = path.getInputStream().map_err(|e| {
                 // Files.lines wraps failure to open the provider directly
@@ -198,13 +176,6 @@ impl IOPathUtils {
             })
     }
     pub fn replaceExtension(path: &dyn IOPath, new_extension: &str) -> Result<HtsPath> {
-        Self::replaceExtensionWith(path, new_extension, |raw| Self::sibling_path(path, raw))
-    }
-    pub fn replaceExtensionWith<T: IOPath>(
-        path: &dyn IOPath,
-        new_extension: &str,
-        make: impl FnOnce(&str) -> Result<T>,
-    ) -> Result<T> {
         let old = path.getExtension().ok_or_else(|| {
             Error::new(
                 "java.lang.RuntimeException",
@@ -230,12 +201,12 @@ impl IOPathUtils {
                 Self::replacement(&Self::extension(new_extension), &name[stem.len()..])?;
             Ok(format!("{stem}{extension}"))
         })?;
-        make(&updated)
+        Self::sibling_path(path, &updated)
     }
     pub fn appendExtension(path: &dyn IOPath, extension: &str) -> Result<HtsPath> {
         Self::appendExtensionWith(path, extension, |raw| Self::sibling_path(path, raw))
     }
-    pub fn appendExtensionWith<T: IOPath>(
+    pub(crate) fn appendExtensionWith<T: IOPath>(
         path: &dyn IOPath,
         extension: &str,
         make: impl FnOnce(&str) -> Result<T>,

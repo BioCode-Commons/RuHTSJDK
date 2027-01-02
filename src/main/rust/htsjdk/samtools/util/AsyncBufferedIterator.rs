@@ -106,25 +106,6 @@ impl<T: Send + 'static> AsyncBufferedIterator<T> {
         )
     }
 
-    /// Use a fallible source, such as a FASTQ reader. Report a failure only
-    /// after the preceding successful records have been consumed.
-    pub fn fromFallible(
-        source: impl Iterator<Item = io::Result<T>> + Send + 'static,
-        buffer_size: i32,
-        buffer_count: i32,
-        thread_name: Option<&str>,
-    ) -> io::Result<Self> {
-        Self::spawn(
-            source,
-            buffer_size,
-            buffer_count,
-            thread_name,
-            None,
-            |i| i.next().transpose(),
-            |_| {},
-        )
-    }
-
     /// Invoke the underlying close hook on the foreground thread, after join.
     pub fn fromCloseable(
         source: impl CloseableIterator<Item = T> + Send + 'static,

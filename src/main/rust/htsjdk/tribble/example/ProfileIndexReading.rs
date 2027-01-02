@@ -37,7 +37,7 @@ impl ProfileIndexReading {
         Self::mainTo(args, io::stdout())
     }
 
-    pub fn mainTo(args: &[String], mut out: impl Write) -> io::Result<i32> {
+    pub(crate) fn mainTo(args: &[String], mut out: impl Write) -> io::Result<i32> {
         if args.len() < 2 {
             return Ok(Self::printUsage());
         }

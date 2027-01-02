@@ -381,23 +381,15 @@ impl VCFCompoundHeaderLine {
     }
     /// JVM enum hashes depend on runtime object identities. The standalone
     /// Rust hash substitutes enum ordinals for those process-local inputs.
-    pub fn hashCode(&self) -> i32 {
-        self.hashCodeWithEnumHashes(
-            self.getCountType().ordinal(),
-            self.ty.ordinal(),
-            self.line_type.ordinal(),
-        )
-    }
-    /// Evaluate the Java hash formula for caller-supplied enum identities.
     /// HTSJDK includes Source and Version in the hash but ignores them in equality.
-    pub fn hashCodeWithEnumHashes(&self, countHash: i32, typeHash: i32, lineHash: i32) -> i32 {
+    pub fn hashCode(&self) -> i32 {
         [
             self.name.javaHashCode(),
             self.count_fields().1,
-            countHash,
+            self.getCountType().ordinal(),
             self.description.javaHashCode(),
-            typeHash,
-            lineHash,
+            self.ty.ordinal(),
+            self.line_type.ordinal(),
             self.source.javaHashCode(),
             self.version.javaHashCode(),
         ]

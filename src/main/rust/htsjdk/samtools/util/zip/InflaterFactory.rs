@@ -40,7 +40,7 @@ pub(in crate::htsjdk::samtools::util) enum InflaterMode {
 }
 /// Receives a complete BGZF member that the decoder could not decode.
 /// The returned text replaces the detail of the DataFormatException.
-pub type RejectedBlock = fn(&[u8]) -> String;
+pub(crate) type RejectedBlock = fn(&[u8]) -> String;
 impl Default for InflaterFactory {
     fn default() -> Self {
         Self::new()

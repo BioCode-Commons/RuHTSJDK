@@ -50,19 +50,9 @@ impl<W: Write> SBIIndexMerger<W> {
         })
     }
 
-    pub fn processIndex(&mut self, index: &SBIIndex, part_length: i64) -> io::Result<()> {
-        self.processIndexWithLog(index, part_length, io::stderr())
-    }
-
     /// The SBI merger advances by the file length recorded in the part's
     /// header. The common interface's separate part length is ignored.
-    /// A custom log destination can capture the mixed-granularity warning.
-    pub fn processIndexWithLog(
-        &mut self,
-        index: &SBIIndex,
-        _part_length: i64,
-        mut warnings: impl Write,
-    ) -> io::Result<()> {
+    pub fn processIndex(&mut self, index: &SBIIndex, _part_length: i64) -> io::Result<()> {
         let offsets = index.getVirtualOffsets();
         let shift = self.offset;
         let shifted = |v| {
@@ -79,7 +69,7 @@ impl<W: Write> SBIIndexMerger<W> {
             self.granularity = header.getGranularity();
         } else if self.granularity > 0 && self.granularity != header.getGranularity() {
             let _ = writeln!(
-                warnings,
+                io::stderr(),
                 "WARNING\tSBIIndexMerger\tDifferent granularities so setting to 0 (unspecified)"
             );
             self.granularity = 0;

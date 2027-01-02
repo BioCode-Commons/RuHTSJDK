@@ -60,7 +60,7 @@ impl TribbleIndexCreator {
         }
     }
 
-    pub fn getProperties(&self) -> &[(String, String)] {
+    pub(crate) fn getProperties(&self) -> &[(String, String)] {
         &self.properties
     }
 }

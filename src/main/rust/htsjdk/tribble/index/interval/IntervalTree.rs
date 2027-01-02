@@ -38,13 +38,10 @@ struct Node {
     max: i32,
 }
 
+#[cfg(test)]
 impl Node {
     // Java package-local Node.store has no caller in the index writer.
     // The arena index is the receiver, including the shared NIL slot.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "standalone Java node serializer")
-    )]
     fn store(nodes: &[Self], id: usize, out: &mut impl std::io::Write) -> std::io::Result<()> {
         if id == NIL {
             return Err(std::io::Error::new(

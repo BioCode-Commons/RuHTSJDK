@@ -96,7 +96,7 @@ impl HtsgetBAMFileReader {
         )
     }
     /// HTSJDK retries with HTTP only after a RuntimeIOException from HTTPS.
-    pub fn fromHtsgetURIWithTransport(
+    pub(crate) fn fromHtsgetURIWithTransport(
         source: &str,
         eager: bool,
         policy: ValidationStringency,
@@ -146,7 +146,7 @@ impl HtsgetBAMFileReader {
             BlockGunzipper::getDefaultInflaterFactory(),
         )
     }
-    pub fn withInflaterFactory(
+    pub(crate) fn withInflaterFactory(
         source: &str,
         eager: bool,
         policy: ValidationStringency,
@@ -164,7 +164,7 @@ impl HtsgetBAMFileReader {
             Arc::new(NativeHttpTransport),
         )
     }
-    pub fn withTransport(
+    pub(crate) fn withTransport(
         source: &str,
         eager: bool,
         policy: ValidationStringency,
@@ -273,12 +273,12 @@ impl HtsgetBAMFileReader {
     pub fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
         self.settings.options.write().unwrap().origin = if enabled { reader } else { None };
     }
-    pub fn enableIndexCaching(&mut self, _: bool) -> Result<()> {
+    pub(crate) fn enableIndexCaching(&mut self, _: bool) -> Result<()> {
         Err(SamReaderError::Unsupported(Some(
             "Cannot enable index caching in HtsgetBAMFileReader",
         )))
     }
-    pub fn enableIndexMemoryMapping(&mut self, _: bool) -> Result<()> {
+    pub(crate) fn enableIndexMemoryMapping(&mut self, _: bool) -> Result<()> {
         Err(SamReaderError::Unsupported(Some(
             "Cannot enable index memory mapping in HtsgetBAMFileReader",
         )))
@@ -469,25 +469,20 @@ fn accepts_bam(interval: &Interval, record: &mut BAMRecord, contained: bool) -> 
 
 /// HtsgetBAMFileReader.BAMQueryMultipleIntervalsIteratorFilter. This is
 /// distinct from the file-based BAM iterator filter of the same Java name.
-pub struct HtsgetBAMQueryMultipleIntervalsIteratorFilter {
+pub(crate) struct HtsgetBAMQueryMultipleIntervalsIteratorFilter {
     intervals: Vec<Interval>,
     next: usize,
     current: Option<usize>,
     contained: bool,
 }
 impl HtsgetBAMQueryMultipleIntervalsIteratorFilter {
-    pub fn new(intervals: &[Interval], contained: bool) -> Self {
+    pub(crate) fn new(intervals: &[Interval], contained: bool) -> Self {
         Self {
             intervals: intervals.to_vec(),
             next: 0,
             current: None,
             contained,
         }
-    }
-    /// The Java pair overload throws without a message. The shared
-    /// SamRecordFilter trait has only a non-null message string.
-    pub fn filterOutPair(&mut self, _: &SAMRecord, _: &SAMRecord) -> Result<bool> {
-        Err(SamReaderError::Unsupported(None))
     }
     fn filter_using<E>(
         &mut self,
@@ -932,11 +927,7 @@ impl ActiveIterator for Prefetch {
     }
 }
 pub(super) struct Tracked(Rc<Active>);
-impl Tracked {
-    pub(super) fn tryClose(&mut self) -> Result<()> {
-        self.0.borrow_mut().try_close()
-    }
-}
+impl Tracked {}
 impl Iterator for Tracked {
     type Item = Result<SAMRecord>;
     fn next(&mut self) -> Option<Self::Item> {

@@ -13,8 +13,7 @@ use crate::htsjdk::samtools::{
 };
 use std::{
     io::{self, ErrorKind},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// A transport can provide a native reader with InputStreamUtils::fromReader.
@@ -30,13 +29,6 @@ type Transport<'a> = dyn FnMut(&str, i32) -> io::Result<EnaResponse<'a>> + 'a;
 
 pub struct EnaRefService<'a> {
     transport: Box<Transport<'a>>,
-}
-
-fn now() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(elapsed) => elapsed.as_millis() as i64,
-        Err(before) => -(before.duration().as_millis() as i64),
-    }
 }
 
 // HttpURLConnection groups repeated header names in reverse order and
@@ -81,12 +73,7 @@ fn header_fields(response: &HttpResponse) -> String {
 impl<'a> EnaRefService<'a> {
     /// Use native HTTP, retaining the original service URL and redirect policy.
     pub fn native() -> Self {
-        Self::withHttpTransport(&NativeHttpTransport)
-    }
-
-    /// Use a shared HTTP transport. Distinguish a failed connection, a
-    /// returned HTTP error status and a failure reading an opened body.
-    pub fn withHttpTransport(transport: &'a dyn HttpTransport) -> Self {
+        let transport = &NativeHttpTransport;
         Self::new(move |url, read_timeout| {
             let mut request = HttpRequest::new(HttpMethod::Get, url);
             if read_timeout > 0 {
@@ -124,16 +111,6 @@ impl<'a> EnaRefService<'a> {
         &mut self,
         md5: impl Into<Option<&'m str>>,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.getSequenceWithOptions(md5, 0, 1, 0)
-    }
-
-    pub fn getSequenceWithOptions<'m>(
-        &mut self,
-        md5: impl Into<Option<&'m str>>,
-        timeoutMs: i64,
-        mut maxTries: i32,
-        restBetweenTriesMs: i64,
-    ) -> io::Result<Option<Vec<u8>>> {
         let md5 = md5.into().ok_or_else(|| {
             io::Error::new(
                 ErrorKind::InvalidInput,
@@ -153,60 +130,43 @@ impl<'a> EnaRefService<'a> {
         }
         let url = format!("https://www.ebi.ac.uk/ena/cram/md5/{md5}");
         let log = Log::getInstance("EnaRefService");
-        let start = now();
-        // The subtraction order in HTSJDK is significant, including for a
-        // zero timeout. Every request makes at least one connection attempt.
-        let within_time = || start.wrapping_sub(now()) < timeoutMs;
-        loop {
-            match (self.transport)(&url, 0) {
-                Err(error) => log.error([format!("Connection attempt failed: {error}")]),
-                Ok(response) => match response.status {
-                    200 => {
-                        let mut body = response.input.ok_or_else(|| {
-                            io::Error::other(format!("Failed to download sequence for md5: {md5}"))
-                        })?;
-                        log.info([format!("Downloading reference sequence: {url}")]);
-                        let bytes = InputStreamUtils::readFully(body.as_mut()).map_err(|e| {
-                            io::Error::other(SAMException::withMessageAndCause(
-                                "Exception copying stream",
-                                e,
-                            ))
-                        });
-                        if let Ok(data) = &bytes {
-                            log.info([format!("Downloaded {} bases.", data.len())]);
-                        }
-                        if let Err(error) = body.close_input() {
-                            log.error([error]);
-                        }
-                        return bytes.map(Some);
+        match (self.transport)(&url, 0) {
+            Err(error) => log.error([format!("Connection attempt failed: {error}")]),
+            Ok(response) => match response.status {
+                200 => {
+                    let mut body = response.input.ok_or_else(|| {
+                        io::Error::other(format!("Failed to download sequence for md5: {md5}"))
+                    })?;
+                    log.info([format!("Downloading reference sequence: {url}")]);
+                    let bytes = InputStreamUtils::readFully(body.as_mut()).map_err(|e| {
+                        io::Error::other(SAMException::withMessageAndCause(
+                            "Exception copying stream",
+                            e,
+                        ))
+                    });
+                    if let Ok(data) = &bytes {
+                        log.info([format!("Downloaded {} bases.", data.len())]);
                     }
-                    404 => return Ok(None),
-                    522 | 500 => {
-                        if within_time() && maxTries > 1 && restBetweenTriesMs > 0 {
-                            thread::sleep(Duration::from_millis(restBetweenTriesMs as u64));
-                        }
+                    if let Err(error) = body.close_input() {
+                        log.error([error]);
                     }
-                    301 => {
-                        log.error([format!(
-                            "It seems that the base URL for the ENA service has changed permanently. Got error:301\n Please contact the HtsJdk developers at www.github.com/samtools/htsjdk. \nTried to access {url}\nResponse header: {}",
-                            response.headers
-                        )]);
-                        return Err(io::Error::other("Bad http status code: 301"));
-                    }
-                    status => {
-                        return Err(io::Error::other(format!(
-                            "Unknown http status code: {status}"
-                        )))
-                    }
-                },
-            }
-            if !within_time() {
-                break;
-            }
-            maxTries = maxTries.wrapping_sub(1);
-            if maxTries <= 0 {
-                break;
-            }
+                    return bytes.map(Some);
+                }
+                404 => return Ok(None),
+                522 | 500 => {}
+                301 => {
+                    log.error([format!(
+                        "It seems that the base URL for the ENA service has changed permanently. Got error:301\n Please contact the HtsJdk developers at www.github.com/samtools/htsjdk. \nTried to access {url}\nResponse header: {}",
+                        response.headers
+                    )]);
+                    return Err(io::Error::other("Bad http status code: 301"));
+                }
+                status => {
+                    return Err(io::Error::other(format!(
+                        "Unknown http status code: {status}"
+                    )))
+                }
+            },
         }
         Err(io::Error::other(GaveUpException::new(md5)))
     }

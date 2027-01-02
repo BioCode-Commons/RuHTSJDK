@@ -35,7 +35,7 @@ impl TimeRandomAccessFile {
         Self::mainTo(args, io::stdout())
     }
 
-    pub fn mainTo(args: &[String], mut out: impl Write) -> io::Result<()> {
+    pub(crate) fn mainTo(args: &[String], mut out: impl Write) -> io::Result<()> {
         let path = args.first().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

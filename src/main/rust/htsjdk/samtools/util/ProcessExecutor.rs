@@ -308,9 +308,4 @@ impl ProcessExecutor {
     pub fn executeAndReturnInterleavedOutput(value: &str) -> Result<ExitStatusAndOutput> {
         command(value, Mode::Interleaved)
     }
-    pub fn executeAndReturnInterleavedOutputParts<S: AsRef<str>>(
-        values: &[S],
-    ) -> Result<ExitStatusAndOutput> {
-        parts(values, None, Mode::Interleaved)
-    }
 }

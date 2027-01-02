@@ -4,7 +4,7 @@
 use super::{BAMDecoderV1_0, BAMEncoderV1_0};
 use crate::htsjdk::{
     beta::{
-        codecs::reads::{bam::BAMCodec, ReadsCodecUtils},
+        codecs::reads::bam::BAMCodec,
         io::bundle::{Bundle, BundleResourceError as Error, SignatureStream},
         plugin::{
             reads::{
@@ -126,12 +126,5 @@ impl HtsCodec<ReadsDecoderOptions, ReadsEncoderOptions> for BAMCodecV1_0 {
         options: &ReadsEncoderOptions,
     ) -> Result<Box<Self::Encoder>, Error> {
         Ok(Box::new(Self::getEncoder(self, bundle, options)?))
-    }
-    fn tryRunVersionUpgrade(
-        &mut self,
-        _source: &HtsVersion,
-        _target: &HtsVersion,
-    ) -> Result<bool, Error> {
-        Err(ReadsCodecUtils::unsupported("Upgrade not yet implemented"))
     }
 }

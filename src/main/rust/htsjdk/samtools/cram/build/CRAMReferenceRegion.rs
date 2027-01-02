@@ -104,9 +104,6 @@ impl<'a> CRAMReferenceRegion<'a> {
     pub fn getCurrentReferenceBases(&self) -> Option<&[u8]> {
         self.bases.as_deref()
     }
-    pub fn getCurrentReferenceBasesMut(&mut self) -> Option<&mut [u8]> {
-        self.bases.as_deref_mut()
-    }
     pub fn getReferenceIndex(&self) -> i32 {
         self.index
     }
@@ -154,17 +151,7 @@ impl<'a> CRAMReferenceRegion<'a> {
         start: i32,
         length: i32,
     ) -> Result<(), String> {
-        self.fetchReferenceBasesByRegionWithWarning(index, start, length, |s| eprintln!("{s}"))
-    }
-    /// Supply a warning callback when integrating a native logging policy.
-    pub fn fetchReferenceBasesByRegionWithWarning(
-        &mut self,
-        index: i32,
-        start: i32,
-        length: i32,
-        warn: impl FnOnce(&str),
-    ) -> Result<(), String> {
-        self.fetchRegion(index, start, length, warn)
+        self.fetchRegion(index, start, length)
             .map_err(|e| e.to_string())
     }
 
@@ -173,7 +160,6 @@ impl<'a> CRAMReferenceRegion<'a> {
         index: i32,
         start: i32,
         length: i32,
-        warn: impl FnOnce(&str),
     ) -> std::io::Result<()> {
         fn invalid(message: impl Into<String>) -> std::io::Error {
             std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
@@ -208,13 +194,13 @@ impl<'a> CRAMReferenceRegion<'a> {
         })?;
         let n = bases.len() as i32;
         if n < length {
-            warn(&format!("The bases of length {n} returned by the reference source do not satisfy the requested fragment length {}",start.wrapping_add(length)));
+            eprintln!("The bases of length {n} returned by the reference source do not satisfy the requested fragment length {}",start.wrapping_add(length));
         }
         self.start = start;
         self.length = length.min(n);
         Ok(())
     }
-    pub fn fetchReferenceBasesByAlignmentContext(
+    pub(crate) fn fetchReferenceBasesByAlignmentContext(
         &mut self,
         context: &AlignmentContext,
     ) -> Result<(), String> {

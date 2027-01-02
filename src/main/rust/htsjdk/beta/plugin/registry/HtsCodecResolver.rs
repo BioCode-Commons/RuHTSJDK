@@ -444,7 +444,7 @@ impl<C: HtsCodec<D, E> + ?Sized, D: HtsDecoderOptions, E: HtsEncoderOptions>
             .collect()
     }
 
-    pub fn getOneOrThrow(
+    pub(crate) fn getOneOrThrow(
         mut resolved: Vec<Arc<C>>,
         context: impl FnOnce() -> String,
     ) -> Result<Arc<C>> {

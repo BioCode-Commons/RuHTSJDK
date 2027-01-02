@@ -2,7 +2,6 @@
 //! A slice represents a ByteBuffer's active region. Indexed packing starts
 //! at index zero, while relative reads and writes consume their slices.
 #![allow(non_snake_case)]
-use std::borrow::Cow;
 use std::io::{self, ErrorKind, Write};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -211,41 +210,5 @@ impl CompressionUtils {
     /// The full backing array is returned directly, regardless of position.
     pub fn toByteArray(buffer: &[u8]) -> &[u8] {
         buffer
-    }
-    /// Heap buffer view with explicit Java array offset, position and limit.
-    /// Reproduce the original copy length, including its subtraction of the
-    /// array offset. A successful copy advances the relative position.
-    pub fn toByteArrayRange<'a>(
-        backing: &'a [u8],
-        offset: i32,
-        position: &mut i32,
-        limit: i32,
-    ) -> io::Result<Cow<'a, [u8]>> {
-        if offset < 0
-            || *position < 0
-            || *position > limit
-            || offset as usize + limit as usize > backing.len()
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "Invalid buffer range",
-            ));
-        }
-        if offset == 0 && limit as usize == backing.len() {
-            return Ok(Cow::Borrowed(backing));
-        }
-        let len = limit - offset;
-        if len < 0 {
-            return Err(io::Error::new(ErrorKind::InvalidInput, len.to_string()));
-        }
-        if len > limit - *position {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "BufferUnderflowException",
-            ));
-        }
-        let start = offset as usize + *position as usize;
-        *position += len;
-        Ok(Cow::Owned(backing[start..start + len as usize].to_vec()))
     }
 }

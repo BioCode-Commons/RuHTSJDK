@@ -25,11 +25,6 @@ impl HtsgetBAMCodecV1_2 {
     pub const fn new() -> Self {
         Self { transport: None }
     }
-    pub fn withTransport(transport: Arc<dyn HttpTransport>) -> Self {
-        Self {
-            transport: Some(transport),
-        }
-    }
     pub fn handlesURI(&self, path: &dyn IOPath) -> Result<bool, Error> {
         HtsgetBAMCodec.handlesURI(path)
     }

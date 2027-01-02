@@ -27,7 +27,7 @@ impl HtsjdkException {
     ) -> Self {
         Self::withOptionalMessageAndCause(Some(&message.into()), Some(Box::new(cause)))
     }
-    pub fn withOptionalMessageAndCause(message: Option<&str>, cause: Option<Cause>) -> Self {
+    pub(crate) fn withOptionalMessageAndCause(message: Option<&str>, cause: Option<Cause>) -> Self {
         Self {
             kind: "htsjdk.beta.exception.HtsjdkException",
             message: message.map(str::to_owned),
@@ -38,7 +38,7 @@ impl HtsjdkException {
         Self::withOptionalCause(Some(Box::new(cause)))
     }
     /// A cause-only constructor takes a snapshot of the cause's full diagnostic.
-    pub fn withOptionalCause(cause: Option<Cause>) -> Self {
+    pub(crate) fn withOptionalCause(cause: Option<Cause>) -> Self {
         let message = cause.as_deref().map(cause_text);
         Self {
             kind: "htsjdk.beta.exception.HtsjdkException",
@@ -109,9 +109,6 @@ macro_rules! subtype {
             }
             pub fn withMessage(message: impl Into<String>) -> Self {
                 Self::from_base(HtsjdkException::withMessage(message))
-            }
-            pub fn withOptionalMessage(message: Option<&str>) -> Self {
-                Self::from_base(HtsjdkException::withOptionalMessageAndCause(message, None))
             }
         }
         impl std::ops::Deref for $name {

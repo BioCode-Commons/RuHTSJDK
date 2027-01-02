@@ -93,7 +93,7 @@ impl<A> WriterQueue<A> {
     pub fn size(&self) -> i32 {
         self.items.len() as i32
     }
-    pub fn remainingCapacity(&self) -> i32 {
+    pub(crate) fn remainingCapacity(&self) -> i32 {
         self.capacity - self.size()
     }
     pub fn offer(&mut self, item: A) -> bool {

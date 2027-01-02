@@ -136,7 +136,7 @@ impl<V> IntervalTreeNode<V> {
     pub fn getSize(&self) -> i32 {
         self.0.borrow().size
     }
-    pub fn getMaxEnd(&self) -> i32 {
+    pub(crate) fn getMaxEnd(&self) -> i32 {
         self.0.borrow().max_end
     }
     pub fn getLeft(&self) -> Link<V> {
@@ -148,10 +148,10 @@ impl<V> IntervalTreeNode<V> {
     pub fn getNext(&self) -> Link<V> {
         self.neighbor(RIGHT)
     }
-    pub fn getPrev(&self) -> Link<V> {
+    pub(crate) fn getPrev(&self) -> Link<V> {
         self.neighbor(LEFT)
     }
-    pub fn wasRemoved(&self) -> bool {
+    pub(crate) fn wasRemoved(&self) -> bool {
         self.getSize() == 0
     }
 
@@ -752,31 +752,6 @@ impl<'a, V> IntervalTreeIterator<'a, V> {
 
 impl<V> Iterator for IntervalTreeIterator<'_, V> {
     type Item = IntervalTreeNode<V>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.nextOrError().ok()
-    }
-}
-
-/// Java ValuesIterator, preserving the backing cursor's removal behavior.
-pub struct IntervalTreeValuesIterator<'a, V>(IntervalTreeIterator<'a, V>);
-
-impl<'a, V: Clone> IntervalTreeValuesIterator<'a, V> {
-    pub fn new(source: IntervalTreeIterator<'a, V>) -> Self {
-        Self(source)
-    }
-    pub fn hasNext(&self) -> bool {
-        self.0.hasNext()
-    }
-    pub fn nextOrError(&mut self) -> Result<Option<V>, &'static str> {
-        self.0.nextOrError().map(|node| node.getValue())
-    }
-    pub fn remove(&mut self) -> Result<(), &'static str> {
-        self.0.remove()
-    }
-}
-
-impl<V: Clone> Iterator for IntervalTreeValuesIterator<'_, V> {
-    type Item = Option<V>;
     fn next(&mut self) -> Option<Self::Item> {
         self.nextOrError().ok()
     }

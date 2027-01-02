@@ -162,9 +162,6 @@ impl ContainerHeader {
     pub fn getLandmarks(&self) -> &[i32] {
         &self.landmarks
     }
-    pub fn getLandmarksMut(&mut self) -> &mut Vec<i32> {
-        &mut self.landmarks
-    }
     pub fn setLandmarks(&mut self, landmarks: Vec<i32>) {
         self.landmarks = landmarks;
     }

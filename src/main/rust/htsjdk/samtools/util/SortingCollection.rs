@@ -789,20 +789,6 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             [std::env::temp_dir()],
         )
     }
-    pub fn newInstanceWithSampling(
-        codec: C,
-        comparator: F,
-        max_records_in_ram: i32,
-        sample: bool,
-    ) -> Result<Self, SortingError> {
-        Self::newInstanceWithOptions(
-            codec,
-            comparator,
-            max_records_in_ram,
-            sample,
-            [std::env::temp_dir()],
-        )
-    }
     pub fn newInstanceFromPaths<P: AsRef<Path>>(
         codec: C,
         comparator: F,
@@ -853,12 +839,6 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
             run_reader: None,
             last_sample: None,
         })
-    }
-
-    /// Native sampling reports inline storage in bytes (total, per record)
-    /// for the last automatic spill. This excludes allocations owned by T.
-    pub fn recordSizeSample(&self) -> Option<(usize, usize)> {
-        self.last_sample
     }
 
     pub fn add(&mut self, record: T) -> Result<(), SortingError> {
@@ -985,7 +965,7 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
         T: Sync,
         F: Sync,
     {
-        self.set_run_sort(|records, compare| {
+        self.custom_sort = Some(|records, compare| {
             if records.len() < 32768
                 || std::thread::available_parallelism().map_or(true, |n| n.get() < 3)
             {
@@ -1008,10 +988,6 @@ impl<T, C: SortingCollectionCodec<T>, F: Fn(&T, &T) -> i32> SortingCollection<T,
                 }
             }
         });
-    }
-
-    pub(crate) fn set_run_sort(&mut self, sort: fn(&mut [T], &F)) {
-        self.custom_sort = Some(sort);
     }
 
     /// A successful projection must supply each source index exactly once

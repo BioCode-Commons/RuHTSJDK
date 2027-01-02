@@ -39,7 +39,7 @@ use crate::htsjdk::samtools::{
     BinaryTagCodec, SAMBinaryTagAndValue, SAMRecord, ValidationStringency,
 };
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Ref, RefCell},
     collections::{BTreeMap, HashMap},
     fmt,
     io::{self, ErrorKind, Write},
@@ -237,9 +237,6 @@ impl Slice {
     pub fn getSliceHeaderBlock(&self) -> Option<&Block> {
         self.slice_header.as_ref()
     }
-    pub fn getSliceHeaderBlockMut(&mut self) -> Option<&mut Block> {
-        self.slice_header.as_mut()
-    }
     pub fn getAlignmentContext(&self) -> AlignmentContext {
         self.alignment
     }
@@ -337,14 +334,8 @@ impl Slice {
     pub fn getContentIDs(&self) -> Option<&[i32]> {
         self.content_ids.as_deref()
     }
-    pub fn getContentIDsMut(&mut self) -> Option<&mut Vec<i32>> {
-        self.content_ids.as_mut()
-    }
     pub fn getReferenceMD5(&self) -> &[u8; 16] {
         &self.md5
-    }
-    pub fn getReferenceMD5Mut(&mut self) -> &mut [u8; 16] {
-        &mut self.md5
     }
     pub fn getByteOffsetOfSliceHeaderBlock(&self) -> i32 {
         self.slice_offset
@@ -367,17 +358,8 @@ impl Slice {
     pub fn getSliceTags(&self) -> Option<&SAMBinaryTagAndValue> {
         self.tags.as_ref()
     }
-    pub fn getSliceTagsMut(&mut self) -> Option<&mut SAMBinaryTagAndValue> {
-        self.tags.as_mut()
-    }
     pub fn getCompressionHeader(&self) -> Ref<'_, CompressionHeader> {
         self.header.borrow()
-    }
-    pub fn getCompressionHeaderMut(&self) -> RefMut<'_, CompressionHeader> {
-        self.header.borrow_mut()
-    }
-    pub fn sharedCompressionHeader(&self) -> Header {
-        Rc::clone(&self.header)
     }
 
     pub fn setEmbeddedReferenceContentID(&mut self, id: i32) -> io::Result<()> {
@@ -471,14 +453,6 @@ impl Slice {
         records: &mut [Record],
         region: &mut CRAMReferenceRegion<'_>,
     ) -> io::Result<()> {
-        self.normalizeCRAMRecordsWithWarning(records, region, |message| eprintln!("{message}"))
-    }
-    pub fn normalizeCRAMRecordsWithWarning(
-        &self,
-        records: &mut [Record],
-        region: &mut CRAMReferenceRegion<'_>,
-        mut warn: impl FnMut(&str),
-    ) -> io::Result<()> {
         let header = self
             .header
             .try_borrow()
@@ -491,9 +465,8 @@ impl Slice {
                     reference.getReferenceContextID(),
                     start,
                     self.alignment.getAlignmentSpan(),
-                    &mut warn,
                 )?;
-                self.validateReferenceBasesWithWarning(region, &mut warn)?;
+                self.validateReferenceBases(region)?;
             }
         } else if let Some(block) = self.getEmbeddedReferenceBlock() {
             let data = block
@@ -538,7 +511,7 @@ impl Slice {
             if header.isReferenceRequired() && reference.isMultiRef() && !record.isUnknownBases() {
                 let start = record.getAlignmentStart().wrapping_sub(1);
                 let span = record.getAlignmentEnd().wrapping_sub(start);
-                region.fetchRegion(record.getReferenceIndex(), start, span, &mut warn)?;
+                region.fetchRegion(record.getReferenceIndex(), start, span)?;
             }
             let matrix=header.getSubstitutionMatrix().ok_or_else(||invalid(
                 "Cannot invoke \"htsjdk.samtools.cram.structure.SubstitutionMatrix.base(byte, byte)\" because \"substitutionMatrix\" is null"
@@ -601,7 +574,6 @@ impl Slice {
     fn validateAlignmentSpanForReference(
         &self,
         region: &CRAMReferenceRegion<'_>,
-        warn: impl FnOnce(&str),
     ) -> io::Result<()> {
         let context = self.alignment.getReferenceContext();
         if context.isUnmappedUnplaced() {
@@ -613,7 +585,7 @@ impl Slice {
             return Err(failure("No reference bases found for mapped slice ."));
         }
         if start.wrapping_sub(1) < region.getRegionStart() || span > region.getRegionLength() {
-            warn(&format!("Slice mapped outside of reference bases length {}: slice reference context={context}, start={start}, span={span}, counter={}.",region.getFullContigLength(),self.counter));
+            eprintln!("Slice mapped outside of reference bases length {}: slice reference context={context}, start={start}, span={span}, counter={}.",region.getFullContigLength(),self.counter);
         }
         Ok(())
     }
@@ -638,17 +610,10 @@ impl Slice {
     }
 
     pub fn validateReferenceBases(&self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
-        self.validateReferenceBasesWithWarning(region, |msg| eprintln!("{msg}"))
-    }
-    pub fn validateReferenceBasesWithWarning(
-        &self,
-        region: &CRAMReferenceRegion<'_>,
-        warn: impl FnOnce(&str),
-    ) -> io::Result<()> {
         if self.alignment.getReferenceContext().isMappedSingleRef()
             && self.getCompressionHeader().isReferenceRequired()
         {
-            self.validateAlignmentSpanForReference(region, warn)?;
+            self.validateAlignmentSpanForReference(region)?;
             if !Self::referenceMD5IsValid(region, self.alignment.getAlignmentSpan(), &self.md5)? {
                 // Both the upstream format and its final argument end with a period.
                 return Err(failure(format!(
@@ -661,14 +626,7 @@ impl Slice {
     }
 
     pub fn setReferenceMD5(&mut self, region: &CRAMReferenceRegion<'_>) -> io::Result<()> {
-        self.setReferenceMD5WithWarning(region, |msg| eprintln!("{msg}"))
-    }
-    pub fn setReferenceMD5WithWarning(
-        &mut self,
-        region: &CRAMReferenceRegion<'_>,
-        warn: impl FnOnce(&str),
-    ) -> io::Result<()> {
-        self.validateAlignmentSpanForReference(region, warn)?;
+        self.validateAlignmentSpanForReference(region)?;
         self.md5 = if !self.alignment.getReferenceContext().isMappedSingleRef()
             && self.alignment.getAlignmentStart() < 1
         {

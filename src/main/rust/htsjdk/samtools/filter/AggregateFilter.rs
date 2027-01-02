@@ -40,10 +40,6 @@ impl<'a> AggregateFilter<'a> {
     pub fn new(filters: Vec<Box<dyn SamRecordFilter + 'a>>) -> Self {
         Self { filters }
     }
-
-    pub fn filtersMut(&mut self) -> &mut Vec<Box<dyn SamRecordFilter + 'a>> {
-        &mut self.filters
-    }
 }
 
 impl SamRecordFilter for AggregateFilter<'_> {

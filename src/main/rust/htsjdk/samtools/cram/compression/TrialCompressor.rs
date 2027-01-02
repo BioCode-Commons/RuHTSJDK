@@ -41,15 +41,6 @@ impl TrialCompressor {
             method: MethodState::new(None),
         })
     }
-    pub fn setNTrials(&mut self, n: i32) -> &mut Self {
-        self.trials = n;
-        self.remaining.set(n);
-        self
-    }
-    pub fn setTrialSpan(&mut self, span: i32) -> &mut Self {
-        self.span = span;
-        self
-    }
     fn select(&self, index: usize) -> io::Result<&dyn ExternalCompressor> {
         let codec = &*self.candidates[index];
         self.method.setMethod(Some(codec.getMethod()?));

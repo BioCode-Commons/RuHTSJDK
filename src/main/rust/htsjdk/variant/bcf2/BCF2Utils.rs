@@ -162,7 +162,7 @@ impl BCF2Utils {
         }
         out
     }
-    pub fn collapseNullableStringList(strings: &[Option<&str>]) -> Option<String> {
+    pub(crate) fn collapseNullableStringList(strings: &[Option<&str>]) -> Option<String> {
         if let [single] = strings {
             return (*single).map(str::to_owned);
         }

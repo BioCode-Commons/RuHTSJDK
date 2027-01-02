@@ -44,31 +44,31 @@ impl FQZModels {
     pub fn getQuality(&self) -> &[ByteModel] {
         &self.quality
     }
-    pub fn getQualityMut(&mut self) -> &mut [ByteModel] {
+    pub(crate) fn getQualityMut(&mut self) -> &mut [ByteModel] {
         &mut self.quality
     }
     pub fn getLength(&self) -> &[ByteModel] {
         &self.length
     }
-    pub fn getLengthMut(&mut self) -> &mut [ByteModel] {
+    pub(crate) fn getLengthMut(&mut self) -> &mut [ByteModel] {
         &mut self.length
     }
     pub fn getReverse(&self) -> &ByteModel {
         &self.reverse
     }
-    pub fn getReverseMut(&mut self) -> &mut ByteModel {
+    pub(crate) fn getReverseMut(&mut self) -> &mut ByteModel {
         &mut self.reverse
     }
     pub fn getDuplicate(&self) -> &ByteModel {
         &self.duplicate
     }
-    pub fn getDuplicateMut(&mut self) -> &mut ByteModel {
+    pub(crate) fn getDuplicateMut(&mut self) -> &mut ByteModel {
         &mut self.duplicate
     }
     pub fn getSelector(&self) -> Option<&ByteModel> {
         self.selector.as_ref()
     }
-    pub fn getSelectorMut(&mut self) -> Option<&mut ByteModel> {
+    pub(crate) fn getSelectorMut(&mut self) -> Option<&mut ByteModel> {
         self.selector.as_mut()
     }
 }

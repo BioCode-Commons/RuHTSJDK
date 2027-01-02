@@ -35,8 +35,7 @@ use super::{
 use crate::htsjdk::samtools::{
     cram::{
         compression::{
-            nametokenisation::NameTokenisationDecode, range::RangeParams, rans::RANSOrder,
-            ExternalCompressor, TrialCompressor,
+            nametokenisation::NameTokenisationDecode, ExternalCompressor, TrialCompressor,
         },
         encoding::{
             external::{
@@ -51,7 +50,7 @@ use crate::htsjdk::samtools::{
 };
 use std::{
     borrow::Cow,
-    cell::{Ref, RefCell, RefMut},
+    cell::{Ref, RefCell},
     collections::BTreeMap,
     fmt,
     io::{self, ErrorKind, Write},
@@ -142,7 +141,7 @@ impl CompressionHeaderEncodingMap {
     pub fn fromInputStream(input: &mut (impl CramInput + ?Sized)) -> io::Result<Self> {
         Self::fromInputStreamWithWarning(input, |msg| eprintln!("{msg}"))
     }
-    pub fn fromInputStreamWithWarning(
+    pub(crate) fn fromInputStreamWithWarning(
         input: &mut (impl CramInput + ?Sized),
         mut warn: impl FnMut(&str),
     ) -> io::Result<Self> {
@@ -180,12 +179,6 @@ impl CompressionHeaderEncodingMap {
         series: DataSeries,
     ) -> Option<Ref<'_, EncodingDescriptor>> {
         Ref::filter_map(self.entries.borrow(), |m| m.get(&series)).ok()
-    }
-    pub fn getEncodingDescriptorForDataSeriesMut(
-        &mut self,
-        series: DataSeries,
-    ) -> Option<RefMut<'_, EncodingDescriptor>> {
-        RefMut::filter_map(self.entries.borrow_mut(), |m| m.get_mut(&series)).ok()
     }
     pub fn getExternalIDs(&self) -> Vec<i32> {
         self.compressors.borrow().keys().copied().collect()
@@ -263,7 +256,7 @@ impl CompressionHeaderEncodingMap {
         })
     }
     /// The overload that chooses a single external encoding by value type.
-    pub fn putDefaultExternalEncoding(
+    pub(crate) fn putDefaultExternalEncoding(
         &mut self,
         series: DataSeries,
         codec: Compressor,
@@ -277,22 +270,6 @@ impl CompressionHeaderEncodingMap {
             DataSeriesType::LONG => ExternalLongEncoding::new(id).toEncodingDescriptor()?,
         };
         self.putExternalEncoding(series, d, codec)
-    }
-    pub fn putCoreEncoding(
-        &mut self,
-        series: DataSeries,
-        descriptor: EncodingDescriptor,
-    ) -> io::Result<()> {
-        if descriptor.getEncodingID().isExternalEncoding() {
-            return Err(invalid(
-                "Attempt to use an external encoding as a core encoding",
-            ));
-        }
-        self.putEncoding(series, descriptor);
-        self.compressors
-            .borrow_mut()
-            .remove(&series.getExternalBlockContentId());
-        Ok(())
     }
     fn putEncoding(&self, series: DataSeries, descriptor: EncodingDescriptor) {
         self.entries.borrow_mut().insert(series, descriptor);
@@ -413,83 +390,4 @@ pub(super) fn read_map(input: &mut (impl CramInput + ?Sized)) -> io::Result<Vec<
 pub(super) fn write_map(out: &mut (impl Write + ?Sized), data: &[u8]) -> io::Result<()> {
     ITF8::writeUnsignedITF8(data.len() as i32, out)?;
     out.write_all(data)
-}
-
-// These private helpers are retained for source correspondence. The Java
-// constructor uses the profile map directly, including trial compressors.
-#[allow(
-    dead_code,
-    reason = "These private HTSJDK methods have no production callers"
-)]
-impl CompressionHeaderEncodingMap {
-    fn putExternalByteArrayStopTabGzipEncoding<M>(
-        &mut self,
-        strategy: &CRAMEncodingStrategy<M>,
-        series: DataSeries,
-    ) -> io::Result<()> {
-        let descriptor =
-            ByteArrayStopEncoding::new(b'\t' as i8, series.getExternalBlockContentId())
-                .toEncodingDescriptor()?;
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::GZIP,
-            strategy.getGZIPCompressionLevel(),
-        ))?;
-        self.putExternalEncoding(series, descriptor, codec)
-    }
-    fn putByteArrayStopNameTokEncoding<M>(
-        &mut self,
-        _strategy: &CRAMEncodingStrategy<M>,
-        series: DataSeries,
-    ) -> io::Result<()> {
-        let descriptor = ByteArrayStopEncoding::new(
-            NameTokenisationDecode::NAME_SEPARATOR as i8,
-            series.getExternalBlockContentId(),
-        )
-        .toEncodingDescriptor()?;
-        let codec = self.compressor(&CompressorDescriptor::withArg(Method::NAME_TOKENISER, 0))?;
-        self.putExternalEncoding(series, descriptor, codec)
-    }
-    fn putExternalGzipEncoding<M>(
-        &mut self,
-        strategy: &CRAMEncodingStrategy<M>,
-        series: DataSeries,
-    ) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::GZIP,
-            strategy.getGZIPCompressionLevel(),
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRansOrderOneEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::RANSNx16,
-            RANSOrder::ONE.ordinal(),
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRansOrderZeroEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::RANSNx16,
-            RANSOrder::ZERO.ordinal(),
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalFQZCompEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(Method::FQZCOMP, 0))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRangeOrderOneEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::ADAPTIVE_ARITHMETIC,
-            RangeParams::ORDER_FLAG_MASK,
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
-    fn putExternalRangeOrderZeroEncoding(&mut self, series: DataSeries) -> io::Result<()> {
-        let codec = self.compressor(&CompressorDescriptor::withArg(
-            Method::ADAPTIVE_ARITHMETIC,
-            0,
-        ))?;
-        self.putDefaultExternalEncoding(series, codec)
-    }
 }

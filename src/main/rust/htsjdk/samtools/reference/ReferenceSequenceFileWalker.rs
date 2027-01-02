@@ -152,7 +152,9 @@ impl<'a> ReferenceSequenceFileWalker<'a> {
                 ))
             })
     }
-    pub fn tryGetSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
+    pub(crate) fn tryGetSequenceDictionary(
+        &self,
+    ) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
         self.source.tryGetSequenceDictionary()
     }
     pub fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {

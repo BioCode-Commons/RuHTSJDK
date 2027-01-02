@@ -24,16 +24,16 @@ fn unavailable() -> io::Error {
 /// Only this adapter imports the optional compression implementation.
 pub struct SnappyLoaderInternal;
 impl SnappyLoaderInternal {
-    pub fn tryToLoadSnappy() -> bool {
+    pub(crate) fn tryToLoadSnappy() -> bool {
         let Ok(mut writer) = SnappyOutputStream::new(Vec::with_capacity(1000)) else {
             return false;
         };
         writer.write_all(b"Hello World!").is_ok() && writer.close().is_ok()
     }
-    pub fn getInputStreamWrapper<R: Read>() -> fn(R) -> io::Result<SnappyInputStream<R>> {
+    pub(crate) fn getInputStreamWrapper<R: Read>() -> fn(R) -> io::Result<SnappyInputStream<R>> {
         SnappyInputStream::new
     }
-    pub fn getOutputStreamWrapper<W: Write>() -> fn(W) -> io::Result<SnappyOutputStream<W>> {
+    pub(crate) fn getOutputStreamWrapper<W: Write>() -> fn(W) -> io::Result<SnappyOutputStream<W>> {
         SnappyOutputStream::new
     }
 }

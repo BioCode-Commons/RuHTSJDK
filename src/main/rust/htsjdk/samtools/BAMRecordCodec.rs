@@ -308,9 +308,6 @@ impl<'stream> BAMRecordCodec<'stream> {
     pub fn encode(&mut self, alignment: &mut SAMRecord) -> Result<()> {
         Self::writeSAM(&mut self.binary, &mut self.warned, alignment).map(drop)
     }
-    pub fn encodeBAM(&mut self, alignment: &mut BAMRecord) -> Result<()> {
-        Self::writeBAM(&mut self.binary, &mut self.warned, alignment)
-    }
     pub fn encodeTo(&mut self, alignment: &mut SAMRecord, stream: impl Write) -> Result<()> {
         Self::writeSAM(
             &mut BinaryCodec::fromOutputStream(stream),
@@ -380,13 +377,6 @@ impl<'stream> BAMRecordCodec<'stream> {
         )
     }
 
-    pub fn encodeBAMTo(&mut self, alignment: &mut BAMRecord, stream: impl Write) -> Result<()> {
-        Self::writeBAM(
-            &mut BinaryCodec::fromOutputStream(stream),
-            &mut self.warned,
-            alignment,
-        )
-    }
     // SAMFileWriterImpl supplies its own default codec per record. Most
     // encodes only need the borrowed record, not a factory or a header Arc.
     pub(super) fn encode_spill(
@@ -876,13 +866,8 @@ mod opaque_spill_tests {
         let mut h = SAMFileHeader::new();
         h.addSequence(SAMSequenceRecord::new("chr1", 10).unwrap())
             .unwrap();
-        BAMRecordCodec::decode_spill(
-            &mut &bytes[..],
-            &Arc::new(h),
-            true,
-            opaque_tags,
-        )
-        .map(|v| v.unwrap())
+        BAMRecordCodec::decode_spill(&mut &bytes[..], &Arc::new(h), true, opaque_tags)
+            .map(|v| v.unwrap())
     }
 
     #[test]
@@ -927,5 +912,4 @@ mod opaque_spill_tests {
             assert_eq!(early.to_string(), later.to_string());
         }
     }
-
 }

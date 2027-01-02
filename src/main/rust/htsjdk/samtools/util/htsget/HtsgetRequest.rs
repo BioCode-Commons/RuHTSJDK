@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 use super::super::{
     FileExtensions as Ext, HttpMethod, HttpRequest, HttpTransport, Interval, Locatable, Log,
-    NativeHttpTransport, RuntimeIOException,
+    RuntimeIOException,
 };
 use super::{
     htsget_response::check_uri, HtsgetClass, HtsgetErrorResponse, HtsgetFormat, HtsgetRequestField,
@@ -137,7 +137,10 @@ impl HtsgetHttpRequest {
         })?;
         Self::parse_response(response)
     }
-    pub fn sendWithTransport(&self, transport: &dyn HttpTransport) -> Result<HtsgetResponse> {
+    pub(crate) fn sendWithTransport(
+        &self,
+        transport: &dyn HttpTransport,
+    ) -> Result<HtsgetResponse> {
         let method = if self.method == "POST" {
             HttpMethod::Post
         } else {
@@ -428,14 +431,11 @@ impl HtsgetRequest {
     ) -> Result<HtsgetResponse> {
         self.getConnection()?.send(transport)
     }
-    pub fn getResponseWithTransport(
+    pub(crate) fn getResponseWithTransport(
         &self,
         transport: &dyn HttpTransport,
     ) -> Result<HtsgetResponse> {
         self.getConnection()?.sendWithTransport(transport)
-    }
-    pub fn getResponseNative(&self) -> Result<HtsgetResponse> {
-        self.getResponseWithTransport(&NativeHttpTransport)
     }
 }
 fn bucket(key: &str, capacity: usize) -> usize {

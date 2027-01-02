@@ -1,7 +1,7 @@
 //! htsget POST requests. Unlike GET, neither toURI nor opening the POST
 //! connection validates the request. Call validateRequest explicitly.
 #![allow(non_snake_case)]
-use super::super::{HttpTransport, Interval, Locatable, NativeHttpTransport};
+use super::super::{HttpTransport, Interval, Locatable};
 use super::{
     htsget_request::Result, htsget_response::json_text, HtsgetClass, HtsgetFormat,
     HtsgetHttpRequest, HtsgetRequest, HtsgetRequestError, HtsgetRequestField, HtsgetResponse,
@@ -164,7 +164,7 @@ impl HtsgetPOSTRequest {
         Value::Object(body)
     }
     /// Preserve JSONObject's output order for the bytes sent to the transport.
-    pub fn queryBodyString(&self) -> String {
+    pub(crate) fn queryBodyString(&self) -> String {
         json_text(&self.queryBody())
     }
     pub fn getConnection(&self) -> HtsgetHttpRequest {
@@ -179,13 +179,10 @@ impl HtsgetPOSTRequest {
     ) -> Result<HtsgetResponse> {
         self.getConnection().send(transport)
     }
-    pub fn getResponseWithTransport(
+    pub(crate) fn getResponseWithTransport(
         &self,
         transport: &dyn HttpTransport,
     ) -> Result<HtsgetResponse> {
         self.getConnection().sendWithTransport(transport)
-    }
-    pub fn getResponseNative(&self) -> Result<HtsgetResponse> {
-        self.getResponseWithTransport(&NativeHttpTransport)
     }
 }

@@ -295,7 +295,7 @@ impl VariantContextWriterBuilder {
         self.options.clear();
         self
     }
-    pub fn isOptionSet(&self, option: Opt) -> bool {
+    pub(crate) fn isOptionSet(&self, option: Opt) -> bool {
         self.options.contains(&option)
     }
     pub fn determineOutputTypeFromFile(path: impl AsRef<Path>) -> io::Result<Type> {

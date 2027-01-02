@@ -404,7 +404,7 @@ impl GenotypesContext {
             ..State::default()
         })
     }
-    pub fn fromOptionalGenotypes(genotypes: Option<Vec<Arc<Genotype>>>) -> Self {
+    pub(crate) fn fromOptionalGenotypes(genotypes: Option<Vec<Arc<Genotype>>>) -> Self {
         match genotypes {
             Some(v) => Self::fromGenotypes(v),
             None => {
@@ -508,16 +508,6 @@ impl GenotypesContext {
     }
     pub fn contains(&self, g: &Arc<Genotype>) -> Result<bool, Error> {
         Ok(self.indexOf(g)? != -1)
-    }
-    // An empty collection must not trigger lazy decoding.
-    #[allow(dead_code)]
-    fn containsAny(&self, genotypes: &[Arc<Genotype>]) -> Result<bool, Error> {
-        for genotype in genotypes {
-            if self.contains(genotype)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     pub fn containsAll(&self, genotypes: &[Arc<Genotype>]) -> Result<bool, Error> {
@@ -709,14 +699,6 @@ impl GenotypesContext {
             .into_iter()
             .all(|s| index.named.contains_key(s.as_ref())))
     }
-    /// The containsSamples overload for collections that include a null name.
-    pub fn containsOptionalSamples<'a>(
-        &self,
-        samples: impl IntoIterator<Item = Option<&'a str>>,
-    ) -> Result<bool, Error> {
-        let index = self.resolved()?.offsets();
-        Ok(samples.into_iter().all(|name| index.get(name).is_some()))
-    }
     /// The Java explicit-order overload defers all genotype access to next().
     /// An exact-size name iterator lets hasNext inspect the cursor without
     /// consuming a name. Use None for a null name.
@@ -772,18 +754,6 @@ impl GenotypesContext {
         samples
             .into_iter()
             .map(|s| state.by_name(Some(s.as_ref())))
-            .collect()
-    }
-    /// An input None selects the unnamed sample. An output None indicates
-    /// that the requested sample did not occur in this collection.
-    pub fn iterateInExplicitOptionalOrder<'a>(
-        &self,
-        samples: impl IntoIterator<Item = Option<&'a str>>,
-    ) -> Result<Vec<Option<&Arc<Genotype>>>, Error> {
-        let state = self.resolved()?;
-        samples
-            .into_iter()
-            .map(|name| state.by_name(name))
             .collect()
     }
     /// Keep the iteration order of the supplied sample set.

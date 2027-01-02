@@ -224,12 +224,10 @@ impl ReferenceSequenceFileFactory {
         if path.getScheme().eq_ignore_ascii_case("file") {
             return Ok(location.exists());
         }
-        path.providerExists().ok_or_else(|| {
-            BundleResourceError::new(
-                "java.lang.UnsupportedOperationException",
-                format!("No metadata transport installed for {}", path.getScheme()),
-            )
-        })
+        Err(BundleResourceError::new(
+            "java.lang.UnsupportedOperationException",
+            format!("No metadata transport installed for {}", path.getScheme()),
+        ))
     }
 
     pub(crate) fn provider_block_compressed(path: &dyn IOPath) -> io::Result<bool> {
@@ -273,12 +271,10 @@ impl ReferenceSequenceFileFactory {
                 path.toPath().map_err(io::Error::other)?,
             )?));
         }
-        path.openProviderStream().unwrap_or_else(|| {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "No seekable provider installed",
-            ))
-        })
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "No seekable provider installed",
+        ))
     }
 
     pub(super) fn path_dictionary(

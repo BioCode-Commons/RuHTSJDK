@@ -34,7 +34,9 @@ use std::borrow::Borrow;
 impl SortOrder {
     /// Obtain fresh comparator state on every call, including new library
     /// identifier assignments for the duplicate ordering.
-    pub fn getComparatorInstance(self) -> Option<Box<dyn SAMRecordComparator + Send + Sync>> {
+    pub(crate) fn getComparatorInstance(
+        self,
+    ) -> Option<Box<dyn SAMRecordComparator + Send + Sync>> {
         match self {
             Self::unknown | Self::unsorted => None,
             Self::queryname => Some(Box::new(SAMRecordQueryNameComparator)),

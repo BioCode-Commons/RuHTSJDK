@@ -191,7 +191,7 @@ impl BAMReaderType {
     pub const fn fileExtension(self) -> &'static str {
         "bam"
     }
-    pub const fn indexExtension(self) -> &'static str {
+    pub(crate) const fn indexExtension(self) -> &'static str {
         match self {
             Self::BAM_TYPE => "bai",
             Self::BAM_CSI_TYPE => "csi",
@@ -432,7 +432,7 @@ impl<'a> BAMFileReader<'a> {
         )
     }
     /// The file constructor with an explicit HTSJDK asynchronous I/O switch.
-    pub fn withAsyncOptions(
+    pub(crate) fn withAsyncOptions(
         path: impl AsRef<Path>,
         index: Option<&Path>,
         eagerDecode: bool,
@@ -527,7 +527,7 @@ impl<'a> BAMFileReader<'a> {
             name.as_deref(),
         )
     }
-    pub fn fromSeekableWithIndex(
+    pub(crate) fn fromSeekableWithIndex(
         stream: impl SeekableStream + 'a,
         index: impl SeekableStream + 'a,
         eagerDecode: bool,
@@ -542,7 +542,7 @@ impl<'a> BAMFileReader<'a> {
     }
     /// An owned, potentially nonseekable data source. For borrowed input
     /// the synchronous fromInputStream overload has no Send restriction.
-    pub fn fromInputStreamWithAsyncIo(
+    pub(crate) fn fromInputStreamWithAsyncIo(
         stream: impl Read + Send + 'static,
         index: Option<&Path>,
         eagerDecode: bool,
@@ -573,7 +573,7 @@ impl<'a> BAMFileReader<'a> {
             None,
         )
     }
-    pub fn fromSeekableWithAsyncIo(
+    pub(crate) fn fromSeekableWithAsyncIo(
         stream: impl SeekableStream + Send + 'static,
         index: Option<&Path>,
         eagerDecode: bool,
@@ -600,7 +600,7 @@ impl<'a> BAMFileReader<'a> {
     }
     /// The index is never read by the decompression worker and may borrow
     /// data even when the BAM source is read asynchronously.
-    pub fn fromSeekableWithIndexAndAsyncIo(
+    pub(crate) fn fromSeekableWithIndexAndAsyncIo(
         stream: impl SeekableStream + Send + 'static,
         index: impl SeekableStream + 'a,
         eagerDecode: bool,
@@ -661,7 +661,7 @@ impl<'a> BAMFileReader<'a> {
             source: None,
         })
     }
-    pub fn findVirtualOffsetOfFirstRecord(path: impl AsRef<Path>) -> Result<i64> {
+    pub(crate) fn findVirtualOffsetOfFirstRecord(path: impl AsRef<Path>) -> Result<i64> {
         let mut reader = Self::withOptions(
             path,
             None,
@@ -675,7 +675,9 @@ impl<'a> BAMFileReader<'a> {
         Ok(offset)
     }
     /// The borrowed input remains open and may be repositioned by the caller.
-    pub fn findVirtualOffsetOfFirstRecordInStream(stream: &mut dyn SeekableStream) -> Result<i64> {
+    pub(crate) fn findVirtualOffsetOfFirstRecordInStream(
+        stream: &mut dyn SeekableStream,
+    ) -> Result<i64> {
         let source = stream.getSource().map(str::to_owned);
         let mut compressed = BlockCompressedInputStream::fromSeekable(stream);
         Self::readHeader(
@@ -764,7 +766,7 @@ impl<'a> BAMFileReader<'a> {
             .map_err(|e| Error::Sam(e.to_string()))
     }
     /// Attach a caller-owned reader identity and the exact virtual span to each record.
-    pub fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
+    pub(crate) fn enableFileSource(&mut self, reader: Option<Source>, enabled: bool) {
         self.source = if enabled { reader } else { None };
     }
     pub fn enableIndexCaching(&mut self, enabled: bool) -> Result<()> {
@@ -785,10 +787,10 @@ impl<'a> BAMFileReader<'a> {
         self.map = enabled;
         Ok(())
     }
-    pub fn enableCrcChecking(&mut self, enabled: bool) {
+    pub(crate) fn enableCrcChecking(&mut self, enabled: bool) {
         self.stream.setCheckCrcs(enabled);
     }
-    pub fn setSAMRecordFactory(&mut self, factory: Factory) {
+    pub(crate) fn setSAMRecordFactory(&mut self, factory: Factory) {
         self.factory = factory;
     }
     pub fn r#type(&mut self) -> Result<BAMReaderType> {
@@ -907,7 +909,7 @@ impl<'a> BAMFileReader<'a> {
             LoadedIndex::Csi(index) => index.getNoCoordinateCount()?,
         })
     }
-    pub fn hasBrowseableIndex(&mut self) -> Result<bool> {
+    pub(crate) fn hasBrowseableIndex(&mut self) -> Result<bool> {
         Ok(self.hasIndex() && !matches!(self.load_index()?, LoadedIndex::Disk(_)))
     }
     pub fn getBrowseableIndex(&mut self) -> Result<&mut (dyn BAMReaderIndex<'a> + 'a)> {

@@ -11,8 +11,8 @@ use super::{
     AbstractBAMFileIndex, BAMFileConstants as Constants, BAMFileSpan, BAMIndex, BAMIndexContent,
     BAMIndexError as Error, BAMIndexMetaData, Bin, BinList, BinWithOffset,
     BinningIndexContentBinList, BrowseableBAMIndex, CandidateBins, Chunk,
-    GenomicIndexUtil as Genomic, IndexFileBuffer, IndexFileBufferFactory as Buffers,
-    IndexStreamBuffer, LinearIndex, SAMException, SAMSequenceDictionary,
+    GenomicIndexUtil as Genomic, IndexFileBuffer, IndexFileBufferFactory as Buffers, SAMException,
+    SAMSequenceDictionary,
 };
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -21,23 +21,20 @@ type Result<T> = std::result::Result<T, Error>;
 /// The CSI variant of the populated bin list. Only bins present in the
 /// index occupy memory, including those with no chunks in the query region.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CSIIndexBinList {
+pub(crate) struct CSIIndexBinList {
     bins: BTreeMap<i32, BinWithOffset>,
     pub numberOfNonNullBins: i32,
     pub maxBinNumber: i32,
 }
 
 impl CSIIndexBinList {
-    pub fn getBin(&self, number: i32) -> Result<Option<&BinWithOffset>> {
+    pub(crate) fn getBin(&self, number: i32) -> Result<Option<&BinWithOffset>> {
         if number < 0 {
             return Err(index_error(number, self.maxBinNumber.wrapping_add(1)));
         }
         Ok(self.bins.get(&number))
     }
-    pub const fn getNumberOfNonNullBins(&self) -> i32 {
-        self.numberOfNonNullBins
-    }
-    pub fn iterator(&self) -> impl Iterator<Item = &BinWithOffset> {
+    pub(crate) fn iterator(&self) -> impl Iterator<Item = &BinWithOffset> {
         self.bins.values()
     }
 }
@@ -61,25 +58,10 @@ impl CSIIndexContent {
     pub const fn getReferenceSequence(&self) -> i32 {
         self.reference
     }
-    pub const fn getBins(&self) -> &CSIIndexBinList {
-        &self.bins
-    }
-    pub const fn getNumberOfNonNullBins(&self) -> i32 {
-        self.bins.numberOfNonNullBins
-    }
-    pub fn containsBin(&self, bin: &Bin) -> Result<bool> {
-        Ok(self.bins.getBin(bin.getBinNumber())?.is_some())
-    }
     pub const fn getMetaData(&self) -> Option<&BAMIndexMetaData> {
         Some(&self.metadata)
     }
-    pub const fn getLinearIndex(&self) -> Option<&LinearIndex> {
-        None
-    }
-    pub const fn getLinearIndexOrNull(&self) -> Option<&LinearIndex> {
-        None
-    }
-    pub fn getAllChunks(&self) -> Vec<Chunk> {
+    pub(crate) fn getAllChunks(&self) -> Vec<Chunk> {
         self.bins
             .iterator()
             .flat_map(|b| b.getChunkList())
@@ -88,7 +70,7 @@ impl CSIIndexContent {
     }
     /// Adapt to APIs accepting plain BAM bins. The result drops CSI lower
     /// offsets and allocates one slot for each possible bin of this contig.
-    pub fn toBAMIndexContent(&self) -> Result<BAMIndexContent> {
+    pub(crate) fn toBAMIndexContent(&self) -> Result<BAMIndexContent> {
         let length = (self.bins.maxBinNumber + 1) as usize;
         let mut bins = Vec::new();
         bins.try_reserve_exact(length)
@@ -126,24 +108,6 @@ fn bin_text(bin: &Bin, with_offset: bool) -> String {
 
 // IndexStreamBuffer preserves HTSJDK's signed int position conversion.
 // The optional raw-stream adapter retains the stream's full byte address.
-struct Raw64<S>(S);
-impl<S: SeekableStream> IndexFileBuffer for Raw64<S> {
-    fn readBytes(&mut self, data: &mut [u8]) -> io::Result<()> {
-        IndexStreamBuffer::new(&mut self.0).readBytes(data)
-    }
-    fn skipBytes(&mut self, count: i32) -> io::Result<()> {
-        IndexStreamBuffer::new(&mut self.0).skipBytes(count)
-    }
-    fn position(&self) -> io::Result<i64> {
-        self.0.position()
-    }
-    fn seek(&mut self, position: i64) -> io::Result<()> {
-        self.0.seek(position)
-    }
-    fn close(&mut self) -> io::Result<()> {
-        self.0.close()
-    }
-}
 
 pub struct CSIIndex<'a> {
     buffer: Box<dyn IndexFileBuffer + 'a>,
@@ -184,15 +148,6 @@ impl<'a> CSIIndex<'a> {
             source.as_deref(),
             dictionary,
         )
-    }
-    /// For an uncompressed index larger than 2 GiB, opt into wide byte
-    /// addresses. Use fromSeekable for BGZF and for Java-compatible raw I/O.
-    pub fn fromRawSeekable64(
-        stream: impl SeekableStream + 'a,
-        dictionary: Option<&SAMSequenceDictionary>,
-    ) -> Result<Self> {
-        let source = stream.getSource().map(str::to_owned);
-        Self::fromBuffer(Box::new(Raw64(stream)), source.as_deref(), dictionary)
     }
     pub fn fromBuffer(
         buffer: Box<dyn IndexFileBuffer + 'a>,
@@ -296,15 +251,8 @@ impl<'a> CSIIndex<'a> {
     pub const fn getMaxSpan(&self) -> i32 {
         1i32.wrapping_shl((self.shift + 3 * (self.depth - 1)) as u32)
     }
-    /// Full coordinate span before narrowing to the Java int representation.
-    pub const fn getMaxSpan64(&self) -> i64 {
-        1i64 << (self.shift + 3 * (self.depth - 1))
-    }
     pub fn getAuxData(&self) -> &[u8] {
         &self.aux
-    }
-    pub fn getAuxDataMut(&mut self) -> &mut [u8] {
-        &mut self.aux
     }
     pub const fn getNumberOfReferences(&self) -> i32 {
         self.references
@@ -352,7 +300,7 @@ impl<'a> CSIIndex<'a> {
     pub fn getLevelForBin(&self, bin: &Bin) -> Result<i32> {
         self.getLevelForOptionalBin(Some(bin))
     }
-    pub fn getLevelForOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
+    pub(crate) fn getLevelForOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
         self.level_for_bin(bin, false)
     }
     fn level_for_bin(&self, bin: Option<&Bin>, with_offset: bool) -> Result<i32> {
@@ -382,25 +330,6 @@ impl<'a> CSIIndex<'a> {
     }
     pub fn getLastLocusInBin(&self, bin: &Bin) -> Result<i32> {
         self.locus(Some(bin), false)
-    }
-    pub fn getFirstLocusInOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
-        self.locus(bin, true)
-    }
-    pub fn getLastLocusInOptionalBin(&self, bin: Option<&Bin>) -> Result<i32> {
-        self.locus(bin, false)
-    }
-    /// Inclusive one-based coordinates without int truncation.
-    pub fn getFirstLocusInBin64(&self, bin: &Bin) -> Result<i64> {
-        let level = self.getLevelForBin(bin)?;
-        let index = bin.getBinNumber() - self.getFirstBinInLevelForCSI(level)?;
-        Ok(i64::from(index) * (self.getMaxSpan64() / i64::from(self.getLevelSize(level)?)) + 1)
-    }
-    pub fn getLastLocusInBin64(&self, bin: &Bin) -> Result<i64> {
-        let level = self.getLevelForBin(bin)?;
-        let index = bin.getBinNumber() - self.getFirstBinInLevelForCSI(level)?;
-        i64::from(index + 1)
-            .checked_mul(self.getMaxSpan64() / i64::from(self.getLevelSize(level)?))
-            .ok_or_else(|| invalid("CSI bin exceeds the signed long coordinate range"))
     }
     pub fn getParentBinNumber(&self, number: i32) -> Result<i32> {
         if number >= self.getMaxBins() {

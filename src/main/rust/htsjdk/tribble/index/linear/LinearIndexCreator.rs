@@ -67,12 +67,6 @@ impl LinearIndexCreator {
             blocks: Vec::new(),
         }
     }
-    /// Set explicit limits for the optimization performed by finalizeIndex.
-    pub fn withOptimizationLimits(mut self, threshold: f64, occupied_limit: i64) -> Self {
-        self.threshold = threshold;
-        self.occupied_limit = occupied_limit;
-        self
-    }
     pub fn defaultBinSize(&self) -> i32 {
         Self::DEFAULT_BIN_WIDTH
     }

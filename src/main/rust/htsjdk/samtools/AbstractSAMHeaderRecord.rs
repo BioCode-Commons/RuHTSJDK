@@ -34,7 +34,6 @@ use std::fmt;
 pub trait AbstractSAMHeaderRecord {
     fn getAttributes(&self) -> &[(String, String)];
     fn setAttribute(&mut self, key: &str, value: Option<&str>);
-    fn getStandardTags(&self) -> &'static [&'static str];
     fn getSAMString(&self) -> String;
 
     fn getAttribute(&self, key: &str) -> Option<&str> {
@@ -89,9 +88,6 @@ impl Attributes {
     pub(super) fn entries(&self) -> &[(String, String)] {
         &self.0
     }
-    pub(super) fn entries_mut(&mut self) -> impl Iterator<Item = (&str, &mut String)> {
-        self.0.iter_mut().map(|(k, v)| (k.as_str(), v))
-    }
     pub(super) fn get(&self, key: &str) -> Option<&str> {
         lookup(&self.0, key)
     }
@@ -134,9 +130,6 @@ macro_rules! header_record {
     ($record:ident $(, $id:ident)?) => {
         impl $record {
             pub fn getAttributes(&self) -> &[(String,String)] { self.attributes.entries() }
-            pub fn getAttributesMut(&mut self) -> impl Iterator<Item=(&str,&mut String)> {
-                self.attributes.entries_mut()
-            }
             pub fn getAttribute(&self, key:&str) -> Option<&str> { self.attributes.get(key) }
             pub fn setAttribute(&mut self,key:&str,value:Option<&str>) { self.attributes.set(key,value); }
             pub fn setTagAttribute(&mut self,tag:super::SAMTag,value:Option<&str>) {
@@ -145,14 +138,12 @@ macro_rules! header_record {
             pub fn setObjectAttribute(&mut self,key:&str,value:Option<&dyn std::fmt::Display>) {
                 super::AbstractSAMHeaderRecord::setObjectAttribute(self,key,value);
             }
-            pub fn getStandardTags(&self) -> &'static [&'static str] { Self::STANDARD_TAGS }
             pub fn equals(&self,other:&Self) -> bool { self==other }
             pub fn toString(&self)->String { self.to_string() }
         }
         impl super::AbstractSAMHeaderRecord for $record {
             fn getAttributes(&self) -> &[(String,String)] { Self::getAttributes(self) }
             fn setAttribute(&mut self,key:&str,value:Option<&str>) { Self::setAttribute(self,key,value); }
-            fn getStandardTags(&self) -> &'static [&'static str] { Self::STANDARD_TAGS }
             fn getSAMString(&self)->String { Self::getSAMString(self) }
             $(fn getId(&self)->Result<Option<&str>,String> { Ok(self.$id()) })?
         }

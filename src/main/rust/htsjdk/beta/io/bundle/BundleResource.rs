@@ -215,19 +215,12 @@ pub(super) struct StreamInfo {
     pub hash: i32,
 }
 impl StreamInfo {
-    pub fn new<T>() -> Self {
+    pub(super) fn new<T>() -> Self {
         let id = next_id();
         Self {
             id,
             text: format!("{}@{id:x}", std::any::type_name::<T>()),
             hash: id as i32,
-        }
-    }
-    pub fn named(text: &str, hash: i32) -> Self {
-        Self {
-            id: next_id(),
-            text: text.into(),
-            hash,
         }
     }
 }

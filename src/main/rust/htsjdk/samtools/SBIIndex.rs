@@ -99,14 +99,8 @@ impl SBIIndexHeader {
     pub fn getMd5(&self) -> Option<&[u8]> {
         self.md5.as_deref()
     }
-    pub fn getMd5Mut(&mut self) -> Option<&mut [u8]> {
-        self.md5.as_deref_mut()
-    }
     pub fn getUuid(&self) -> Option<&[u8]> {
         self.uuid.as_deref()
-    }
-    pub fn getUuidMut(&mut self) -> Option<&mut [u8]> {
-        self.uuid.as_deref_mut()
     }
     pub const fn getTotalNumberOfRecords(&self) -> i64 {
         self.records
@@ -233,9 +227,6 @@ impl SBIIndex {
     }
     pub fn getVirtualOffsets(&self) -> &[i64] {
         &self.offsets
-    }
-    pub fn getVirtualOffsetsMut(&mut self) -> &mut [i64] {
-        &mut self.offsets
     }
     pub fn size(&self) -> i64 {
         self.offsets.len() as i64

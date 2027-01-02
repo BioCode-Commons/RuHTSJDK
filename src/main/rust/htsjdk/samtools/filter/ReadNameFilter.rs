@@ -41,38 +41,16 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct ReadNameFilter {
     names: HashSet<String>,
-    contains_null: bool,
     includeReads: bool,
 }
 
 impl ReadNameFilter {
     /// Take ownership of the supplied names, deduplicating repeated entries.
     pub fn new<S: Into<String>>(names: impl IntoIterator<Item = S>, includeReads: bool) -> Self {
-        Self::fromOptionalNames(names.into_iter().map(Some), includeReads)
-    }
-
-    /// A null set member in Java matches an unset read name.
-    pub fn fromOptionalNames<S: Into<String>>(
-        names: impl IntoIterator<Item = Option<S>>,
-        includeReads: bool,
-    ) -> Self {
-        let mut result = Self {
-            names: HashSet::new(),
-            contains_null: false,
+        Self {
+            names: names.into_iter().map(Into::into).collect(),
             includeReads,
-        };
-        for name in names {
-            if let Some(name) = name {
-                result.names.insert(name.into());
-            } else {
-                result.contains_null = true;
-            }
         }
-        result
-    }
-
-    pub fn namesMut(&mut self) -> &mut HashSet<String> {
-        &mut self.names
     }
 
     /// The File overload checks the on-disk size before decompression.
@@ -144,7 +122,6 @@ impl ReadNameFilter {
         }
         Ok(Self {
             names,
-            contains_null: false,
             includeReads,
         })
     }
@@ -158,7 +135,7 @@ impl SamRecordFilter for ReadNameFilter {
     fn filterOut(&mut self, record: &SAMRecord) -> Result<bool, SAMRecordError> {
         let listed = record
             .tryGetReadName()?
-            .map_or(self.contains_null, |name| self.names.contains(name));
+            .is_some_and(|name| self.names.contains(name));
         Ok(listed != self.includeReads)
     }
     fn filterOutPair(

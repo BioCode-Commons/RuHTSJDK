@@ -48,7 +48,7 @@ impl CramHeader {
     pub const fn getId(&self) -> &[u8; 20] {
         &self.id
     }
-    pub fn getIdMut(&mut self) -> &mut [u8; 20] {
+    pub(crate) fn getIdMut(&mut self) -> &mut [u8; 20] {
         &mut self.id
     }
     pub const fn getCRAMVersion(&self) -> CRAMVersion {

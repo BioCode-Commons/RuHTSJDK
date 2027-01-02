@@ -62,7 +62,9 @@ impl fmt::Display for OpenFailure {
         self.path.display().fmt(f)?;
         if self.class_name() == "java.nio.file.FileSystemException" {
             let text = self.cause.to_string();
-            let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
+            let reason = text
+                .split_once(" (os error ")
+                .map_or(text.as_str(), |(s, _)| s);
             write!(f, ": {reason}")?;
         }
         Ok(())
@@ -110,7 +112,10 @@ impl Failure {
         Self::IllegalArgument(message.into())
     }
     pub(super) fn open(path: &Path, cause: io::Error) -> Self {
-        let error = OpenFailure { path: path.to_owned(), cause };
+        let error = OpenFailure {
+            path: path.to_owned(),
+            cause,
+        };
         Self::Io(io::Error::new(error.cause.kind(), error))
     }
     fn state(message: impl Into<String>) -> Self {
@@ -362,21 +367,12 @@ impl<'a> FastaReferenceWriter<'a> {
         offset: i32,
         length: i32,
     ) -> Result<&mut Self> {
-        self.appendNullableRange(Some(bases), offset, length)
-    }
-    pub fn appendNullableRange(
-        &mut self,
-        bases: Option<&[u8]>,
-        offset: i32,
-        length: i32,
-    ) -> Result<&mut Self> {
         self.ensure_open()?;
         if self.name.is_none() {
             return Err(Failure::state(
                 "trying to add bases without starting a sequence",
             ));
         }
-        let bases = bases.ok_or_else(|| Failure::argument("input bases cannot be null."))?;
         let end = offset.wrapping_add(length);
         if i64::from(end) > bases.len() as i64 {
             return Err(Failure::argument(

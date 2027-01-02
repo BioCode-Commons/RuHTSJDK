@@ -125,16 +125,7 @@ impl BasicFastqWriter<BufWriter<File>> {
     }
 }
 
-impl<'a> BasicFastqWriter<BlockCompressedOutputStream<'a>> {
-    /// Explicit BGZF output. This also closes the block writer to emit its
-    /// terminator and any attached index.
-    pub fn fromBlockCompressed(stream: BlockCompressedOutputStream<'a>) -> Self {
-        Self {
-            close_action: Some(BlockCompressedOutputStream::close),
-            ..Self::new(stream)
-        }
-    }
-}
+impl<'a> BasicFastqWriter<BlockCompressedOutputStream<'a>> {}
 
 impl<W: Write> BasicFastqWriter<W> {
     /// Use a caller-supplied writer without inspecting the output filename.

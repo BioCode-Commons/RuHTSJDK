@@ -83,7 +83,6 @@ fn codec_error(error: io::Error) -> SAMException {
 
 enum OutputState {
     Owned,
-    BorrowedReusable,
     ClosedFile,
 }
 
@@ -97,14 +96,6 @@ impl<'a> BinaryBAMIndexWriter<'a> {
     pub fn new(nRef: i32, output: impl Write + 'a) -> Result<Self, SAMException> {
         Self::start(nRef, BinaryCodec::fromOutputStream(output))
             .map_err(|e| SAMException::withMessageAndCause("Exception opening output stream", e))
-    }
-    /// Borrow a sink whose Java counterpart stays writable after close,
-    /// such as ByteArrayOutputStream. Every close flushes the sink. Ownership
-    /// remains with the caller. Use new or fromFile for closing outputs.
-    pub fn fromReusableStream(nRef: i32, output: &'a mut impl Write) -> Result<Self, SAMException> {
-        let mut writer = Self::new(nRef, output)?;
-        writer.state = OutputState::BorrowedReusable;
-        Ok(writer)
     }
 
     pub fn fromFile(nRef: i32, path: impl AsRef<Path>) -> Result<Self, SAMException> {
@@ -235,14 +226,6 @@ impl<'a> BinaryBAMIndexWriter<'a> {
             .map_err(codec_error)
     }
     pub fn close(&mut self) -> Result<(), SAMException> {
-        if matches!(self.state, OutputState::BorrowedReusable) {
-            return self
-                .codec
-                .getOutputStream()
-                .expect("borrowed output")
-                .flush()
-                .map_err(codec_error);
-        }
         if matches!(self.state, OutputState::ClosedFile) {
             return self
                 .codec

@@ -90,7 +90,7 @@ impl CompressionHeaderFactory {
 
     /// Use the map attached to a typed strategy, falling back to the profile
     /// if it has no custom map. The strategy and all headers keep live aliases.
-    pub fn withCustomEncodingMap(
+    pub(crate) fn withCustomEncodingMap(
         strategy: Strategy<EncodingMap>,
     ) -> io::Result<CompressionHeaderFactory<EncodingMap>> {
         let map = match strategy.getCustomCompressionHeaderEncodingMap() {
@@ -100,7 +100,7 @@ impl CompressionHeaderFactory {
         Ok(CompressionHeaderFactory::from_parts(strategy, map))
     }
 
-    pub fn updateSubstitutionCodes(
+    pub(crate) fn updateSubstitutionCodes(
         records: &mut [Record],
         matrix: &SubstitutionMatrix,
     ) -> io::Result<()> {
@@ -120,7 +120,7 @@ impl CompressionHeaderFactory {
         Ok(())
     }
 
-    pub const fn getTagType(id: i32) -> i8 {
+    pub(crate) const fn getTagType(id: i32) -> i8 {
         id as i8
     }
 
@@ -135,17 +135,7 @@ impl CompressionHeaderFactory {
         Ok(range)
     }
 
-    pub fn getUnusedByte(bytes: &[u8]) -> i32 {
-        let mut used = [false; Self::BYTE_SPACE_SIZE as usize];
-        for &byte in bytes {
-            used[byte as usize] = true;
-        }
-        used.iter()
-            .position(|&b| !b)
-            .map_or(Self::ALL_BYTES_USED, |b| b as i32)
-    }
-
-    pub fn getTagValueByteSize(kind: i8, value: &Value) -> io::Result<i32> {
+    pub(crate) fn getTagValueByteSize(kind: i8, value: &Value) -> io::Result<i32> {
         match kind as u8 {
             b'A' | b'c' | b'C' => Ok(1),
             b's' | b'S' => Ok(2),
@@ -189,10 +179,6 @@ impl<M> CompressionHeaderFactory<M> {
 
     pub fn getEncodingStrategy(&self) -> &Strategy<M> {
         &self.strategy
-    }
-
-    pub fn getEncodingStrategyMut(&mut self) -> &mut Strategy<M> {
-        &mut self.strategy
     }
 
     pub fn createCompressionHeader(
@@ -240,16 +226,6 @@ impl<M> CompressionHeaderFactory<M> {
             }
         }
         Ok(())
-    }
-
-    pub fn getDataForTag(&mut self, records: &[Record], id: i32) -> io::Result<Vec<u8>> {
-        // The caller owns the resulting bytes. No second full-size buffer
-        // needs to survive the return or a failure partway through the tags.
-        let mut bytes = Vec::new();
-        for tag in values(records, id) {
-            bytes.extend_from_slice(&tag.getValueAsByteArray().map_err(invalid)?);
-        }
-        Ok(bytes)
     }
 
     fn getTagTrialCompressor(&mut self, id: i32) -> io::Result<Compressor> {

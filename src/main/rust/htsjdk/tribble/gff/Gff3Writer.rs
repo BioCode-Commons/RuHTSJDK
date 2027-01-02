@@ -16,34 +16,7 @@ use std::{
     path::Path,
 };
 
-trait ManagedOutput: Write {
-    fn close(&mut self) -> io::Result<()>;
-}
-struct OutputWithClose<W, F> {
-    stream: W,
-    close: F,
-}
-impl<W: Write, F> Write for OutputWithClose<W, F> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.write(bytes)
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.stream.write_all(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
-}
-impl<W: Write, F: FnMut(&mut W) -> io::Result<()>> ManagedOutput for OutputWithClose<W, F> {
-    fn close(&mut self) -> io::Result<()> {
-        (self.close)(&mut self.stream)
-    }
-}
-
 enum Output<'a> {
-    Managed(Box<dyn ManagedOutput + 'a>),
     Plain(Box<dyn Write + 'a>),
     Path(Box<BufWriter<File>>),
     AfterClose {
@@ -154,18 +127,6 @@ impl<'a> Gff3Writer<'a> {
         Self::initialize(Output::Plain(Box::new(stream)))
     }
 
-    /// Supply the close behavior of a custom Java-style output stream.
-    /// Every explicit close reaches the callback, even after a successful
-    /// close or an error. The stream decides whether later writes succeed.
-    /// The writer does not implicitly flush before the callback.
-    pub fn withClose<W, F>(stream: W, close: F) -> io::Result<Self>
-    where
-        W: Write + 'a,
-        F: FnMut(&mut W) -> io::Result<()> + 'a,
-    {
-        Self::initialize(Output::Managed(Box::new(OutputWithClose { stream, close })))
-    }
-
     fn initialize(out: Output<'a>) -> io::Result<Self> {
         let mut writer = Self { out: Some(out) };
         writer
@@ -188,7 +149,6 @@ impl<'a> Gff3Writer<'a> {
     fn output(&mut self) -> io::Result<&mut (dyn Write + 'a)> {
         match self.out.as_mut() {
             Some(Output::Plain(out)) => Ok(out.as_mut()),
-            Some(Output::Managed(out)) => Ok(out.as_mut()),
             Some(Output::Path(out)) => Ok(out.as_mut()),
             Some(Output::AfterClose { compressed, tail }) => {
                 if tail.is_none() {
@@ -260,7 +220,10 @@ impl<'a> Gff3Writer<'a> {
     pub fn escapeString(&self, value: &str) -> String {
         Self::encodeString(value)
     }
-    pub fn writeAttributes(&mut self, attributes: &[(String, Vec<String>)]) -> io::Result<()> {
+    pub(crate) fn writeAttributes(
+        &mut self,
+        attributes: &[(String, Vec<String>)],
+    ) -> io::Result<()> {
         if attributes.is_empty() {
             return self.output()?.write_all(b".");
         }
@@ -272,7 +235,7 @@ impl<'a> Gff3Writer<'a> {
         }
         Ok(())
     }
-    pub fn writeKeyValuePair(&mut self, key: &str, values: &[String]) -> io::Result<()> {
+    pub(crate) fn writeKeyValuePair(&mut self, key: &str, values: &[String]) -> io::Result<()> {
         self.text(key)?;
         let delimiter_error = |e: io::Error| {
             if unchecked(&e) {
@@ -286,10 +249,10 @@ impl<'a> Gff3Writer<'a> {
                 )),
             )
         };
-        self.output()?.write_all(b"=").map_err(&delimiter_error)?;
+        self.output()?.write_all(b"=").map_err(delimiter_error)?;
         for (i, value) in values.iter().enumerate() {
             if i != 0 {
-                self.output()?.write_all(b",").map_err(&delimiter_error)?;
+                self.output()?.write_all(b",").map_err(delimiter_error)?;
             }
             self.text(&Self::escaped(value))?;
         }
@@ -405,7 +368,6 @@ impl<'a> Gff3Writer<'a> {
     pub fn close(&mut self) -> io::Result<()> {
         if let Some(output) = self.out.as_mut() {
             self.out = match output {
-                Output::Managed(out) => return out.close(),
                 Output::Plain(out) => {
                     out.flush()?;
                     None

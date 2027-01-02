@@ -42,8 +42,7 @@ use crate::htsjdk::{
 };
 use flate2::read::MultiGzDecoder;
 use std::{
-    fs::File,
-    io::{self, BufReader, Cursor, Read, Seek},
+    io::{self, BufReader, Cursor, Read},
     path::Path,
     sync::Arc,
 };
@@ -94,36 +93,11 @@ impl VCFIteratorBuilder {
             failed: false,
         }))
     }
-    pub fn openOptional<'a, R: Read + 'a>(
-        &self,
-        input: Option<R>,
-    ) -> io::Result<Box<dyn VCFIterator + 'a>> {
-        self.open(input.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                VCFCodecError::new("java.lang.IllegalArgumentException", "input stream is null"),
-            )
-        })?)
-    }
     pub fn openPath(&self, path: impl AsRef<Path>) -> io::Result<Box<dyn VCFIterator>> {
         self.open(SeekablePathStream::new(path)?)
     }
-    pub fn openPathWithWrapper<C: Read + Seek + Send + 'static>(
-        &self,
-        path: impl AsRef<Path>,
-        wrapper: impl FnOnce(File) -> io::Result<C>,
-    ) -> io::Result<Box<dyn VCFIterator>> {
-        self.open(SeekablePathStream::withWrapper(path, wrapper)?)
-    }
     pub fn openResource(&self, path: &str) -> io::Result<Box<dyn VCFIterator>> {
         self.open(ParsingUtils::openResourceStream(path)?)
-    }
-    pub fn openResourceWithWrapper(
-        &self,
-        path: &str,
-        wrapper: impl FnOnce(File) -> File,
-    ) -> io::Result<Box<dyn VCFIterator>> {
-        self.open(ParsingUtils::openResourceStreamWithWrapper(path, wrapper)?)
     }
 
     // IOUtil.isGZIPInputStream tests for a readable first byte and rewinds.

@@ -32,9 +32,6 @@ impl MathUtils {
     pub const fn new() -> Self {
         Self
     }
-    pub const fn runningStat() -> RunningStat {
-        RunningStat::new()
-    }
 }
 
 /// Welford's one-pass mean and sum of squared deviations.

@@ -118,7 +118,7 @@ impl Bin {
 
     /// Edit chunk coordinates in place. The builder stays bound to its selected
     /// slot. Use setChunkList to replace the list or change its length.
-    pub fn getChunkListMut(&mut self) -> &mut [Chunk] {
+    pub(crate) fn getChunkListMut(&mut self) -> &mut [Chunk] {
         self.chunks.as_deref_mut().unwrap_or_default()
     }
 
@@ -130,7 +130,7 @@ impl Bin {
 
     /// Bind the builder to a specific list element, preserving object identity
     /// even when several chunks have the same coordinates.
-    pub fn setLastChunkFromList(&mut self, index: usize) -> Result<(), String> {
+    pub(crate) fn setLastChunkFromList(&mut self, index: usize) -> Result<(), String> {
         let len = self.getChunkList().len();
         if index >= len {
             return Err(format!("Index {index} out of bounds for length {len}"));
@@ -146,7 +146,7 @@ impl Bin {
         }
     }
 
-    pub fn getLastChunkMut(&mut self) -> Option<&mut Chunk> {
+    pub(crate) fn getLastChunkMut(&mut self) -> Option<&mut Chunk> {
         match self.last_chunk.as_mut()? {
             LastChunk::InList(index) => self.chunks.as_mut()?.get_mut(*index),
             LastChunk::Detached(chunk) => Some(chunk),

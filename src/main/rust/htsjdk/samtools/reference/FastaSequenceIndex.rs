@@ -175,13 +175,6 @@ impl FastaSequenceIndex {
     /// Write the five tab-separated columns in entry order, with LF line endings.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let mut output = BufWriter::new(File::create(path)?);
-        self.writeTo(&mut output)?;
-        output.flush()
-    }
-
-    /// Stream counterpart to write. Flushing a borrowed writer remains the
-    /// responsibility of its owner.
-    pub fn writeTo(&self, mut output: impl Write) -> io::Result<()> {
         for entry in self {
             writeln!(
                 output,
@@ -193,7 +186,7 @@ impl FastaSequenceIndex {
                 entry.getBytesPerLine()
             )?;
         }
-        Ok(())
+        output.flush()
     }
 
     pub fn hasIndexEntry(&self, contig_name: &str) -> bool {

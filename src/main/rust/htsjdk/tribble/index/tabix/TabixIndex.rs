@@ -225,14 +225,8 @@ impl TabixIndex {
     pub fn getFormatSpec(&self) -> &TabixFormat {
         &self.format
     }
-    pub fn getFormatSpecMut(&mut self) -> &mut TabixFormat {
-        &mut self.format
-    }
     pub fn getIndices(&self) -> &[Option<BinningIndexContent>] {
         &self.indices
-    }
-    pub fn getIndicesMut(&mut self) -> &mut [Option<BinningIndexContent>] {
-        &mut self.indices
     }
 
     /// The Tabix implementation returns null. A caller using the generic

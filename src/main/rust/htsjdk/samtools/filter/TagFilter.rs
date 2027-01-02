@@ -69,11 +69,6 @@ impl TagFilter {
             includeReads: includeReads.into().unwrap_or(false),
         }
     }
-
-    /// Edit the owned match list between filter calls.
-    pub fn valuesMut(&mut self) -> &mut Vec<Option<SAMTagValue>> {
-        &mut self.values
-    }
 }
 
 // List.contains uses Object.equals. Primitive Java arrays compare by

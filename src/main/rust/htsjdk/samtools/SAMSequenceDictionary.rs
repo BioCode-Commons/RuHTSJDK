@@ -294,16 +294,7 @@ impl SAMSequenceDictionary {
     pub fn getSequenceByIndex(&self, index: i32) -> Option<&SAMSequenceRecord> {
         self.sequences.get(index as usize)
     }
-    /// Direct edits to a record's AN field do not re-index the dictionary.
-    /// Use addAlternativeSequenceName to change both in a single operation.
-    pub fn getSequenceMut<'a>(
-        &mut self,
-        name: impl Into<Option<&'a str>>,
-    ) -> Option<&mut SAMSequenceRecord> {
-        let i = self.position(name.into())?;
-        self.getSequenceByIndexMut(i as i32)
-    }
-    pub fn getSequenceByIndexMut(&mut self, index: i32) -> Option<&mut SAMSequenceRecord> {
+    pub(crate) fn getSequenceByIndexMut(&mut self, index: i32) -> Option<&mut SAMSequenceRecord> {
         let view = self.active_view();
         let record = self.sequences.get_mut(index as usize)?;
         if let Some(view) = view {
@@ -524,17 +515,6 @@ impl SAMSequenceDictionary {
     }
 
     pub fn mergeDictionaries(first: &Self, second: &Self, tags: &[&str]) -> Result<Self, String> {
-        Self::mergeDictionariesWithWarnings(first, second, tags, |_| {})
-    }
-    /// Merge attributes into a fresh dictionary with identical primary
-    /// names in identical order. For optional conflicts the first dictionary
-    /// wins and the supplied callback receives the upstream warning text.
-    pub fn mergeDictionariesWithWarnings(
-        first: &Self,
-        second: &Self,
-        tags: &[&str],
-        mut warn: impl FnMut(&str),
-    ) -> Result<Self, String> {
         if !Self::DEFAULT_DICTIONARY_EQUAL_TAG
             .iter()
             .all(|tag| tags.contains(tag))
@@ -580,12 +560,8 @@ impl SAMSequenceDictionary {
                 let first_value = a.getAttribute(key);
                 let second_value = b.getAttribute(key);
                 if let (Some(left), Some(right)) = (first_value, second_value) {
-                    if left != right {
-                        let message=format!("Found sequence entry for which tags differ: {name} and tag {key} has the two values: {left} and {right}.");
-                        if tags.contains(&key) {
-                            return Err(format!("Cannot merge dictionaries. {message}"));
-                        }
-                        warn(&format!("{message} Using {left}"));
+                    if left != right && tags.contains(&key) {
+                        return Err(format!("Cannot merge dictionaries. Found sequence entry for which tags differ: {name} and tag {key} has the two values: {left} and {right}."));
                     }
                 }
                 record.setAttribute(key, first_value.or(second_value));

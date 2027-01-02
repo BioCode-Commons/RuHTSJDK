@@ -92,12 +92,6 @@ impl SAMReadGroupRecord {
             attributes: Attributes::default(),
         }
     }
-    pub fn fromOptionalId(id: Option<&str>) -> Self {
-        Self {
-            id: id.map(str::to_owned),
-            attributes: Attributes::default(),
-        }
-    }
     pub fn copyWithId(id: impl Into<String>, source: &Self) -> Self {
         Self {
             id: Some(id.into()),

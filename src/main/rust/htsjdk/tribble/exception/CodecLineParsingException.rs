@@ -41,7 +41,7 @@ macro_rules! tribble_runtime_exception {
             pub fn withCause(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
                 Self::withOptionalCause(Some(Box::new(cause)))
             }
-            pub fn withOptionalCause(
+            pub(crate) fn withOptionalCause(
                 cause: Option<Box<dyn std::error::Error + Send + Sync>>,
             ) -> Self {
                 // A cause-only constructor copies Throwable.toString(), including
@@ -70,7 +70,7 @@ macro_rules! tribble_runtime_exception {
                     message, cause,
                 ))
             }
-            pub fn withOptionalMessageAndCause(
+            pub(crate) fn withOptionalMessageAndCause(
                 message: Option<&str>,
                 cause: Option<Box<dyn std::error::Error + Send + Sync>>,
             ) -> Self {

@@ -111,7 +111,7 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self { output }
     }
 
-    pub fn getTagValueType(value: &Value) -> Result<char, Error> {
+    pub(crate) fn getTagValueType(value: &Value) -> Result<char, Error> {
         if let Some(number) = value.asInteger() {
             return match number {
                 -128..=127 => Ok('c'),
@@ -282,9 +282,8 @@ impl<'w, 's> BinaryTagCodec<'w, 's> {
         Self::canonical_group::<true>(input, &[], out, false)
     }
 
-    #[allow(unused_mut)] // Retain the original declaration for source correspondence.
     fn canonical_group<const GROUP: bool>(
-        mut input: &[u8],
+        input: &[u8],
         edits: &[(i16, &str)],
         out: &mut Vec<u8>,
         trim: bool,
@@ -1710,12 +1709,24 @@ mod wide_program_tests {
     fn sort_mixed_tags_and_retain_the_group_slice() {
         let mut output = Vec::new();
         let input = b"ZZBc\x03\0\0\0\xff\0\x01RGZsample\0AAI\xff\0\0\0MDS\x7f\0";
-        let group = Codec::stage_wide_program(input, 3, "next", &mut output).unwrap().unwrap();
-        assert_eq!(output, b"AAC\xffMDc\x7fPGZnext\0RGZsample\0ZZBc\x03\0\0\0\xff\0\x01");
+        let group = Codec::stage_wide_program(input, 3, "next", &mut output)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            output,
+            b"AAC\xffMDc\x7fPGZnext\0RGZsample\0ZZBc\x03\0\0\0\xff\0\x01"
+        );
         assert_eq!(&output[group], b"sample");
         for invalid in [
-            &b"RGZ1\0RGZ2\0"[..], b"ZZBc\x01\0\0\0", b"RGc1", b"XAZ\xff\0",
-            b"PGZ\0", b"DTZLB\0", b"CGBc\0\0\0\0", b"ZAi\0\0\0", b"ZAf\0\0\xc0\x7f",
+            &b"RGZ1\0RGZ2\0"[..],
+            b"ZZBc\x01\0\0\0",
+            b"RGc1",
+            b"XAZ\xff\0",
+            b"PGZ\0",
+            b"DTZLB\0",
+            b"CGBc\0\0\0\0",
+            b"ZAi\0\0\0",
+            b"ZAf\0\0\xc0\x7f",
         ] {
             output.clear();
             assert!(Codec::stage_wide_program(invalid, 1, "p", &mut output).is_none());

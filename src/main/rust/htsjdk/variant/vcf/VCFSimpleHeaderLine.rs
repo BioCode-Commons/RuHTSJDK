@@ -42,16 +42,9 @@ impl VCFSimpleHeaderLine {
     pub const ID_ATTRIBUTE: &'static str = "ID";
     pub const DESCRIPTION_ATTRIBUTE: &'static str = "Description";
     pub fn new(key: &str, name: &str, description: &str) -> Result<Self, Error> {
-        Self::withOptionalDescription(key, Some(name), Some(description))
-    }
-    pub fn withOptionalDescription(
-        key: &str,
-        name: Option<&str>,
-        description: Option<&str>,
-    ) -> Result<Self, Error> {
         let mut fields = VCFHeaderFields::new();
-        fields.insertOptional(Self::DESCRIPTION_ATTRIBUTE, description.map(str::to_owned));
-        Self::initialize(key, name.map(str::to_owned), fields)
+        fields.insert(Self::DESCRIPTION_ATTRIBUTE, description);
+        Self::initialize(key, Some(name.to_owned()), fields)
     }
     pub fn parse(
         line: &str,
@@ -60,22 +53,6 @@ impl VCFSimpleHeaderLine {
         expectedTagOrdering: Option<&[&str]>,
     ) -> Result<Self, Error> {
         Self::parseWithRecommended(line, version, key, expectedTagOrdering, &[])
-    }
-    /// Use Java ArrayList bounds semantics for the expected-tag sequence.
-    pub fn parseWithArrayList(
-        line: &str,
-        version: VCFHeaderVersion,
-        key: &str,
-        expectedTagOrdering: Option<&[&str]>,
-        recommendedTags: &[&str],
-    ) -> Result<Self, Error> {
-        let fields = VCFHeaderLineTranslator::parseLineWithArrayList(
-            version,
-            line,
-            expectedTagOrdering,
-            recommendedTags,
-        )?;
-        Self::fromFields(key, fields)
     }
 
     pub fn parseWithRecommended(
@@ -109,7 +86,7 @@ impl VCFSimpleHeaderLine {
         VCFHeaderLine::validate(&name, "ID")?;
         Ok(Self { base, name, fields })
     }
-    pub fn getGenericFieldValue(&self, key: &str) -> Option<&str> {
+    pub(crate) fn getGenericFieldValue(&self, key: &str) -> Option<&str> {
         self.fields.get(key)
     }
     pub fn getGenericFields(&self) -> &VCFHeaderFields {

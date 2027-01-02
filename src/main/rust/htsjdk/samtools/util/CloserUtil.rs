@@ -73,11 +73,6 @@ impl CloserUtil {
     pub fn close(resource: &mut (impl Closeable + ?Sized)) {
         let _ = resource.close();
     }
-    pub fn closeNullable(resource: Option<&mut dyn Closeable>) {
-        if let Some(value) = resource {
-            Self::close(value);
-        }
-    }
     pub fn closeAll<'a>(resources: impl IntoIterator<Item = &'a mut dyn Closeable>) {
         for resource in resources {
             Self::close(resource);

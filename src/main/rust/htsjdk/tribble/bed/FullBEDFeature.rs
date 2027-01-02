@@ -54,10 +54,6 @@ impl FullBEDFeature {
         self.exons = exons.into();
     }
 
-    pub fn getExonsMut(&mut self) -> Option<&mut Vec<Option<Exon>>> {
-        self.exons.as_mut()
-    }
-
     /// The object overload resets the entire list before appending a null exon.
     pub fn addExon(&mut self, exon: impl Into<Option<Exon>>) -> Result<(), &'static str> {
         let exon = exon.into();
@@ -229,9 +225,6 @@ impl<const USE_PARENT_BOUNDS: bool> BEDExon<USE_PARENT_BOUNDS> {
             .wrapping_sub(self.coding_start)
             .wrapping_add(i32::from(!USE_PARENT_BOUNDS))
             .max(0)
-    }
-    pub fn getReadingShift(&self) -> i32 {
-        self.reading_frame
     }
     pub fn getNumber(&self) -> i32 {
         self.number

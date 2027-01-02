@@ -121,7 +121,7 @@ impl CramComparison {
     );
     /// Collapse adjacent M, = and X operations using Java's signed int
     /// run length. Other operations are emitted as received.
-    pub fn normalizeCigar<'a>(cigar: impl Into<Option<&'a str>>) -> Result<Option<String>> {
+    pub(crate) fn normalizeCigar<'a>(cigar: impl Into<Option<&'a str>>) -> Result<Option<String>> {
         let Some(cigar) = cigar.into() else {
             return Ok(None);
         };
@@ -346,9 +346,8 @@ impl CramComparison {
     /// Native form of the library entry point. An invalid option value
     /// returns its Java parse diagnostic, as run lets that exception escape.
     pub fn run(args: &[&str]) -> Result<i32> {
-        Self::runWithWriter(args, &mut io::stderr().lock())
-    }
-    pub fn runWithWriter(args: &[&str], err: &mut dyn Write) -> Result<i32> {
+        let mut stderr = io::stderr().lock();
+        let err: &mut dyn Write = &mut stderr;
         let Some(config) = Arguments::parse(args, err)? else {
             return Ok(2);
         };
@@ -360,19 +359,6 @@ impl CramComparison {
         let mut left = SharedSource(&reference);
         let mut right = SharedSource(&reference);
         Ok(Self::execute(&config, err, &mut left, &mut right))
-    }
-    /// Explicit sources take the place of the file-based source named by
-    /// --reference, allowing each input to use its own native cache.
-    pub fn runWithReferences(
-        args: &[&str],
-        err: &mut dyn Write,
-        left: &mut dyn CRAMReferenceSource,
-        right: &mut dyn CRAMReferenceSource,
-    ) -> Result<i32> {
-        let Some(config) = Arguments::parse(args, err)? else {
-            return Ok(2);
-        };
-        Ok(Self::execute(&config, err, left, right))
     }
     fn execute(
         config: &Arguments<'_>,

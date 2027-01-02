@@ -416,7 +416,7 @@ impl BAMRecord {
             Ok(self.record.getCigarLength()?)
         }
     }
-    pub fn isSentinelCigar(cigar: &Cigar, readLength: i32) -> bool {
+    pub(crate) fn isSentinelCigar(cigar: &Cigar, readLength: i32) -> bool {
         matches!(cigar.getCigarElements(),[soft,skip] if
             soft.getOperator()==CigarOperator::S && skip.getOperator()==CigarOperator::N &&
             (soft.getLength()==readLength || readLength==0))
@@ -518,12 +518,6 @@ impl BAMRecord {
             self.decodeCigar()?;
         }
         Ok(self.record.getAlignmentEnd()?)
-    }
-    pub fn computeIndexingBin(&mut self) -> Result<i32> {
-        if !self.getReadUnmappedFlag() {
-            self.decodeCigar()?;
-        }
-        Ok(self.record.computeIndexingBin()?)
     }
     fn decodeAttributes(&mut self) -> Result<()> {
         if self.attributes_decoded {
@@ -627,7 +621,11 @@ impl BAMRecord {
         self.can_defer_spill_fields(arrays, false)
     }
 
-    pub(super) fn can_defer_spill_fields(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
+    pub(super) fn can_defer_spill_fields(
+        &mut self,
+        arrays: bool,
+        opaque_tags: bool,
+    ) -> Result<bool> {
         self.defer_checked::<false>(arrays, opaque_tags)
     }
 
@@ -635,7 +633,11 @@ impl BAMRecord {
         self.defer_checked::<true>(true, false)
     }
 
-    fn defer_checked<const READ_END: bool>(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
+    fn defer_checked<const READ_END: bool>(
+        &mut self,
+        arrays: bool,
+        opaque_tags: bool,
+    ) -> Result<bool> {
         if self.cigar_decoded {
             return Ok(false);
         }
@@ -651,7 +653,11 @@ impl BAMRecord {
         Ok(&self.record)
     }
 
-    fn check_payload<const READ_END: bool>(&mut self, arrays: bool, opaque_tags: bool) -> Result<bool> {
+    fn check_payload<const READ_END: bool>(
+        &mut self,
+        arrays: bool,
+        opaque_tags: bool,
+    ) -> Result<bool> {
         if self.stale || self.attributes_decoded || self.read_length < 0 {
             return Ok(false);
         }
@@ -696,20 +702,9 @@ impl BAMRecord {
         Ok(self.asSAMRecord()?.getSAMString()?)
     }
     /// Materialize all fields without invalidating the reusable BAM payload.
-    pub fn asSAMRecord(&mut self) -> Result<&SAMRecord> {
+    pub(crate) fn asSAMRecord(&mut self) -> Result<&SAMRecord> {
         self.decodeAll()?;
         Ok(&self.record)
-    }
-    /// A mutable SAM view allows changes of arbitrary size, so no cached
-    /// lengths or original bytes can be reused after returning this view.
-    pub fn asSAMRecordMut(&mut self) -> Result<&mut SAMRecord> {
-        self.decodeAll()?;
-        self.stale = true;
-        self.name_length_valid = false;
-        self.read_length_valid = false;
-        self.cigar_length_valid = false;
-        self.original = None;
-        Ok(&mut self.record)
     }
     pub fn intoSAMRecord(mut self) -> Result<SAMRecord> {
         self.decodeAll()?;
@@ -720,7 +715,10 @@ impl BAMRecord {
     // long strings and arrays. Do not decode or replace its attributes.
     // Record a location only after checking every key, boundary and value.
     pub(super) fn remember_read_end_group(&mut self) {
-        if self.attributes_decoded || self.tag_proof.is_some() || self.getAttributesBinarySize() <= 256 {
+        if self.attributes_decoded
+            || self.tag_proof.is_some()
+            || self.getAttributesBinarySize() <= 256
+        {
             return;
         }
         let Some(data) = self.getVariableBinaryRepresentation() else {
@@ -838,7 +836,9 @@ impl BAMRecord {
                 _ => return None,
             }
         }
-        let sequence = self.getHeader()?.getSequenceByIndex(self.getReferenceIndex().ok()?)?;
+        let sequence = self
+            .getHeader()?
+            .getSequenceByIndex(self.getReferenceIndex().ok()?)?;
         (read == self.read_length && start > 0 && pos - 1 <= sequence.getSequenceLength())
             .then_some(())
     }
@@ -859,8 +859,11 @@ impl BAMRecord {
         let n = usize::try_from(self.name_size).ok()?;
         let bytes = self.getVariableBinaryRepresentation()?;
         let word = bytes.get(n..n + 4)?;
-        (word == ((self.read_length as u32) << 4).to_le_bytes())
-            .then_some((n, self.read_length as usize, bytes))
+        (word == ((self.read_length as u32) << 4).to_le_bytes()).then_some((
+            n,
+            self.read_length as usize,
+            bytes,
+        ))
     }
     pub(super) fn encodingFields(&self) -> &SAMRecord {
         &self.record
@@ -915,29 +918,33 @@ impl super::sam_record::ValidationInput for BAMRecord {
                 let mut run = 0;
                 let mut first = 0;
                 let width = self.read_length as usize;
-                let complete = BinaryTagCodec::scan_ascii_tags::<false>(bytes, width, |key, text, start| {
-                    // Track adjacent same-width text while visiting every
-                    // tag for validation. No specific tag name is assumed.
-                    if text.is_some_and(|s| s.len() == width) {
-                        if run == 0 {
-                            first = start;
-                        }
-                        run += 1;
-                        if run == 4 {
-                            if let Ok(offset) = u16::try_from(first) {
-                                proof = TagProof::SequenceRun(offset.to_le_bytes());
+                let complete =
+                    BinaryTagCodec::scan_ascii_tags::<false>(bytes, width, |key, text, start| {
+                        // Track adjacent same-width text while visiting every
+                        // tag for validation. No specific tag name is assumed.
+                        if text.is_some_and(|s| s.len() == width) {
+                            if run == 0 {
+                                first = start;
                             }
+                            run += 1;
+                            if run == 4 {
+                                if let Ok(offset) = u16::try_from(first) {
+                                    proof = TagProof::SequenceRun(offset.to_le_bytes());
+                                }
+                            }
+                        } else {
+                            run = 0;
                         }
-                    } else {
-                        run = 0;
-                    }
-                    if key == i16::from_le_bytes(*b"RG") {
-                        group = Some(std::str::from_utf8(text?).ok()?);
-                    }
-                    Some(())
-                });
+                        if key == i16::from_le_bytes(*b"RG") {
+                            group = Some(std::str::from_utf8(text?).ok()?);
+                        }
+                        Some(())
+                    });
                 let valid = complete.is_some()
-                    && group.is_none_or(|id| self.getHeader().is_some_and(|h| h.getReadGroup(id).is_some()));
+                    && group.is_none_or(|id| {
+                        self.getHeader()
+                            .is_some_and(|h| h.getReadGroup(id).is_some())
+                    });
                 if valid {
                     self.tag_proof = Some(proof);
                 }

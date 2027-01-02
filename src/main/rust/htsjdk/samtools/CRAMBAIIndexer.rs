@@ -87,19 +87,6 @@ impl<'a> CRAMBAIIndexer<'a> {
         Ok(Self::with_writer(writer, header))
     }
 
-    /// Use for an output such as ByteArrayOutputStream whose close does
-    /// not release the underlying storage. Each finish still flushes it.
-    pub fn fromReusableStream(
-        output: &'a mut impl Write,
-        header: &SAMFileHeader,
-    ) -> io::Result<Self> {
-        Self::check_stream_header(header)?;
-        let writer =
-            BinaryBAMIndexWriter::fromReusableStream(header.getSequenceDictionary().size(), output)
-                .map_err(sam_error)?;
-        Ok(Self::with_writer(writer, header))
-    }
-
     fn check_stream_header(header: &SAMFileHeader) -> io::Result<()> {
         if header.getSortOrder() != SortOrder::coordinate {
             // The public stream constructor has this spelling upstream.

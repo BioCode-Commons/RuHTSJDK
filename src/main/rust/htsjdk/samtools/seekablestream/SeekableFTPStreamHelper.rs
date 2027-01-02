@@ -21,7 +21,7 @@
 //! The original helper reports false from eof(), even after returning -1.
 #![allow(non_snake_case)]
 use super::super::util::{
-    ftp::{FTPClient, FTPEndpoint, FTPUtils},
+    ftp::{FTPClient, FTPUtils},
     FormatUtil, HttpError,
 };
 use super::UserPasswordInput;
@@ -36,17 +36,9 @@ pub struct SeekableFTPStreamHelper {
     user: Option<String>,
     ftp: Option<FTPClient>,
     input: Option<Box<dyn UserPasswordInput + Send>>,
-    endpoint: FTPEndpoint,
 }
 impl SeekableFTPStreamHelper {
     pub fn new(url: &str, input: Option<Box<dyn UserPasswordInput + Send>>) -> Result<Self> {
-        Self::withEndpoint(url, input, FTPEndpoint::default())
-    }
-    pub fn withEndpoint(
-        url: &str,
-        input: Option<Box<dyn UserPasswordInput + Send>>,
-        endpoint: FTPEndpoint,
-    ) -> Result<Self> {
         let (host, user, path) = FTPUtils::parts(url)?;
         let mut helper = Self {
             position: 0,
@@ -56,7 +48,6 @@ impl SeekableFTPStreamHelper {
             user: user.map(str::to_owned),
             ftp: None,
             input,
-            endpoint,
         };
         helper.connect()?;
         let ftp = helper.ftp.as_mut().unwrap();
@@ -76,12 +67,7 @@ impl SeekableFTPStreamHelper {
                 .input
                 .as_mut()
                 .map(|v| v.as_mut() as &mut dyn UserPasswordInput);
-            self.ftp = Some(FTPUtils::connectAt(
-                &self.host,
-                self.user.as_deref(),
-                dialog,
-                self.endpoint,
-            )?);
+            self.ftp = Some(FTPUtils::connect(&self.host, self.user.as_deref(), dialog)?);
         }
         Ok(())
     }
@@ -107,7 +93,12 @@ impl SeekableFTPStreamHelper {
     pub fn readRange(&mut self, buf: &mut [u8], offset: i32, len: i32) -> Result<i32> {
         self.readNullable(Some(buf), offset, len)
     }
-    pub fn readNullable(&mut self, buf: Option<&mut [u8]>, offset: i32, len: i32) -> Result<i32> {
+    pub(crate) fn readNullable(
+        &mut self,
+        buf: Option<&mut [u8]>,
+        offset: i32,
+        len: i32,
+    ) -> Result<i32> {
         self.connect()?;
         // Reconnect even when validation fails. The negative argument checks
         // short-circuit before the Java code dereferences the buffer.

@@ -38,7 +38,7 @@ impl TokenStreams {
         Self::withSharedRansDecoder(input, use_arith, num_names, &mut RANSNx16Decode::new())
     }
 
-    pub fn withSharedRansDecoder(
+    pub(crate) fn withSharedRansDecoder(
         input: &mut &[u8],
         use_arith: i32,
         num_names: i32,
@@ -108,7 +108,7 @@ impl TokenStreams {
             .get(position as usize)
             .ok_or_else(|| bounds(position, self.columns.len()))
     }
-    pub fn getStreamsForPosMut(&mut self, position: i32) -> io::Result<&mut Column> {
+    pub(crate) fn getStreamsForPosMut(&mut self, position: i32) -> io::Result<&mut Column> {
         let count = self.columns.len();
         self.columns
             .get_mut(position as usize)
@@ -120,7 +120,11 @@ impl TokenStreams {
             .map(Option::as_ref)
             .ok_or_else(|| bounds(kind, Self::TOTAL_TOKEN_TYPES))
     }
-    pub fn getStreamMut(&mut self, position: i32, kind: i32) -> io::Result<Option<&mut Stream>> {
+    pub(crate) fn getStreamMut(
+        &mut self,
+        position: i32,
+        kind: i32,
+    ) -> io::Result<Option<&mut Stream>> {
         self.getStreamsForPosMut(position)?
             .get_mut(kind as usize)
             .map(Option::as_mut)

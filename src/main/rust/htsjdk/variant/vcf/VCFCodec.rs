@@ -49,13 +49,6 @@ impl VCFCodec {
     pub fn parseFilters(&self, field: &str) -> Result<Option<Vec<String>>, super::VCFCodecError> {
         self.0.parseFilters(field)
     }
-    /// Java-compatible list view, sharing the same cache as FILTER and FORMAT/FT.
-    pub fn parseFiltersView(
-        &self,
-        field: &str,
-    ) -> Result<Option<super::VCFFilterList>, super::VCFCodecError> {
-        self.0.parseFiltersView(field)
-    }
 
     /// Preserve all ordinary VCF checks while indexing. Canonical one-sample
     /// reference blocks need only the interval already validated by the stream codec.
@@ -684,27 +677,6 @@ impl Locatable for VCFSiteRecord {
 impl Feature for VCFSiteRecord {}
 
 impl VCFCodec {
-    /// Only for a fixed-header reader that always discards genotypes.
-    /// As in decodeLoc, require nine columns when samples are declared but
-    /// do not inspect the deferred text after the eighth delimiter.
-    /// Unsorted sample headers still require eager genotype validation.
-    #[doc(hidden)]
-    pub fn takeProjectedSite(&mut self, line: &mut String) -> Option<VCFSiteRecord> {
-        let header = self.getHeader()?;
-        // Materialized compact sites use the default codec name. Preserve
-        // a caller-supplied source through ordinary decoding.
-        if self.getName() != Some("Unknown") || !header.samplesWereAlreadySorted() {
-            return None;
-        }
-        if !header.hasGenotypingData() {
-            return self.take_plain_site(line);
-        }
-        let len = memchr::memchr_iter(b'\t', line.as_bytes()).nth(7)?;
-        let site = VCFPlainSite::take_prefix(line, len)?;
-        self.advanceValidatedReference();
-        Some(VCFSiteRecord::Plain(site))
-    }
-
     pub(super) fn take_plain_site(&mut self, line: &mut String) -> Option<VCFSiteRecord> {
         if self.getHeader()?.hasGenotypingData() {
             return None;

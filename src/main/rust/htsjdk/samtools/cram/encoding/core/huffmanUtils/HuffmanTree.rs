@@ -50,7 +50,7 @@ impl<T: Copy + Ord> HuffmanTree<T> {
 
     /// Return the Java ordering error when wrapped counts violate comparison
     /// consistency. An empty input is a successful result with no tree.
-    pub fn tryBuildTree(
+    pub(crate) fn tryBuildTree(
         frequencies: impl IntoIterator<Item = (T, MutableInt)>,
     ) -> Result<Option<Self>, String> {
         Self::build_ordered(frequencies)

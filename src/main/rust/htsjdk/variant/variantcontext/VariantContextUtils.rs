@@ -118,9 +118,14 @@ impl JexlVCMatchExp {
     }
 
     fn compile(
-        name: &str, source: &str, numeric: Option<NumericInfo>,
+        name: &str,
+        source: &str,
+        numeric: Option<NumericInfo>,
     ) -> Result<Self, ExpressionError> {
-        let mut parser = Parser { rest: source, numeric };
+        let mut parser = Parser {
+            rest: source,
+            numeric,
+        };
         let predicate = parser
             .disjunction(0)
             .filter(|_| parser.rest.is_empty())
@@ -182,9 +187,9 @@ impl VariantContextUtils {
         names: &[impl AsRef<str>],
         expressions: &[impl AsRef<str>],
     ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
-        let names: Vec<_> = names.iter().map(|s| Some(s.as_ref())).collect();
-        let expressions: Vec<_> = expressions.iter().map(|s| Some(s.as_ref())).collect();
-        Self::initializeMatchExpsFromOptionalArrays(Some(&names), Some(&expressions))
+        let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
+        let expressions: Vec<_> = expressions.iter().map(AsRef::as_ref).collect();
+        Self::initialize_with_profile(&names, &expressions, None)
     }
 
     /// The Java List overload converts to arrays and uses the same ordering.
@@ -193,30 +198,6 @@ impl VariantContextUtils {
         expressions: &[impl AsRef<str>],
     ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
         Self::initializeMatchExpsFromArrays(names, expressions)
-    }
-
-    pub fn initializeMatchExpsFromOptionalLists(
-        names: Option<&[Option<&str>]>,
-        expressions: Option<&[Option<&str>]>,
-    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
-        if names.is_none() {
-            return Err(ExpressionError::NullPointer(
-                r#"Cannot invoke "java.util.List.size()" because "names" is null"#,
-            ));
-        }
-        if expressions.is_none() {
-            return Err(ExpressionError::NullPointer(
-                r#"Cannot invoke "java.util.List.size()" because "exps" is null"#,
-            ));
-        }
-        Self::initializeMatchExpsFromOptionalArrays(names, expressions)
-    }
-
-    pub fn initializeMatchExpsFromOptionalArrays(
-        names: Option<&[Option<&str>]>,
-        expressions: Option<&[Option<&str>]>,
-    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
-        Self::initialize_with_profile(names, expressions, None)
     }
 
     /// Optional site-only profile. The caller supplies approved scalar
@@ -228,38 +209,20 @@ impl VariantContextUtils {
         accept: fn(&str) -> bool,
         parse: fn(&str, bool) -> Result<f64, ExpressionError>,
     ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
-        let names: Vec<_> = names.iter().map(|s| Some(s.as_ref())).collect();
-        let expressions: Vec<_> = expressions.iter().map(|s| Some(s.as_ref())).collect();
-        Self::initialize_with_profile(
-            Some(&names), Some(&expressions), Some(NumericInfo { accept, parse }),
-        )
+        let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
+        let expressions: Vec<_> = expressions.iter().map(AsRef::as_ref).collect();
+        Self::initialize_with_profile(&names, &expressions, Some(NumericInfo { accept, parse }))
     }
 
     fn initialize_with_profile(
-        names: Option<&[Option<&str>]>,
-        expressions: Option<&[Option<&str>]>,
+        names: &[&str],
+        expressions: &[&str],
         numeric: Option<NumericInfo>,
     ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
-        fn strings(items: &[Option<&str>]) -> Vec<String> {
-            items
-                .iter()
-                .map(|v| v.unwrap_or("null").to_owned())
-                .collect()
-        }
-        fn display(items: Option<&[Option<&str>]>) -> String {
-            items.map_or_else(|| "null".into(), |v| format!("[{}]", strings(v).join(", ")))
-        }
-        let (Some(names), Some(expressions)) = (names, expressions) else {
-            return Err(ExpressionError::InvalidArgument(format!(
-                "BUG: neither names nor exps can be null: names {} exps={}",
-                display(names),
-                display(expressions)
-            )));
-        };
         if names.len() != expressions.len() {
             return Err(ExpressionError::LengthMismatch {
-                names: strings(names),
-                expressions: strings(expressions),
+                names: names.iter().map(|&s| s.to_owned()).collect(),
+                expressions: expressions.iter().map(|&s| s.to_owned()).collect(),
             });
         }
         let mut slots = HashMap::new();
@@ -267,7 +230,7 @@ impl VariantContextUtils {
         let mut values = Vec::new();
         for (&name, &source) in names.iter().zip(expressions) {
             let i = *slots.entry(name).or_insert_with(|| {
-                keys.push(name);
+                keys.push(Some(name));
                 values.push(source);
                 keys.len() - 1
             });
@@ -275,11 +238,7 @@ impl VariantContextUtils {
         }
         java_string_hash_order(&keys)
             .into_iter()
-            .map(|i| match (numeric, keys[i], values[i]) {
-                (Some(profile), Some(key), Some(value)) =>
-                    JexlVCMatchExp::compile(key, value, Some(profile)),
-                _ => Self::compile_entry(keys[i], values[i]),
-            })
+            .map(|i| JexlVCMatchExp::compile(keys[i].unwrap(), values[i], numeric))
             .collect()
     }
 
@@ -292,32 +251,6 @@ impl VariantContextUtils {
             .into_iter()
             .map(|(name, source)| JexlVCMatchExp::new(name.as_ref(), source.as_ref()))
             .collect()
-    }
-
-    pub fn initializeMatchExpsFromOptionalMap(
-        entries: Option<&[(Option<&str>, Option<&str>)]>,
-    ) -> Result<Vec<JexlVCMatchExp>, ExpressionError> {
-        let entries = entries.ok_or(ExpressionError::NullPointer(
-            r#"Cannot invoke "java.util.Map.entrySet()" because "names_and_exps" is null"#,
-        ))?;
-        entries
-            .iter()
-            .map(|&(name, source)| Self::compile_entry(name, source))
-            .collect()
-    }
-
-    fn compile_entry(
-        name: Option<&str>,
-        source: Option<&str>,
-    ) -> Result<JexlVCMatchExp, ExpressionError> {
-        if name.is_none() || source.is_none() {
-            return Err(ExpressionError::InvalidArgument(format!(
-                "Cannot create null expressions : {} {}",
-                name.unwrap_or("null"),
-                source.unwrap_or("null"),
-            )));
-        }
-        JexlVCMatchExp::new(name, source)
     }
 
     /// Java match(vc, expression), with the default missing-value policy.
@@ -398,9 +331,12 @@ impl VariantContextUtils {
         expression: &JexlVCMatchExp,
         policy: JexlMissingValueTreatment,
     ) -> Result<bool, ExpressionError> {
-        Self::evaluate(expression, policy, genotype.is_none().then_some(site), |field| {
-            VariantJEXLContext::record_value(site, genotype, field)
-        })
+        Self::evaluate(
+            expression,
+            policy,
+            genotype.is_none().then_some(site),
+            |field| VariantJEXLContext::record_value(site, genotype, field),
+        )
     }
 
     fn evaluate(
@@ -571,8 +507,14 @@ impl Parser<'_> {
         if !self.take(".") {
             return None;
         }
-        self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let end = self.rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        self.rest = self
+            .rest
+            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let end = self
+            .rest
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
         let (method, tail) = self.rest.split_at(end);
         self.rest = tail;
         if !self.take("(") {
@@ -611,7 +553,13 @@ impl Parser<'_> {
     }
 
     fn quoted_key(&mut self) -> Option<String> {
-        let quote = if self.take("'") { '\'' } else if self.take("\"") { '"' } else { return None };
+        let quote = if self.take("'") {
+            '\''
+        } else if self.take("\"") {
+            '"'
+        } else {
+            return None;
+        };
         let mut chars = self.rest.chars();
         let mut out = String::new();
         while let Some(ch) = chars.next() {
@@ -664,7 +612,11 @@ impl Parser<'_> {
             } else {
                 negate
             };
-            return Some(if negate { Predicate::Not(Box::new(pred)) } else { pred });
+            return Some(if negate {
+                Predicate::Not(Box::new(pred))
+            } else {
+                pred
+            });
         }
         if negate {
             return None;
@@ -682,8 +634,14 @@ impl Parser<'_> {
             .1;
             (Some(field), None)
         } else {
-            self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-            let length = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            self.rest = self
+                .rest
+                .trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let length = self
+                .rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
             let (name, rest) = self.rest.split_at(length);
             let field = match name {
                 "POS" => Some(Field::Pos),
@@ -695,9 +653,13 @@ impl Parser<'_> {
             };
             let info = if field.is_none() {
                 let profile = self.numeric?;
-                if name.is_empty() || !(profile.accept)(name) { return None; }
+                if name.is_empty() || !(profile.accept)(name) {
+                    return None;
+                }
                 Some((name.to_owned(), profile))
-            } else { None };
+            } else {
+                None
+            };
             self.rest = rest;
             (field, info)
         };
@@ -723,12 +685,20 @@ impl Parser<'_> {
         let bound = if decimal {
             let profile = self.numeric?;
             let fraction = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
-            if fraction == 0 { return None; }
+            if fraction == 0 {
+                return None;
+            }
             let (token, tail) = self.rest.split_at(count + 1 + fraction);
             self.rest = tail;
             let absolute = (profile.parse)(token, true).ok()?;
-            if !absolute.is_finite() { return None; }
-            if negative { -absolute } else { absolute }
+            if !absolute.is_finite() {
+                return None;
+            }
+            if negative {
+                -absolute
+            } else {
+                absolute
+            }
         } else {
             let absolute: i64 = digits.parse().ok()?;
             self.rest = rest;

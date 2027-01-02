@@ -121,7 +121,10 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMEncoder<MAJOR, MINOR> {
             .map_err(Utils::writeError)?;
         Ok(Box::new(writer))
     }
-    pub fn setHeaderNullable(&mut self, header: Option<Arc<SAMFileHeader>>) -> Result<(), Error> {
+    pub(crate) fn setHeaderNullable(
+        &mut self,
+        header: Option<Arc<SAMFileHeader>>,
+    ) -> Result<(), Error> {
         let header = ValidationUtils::nonNullNamed(header, "samFileHeader")?;
         if self.writer.is_some() {
             return Err(Error::new(
@@ -135,7 +138,7 @@ impl<const MAJOR: i32, const MINOR: i32> CRAMEncoder<MAJOR, MINOR> {
         self.writer = Some(self.getCRAMWriter(header)?);
         Ok(())
     }
-    pub fn writeNullable(&mut self, record: Option<SAMRecord>) -> Result<(), Error> {
+    pub(crate) fn writeNullable(&mut self, record: Option<SAMRecord>) -> Result<(), Error> {
         let record = ValidationUtils::nonNullNamed(record, "record")?;
         let writer = self.writer.as_mut().ok_or_else(|| {
             Error::new(

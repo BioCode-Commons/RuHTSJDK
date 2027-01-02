@@ -26,7 +26,7 @@
 //! Legacy connections are opened only when no filesystem provider was chosen.
 //! Supplying a metadata-only provider does not grant access to its resources.
 #![allow(non_snake_case)]
-use super::super::util::{ftp::FTPEndpoint, HttpError, HttpTransport};
+use super::super::util::HttpError;
 use super::{
     ISeekableStreamFactory, SeekableFTPStream, SeekableFileStream, SeekableHTTPStream,
     SeekablePathStream, SeekableStream, SeekableWrapper,
@@ -155,14 +155,9 @@ impl SeekableStreamFactory {
             .any(|prefix| path.starts_with(prefix))
     }
     pub fn isBeingHandledByLegacyUrlSupport(path: &str) -> Result<bool> {
-        Ok(Self::isBeingHandledByLegacyUrlSupportForPath(
-            &HtsPath::new(path)?,
-        ))
-    }
-    /// Preserve the provider chosen when creating this identifier.
-    pub fn isBeingHandledByLegacyUrlSupportForPath(path: &dyn IOPath) -> bool {
-        !path.hasFileSystemProvider()
-            && Self::canBeHandledByLegacyUrlSupport(path.getRawInputString())
+        let path = HtsPath::new(path)?;
+        Ok(!path.hasFileSystemProvider()
+            && Self::canBeHandledByLegacyUrlSupport(path.getRawInputString()))
     }
     /// The upstream default factory skips the wrapper for scheme "file".
     /// Use SeekableWrapper::forStream for channels supplied by a provider.
@@ -171,30 +166,19 @@ impl SeekableStreamFactory {
         path: &dyn IOPath,
         wrapper: Option<SeekableWrapper<'_>>,
     ) -> Result<Box<dyn SeekableStream>> {
-        let stream =
-            Self::getStreamForIOPathWithTransport(path, wrapper, None, FTPEndpoint::default())?;
+        let stream = Self::open_io_path(path, wrapper)?;
         Ok(stream)
     }
-    /// Select the transport for a single open without changing the global
-    /// factory. An HTTP transport does not override a filesystem provider.
-    pub fn getStreamForIOPathWithTransport(
+    fn open_io_path(
         path: &dyn IOPath,
         wrapper: Option<SeekableWrapper<'_>>,
-        http: Option<Arc<dyn HttpTransport>>,
-        ftp: FTPEndpoint,
     ) -> Result<Box<dyn SeekableStream + Send>> {
         let scheme = path.getScheme();
         let url = path.getRawInputString();
         if !path.hasFileSystemProvider() {
             match scheme {
-                "http" | "https" => {
-                    let stream = match http {
-                        Some(transport) => SeekableHTTPStream::withTransport(url, None, transport),
-                        None => SeekableHTTPStream::new(url),
-                    };
-                    return Ok(Box::new(stream));
-                }
-                "ftp" => return Ok(Box::new(SeekableFTPStream::withEndpoint(url, None, ftp)?)),
+                "http" | "https" => return Ok(Box::new(SeekableHTTPStream::new(url))),
+                "ftp" => return Ok(Box::new(SeekableFTPStream::new(url)?)),
                 _ => {}
             }
         }
@@ -204,7 +188,7 @@ impl SeekableStreamFactory {
                 .any(|s| scheme.eq_ignore_ascii_case(s));
             // File-only transformations cannot consume a remote channel.
             // Reject them before opening the network resource.
-            if network && wrapper.as_ref().is_some_and(|w| !w.wraps_stream()) {
+            if network && wrapper.is_some() {
                 return Err(SeekableFactoryError::unsupported(format!(
                     "No native seekable transport installed for {scheme}"
                 )));
@@ -222,34 +206,12 @@ impl SeekableStreamFactory {
                         .map_err(|e| SeekableFactoryError::file(local, e))?,
                 ));
             }
-            if let Some(provider) = path.openProviderStream() {
-                let stream = provider?;
-                let stream = match wrapper {
-                    Some(w) if w.wraps_stream() => w.applyToStream(stream)?,
-                    Some(_) => {
-                        return Err(SeekableFactoryError::unsupported(
-                            "A file wrapper requires a local file",
-                        ))
-                    }
-                    None => stream,
-                };
-                return Ok(Box::new(SeekablePathStream::fromProviderStream(
-                    local.to_string_lossy(),
-                    stream,
-                )));
-            }
             if network {
                 return Err(SeekableFactoryError::unsupported(format!(
                     "No native seekable transport installed for {scheme}"
                 )));
             }
             let stream = match wrapper {
-                Some(w) if w.wraps_stream() => {
-                    let initial = SeekablePathStream::new(local)?;
-                    let source = initial.getSource().unwrap_or_default().to_owned();
-                    let wrapped = w.applyToStream(Box::new(initial))?;
-                    SeekablePathStream::fromProviderStream(source, wrapped)
-                }
                 Some(w) => SeekablePathStream::withWrapper(local, move |f| w.apply(f))?,
                 None => SeekablePathStream::new(local)?,
             };
@@ -272,13 +234,7 @@ impl ISeekableStreamFactory for SeekableStreamFactory {
         &self,
         external_form: &str,
     ) -> Result<Option<Box<dyn SeekableStream + Send>>> {
-        Self::getStreamForIOPathWithTransport(
-            &HtsPath::new(external_form)?,
-            None,
-            None,
-            FTPEndpoint::default(),
-        )
-        .map(Some)
+        Self::open_io_path(&HtsPath::new(external_form)?, None).map(Some)
     }
     fn getStreamForWithWrapper(
         &self,

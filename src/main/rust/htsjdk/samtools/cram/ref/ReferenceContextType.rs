@@ -34,9 +34,6 @@ impl ReferenceContextType {
                 format!("No enum constant htsjdk.samtools.cram.ref.ReferenceContextType.{name}")
             })
     }
-    pub fn valueOfNullable(name: Option<&str>) -> Result<Self, String> {
-        Self::valueOf(name.ok_or("Name is null")?)
-    }
     pub const fn compareTo(self, other: &Self) -> i32 {
         self.ordinal() - other.ordinal()
     }

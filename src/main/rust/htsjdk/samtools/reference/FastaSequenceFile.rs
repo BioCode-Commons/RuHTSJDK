@@ -98,15 +98,7 @@ impl FastaSequenceFile<'static> {
         dictionary: Option<&dyn IOPath>,
         truncateNamesAtWhitespace: bool,
     ) -> Result<Self, BundleResourceError> {
-        Self::fromSharedIOPath(Arc::new(path), dictionary, truncateNamesAtWhitespace)
-    }
-
-    /// Retain the path's configured provider so reset can reopen the source.
-    pub fn fromSharedIOPath(
-        path: Arc<dyn IOPath + Send + Sync>,
-        dictionary: Option<&dyn IOPath>,
-        truncateNamesAtWhitespace: bool,
-    ) -> Result<Self, BundleResourceError> {
+        let path: Arc<dyn IOPath + Send + Sync> = Arc::new(path);
         let source = path.getRawInputString().to_owned();
         let resource =
             IOPathResource::fromShared(path, BundleResourceType::CT_HAPLOID_REFERENCE, None)?;

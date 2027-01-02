@@ -32,9 +32,6 @@ impl HtsQueryRule {
             )),
         }
     }
-    pub fn valueOfNullable(name: Option<&str>) -> Result<Self, String> {
-        Self::valueOf(name.ok_or("Name is null")?)
-    }
 }
 
 impl std::fmt::Display for HtsQueryRule {

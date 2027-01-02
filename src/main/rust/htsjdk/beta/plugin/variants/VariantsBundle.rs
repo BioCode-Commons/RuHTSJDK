@@ -105,9 +105,6 @@ impl VariantsBundle {
         };
         Some((Type::CT_VARIANT_CONTEXTS, format))
     }
-    pub fn intoBundle(self) -> Bundle {
-        self.0
-    }
 }
 impl AsRef<Bundle> for VariantsBundle {
     fn as_ref(&self) -> &Bundle {

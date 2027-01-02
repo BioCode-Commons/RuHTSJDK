@@ -4,7 +4,7 @@
 use super::{SAMDecoderV1_0, SAMEncoderV1_0};
 use crate::htsjdk::{
     beta::{
-        codecs::reads::{sam::SAMCodec, ReadsCodecUtils},
+        codecs::reads::sam::SAMCodec,
         io::bundle::{Bundle, BundleResourceError as Error, SignatureStream},
         plugin::{
             reads::{
@@ -90,14 +90,5 @@ impl HtsCodec<ReadsDecoderOptions, ReadsEncoderOptions> for SAMCodecV1_0 {
         options: &ReadsEncoderOptions,
     ) -> Result<Box<Self::Encoder>, Error> {
         Ok(Box::new(Self::getEncoder(self, bundle, options)?))
-    }
-    fn tryRunVersionUpgrade(
-        &mut self,
-        _source: &HtsVersion,
-        _target: &HtsVersion,
-    ) -> Result<bool, Error> {
-        Err(ReadsCodecUtils::unsupported(
-            "Version upgrade not yet implemented",
-        ))
     }
 }

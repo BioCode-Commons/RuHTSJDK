@@ -59,27 +59,17 @@ impl BinaryCigarCodec {
     }
 
     /// Java `decode(ByteBuffer)` for the remaining little-endian BAM bytes.
-    pub fn decodeBytes(mut bytes: &[u8]) -> Result<Cigar, String> {
+    pub(crate) fn decodeBytes(mut bytes: &[u8]) -> Result<Cigar, String> {
         if let Ok(word) = <[u8; 4]>::try_from(bytes) {
             return Self::binaryCigarToCigarElement(i32::from_le_bytes(word)).map(Cigar::single);
         }
-        Self::decodeBuffer(&mut bytes, ByteOrder::LittleEndian)
-    }
-
-    /// Java `decode(ByteBuffer)`. Advance the remaining slice after each
-    /// complete word, even if its opcode is invalid. Leave a short tail unread.
-    pub fn decodeBuffer(bytes: &mut &[u8], order: ByteOrder) -> Result<Cigar, String> {
         let mut result = Cigar::new();
         while !bytes.is_empty() {
             let (chunk, rest) = bytes
                 .split_first_chunk::<4>()
                 .ok_or_else(|| "BufferUnderflowException".to_owned())?;
-            *bytes = rest;
-            let word = match order {
-                ByteOrder::LittleEndian => i32::from_le_bytes(*chunk),
-                ByteOrder::BigEndian => i32::from_be_bytes(*chunk),
-            };
-            result.add(Self::binaryCigarToCigarElement(word)?);
+            bytes = rest;
+            result.add(Self::binaryCigarToCigarElement(i32::from_le_bytes(*chunk))?);
         }
         Ok(result)
     }

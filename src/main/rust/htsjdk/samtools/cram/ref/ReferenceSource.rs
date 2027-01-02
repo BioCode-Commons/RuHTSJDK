@@ -23,13 +23,9 @@
 #![allow(non_snake_case)]
 use super::{CRAMLazyReferenceSource, CRAMReferenceSource, GaveUpException};
 use crate::htsjdk::samtools::{
-    cram::io::InputStreamUtils,
     reference::{FastaSequenceIndex, ReferenceSequenceFile, ReferenceSequenceFileFactory},
-    util::{
-        HttpError, HttpMethod, HttpRequest, HttpTransport, Log, NativeHttpTransport, SequenceUtil,
-        StringUtil,
-    },
-    DefaultSettings, Defaults, SAMException, SAMSequenceRecord,
+    util::{Log, SequenceUtil, StringUtil},
+    Defaults, SAMException, SAMSequenceRecord,
 };
 use std::{
     cell::RefCell,
@@ -45,39 +41,6 @@ type SharedBases = Rc<RefCell<Box<[u8]>>>;
 
 // Java's URL.openStream wraps an opening IOException in RuntimeException.
 // Retain its class and message as well as the underlying transport error.
-#[derive(Debug)]
-struct DownloadError(HttpError);
-
-impl std::fmt::Display for DownloadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.className())?;
-        if let Some(message) = self.0.getMessageOrNull() {
-            write!(f, ": {message}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for DownloadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-fn download(transport: &dyn HttpTransport, url: &str) -> io::Result<Option<Vec<u8>>> {
-    let body = transport
-        .executeForInputStream(HttpRequest::new(HttpMethod::Get, url))
-        .map_err(|error| io::Error::other(DownloadError(error)))?;
-    let mut input = InputStreamUtils::fromReader(body);
-    InputStreamUtils::readFully(&mut input)
-        .map(Some)
-        .map_err(|error| {
-            io::Error::other(SAMException::withMessageAndCause(
-                "Exception copying stream",
-                error,
-            ))
-        })
-}
 
 pub struct ReferenceSource<'a> {
     file: Option<FileSource<'a>>,
@@ -143,7 +106,7 @@ impl<'a> ReferenceSource<'a> {
     pub fn fromFile(path: impl AsRef<Path>) -> Result<Self, SAMException> {
         Self::fromPath(path)
     }
-    pub fn fromOptionalPath(path: Option<&Path>) -> Result<Self, SAMException> {
+    pub(crate) fn fromOptionalPath(path: Option<&Path>) -> Result<Self, SAMException> {
         match path {
             Some(path) => Self::fromPath(path),
             None => Ok(Self::new(None)),
@@ -170,98 +133,9 @@ impl<'a> ReferenceSource<'a> {
     ) -> Result<Self, SAMException> {
         Ok(Self::new(path.map(open).transpose()?))
     }
-    /// Supply the URL transport explicitly. A missing stream and a failed
-    /// transport are distinct. Only a checksum mismatch causes a retry.
-    pub fn withOpener(
-        file: Option<FileSource<'a>>,
-        fetch: impl FnMut(&str) -> io::Result<Option<Vec<u8>>> + 'a,
-    ) -> Self {
-        let mut source = Self::new(file);
-        source.fetch = Some(Box::new(fetch));
-        source
-    }
-    /// Enable checksum lookup on a miss with an explicitly selected HTTP
-    /// transport. This uses the same two checksum attempts as the local source.
-    pub fn withHttpTransport(
-        file: Option<FileSource<'a>>,
-        transport: &'a dyn HttpTransport,
-    ) -> Self {
-        Self::withOpener(file, move |url| download(transport, url))
-    }
-    /// Enable the native HTTP transport for checksum lookup after a local miss.
-    pub fn withNativeDownload(file: Option<FileSource<'a>>) -> Self {
-        Self::withHttpTransport(file, &NativeHttpTransport)
-    }
     /// The built-in default has no reference FASTA and downloads disabled.
     pub fn getDefaultCRAMReferenceSource() -> Box<dyn CRAMReferenceSource> {
         Box::new(CRAMLazyReferenceSource::new())
-    }
-    /// Resolve a local FASTA first. A checksum download is attempted only
-    /// when explicitly enabled, and only after a lookup misses both caches
-    /// and the indexed local source.
-    pub fn getDefaultCRAMReferenceSourceWithTransport(
-        settings: &DefaultSettings,
-        transport: &'a dyn HttpTransport,
-    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
-        Self::getDefaultCRAMReferenceSourceWithSettings(
-            settings,
-            |path| {
-                let file: FileSource<'a> =
-                    ReferenceSequenceFileFactory::getReferenceSequenceFile(path)?;
-                Ok(file)
-            },
-            move |url| download(transport, url),
-        )
-    }
-    /// Apply the supplied settings using the native FASTA and HTTP providers.
-    pub fn getDefaultCRAMReferenceSourceWithNativeSettings(
-        settings: &DefaultSettings,
-    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
-        Self::getDefaultCRAMReferenceSourceWithTransport(settings, &NativeHttpTransport)
-    }
-    /// Parse a snapshot of Java system properties, including the samjdk.
-    /// prefix. HTSJDK does not read similarly named environment variables.
-    pub fn getDefaultCRAMReferenceSourceFromProperties<K: AsRef<str>, V: AsRef<str>>(
-        properties: impl IntoIterator<Item = (K, V)>,
-    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
-        let settings = Defaults::fromProperties(properties)?;
-        Self::getDefaultCRAMReferenceSourceWithNativeSettings(&settings)
-    }
-    /// Resolve the same file, transport and lazy-source precedence using
-    /// application-scoped settings and explicitly supplied openers.
-    pub fn getDefaultCRAMReferenceSourceWithSettings(
-        settings: &DefaultSettings,
-        open: impl FnOnce(&Path) -> Result<FileSource<'a>, SAMException>,
-        fetch: impl FnMut(&str) -> io::Result<Option<Vec<u8>>> + 'a,
-    ) -> Result<Box<dyn CRAMReferenceSource + 'a>, String> {
-        let logger = Log::getInstance("ReferenceSource");
-        let file = if let Some(path) = settings.REFERENCE_FASTA.as_deref() {
-            if !path.exists() {
-                return Err(format!(
-                    "The file specified by the reference_fasta property does not exist: {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ));
-            }
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-            logger.info([format!(
-                "Default reference file {} exists, so going to use that.",
-                absolute.display()
-            )]);
-            Some(open(path).map_err(|e| e.to_string())?)
-        } else if settings.USE_CRAM_REF_DOWNLOAD {
-            logger.info([
-                "USE_CRAM_REF_DOWNLOAD=true, so attempting to download reference file as needed.",
-            ]);
-            None
-        } else {
-            return Ok(Box::new(CRAMLazyReferenceSource::new()));
-        };
-        let mut source = Self::new(file);
-        if settings.USE_CRAM_REF_DOWNLOAD {
-            source.fetch = Some(Box::new(fetch));
-            source.mask = settings.EBI_REFERENCE_SERVICE_URL_MASK.clone();
-        }
-        Ok(Box::new(source))
     }
     fn findInCache(&self, name: &str) -> Option<SharedBases> {
         self.cache.get(name)?.upgrade()

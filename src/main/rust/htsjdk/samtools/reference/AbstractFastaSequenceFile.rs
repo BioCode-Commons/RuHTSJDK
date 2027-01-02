@@ -126,7 +126,9 @@ impl AbstractFastaSequenceFile {
     pub fn getSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
         self.tryGetSequenceDictionary().ok().flatten()
     }
-    pub fn tryGetSequenceDictionary(&self) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
+    pub(crate) fn tryGetSequenceDictionary(
+        &self,
+    ) -> Result<Option<&SAMSequenceDictionary>, SAMException> {
         if let Some(dict) = self.dictionary.get() {
             return Ok(dict.as_ref());
         }

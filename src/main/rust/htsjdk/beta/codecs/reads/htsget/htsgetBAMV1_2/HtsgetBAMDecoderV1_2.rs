@@ -33,7 +33,7 @@ impl HtsgetBAMDecoderV1_2 {
     pub fn new(bundle: &Bundle, options: &ReadsDecoderOptions) -> Result<Self, Error> {
         Self::withTransport(bundle, options, Arc::new(NativeHttpTransport))
     }
-    pub fn withTransport(
+    pub(crate) fn withTransport(
         bundle: &Bundle,
         options: &ReadsDecoderOptions,
         transport: Arc<dyn HttpTransport>,
@@ -76,7 +76,7 @@ impl HtsgetBAMDecoderV1_2 {
         })?;
         Ok(Self { base, reader })
     }
-    pub fn queryNullable(
+    pub(crate) fn queryNullable(
         &mut self,
         intervals: Option<&[&dyn HtsInterval]>,
         rule: Option<HtsQueryRule>,

@@ -25,7 +25,6 @@
 //! Structural variant types from VCF 4.2 in Java declaration order.
 #![allow(non_snake_case)]
 
-use super::{Allele, AlleleError};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -70,19 +69,6 @@ impl StructuralVariantType {
                     "No enum constant htsjdk.variant.variantcontext.StructuralVariantType.{name}"
                 )
             })
-    }
-    /// A breakend needs adjacency information beyond the variant type.
-    pub fn toSymbolicAltAllele(self) -> Result<Allele, AlleleError> {
-        match self {
-            Self::DEL => Ok(Allele::SV_SIMPLE_DEL),
-            Self::INS => Ok(Allele::SV_SIMPLE_INS),
-            Self::DUP => Ok(Allele::SV_SIMPLE_DUP),
-            Self::INV => Ok(Allele::SV_SIMPLE_INV),
-            Self::CNV => Ok(Allele::SV_SIMPLE_CNV),
-            Self::BND => Err(AlleleError::UnsupportedOperation(
-                "BND type does not have angle bracketed alt allele".into(),
-            )),
-        }
     }
 }
 impl fmt::Display for StructuralVariantType {

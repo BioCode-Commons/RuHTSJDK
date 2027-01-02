@@ -93,7 +93,7 @@ impl SAMException {
         Self::withMessageAndCause(cause_description(&cause), cause)
     }
     /// Nullable form of the cause-only constructor.
-    pub fn withOptionalCause(cause: Option<Box<dyn Error + Send + Sync>>) -> Self {
+    pub(crate) fn withOptionalCause(cause: Option<Box<dyn Error + Send + Sync>>) -> Self {
         let message = cause.as_deref().map(|e| cause_description(e));
         Self {
             message,
@@ -102,7 +102,7 @@ impl SAMException {
         }
     }
     /// An explicitly null message stays null even when a cause is present.
-    pub fn withOptionalMessageAndCause(
+    pub(crate) fn withOptionalMessageAndCause(
         message: Option<&str>,
         cause: Option<Box<dyn Error + Send + Sync>>,
     ) -> Self {
@@ -225,13 +225,6 @@ macro_rules! native_exception {
             pub fn withCause(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
                 Self($crate::htsjdk::samtools::SAMException::withCause(cause))
             }
-            pub fn withOptionalCause(
-                cause: Option<Box<dyn std::error::Error + Send + Sync>>,
-            ) -> Self {
-                Self($crate::htsjdk::samtools::SAMException::withOptionalCause(
-                    cause,
-                ))
-            }
             pub fn withMessageAndCause(
                 message: impl Into<String>,
                 cause: impl std::error::Error + Send + Sync + 'static,
@@ -239,16 +232,6 @@ macro_rules! native_exception {
                 Self($crate::htsjdk::samtools::SAMException::withMessageAndCause(
                     message, cause,
                 ))
-            }
-            pub fn withOptionalMessageAndCause(
-                message: Option<&str>,
-                cause: Option<Box<dyn std::error::Error + Send + Sync>>,
-            ) -> Self {
-                Self(
-                    $crate::htsjdk::samtools::SAMException::withOptionalMessageAndCause(
-                        message, cause,
-                    ),
-                )
             }
             pub fn getClassName(&self) -> &'static str {
                 match stringify!($name) {

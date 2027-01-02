@@ -126,7 +126,7 @@ impl SAMSequenceRecord {
     pub fn new(name: &str, length: i32) -> Result<Self, SAMException> {
         Self::fromOptionalName(Some(name), length)
     }
-    pub fn fromOptionalName(name: Option<&str>, length: i32) -> Result<Self, SAMException> {
+    pub(crate) fn fromOptionalName(name: Option<&str>, length: i32) -> Result<Self, SAMException> {
         if let Some(s) = name {
             Self::validateSequenceName(s)?;
         }

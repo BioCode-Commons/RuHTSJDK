@@ -80,7 +80,7 @@ impl SortOrder {
 
     /// Comparator metadata for dispatch by downstream SAMRecord implementations.
     /// No SAMRecord comparison is performed by this header type.
-    pub const fn comparatorClassName(self) -> Option<&'static str> {
+    pub(crate) const fn comparatorClassName(self) -> Option<&'static str> {
         match self {
             Self::unsorted | Self::unknown => None,
             Self::queryname => Some("htsjdk.samtools.SAMRecordQueryNameComparator"),
@@ -161,9 +161,6 @@ impl AbstractSAMHeaderRecord for SAMFileHeader {
         // a rejected null SO value. Either path leaves that tag unchanged.
         let _ = Self::setAttribute(self, key, value);
     }
-    fn getStandardTags(&self) -> &'static [&'static str] {
-        Self::STANDARD_TAGS
-    }
     fn getSAMString(&self) -> String {
         Self::getSAMString(self)
     }
@@ -200,17 +197,11 @@ impl SAMFileHeader {
     pub fn getCreator(&self) -> Option<&str> {
         self.getAttribute("CR")
     }
-    pub fn getStandardTags(&self) -> &'static [&'static str] {
-        Self::STANDARD_TAGS
-    }
     pub fn getAttribute(&self, key: &str) -> Option<&str> {
         self.attributes.get(key)
     }
     pub fn getAttributes(&self) -> &[(String, String)] {
         self.attributes.entries()
-    }
-    pub fn getAttributesMut(&mut self) -> impl Iterator<Item = (&str, &mut String)> {
-        self.attributes.entries_mut()
     }
     pub fn setAttribute(&mut self, key: &str, value: Option<&str>) -> Result<(), &'static str> {
         if key == Self::SORT_ORDER_TAG {
@@ -242,7 +233,7 @@ impl SAMFileHeader {
     pub fn getSequenceDictionary(&self) -> &SAMSequenceDictionary {
         &self.dictionary
     }
-    pub fn getSequenceDictionaryMut(&mut self) -> &mut SAMSequenceDictionary {
+    pub(crate) fn getSequenceDictionaryMut(&mut self) -> &mut SAMSequenceDictionary {
         &mut self.dictionary
     }
     pub fn setSequenceDictionary(&mut self, mut dictionary: SAMSequenceDictionary) {
@@ -267,12 +258,6 @@ impl SAMFileHeader {
     }
     pub fn getReadGroup<'a>(&self, id: impl Into<Option<&'a str>>) -> Option<&SAMReadGroupRecord> {
         self.groups.get(self.group_ids.get(id.into())?)
-    }
-    pub fn getReadGroupMut<'a>(
-        &mut self,
-        id: impl Into<Option<&'a str>>,
-    ) -> Option<&mut SAMReadGroupRecord> {
-        self.groups.get_mut(self.group_ids.get(id.into())?)
     }
     pub fn setReadGroups(&mut self, groups: impl IntoIterator<Item = SAMReadGroupRecord>) {
         self.groups = groups.into_iter().collect();
@@ -302,12 +287,6 @@ impl SAMFileHeader {
         id: impl Into<Option<&'a str>>,
     ) -> Option<&SAMProgramRecord> {
         self.programs.get(self.program_ids.get(id.into())?)
-    }
-    pub fn getProgramRecordMut<'a>(
-        &mut self,
-        id: impl Into<Option<&'a str>>,
-    ) -> Option<&mut SAMProgramRecord> {
-        self.programs.get_mut(self.program_ids.get(id.into())?)
     }
     pub fn setProgramRecords(&mut self, programs: impl IntoIterator<Item = SAMProgramRecord>) {
         self.programs = programs.into_iter().collect();
@@ -448,7 +427,6 @@ impl SAMFileHeader {
 #[derive(Debug, Clone)]
 pub struct PgIdGenerator {
     ids: HashSet<String>,
-    null_taken: bool,
     counter: i32,
 }
 impl PgIdGenerator {
@@ -463,11 +441,7 @@ impl PgIdGenerator {
             }
         }
         let counter = (ids.len() as i32).wrapping_add(i32::from(null_taken));
-        Self {
-            ids,
-            null_taken,
-            counter,
-        }
+        Self { ids, counter }
     }
     fn suffix(mut n: i32) -> String {
         if n == 0 {
@@ -493,17 +467,6 @@ impl PgIdGenerator {
             self.counter = self.counter.wrapping_add(1);
             if self.ids.insert(candidate.clone()) {
                 return candidate;
-            }
-        }
-    }
-    pub fn getNonCollidingOptionalId(&mut self, id: Option<&str>) -> Option<String> {
-        match id {
-            Some(id) => Some(self.getNonCollidingId(id)),
-            None if self.null_taken => Some(self.nextId("null")),
-            None => {
-                self.null_taken = true;
-                self.counter = self.counter.wrapping_add(1);
-                None
             }
         }
     }

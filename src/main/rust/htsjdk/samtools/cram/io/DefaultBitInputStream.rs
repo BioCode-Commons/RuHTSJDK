@@ -143,7 +143,7 @@ impl<S: CramInput> DefaultBitInputStream<S> {
     pub fn mark(&mut self, limit: i32) -> io::Result<()> {
         self.input.mark_input(limit)
     }
-    pub fn markSupported(&self) -> bool {
+    pub(crate) fn markSupported(&self) -> bool {
         self.input.mark_supported()
     }
     pub fn close(&mut self) -> io::Result<()> {

@@ -121,12 +121,6 @@ impl SimpleAllele {
     pub fn createAlternate(bases: impl AsRef<[u8]>) -> Result<Self, AlleleError> {
         Self::create(bases, false)
     }
-    pub fn createOptional(bases: Option<&[u8]>, isRef: bool) -> Result<Self, AlleleError> {
-        let bases=bases.ok_or_else(||AlleleError::invalid(
-            "create: the Allele base string cannot be null; use new Allele() or new Allele(\"\") to create a Null allele"
-        ))?;
-        Self::create(bases, isRef)
-    }
     pub fn createByte(base: u8, isRef: bool) -> Result<Self, AlleleError> {
         Ok(match base {
             b'.' if isRef => {

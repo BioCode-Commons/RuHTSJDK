@@ -320,16 +320,6 @@ impl SamPairUtil {
     pub fn setMateInfo(first: &mut SAMRecord, second: &mut SAMRecord) -> PairResult<()> {
         Self::setMateInfoWithCigar(first, second, false)
     }
-    /// For a private mapped pair being written directly to BAM. Keep all
-    /// ordinary mate field operations and fall back as a pair when either
-    /// record requires the checked general tag decoder.
-    pub fn setMateInfoForBamOutput(
-        first: &mut SAMRecord,
-        second: &mut SAMRecord,
-        set_cigar: bool,
-    ) -> PairResult<()> {
-        Self::setMateInfoForBamOutputWithBuffer(first, second, set_cigar, &mut Vec::new())
-    }
 
     /// Reuse the tag staging space across consecutive private pairs. Both
     /// replacements must succeed before either record's tags are changed.
@@ -608,13 +598,6 @@ where
         self.records
             .front()
             .map(Borrow::<SAMRecord>::borrow)
-            .ok_or_else(SamPairError::empty)
-    }
-    pub fn peekMut(&mut self) -> PairResult<&mut SAMRecord> {
-        self.advance()?;
-        self.records
-            .front_mut()
-            .map(BorrowMut::<SAMRecord>::borrow_mut)
             .ok_or_else(SamPairError::empty)
     }
     /// Java next() reports an IllegalStateException on exhaustion. The

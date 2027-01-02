@@ -86,7 +86,7 @@ impl TempStreamFactory {
         self.tryWrapTempInputStream(input, buffer_size)
             .unwrap_or_else(TempInputStream::Failed)
     }
-    pub fn tryWrapTempInputStream<R: Read>(
+    pub(crate) fn tryWrapTempInputStream<R: Read>(
         &self,
         input: R,
         buffer_size: i32,
@@ -110,7 +110,7 @@ impl TempStreamFactory {
         self.tryWrapTempOutputStream(output, buffer_size)
             .unwrap_or_else(TempOutputStream::Failed)
     }
-    pub fn tryWrapTempOutputStream<W: Write>(
+    pub(crate) fn tryWrapTempOutputStream<W: Write>(
         &self,
         output: W,
         buffer_size: i32,

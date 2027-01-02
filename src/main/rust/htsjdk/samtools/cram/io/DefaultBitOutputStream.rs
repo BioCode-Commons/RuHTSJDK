@@ -42,14 +42,6 @@ impl<W: Write> DefaultBitOutputStream<W> {
             buffered: 0,
         }
     }
-    /// Rust Write has no close method. Use this constructor for sinks that
-    /// need an explicit close after flushing, in addition to normal Drop.
-    pub fn withClose(out: W, close: fn(&mut W) -> io::Result<()>) -> Self {
-        Self {
-            close_sink: Some(close),
-            ..Self::new(out)
-        }
-    }
 
     /// Java write(int) bypasses bit packing.
     pub fn write(&mut self, value: i32) -> io::Result<()> {

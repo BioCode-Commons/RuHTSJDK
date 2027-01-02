@@ -47,13 +47,4 @@ pub trait HtsCodec<D: HtsDecoderOptions, E: HtsEncoderOptions>: Upgradeable + Se
         bundle: &Bundle,
         options: &E,
     ) -> Result<Box<Self::Encoder>, BundleResourceError>;
-
-    /// Use this overload to distinguish a failed upgrade from an unsupported operation.
-    fn tryRunVersionUpgrade(
-        &mut self,
-        source: &HtsVersion,
-        target: &HtsVersion,
-    ) -> Result<bool, BundleResourceError> {
-        Ok(self.runVersionUpgrade(source, target))
-    }
 }

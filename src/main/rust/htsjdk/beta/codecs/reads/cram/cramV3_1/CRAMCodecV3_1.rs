@@ -4,7 +4,7 @@
 use super::{CRAMDecoderV3_1, CRAMEncoderV3_1};
 use crate::htsjdk::{
     beta::{
-        codecs::reads::{cram::CRAMCodec, ReadsCodecUtils},
+        codecs::reads::cram::CRAMCodec,
         io::bundle::{Bundle, BundleResourceError as Error, SignatureStream},
         plugin::{
             reads::{
@@ -87,14 +87,5 @@ impl HtsCodec<ReadsDecoderOptions, ReadsEncoderOptions> for CRAMCodecV3_1 {
         options: &ReadsEncoderOptions,
     ) -> Result<Box<Self::Encoder>, Error> {
         Ok(Box::new(Self::getEncoder(self, bundle, options)?))
-    }
-    fn tryRunVersionUpgrade(
-        &mut self,
-        _source: &HtsVersion,
-        _target: &HtsVersion,
-    ) -> Result<bool, Error> {
-        Err(ReadsCodecUtils::unsupported(
-            "Version upgrade not implemented",
-        ))
     }
 }

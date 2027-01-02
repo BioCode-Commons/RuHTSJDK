@@ -149,130 +149,21 @@ impl From<Error> for GenotypesContextError {
     }
 }
 
-type SharedFilters = Arc<Mutex<Vec<String>>>;
-
-/// Live view of a codec's filter list. The first parsed list is mutable.
-/// VCF 3 returns copies on a cache hit. VCF 4 returns a read-only view
-/// that observes subsequent changes through the original list.
-#[derive(Clone, Debug)]
-pub struct VCFFilterList {
-    // None is the immutable empty list returned for VCF 4 PASS.
-    storage: Option<SharedFilters>,
-    writable: bool,
-    array_list: bool,
-}
-
-impl VCFFilterList {
-    fn mutable(values: Vec<String>, array_list: bool) -> Self {
-        Self {
-            storage: Some(Arc::new(Mutex::new(values))),
-            writable: true,
-            array_list,
-        }
-    }
-
-    pub fn snapshot(&self) -> Vec<String> {
-        self.storage.as_ref().map_or_else(Vec::new, |list| {
-            list.lock().unwrap_or_else(|err| err.into_inner()).clone()
-        })
-    }
-
-    /// Java reference identity, distinct from equality of contents.
-    pub fn isSameList(&self, other: &Self) -> bool {
-        match (&self.storage, &other.storage) {
-            (None, None) => true,
-            (Some(a), Some(b)) => self.writable == other.writable && Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
-    fn write(&self) -> Result<MutexGuard<'_, Vec<String>>, Error> {
-        if let Some(list) = self.storage.as_ref().filter(|_| self.writable) {
-            return Ok(list.lock().unwrap_or_else(|err| err.into_inner()));
-        }
-        Err(Error {
-            class: "java.lang.UnsupportedOperationException".into(),
-            message: None,
-        })
-    }
-
-    pub fn add(&self, value: impl Into<String>) -> Result<bool, Error> {
-        let value = value.into();
-        self.write()?.push(value);
-        Ok(true)
-    }
-
-    pub fn set(&self, index: i32, value: impl Into<String>) -> Result<String, Error> {
-        let value = value.into();
-        let mut list = self.write()?;
-        let size = list.len();
-        let item = list
-            .get_mut(index as usize)
-            .ok_or_else(|| self.bad_index(index, size))?;
-        Ok(std::mem::replace(item, value))
-    }
-
-    fn bad_index(&self, index: i32, size: usize) -> Error {
-        let msg = if self.array_list {
-            format!("Index {index} out of bounds for length {size}")
-        } else {
-            format!("Index: {index}, Size: {size}")
-        };
-        Error::new("java.lang.IndexOutOfBoundsException", msg)
-    }
-    pub fn removeAt(&self, index: i32) -> Result<String, Error> {
-        let mut list = self.write()?;
-        if index as usize >= list.len() {
-            return Err(self.bad_index(index, list.len()));
-        }
-        Ok(list.remove(index as usize))
-    }
-    pub fn clear(&self) -> Result<(), Error> {
-        // Collections.emptyList().clear() is a no-op. The unmodifiable
-        // cache wrapper rejects clear even when its backing list is empty.
-        if self.storage.is_some() {
-            self.write()?.clear();
-        }
-        Ok(())
-    }
-}
-
 #[derive(Default)]
-struct FilterCache(HashMap<String, VCFFilterList>);
+struct FilterCache(HashMap<String, Vec<String>>);
 
 impl FilterCache {
-    fn insert(&mut self, field: &str, legacy: bool) -> &VCFFilterList {
+    fn snapshot(&mut self, field: &str, _legacy: bool) -> Vec<String> {
+        if let Some(list) = self.0.get(field) {
+            return list.clone();
+        }
         let text = field.trim_end_matches(';');
-        let values = if text.is_empty() {
+        let values: Vec<String> = if text.is_empty() {
             Vec::new()
         } else {
             text.split(';').map(str::to_owned).collect()
         };
-        self.0
-            .entry(field.to_owned())
-            .or_insert_with(|| VCFFilterList::mutable(values, legacy))
-    }
-
-    fn snapshot(&mut self, field: &str, legacy: bool) -> Vec<String> {
-        if let Some(list) = self.0.get(field) {
-            return list.snapshot();
-        }
-        self.insert(field, legacy).snapshot()
-    }
-
-    fn view(&mut self, field: &str, legacy: bool) -> VCFFilterList {
-        let Some(list) = self.0.get(field) else {
-            return self.insert(field, legacy).clone();
-        };
-        if legacy {
-            VCFFilterList::mutable(list.snapshot(), true)
-        } else {
-            VCFFilterList {
-                storage: list.storage.clone(),
-                writable: false,
-                array_list: false,
-            }
-        }
+        self.0.entry(field.to_owned()).or_insert(values).clone()
     }
 }
 
@@ -391,10 +282,6 @@ impl AbstractVCFCodec {
     }
     pub fn setRemappedSampleName<'a>(&mut self, name: impl Into<Option<&'a str>>) {
         self.remap = name.into().map(str::to_owned);
-    }
-    /// Native counterpart of the optimistic_vcf_4_4 system property.
-    pub fn setOptimisticVCF44(&mut self, allow: bool) {
-        self.optimistic = allow;
     }
     pub fn getTabixFormat(&self) -> TabixFormat {
         TabixFormat::VCF
@@ -675,28 +562,6 @@ impl AbstractVCFCodec {
         )
     }
 
-    /// Use the live result to retain Java list identity and mutation semantics.
-    /// The existing parseFilters method returns an owned snapshot.
-    pub fn parseFiltersView(&self, field: &str) -> Result<Option<VCFFilterList>, Error> {
-        let mut state = self.position();
-        parse_filters(
-            field,
-            self.legacy,
-            state.line,
-            |v| state.filters.view(v, self.legacy),
-            || {
-                if self.legacy {
-                    VCFFilterList::mutable(Vec::new(), true)
-                } else {
-                    VCFFilterList {
-                        storage: None,
-                        writable: false,
-                        array_list: false,
-                    }
-                }
-            },
-        )
-    }
     pub fn decode(&mut self, line: &str) -> Result<Option<VariantContext>, Error> {
         self.decode_line(line, true)
     }

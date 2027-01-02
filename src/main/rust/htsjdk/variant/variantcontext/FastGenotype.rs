@@ -126,13 +126,6 @@ impl ExtendedAttributesView {
 }
 
 impl FastGenotype {
-    // The reference defines this helper but does not invoke it when
-    // constructing a genotype. Do not reject negative values on input.
-    #[allow(dead_code)]
-    fn validADorPLField(values: Option<&[i32]>) -> bool {
-        values.is_none_or(|v| v.iter().all(|&n| n >= 0))
-    }
-
     /// Counterpart of the protected constructor. Builders normally supply
     /// these fields and use the same storage for successive make calls.
     #[allow(clippy::too_many_arguments)]

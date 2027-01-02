@@ -96,9 +96,6 @@ impl ReadsBundle {
         };
         Some((Type::CT_ALIGNED_READS, format))
     }
-    pub fn intoBundle(self) -> Bundle {
-        self.0
-    }
 }
 impl AsRef<Bundle> for ReadsBundle {
     fn as_ref(&self) -> &Bundle {

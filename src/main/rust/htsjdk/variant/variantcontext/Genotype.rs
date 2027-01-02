@@ -122,16 +122,6 @@ impl From<&String> for VariantAttribute {
     }
 }
 impl VariantAttribute {
-    /// Convert the result of Allele.getBaseString while preserving the
-    /// shared missing-value identity returned for a no-call. An independently
-    /// allocated "." string remains an ordinary String attribute.
-    pub fn fromAlleleBases(allele: &Allele) -> Self {
-        if allele.isNoCall() {
-            Self::Missing
-        } else {
-            Self::String(allele.getBaseString())
-        }
-    }
     pub(super) fn java_class(&self) -> &'static str {
         match self {
             Self::Null => "null",
