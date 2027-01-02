@@ -33,6 +33,8 @@ libdeflater = { version = "1.27.1", optional = true }
 nix = { version = "0.32", default-features = false, features = ["user"] }
 
 [features]
+scoped-cram-bzip2 = []
+scoped-bgzf = []
 default = ["libdeflate", "snappy"]
 snappy = ["dep:snap"]
 libdeflate = ["dep:libdeflater"]

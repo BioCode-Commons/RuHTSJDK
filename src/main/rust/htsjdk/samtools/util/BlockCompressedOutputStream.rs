@@ -41,6 +41,18 @@ use std::{
     },
 };
 
+#[cfg(feature = "scoped-bgzf")]
+type Callback = fn(i32, &[u8], &mut [u8]) -> io::Result<usize>;
+#[cfg(feature = "scoped-bgzf")]
+thread_local! {
+    static OVERRIDE: std::cell::Cell<Option<Callback>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(feature = "scoped-bgzf")]
+enum Encoder {
+    Standard(LibdeflateDeflater),
+    Custom(Callback),
+}
+#[cfg(not(feature = "scoped-bgzf"))]
 type Encoder = LibdeflateDeflater;
 
 static LEVEL: AtomicI32 = AtomicI32::new(C::DEFAULT_COMPRESSION_LEVEL);
@@ -113,7 +125,12 @@ impl Drop for OrderedMembers {
     }
 }
 impl OrderedMembers {
-    fn new(count: usize, level: i32, factory: DeflaterFactory) -> Option<Box<Self>> {
+    fn new(
+        count: usize,
+        level: i32,
+        factory: DeflaterFactory,
+        #[cfg(feature = "scoped-bgzf")] callback: Option<Callback>,
+    ) -> Option<Box<Self>> {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut q = Self {
             block_limit: cores.saturating_mul(2),
@@ -136,6 +153,11 @@ impl OrderedMembers {
                             level,
                             factory,
                         )
+                    };
+                    #[cfg(feature = "scoped-bgzf")]
+                    let create = move || match callback {
+                        Some(f) => BlockCompressedOutputStream::withScopedBgzfEncoder(f, create),
+                        None => create(),
                     };
                     let Ok(mut encoder) = create() else {
                         return;
@@ -234,6 +256,36 @@ fn closed() -> io::Error {
 }
 
 impl<'a> BlockCompressedOutputStream<'a> {
+    #[cfg(feature = "scoped-bgzf")]
+    pub fn checkEncoderLibrary(path: &Path, expected: &str) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        if format!("{:x}", Sha256::digest(std::fs::read(path)?)) != expected {
+            return Err(io::Error::other("Unexpected BGZF encoder library"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "scoped-bgzf")]
+    pub(in crate::htsjdk::samtools) fn scopedBgzfEncoder() -> Option<Callback> {
+        OVERRIDE.get()
+    }
+
+    /// Override streams created in this scope, including delegated BAM writers.
+    /// The callback receives a level in 0..=9, with -1 resolved to the
+    /// same default level as LibdeflateDeflater::new at construction.
+    /// A zero-length result requests a stored block for an incompressible member.
+    #[cfg(feature = "scoped-bgzf")]
+    pub fn withScopedBgzfEncoder<T>(encoder: Callback, body: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Callback>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+            }
+        }
+        let _guard = Restore(OVERRIDE.replace(Some(encoder)));
+        body()
+    }
+
     pub fn setDefaultCompressionLevel(level: i32) -> Result<(), String> {
         if !(0..=9).contains(&level) {
             return Err(format!("Invalid compression level: {level}"));
@@ -295,6 +347,22 @@ impl<'a> BlockCompressedOutputStream<'a> {
         level: i32,
         factory: DeflaterFactory,
     ) -> io::Result<Self> {
+        #[cfg(feature = "scoped-bgzf")]
+        let (compressor, level) = match OVERRIDE.get() {
+            Some(encoder) => {
+                let level = match level {
+                    -1 => flate2::Compression::default().level() as i32,
+                    0..=9 => level,
+                    _ => return Err(invalid("invalid compression level")),
+                };
+                (Encoder::Custom(encoder), level)
+            }
+            None => (
+                Encoder::Standard(factory.makeDeflater(level, true).map_err(invalid)?),
+                level,
+            ),
+        };
+        #[cfg(not(feature = "scoped-bgzf"))]
         let compressor = factory.makeDeflater(level, true).map_err(invalid)?;
         let mut block = vec![0; C::MAX_COMPRESSED_BLOCK_SIZE];
         block[..C::BLOCK_LENGTH_OFFSET].copy_from_slice(&C::GZIP_BLOCK_PREAMBLE);
@@ -338,7 +406,7 @@ impl<'a> BlockCompressedOutputStream<'a> {
 
     /// Write a loadable .gzi with checked 64-bit logical offsets and
     /// an implicit initial block. Call before the first block is emitted.
-    pub(crate) fn addIndexer64(&mut self, output: impl Write + 'a) -> io::Result<()> {
+    pub fn addIndexer64(&mut self, output: impl Write + 'a) -> io::Result<()> {
         self.attach_indexer(output, true)
     }
 
@@ -448,6 +516,12 @@ impl<'a> BlockCompressedOutputStream<'a> {
             let n = c.deflate(raw, out)?;
             Ok(if c.finished() { n } else { 0 })
         }
+        #[cfg(feature = "scoped-bgzf")]
+        let n = match &mut self.compressor {
+            Encoder::Standard(c) => standard(c, &self.raw, payload)?,
+            Encoder::Custom(f) => f(self.configuration.0, &self.raw, payload)?,
+        };
+        #[cfg(not(feature = "scoped-bgzf"))]
         let n = standard(&mut self.compressor, &self.raw, payload)?;
         if n > payload.len() {
             return Err(io::Error::other("Invalid BGZF payload length"));
@@ -655,7 +729,18 @@ impl<'a> BlockCompressedOutputStream<'a> {
     }
 
     fn ordered_members(&self, n: usize) -> Option<Box<OrderedMembers>> {
-        OrderedMembers::new(n.min(31), self.configuration.0, self.configuration.1)
+        OrderedMembers::new(
+            n.min(31),
+            self.configuration.0,
+            self.configuration.1,
+            // Inherit the original encoder even if a caller closes the
+            // stream after its creation scope has already ended.
+            #[cfg(feature = "scoped-bgzf")]
+            match &self.compressor {
+                Encoder::Custom(f) => Some(*f),
+                Encoder::Standard(_) => None,
+            },
+        )
     }
 
     pub(crate) fn begin_sorted_members(&mut self, n: usize) {

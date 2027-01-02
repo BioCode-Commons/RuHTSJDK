@@ -2726,7 +2726,10 @@ pub mod htsjdk {
                 VariantAttributeView, VariantBoxedArray, VariantContext, VariantContextError,
                 VariantContextWithBoxedArrays, VariantType, VariantValidation,
             };
-            pub use variant_context_builder::VariantContextBuilder;
+            pub use variant_context_builder::{
+                SharedVariantContext, VariantBuilderAttributes, VariantBuilderFilters,
+                VariantContextBuilder,
+            };
             pub use variant_context_comparator::VariantContextComparator;
             pub use variant_context_utils::{ExpressionError, JexlVCMatchExp, VariantContextUtils};
             pub use variant_jexl_context::{

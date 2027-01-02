@@ -300,7 +300,7 @@ impl<'a> BAMFileWriter<'a> {
         let window = limit.saturating_mul(BLOCK);
         // With four available CPUs, stage up to one extra window of bytes
         // from the same input batch. Only committed blocks release slots.
-        let refill = limit == 8;
+        let refill = limit == 8 && !cfg!(feature = "scoped-bgzf");
         let stage_limit = if refill { window * 2 } else { window };
         let record_limit = limit.saturating_mul(256).clamp(4096, 65536);
         let mut ends = Vec::new();

@@ -215,6 +215,12 @@ impl GenotypeLikelihoods {
         }
         Ok(Some(self.vector.get_or_init(|| parsed)))
     }
+    /// Mutable view of the internal array. As in HTSJDK, changing it does
+    /// not invalidate an existing cached string.
+    pub fn getAsVectorMut(&mut self) -> Result<Option<&mut [f64]>, Error> {
+        self.getAsVector()?;
+        Ok(self.vector.get_mut().map(Vec::as_mut_slice))
+    }
     pub fn getAsPLs(&self) -> Result<Option<Vec<i32>>, Error> {
         Ok(self.getAsVector()?.map(|v| Self::GLsToPLs(v).collect()))
     }

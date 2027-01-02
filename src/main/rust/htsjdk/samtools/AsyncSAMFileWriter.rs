@@ -108,6 +108,17 @@ impl AsyncSAMFileWriter {
         let flag = cancel_on_drop.clone();
         let drain = Arc::new(Drain::default());
         let worker_drain = Arc::clone(&drain);
+        // BAM factories run on the worker. Forward only the function pointer;
+        // each thread remains responsible for its own encoder state.
+        #[cfg(feature = "scoped-bgzf")]
+        let factory = {
+            use super::util::BlockCompressedOutputStream;
+            let encoder = BlockCompressedOutputStream::scopedBgzfEncoder();
+            move || match encoder {
+                Some(f) => BlockCompressedOutputStream::withScopedBgzfEncoder(f, factory),
+                None => factory(),
+            }
+        };
         let worker = thread::Builder::new()
             .name(format!("SAMFileWriterThread-{id}"))
             .spawn(move || -> Result<()> {

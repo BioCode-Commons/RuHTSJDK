@@ -36,11 +36,34 @@ use std::{
     io::{self, ErrorKind, Read, Write},
 };
 
+#[cfg(feature = "scoped-cram-bzip2")]
+type Encoder = fn(&[u8]) -> Vec<u8>;
+
+#[cfg(feature = "scoped-cram-bzip2")]
+thread_local! {
+    static OVERRIDE: std::cell::Cell<Option<Encoder>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BZIP2ExternalCompressor;
 impl BZIP2ExternalCompressor {
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Change only synchronous CRAM BZIP2 writes on the calling thread.
+    /// The caller must supply a complete member encoder. Restoration also
+    /// applies to nested calls and unwinding.
+    #[cfg(feature = "scoped-cram-bzip2")]
+    pub fn with_encoder<T>(encoder: fn(&[u8]) -> Vec<u8>, operation: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Encoder>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+            }
+        }
+        let _restore = Restore(OVERRIDE.replace(Some(encoder)));
+        operation()
     }
 }
 
@@ -50,6 +73,10 @@ impl ExternalCompressor for BZIP2ExternalCompressor {
         data: &'a [u8],
         _context: Option<&CRAMCodecModelContext>,
     ) -> io::Result<Cow<'a, [u8]>> {
+        #[cfg(feature = "scoped-cram-bzip2")]
+        if let Some(encode) = OVERRIDE.get() {
+            return Ok(Cow::Owned(encode(data)));
+        }
         let mut encoder = BzEncoder::new(Vec::new(), Compression::best());
         encoder.write_all(data).map_err(copy_error)?;
         encoder.finish().map(Cow::Owned).map_err(stream_error)
